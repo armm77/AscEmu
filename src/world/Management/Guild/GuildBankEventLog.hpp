@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -37,6 +37,13 @@ public:
 
     void saveGuildLogToDB() const;
     void writeGuildLogPacket(WorldPacket& data, ByteBuffer& content) const;
+
+    GuildBankEventLogTypes getEventType() const { return mEventType; }
+    uint8_t getTabId() const { return mBankTabId; }
+    uint32_t getPlayerGuid() const { return mPlayerGuid; }
+    uint64_t getItemOrMoney() const { return mItemOrMoney; }
+    uint16_t getItemStackCount() const { return mItemStackCount; }
+    uint8_t getDestTabId() const { return mDestTabId; }
 
 private:
     GuildBankEventLogTypes mEventType;

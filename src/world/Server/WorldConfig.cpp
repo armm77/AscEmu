@@ -1,21 +1,22 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "WorldConfig.h"
-#include "AEVersion.hpp"
+#include "ClientProtocol.hpp"
 #include "ConfigMgr.hpp"
+#include "ForeverRealmEntry.hpp"
 #include "WorldConf.h"
-#include "Config/Config.h"
-#include "Map/Cells/MapCell.hpp"
+#include "Config/Config.hpp"
 #include "Logging/Logger.hpp"
 #include "Macros/MapsMacros.hpp"
 #include "Macros/PlayerMacros.hpp"
 
+#include <cstdlib>
 #include <utility>
 
-WorldConfig::WorldConfig(): mFloatRates{}, mIntRates{}
+WorldConfig::WorldConfig() : mFloatRates{}, mIntRates{}
 {
     // world.conf - Mysql Database Section
     worldDb.port = 3306;
@@ -32,6 +33,10 @@ WorldConfig::WorldConfig(): mFloatRates{}, mIntRates{}
     logonServer.name = "Default Logon";
     logonServer.realmCount = 1;
     logonServer.disablePings = false;
+
+    // world.conf - Realm1
+    realm.id = 1;
+    realm.name = "AscEmu";
 
     // world.conf - Listen Config
     listen.listenPort = 8129;
@@ -63,11 +68,12 @@ WorldConfig::WorldConfig(): mFloatRates{}, mIntRates{}
     server.requireGmForCommands = false;
     server.saveExtendedCharData = false;
     server.dataDir = "";
+    server.clientVersion = static_cast<uint32_t>(WoW::Expansion::_WotLK);
 
     // world.conf - Player Settings
     player.playerStartingLevel = 1;
-    player.playerLevelCap = DBC_PLAYER_LEVEL_CAP;
-    player.playerGeneratedInformationByLevelCap = DBC_PLAYER_LEVEL_CAP;
+    player.playerLevelCap = 0;
+    player.playerGeneratedInformationByLevelCap = 0;
     player.deathKnightStartTalentPoints = 0;
     player.deathKnightPreReq = false;
     player.deathKnightLimit = false;
@@ -92,6 +98,8 @@ WorldConfig::WorldConfig(): mFloatRates{}, mIntRates{}
     player.deactivateMasterLootNinja = false;
     player.enablePvPToken = false;
     player.pvpTokenId = 0;
+    player.maxHonorPointsCurrency = 4000;
+    player.maxJusticePointsCurrency = 4000;
 
     // world.conf - Guild Settings
     guild.charterCost = 1000;
@@ -188,12 +196,21 @@ WorldConfig::WorldConfig(): mFloatRates{}, mIntRates{}
     bg.maxPlayerCountStrandOfTheAncients = 15;
     bg.minPlayerCountIsleOfConquest = 10;
     bg.maxPlayerCountIsleOfConquest = 40;
+    bg.minPlayerCountTwinPeaks = 5;
+    bg.maxPlayerCountTwinPeaks = 10;
+    bg.minPlayerCountBattleForGilneas = 8;
+    bg.maxPlayerCountBattleForGilneas = 15;
+    bg.minPlayerCountSilvershardMines = 5;
+    bg.maxPlayerCountSilvershardMines = 10;
+    bg.minPlayerCountTempleOfKotmogu = 5;
+    bg.maxPlayerCountTempleOfKotmogu = 10;
     bg.firstRbgHonorValueToday = 30;
     bg.firstRbgArenaHonorValueToday = 25;
     bg.honorableKillsRbg = 15;
     bg.honorableArenaWinRbg = 0;
     bg.honorByLosingRbg = 5;
     bg.honorByLosingArenaRbg = 0;
+    bg.xpPerObjectiveKill = 100;
 
     // world.conf - Arena Settings
     arena.arenaSeason = 8;
@@ -266,6 +283,8 @@ void WorldConfig::loadWorldConfigValues(bool reload /*false*/)
     Config.MainConfig.tryGetString("LogonServer", "RemotePassword", &logonServer.remotePassword);
 
     // world.conf - Realm Section
+    Config.MainConfig.tryGetInt("Realm1", "Id", &realm.id);
+    Config.MainConfig.tryGetString("Realm1", "Name", &realm.name);
 
     // world.conf - Listen Config
     Config.MainConfig.tryGetString("Listen", "Host", &listen.listenHost);
@@ -273,7 +292,17 @@ void WorldConfig::loadWorldConfigValues(bool reload /*false*/)
 
     // world.conf - Logger Settings
     Config.MainConfig.tryGetInt("Logger", "MinimumMessageType", &logger.minimumMessageType);
-    Config.MainConfig.tryGetInt("Logger", "DebugFlags", &logger.debugFlags);
+    Config.MainConfig.tryGetBool("Logger", "EnableOpcodeLog", &logger.enableOpcodeLog);
+    Config.MainConfig.tryGetBool("Logger", "EnableDbTablesLog", &logger.enableDbTablesLog);
+    Config.MainConfig.tryGetBool("Logger", "EnableMapLog", &logger.enableMapLog);
+    Config.MainConfig.tryGetBool("Logger", "EnableMapCellLog", &logger.enableMapCellLog);
+    Config.MainConfig.tryGetBool("Logger", "EnableMoveLog", &logger.enableMoveLog);
+    Config.MainConfig.tryGetBool("Logger", "EnableSpellLog", &logger.enableSpellLog);
+    Config.MainConfig.tryGetBool("Logger", "EnableSpellEffectLog", &logger.enableSpellEffectLog);
+    Config.MainConfig.tryGetBool("Logger", "EnableAuraLog", &logger.enableAuraLog);
+    Config.MainConfig.tryGetBool("Logger", "EnableAuraEffectLog", &logger.enableAuraEffectLog);
+    Config.MainConfig.tryGetBool("Logger", "EnableScriptLog", &logger.enableScriptLog);
+    Config.MainConfig.tryGetBool("Logger", "EnableCreatureAiLog", &logger.enableCreatureAiLog);
     Config.MainConfig.tryGetBool("Logger", "EnableWorldPacketLog", &logger.enableWorldPacketLog);
 
     Config.MainConfig.tryGetString("Logger", "ExtendedLogDir", &logger.extendedLogsDir);
@@ -329,6 +358,8 @@ void WorldConfig::loadWorldConfigValues(bool reload /*false*/)
     Config.MainConfig.tryGetBool("Server", "AllowPlayerCommands", &server.requireGmForCommands);
     Config.MainConfig.tryGetBool("Server", "SaveExtendedCharData", &server.saveExtendedCharData);
     Config.MainConfig.tryGetString("Server", "DataDir", &server.dataDir);
+    // the client version is part of the realm section, one world server always serves one expansion
+    Config.MainConfig.tryGetInt("Realm1", "ClientVersion", &server.clientVersion);
     if (server.dataDir == "")
         server.dataDir = "./";
     else if (server.dataDir != "./")
@@ -338,8 +369,6 @@ void WorldConfig::loadWorldConfigValues(bool reload /*false*/)
     Config.MainConfig.tryGetInt("Player", "StartingLevel", &player.playerStartingLevel);
     Config.MainConfig.tryGetInt("Player", "LevelCap", &player.playerLevelCap);
     Config.MainConfig.tryGetInt("Player", "GenLevelCap", &player.playerGeneratedInformationByLevelCap); //! no delete
-    if (player.playerStartingLevel > static_cast<int32_t>(player.playerLevelCap))
-        player.playerStartingLevel = static_cast<int32_t>(player.playerLevelCap);
     Config.MainConfig.tryGetInt("Player", "DKStartingTalents", &player.deathKnightStartTalentPoints);
     Config.MainConfig.tryGetBool("Player", "DKPreReq", &player.deathKnightPreReq);
     Config.MainConfig.tryGetBool("Player", "DKLimit", &player.deathKnightLimit);
@@ -370,6 +399,8 @@ void WorldConfig::loadWorldConfigValues(bool reload /*false*/)
     Config.MainConfig.tryGetInt("Player", "PvPTokenID", &player.pvpTokenId);
     if (!player.enablePvPToken || player.pvpTokenId == 0)
         player.enablePvPToken = player.pvpTokenId = 0;
+    Config.MainConfig.tryGetInt("Player", "MaxHonorPointsCurrency", &player.maxHonorPointsCurrency);
+    Config.MainConfig.tryGetInt("Player", "MaxJusticePointsCurrency", &player.maxJusticePointsCurrency);
 
     // world.conf - Guild Settings
     Config.MainConfig.tryGetInt("Guild", "CharterCost", &guild.charterCost);
@@ -515,12 +546,21 @@ void WorldConfig::loadWorldConfigValues(bool reload /*false*/)
     Config.MainConfig.tryGetInt("Battleground", "SOTA_MAX", &bg.maxPlayerCountStrandOfTheAncients);
     Config.MainConfig.tryGetInt("Battleground", "IOC_MIN", &bg.minPlayerCountIsleOfConquest);
     Config.MainConfig.tryGetInt("Battleground", "IOC_MAX", &bg.maxPlayerCountIsleOfConquest);
+    Config.MainConfig.tryGetInt("Battleground", "TP_MIN", &bg.minPlayerCountTwinPeaks);
+    Config.MainConfig.tryGetInt("Battleground", "TP_MAX", &bg.maxPlayerCountTwinPeaks);
+    Config.MainConfig.tryGetInt("Battleground", "BFG_MIN", &bg.minPlayerCountBattleForGilneas);
+    Config.MainConfig.tryGetInt("Battleground", "BFG_MAX", &bg.maxPlayerCountBattleForGilneas);
+    Config.MainConfig.tryGetInt("Battleground", "SM_MIN", &bg.minPlayerCountSilvershardMines);
+    Config.MainConfig.tryGetInt("Battleground", "SM_MAX", &bg.maxPlayerCountSilvershardMines);
+    Config.MainConfig.tryGetInt("Battleground", "TOK_MIN", &bg.minPlayerCountTempleOfKotmogu);
+    Config.MainConfig.tryGetInt("Battleground", "TOK_MAX", &bg.maxPlayerCountTempleOfKotmogu);
     Config.MainConfig.tryGetInt("Battleground", "RBG_FIRST_WIN_HONOR", &bg.firstRbgHonorValueToday);
     Config.MainConfig.tryGetInt("Battleground", "RBG_FIRST_WIN_ARENA", &bg.firstRbgArenaHonorValueToday);
     Config.MainConfig.tryGetInt("Battleground", "RBG_WIN_HONOR", &bg.honorableKillsRbg);
     Config.MainConfig.tryGetInt("Battleground", "RBG_WIN_ARENA", &bg.honorableArenaWinRbg);
     Config.MainConfig.tryGetInt("Battleground", "RBG_LOSE_HONOR", &bg.honorByLosingRbg);
     Config.MainConfig.tryGetInt("Battleground", "RBG_LOSE_ARENA", &bg.honorByLosingArenaRbg);
+    Config.MainConfig.tryGetInt("Battleground", "XP_PER_OBJECTIVE_KILL", &bg.xpPerObjectiveKill);
 
     // world.conf - Arena Settings
     Config.MainConfig.tryGetInt("Arena", "Season", &arena.arenaSeason);
@@ -547,6 +587,12 @@ void WorldConfig::loadWorldConfigValues(bool reload /*false*/)
     Config.MainConfig.tryGetBool("Limits", "BroadcastGMs", &limit.broadcastMessageToGmOnExceeding);
 }
 
+uint32_t WorldConfig::getGuidRealmId() const
+{
+    // the 1.60 client joins the realm of its fixed realm entry
+    return WoW::isServerExpansion(WoW::Expansion::_WoWForever) ? AscEmu::Forever::RealmId : realm.id;
+}
+
 uint32_t WorldConfig::getPlayerLimit() const
 {
     return server.playerLimit;
@@ -555,6 +601,18 @@ uint32_t WorldConfig::getPlayerLimit() const
 uint32_t WorldConfig::getKickAFKPlayerTime() const
 {
     return server.secondsBeforeKickAFKPlayers;
+}
+
+void WorldConfig::applyExpansionLevelCap()
+{
+    // 0 takes the level cap of the server's expansion
+    const uint32_t expansionLevelCap = WoW::getExpansionMaxLevel(WoW::getServerExpansion());
+    if (player.playerLevelCap == 0)
+        player.playerLevelCap = expansionLevelCap;
+    if (player.playerGeneratedInformationByLevelCap == 0)
+        player.playerGeneratedInformationByLevelCap = expansionLevelCap;
+
+    player.playerStartingLevel = std::min(player.playerStartingLevel, static_cast<int32_t>(player.playerLevelCap));
 }
 
 void WorldConfig::setMessageOfTheDay(std::string motd)

@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
 
  * This program is free software: you can redistribute it and/or modify
@@ -35,6 +35,7 @@
 #include "Objects/Units/Players/Player.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Random.hpp"
+#include "Utilities/MathConstants.hpp"
 
 void Spell::FillTargetMap(uint32_t i)
 {
@@ -72,7 +73,7 @@ void Spell::FillTargetMap(uint32_t i)
     if (TargetType & SPELL_TARGET_OBJECT_SELF)
         AddTarget(i, TargetType, m_caster);
     if (TargetType & (SPELL_TARGET_AREA | SPELL_TARGET_AREA_SELF))  //targetted aoe
-        AddAOETargets(i, TargetType, getEffectRadius(i), m_spellInfo->getMaxTargets());
+        AddAOETargets(i, TargetType, getEffectRadius(static_cast<uint8_t>(i)), m_spellInfo->getMaxTargets());
     ///\todo arcemu, doesn't support summon slots?
     /*if (TargetType & SPELL_TARGET_OBJECT_CURTOTEMS && u_caster != NULL)
         for (uint32_t i=1; i<5; ++i) //totem slots are 1, 2, 3, 4
@@ -85,7 +86,7 @@ void Spell::FillTargetMap(uint32_t i)
         wowGuid.init(m_targets.getUnitTargetGuid());
         if (wowGuid.isPet())
         {
-            Pet* p = m_caster->getWorldMap()->getPet(wowGuid.getGuidLowPart());
+            Pet* p = m_caster->getWorldMapPet(wowGuid.getRawGuid());
             if (p != nullptr)
                 AddTarget(i, TargetType, p->getUnitOwner());
         }
@@ -94,25 +95,25 @@ void Spell::FillTargetMap(uint32_t i)
     if ((TargetType & SPELL_TARGET_AREA_PARTY) && !(TargetType & SPELL_TARGET_AREA_RAID))
     {
         if (p_caster == nullptr && !m_caster->isPet() && (!m_caster->isCreature() || !m_caster->isTotem()))
-            AddAOETargets(i, TargetType, getEffectRadius(i), m_spellInfo->getMaxTargets()); //npcs
+            AddAOETargets(i, TargetType, getEffectRadius(static_cast<uint8_t>(i)), m_spellInfo->getMaxTargets()); //npcs
         else
-            AddPartyTargets(i, TargetType, getEffectRadius(i), m_spellInfo->getMaxTargets()); //players/pets/totems
+            AddPartyTargets(i, TargetType, getEffectRadius(static_cast<uint8_t>(i)), m_spellInfo->getMaxTargets()); //players/pets/totems
     }
     if (TargetType & SPELL_TARGET_AREA_RAID)
     {
         if (p_caster == nullptr && !m_caster->isPet() && (!m_caster->isCreature() || !m_caster->isTotem()))
-            AddAOETargets(i, TargetType, getEffectRadius(i), m_spellInfo->getMaxTargets()); //npcs
+            AddAOETargets(i, TargetType, getEffectRadius(static_cast<uint8_t>(i)), m_spellInfo->getMaxTargets()); //npcs
         else
-            AddRaidTargets(i, TargetType, getEffectRadius(i), m_spellInfo->getMaxTargets(), (TargetType & SPELL_TARGET_AREA_PARTY) ? true : false); //players/pets/totems
+            AddRaidTargets(i, TargetType, getEffectRadius(static_cast<uint8_t>(i)), m_spellInfo->getMaxTargets(), (TargetType & SPELL_TARGET_AREA_PARTY) ? true : false); //players/pets/totems
     }
     if (TargetType & SPELL_TARGET_AREA_CHAIN)
-        AddChainTargets(i, TargetType, getEffectRadius(i), m_spellInfo->getMaxTargets());
+        AddChainTargets(i, TargetType, getEffectRadius(static_cast<uint8_t>(i)), m_spellInfo->getMaxTargets());
     //target cone
     if (TargetType & SPELL_TARGET_AREA_CONE)
-        AddConeTargets(i, TargetType, getEffectRadius(i), m_spellInfo->getMaxTargets());
+        AddConeTargets(i, TargetType, getEffectRadius(static_cast<uint8_t>(i)), m_spellInfo->getMaxTargets());
 
     if (TargetType & SPELL_TARGET_OBJECT_SCRIPTED)
-        AddScriptedOrSpellFocusTargets(i, TargetType, getEffectRadius(i), m_spellInfo->getMaxTargets());
+        AddScriptedOrSpellFocusTargets(i, TargetType, getEffectRadius(static_cast<uint8_t>(i)), m_spellInfo->getMaxTargets());
 }
 
 void Spell::AddScriptedOrSpellFocusTargets(uint32_t i, uint32_t targetType, float r, uint32_t /*maxtargets*/)
@@ -146,7 +147,7 @@ void Spell::AddConeTargets(uint32_t i, uint32_t targetType, float /*r*/, uint32_
             continue;
 
         //is Creature in range
-        if (m_caster->isInRange(itr, getEffectRadius(i)))
+        if (m_caster->isInRange(itr, getEffectRadius(static_cast<uint8_t>(i))))
         {
             if (m_spellInfo->cone_width ? m_caster->isInArc(itr, m_spellInfo->cone_width) : m_caster->isInFront(itr))  // !!! is the target within our cone ?
             {
@@ -163,7 +164,7 @@ void Spell::AddChainTargets(uint32_t i, uint32_t targetType, float /*r*/, uint32
     if (!m_caster->IsInWorld())
         return;
 
-    Object* targ = m_caster->getWorldMap()->getObject(m_targets.getUnitTargetGuid());
+    Object* targ = m_caster->getWorldMapObject(m_targets.getUnitTargetGuid());
 
     if (targ == nullptr)
         return;
@@ -226,13 +227,13 @@ void Spell::AddChainTargets(uint32_t i, uint32_t targetType, float /*r*/, uint32
 
 void Spell::AddPartyTargets(uint32_t i, uint32_t targetType, float r, uint32_t /*maxtargets*/)
 {
-    Object* u = m_caster->getWorldMap()->getObject(m_targets.getUnitTargetGuid());
+    Object* u = m_caster->getWorldMapObject(m_targets.getUnitTargetGuid());
     if (u == nullptr)
         u = m_caster;
 
     // If spell has area aura effect, aura code will handle proper targetting
     // so add just caster
-    if (getSpellInfo()->isAreaAuraEffect(i))
+    if (getSpellInfo()->isAreaAuraEffect(static_cast<uint8_t>(i)))
     {
         AddTarget(i, targetType, u);
         return;
@@ -265,13 +266,13 @@ void Spell::AddPartyTargets(uint32_t i, uint32_t targetType, float r, uint32_t /
 
 void Spell::AddRaidTargets(uint32_t i, uint32_t targetType, float r, uint32_t /*maxtargets*/, bool /*partylimit*/)
 {
-    Object* u = m_caster->getWorldMap()->getObject(m_targets.getUnitTargetGuid());
+    Object* u = m_caster->getWorldMapObject(m_targets.getUnitTargetGuid());
     if (u == nullptr)
         u = m_caster;
 
     // If spell has area aura effect, aura code will handle proper targetting
     // so add just caster
-    if (getSpellInfo()->isAreaAuraEffect(i))
+    if (getSpellInfo()->isAreaAuraEffect(static_cast<uint8_t>(i)))
     {
         AddTarget(i, targetType, u);
         return;
@@ -310,7 +311,7 @@ void Spell::AddAOETargets(uint32_t i, uint32_t targetType, float r, uint32_t max
     if (targetType & (SPELL_TARGET_AREA_PARTY | SPELL_TARGET_AREA_RAID) && !(p_caster == nullptr && !m_caster->isPet() && (!m_caster->isCreature() || !m_caster->isTotem())))
         return;
 
-    Object* tarobj = m_caster->getWorldMap()->getObject(m_targets.getUnitTargetGuid());
+    Object* tarobj = m_caster->getWorldMapObject(m_targets.getUnitTargetGuid());
 
     if (targetType & SPELL_TARGET_AREA_SELF)
         source = m_caster->GetPosition();
@@ -400,7 +401,7 @@ bool Spell::AddTarget(uint32_t i, uint32_t TargetType, Object* obj)
     auto spell_range = sSpellRangeStore.lookupEntry(m_spellInfo->getRangeIndex());
     if (spell_range != nullptr)
     {
-        if (worldConfig.terrainCollision.isCollisionEnabled && spell_range->maxRange < 50000 && getEffectRadius(i) < 50000 && !obj->isItem())
+        if (worldConfig.terrainCollision.isCollisionEnabled && spell_range->maxRange < 50000 && getEffectRadius(static_cast<uint8_t>(i)) < 50000 && !obj->isItem())
         {
             float x = m_caster->GetPositionX(), y = m_caster->GetPositionY(), z = m_caster->GetPositionZ() + 0.5f;
 
@@ -467,13 +468,12 @@ bool Spell::GenerateTargets(SpellCastTargets* t)
 
         if (!(TargetType & (SPELL_TARGET_AREA | SPELL_TARGET_AREA_SELF | SPELL_TARGET_AREA_CURTARGET | SPELL_TARGET_AREA_CONE)))
         {
-
             if (TargetType & SPELL_TARGET_ANY_OBJECT)
             {
                 if (u_caster->getTargetGuid())
                 {
                     //generate targets for things like arcane missiles trigger, tame pet, etc
-                    Object* target = u_caster->getWorldMap()->getObject(u_caster->getTargetGuid());
+                    Object* target = u_caster->getWorldMapObject(u_caster->getTargetGuid());
                     if (target != nullptr)
                     {
                         if (target->isCreatureOrPlayer())
@@ -498,7 +498,7 @@ bool Spell::GenerateTargets(SpellCastTargets* t)
                 if (u_caster->getChannelObjectGuid())
                 {
                     //generate targets for things like arcane missiles trigger, tame pet, etc
-                    Object* target = u_caster->getWorldMap()->getObject(u_caster->getChannelObjectGuid());
+                    Object* target = u_caster->getWorldMapObject(u_caster->getChannelObjectGuid());
                     if (target != nullptr)
                     {
                         if (target->isCreatureOrPlayer())
@@ -518,7 +518,7 @@ bool Spell::GenerateTargets(SpellCastTargets* t)
                 else if (u_caster->getTargetGuid())
                 {
                     //generate targets for things like arcane missiles trigger, tame pet, etc
-                    Object* target = u_caster->getWorldMap()->getObject(u_caster->getTargetGuid());
+                    Object* target = u_caster->getWorldMapObject(u_caster->getTargetGuid());
                     if (target != nullptr)
                     {
                         if (target->isCreatureOrPlayer())
@@ -538,7 +538,7 @@ bool Spell::GenerateTargets(SpellCastTargets* t)
                 }
                 else if (u_caster->isCreature() && u_caster->isTotem())
                 {
-                    Unit* target = u_caster->getWorldMap()->getUnit(GetSinglePossibleEnemy(i));
+                    Unit* target = u_caster->getWorldMapUnit(GetSinglePossibleEnemy(i));
                     if (target != nullptr)
                     {
                         t->addTargetMask(TARGET_FLAG_UNIT);
@@ -549,7 +549,7 @@ bool Spell::GenerateTargets(SpellCastTargets* t)
 
             if (TargetType & SPELL_TARGET_REQUIRE_FRIENDLY)
             {
-                Unit* target = u_caster->getWorldMap()->getUnit(GetSinglePossibleFriend(i));
+                Unit* target = u_caster->getWorldMapUnit(GetSinglePossibleFriend(i));
                 if (target != nullptr)
                 {
                     t->addTargetMask(TARGET_FLAG_UNIT);
@@ -578,7 +578,7 @@ bool Spell::GenerateTargets(SpellCastTargets* t)
                     return false;
 
                 float r = Util::getRandomFloat(getEffectRadius(0));
-                float ang = Util::getRandomFloat(M_PI_FLOAT * 2);
+                float ang = Util::getRandomFloat(AscEmu::Math::PiF * 2);
                 auto lv = LocationVector();
                 lv.x = m_caster->GetPositionX() + (cosf(ang) * r);
                 lv.y = m_caster->GetPositionY() + (sinf(ang) * r);
@@ -591,12 +591,12 @@ bool Spell::GenerateTargets(SpellCastTargets* t)
             while (worldConfig.terrainCollision.isCollisionEnabled && !isInLOS);
             result = true;
         }
-        else if (TargetType & SPELL_TARGET_AREA)  //targetted aoe
+        else if (TargetType & SPELL_TARGET_AREA) //targetted aoe
         {
             //spells like blizzard, rain of fire
             if (u_caster->getChannelObjectGuid())
             {
-                Object* target = u_caster->getWorldMap()->getObject(u_caster->getChannelObjectGuid());
+                Object* target = u_caster->getWorldMapObject(u_caster->getChannelObjectGuid());
                 if (target)
                 {
                     t->addTargetMask(TARGET_FLAG_DEST_LOCATION | TARGET_FLAG_UNIT);

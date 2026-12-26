@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2005-2010 MaNGOS <http://getmangos.com/>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -22,7 +22,7 @@
 #include "VMapManager2.h"
 #include "VMapDefinitions.h"
 #include "Logging/Logger.hpp"
-#include "Debugging/Errors.h"
+#include "Debugging/Errors.hpp"
 
 #include <string>
 #include <sstream>

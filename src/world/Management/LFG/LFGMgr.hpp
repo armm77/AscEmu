@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -290,6 +290,7 @@ public:
     const LfgLockMap& GetLockedDungeons(uint64_t guid);
     LfgState GetState(uint64_t guid);
     const LfgDungeonSet& GetSelectedDungeons(uint64_t guid);
+    uint8_t GetPartyMembersAtJoin(uint64_t guid);
     void SetDungeon(uint64_t guid, uint32_t dungeon);
     uint32_t GetDungeon(uint64_t guid, bool asId = true);
     void SetState(uint64_t guid, LfgState state);
@@ -300,12 +301,14 @@ public:
     uint8_t GetVotesNeeded(uint64_t gguid);
     bool IsTeleported(uint64_t pguid);
     void SetRoles(uint64_t guid, uint8_t roles);
+    uint8_t GetRoles(uint64_t guid);
     void SetSelectedDungeons(uint64_t guid, const LfgDungeonSet& dungeons);
+    void SetPartyMembersAtJoin(uint64_t guid, uint8_t members);
     uint32_t GetLFGDungeon(uint32_t id);
+    const std::string& GetComment(uint64_t gguid);
+    time_t getQueueJoinTime(uint64_t guid) const;
 
 private:
-    uint8_t GetRoles(uint64_t guid);
-    const std::string& GetComment(uint64_t gguid);
     void RestoreState(uint64_t guid);
     void SetLockedDungeons(uint64_t guid, const LfgLockMap& lock);
     void DecreaseKicksLeft(uint64_t guid);

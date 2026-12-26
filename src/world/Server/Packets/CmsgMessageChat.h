@@ -1,15 +1,15 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
+#include "ManagedPacket.h"
 #include <cstdint>
 
-#include "ManagedPacket.h"
 #include "Chat/ChatDefines.hpp"
-#include "Server/OpcodeTable.hpp"
+#include "Version/VersionRegistry.hpp"
 
 namespace AscEmu::Packets
 {
@@ -34,14 +34,13 @@ namespace AscEmu::Packets
         {
         }
 
-#if VERSION_STRING >= Cata
         struct OpcodeToChatType
         {
             uint16_t opcode;
             uint8_t chatType;
         };
 
-#define MSG_OPCODE_COUNT 13
+#define MSG_OPCODE_COUNT 14
 
         OpcodeToChatType opcodeToChatTypeList[MSG_OPCODE_COUNT] =
         {
@@ -57,7 +56,8 @@ namespace AscEmu::Packets
             { CMSG_MESSAGECHAT_PARTY, CHAT_MSG_PARTY },
             { CMSG_MESSAGECHAT_RAID, CHAT_MSG_RAID },
             { CMSG_MESSAGECHAT_BATTLEGROUND, CHAT_MSG_BATTLEGROUND },
-            { CMSG_MESSAGECHAT_RAID_WARNING, CHAT_MSG_RAID_WARNING }
+            { CMSG_MESSAGECHAT_RAID_WARNING, CHAT_MSG_RAID_WARNING },
+            { CMSG_MESSAGE_WHISPER, CHAT_MSG_WHISPER }                  // 11.x: second whisper opcode, same layout
         };
 
         uint8_t getMessageTypeForOpcode(uint16_t opcode)
@@ -70,109 +70,298 @@ namespace AscEmu::Packets
 
             return 0xFF;
         }
-#endif
 
     protected:
-        size_t expectedSize() const override { return m_minimum_size; }
-
-        bool internalSerialise(WorldPacket& /*packet*/) override { return true; }
-
         bool internalDeserialise(WorldPacket& packet) override
         {
-#if VERSION_STRING < Cata
-            packet >> type >> language;
-
-            switch (type)
+            if (m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
             {
-                case CHAT_MSG_EMOTE:
-                case CHAT_MSG_SAY:
-                case CHAT_MSG_YELL:
-                case CHAT_MSG_PARTY:
-                case CHAT_MSG_PARTY_LEADER:
-                case CHAT_MSG_RAID:
-                case CHAT_MSG_RAID_LEADER:
-                case CHAT_MSG_RAID_WARNING:
-                case CHAT_MSG_GUILD:
-                case CHAT_MSG_OFFICER:
-                case CHAT_MSG_BATTLEGROUND:
-                case CHAT_MSG_BATTLEGROUND_LEADER:
-                case CHAT_MSG_AFK:
-                case CHAT_MSG_DND:
-                    packet >> message;
-                    break;
-                case CHAT_MSG_WHISPER:
-                case CHAT_MSG_CHANNEL:
-                    packet >> destination >> message;
-                    break;
-                default: break;
-            }
-#else
-            type = getMessageTypeForOpcode(sOpcodeTables.getInternalIdForHex(packet.GetOpcode()));
-            if (type == 0xFF)
-                return false;
+                // 10.x and 11.x: 11 bit texts; say, party, raid, raid warning and instance chat close with a secure bit; the
+                // whisper names its target by guid and realm and ends both texts with a terminator; the channel
+                // carries its guid and an optional secure bit
+                type = getMessageTypeForOpcode(static_cast<uint16_t>(Version::opcodeIdForHex(packet.getOpcode(), m_protocol)));
+                if (type == 0xFF)
+                    return false;
 
-            //get language
-            switch (type)
-            {
-                case CHAT_MSG_SAY:
-                case CHAT_MSG_YELL:
-                case CHAT_MSG_CHANNEL:
-                case CHAT_MSG_WHISPER:
-                case CHAT_MSG_GUILD:
-                case CHAT_MSG_OFFICER:
-                case CHAT_MSG_PARTY:
-                case CHAT_MSG_RAID:
-                case CHAT_MSG_BATTLEGROUND:
-                case CHAT_MSG_RAID_WARNING:
-                    packet >> language;
-                    break;
-                default: break;
-            }
-
-            if (language >= NUM_LANGUAGES)
-                return false;
-
-            uint32_t textLength = 0;
-            uint32_t receiverLength = 0;
-
-            switch (type)
-            {
-                case CHAT_MSG_EMOTE:
-                case CHAT_MSG_SAY:
-                case CHAT_MSG_YELL:
-                case CHAT_MSG_PARTY:
-                case CHAT_MSG_PARTY_LEADER:
-                case CHAT_MSG_RAID:
-                case CHAT_MSG_RAID_LEADER:
-                case CHAT_MSG_RAID_WARNING:
-                case CHAT_MSG_GUILD:
-                case CHAT_MSG_OFFICER:
-                case CHAT_MSG_BATTLEGROUND:
-                case CHAT_MSG_BATTLEGROUND_LEADER:
-                case CHAT_MSG_AFK:
-                case CHAT_MSG_DND:
-                    textLength = packet.readBits(9);
-                    message = packet.ReadString(textLength);
-                    break;
-                case CHAT_MSG_WHISPER:
+                switch (type)
                 {
-                    receiverLength = packet.readBits(10);
-                    textLength = packet.readBits(9);
-                    destination = packet.ReadString(receiverLength);
-                    message = packet.ReadString(textLength);
+                    case CHAT_MSG_AFK:
+                    case CHAT_MSG_DND:
+                    case CHAT_MSG_EMOTE:
+                    {
+                        const uint32_t textLength = packet.readBits(11);
+                        message = packet.readString(textLength);
+                    } break;
+                    case CHAT_MSG_WHISPER:
+                    {
+                        WoWGuid128 targetGuid;
+                        packet >> language >> targetGuid;
+                        packet.read<uint32_t>();                        // realm of the target
+                        packet.resetBitPos();
+                        const uint32_t receiverLength = packet.readBits(9);
+                        const uint32_t textLength = packet.readBits(11);
+                        if (receiverLength > 1)
+                        {
+                            destination = packet.readString(receiverLength - 1);
+                            packet.read<uint8_t>();
+                        }
+                        if (textLength > 1)
+                        {
+                            message = packet.readString(textLength - 1);
+                            packet.read<uint8_t>();
+                        }
+                    } break;
+                    case CHAT_MSG_CHANNEL:
+                    {
+                        WoWGuid128 channelGuid;
+                        packet >> language >> channelGuid;
+                        packet.resetBitPos();
+                        const uint32_t receiverLength = packet.readBits(9);
+                        const uint32_t textLength = packet.readBits(11);
+                        if (packet.readBit())
+                            packet.readBit();                           // secure
+                        destination = packet.readString(receiverLength);
+                        message = packet.readString(textLength);
+                    } break;
+                    case CHAT_MSG_SAY:
+                    case CHAT_MSG_PARTY:
+                    case CHAT_MSG_RAID:
+                    case CHAT_MSG_RAID_WARNING:
+                    case CHAT_MSG_BATTLEGROUND:
+                    {
+                        packet >> language;
+                        packet.resetBitPos();
+                        const uint32_t textLength = packet.readBits(11);
+                        packet.readBit();                               // secure
+                        message = packet.readString(textLength);
+                    } break;
+                    default:
+                    {
+                        packet >> language;
+                        packet.resetBitPos();
+                        const uint32_t textLength = packet.readBits(11);
+                        message = packet.readString(textLength);
+                    } break;
+                }
 
-                } break;
-                case CHAT_MSG_CHANNEL:
-                {
-                    receiverLength = packet.readBits(10);
-                    textLength = packet.readBits(9);
-                    message = packet.ReadString(textLength);
-                    destination = packet.ReadString(receiverLength);
-                } break;
-                default: break;
+                return language < NUM_LANGUAGES && !packet.hadReadFailure();
             }
 
-#endif
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands())
+            {
+                // one opcode per chat type: language, then the lengths and the texts
+                const uint8_t textLengthBits = m_protocol.isWoD() ? 8 : 9;
+
+                type = getMessageTypeForOpcode(static_cast<uint16_t>(Version::opcodeIdForHex(packet.getOpcode(), m_protocol)));
+                if (type == 0xFF)
+                    return false;
+
+                switch (type)
+                {
+                    case CHAT_MSG_AFK:
+                    case CHAT_MSG_DND:
+                    case CHAT_MSG_EMOTE:
+                    {
+                        const uint32_t textLength = packet.readBits(textLengthBits);
+                        message = packet.readString(textLength);
+                    } break;
+                    case CHAT_MSG_WHISPER:
+                    case CHAT_MSG_CHANNEL:
+                    {
+                        packet >> language;
+                        if (type == CHAT_MSG_CHANNEL && m_protocol.isShadowlands())
+                        {
+                            WoWGuid128 channelGuid;
+                            packet >> channelGuid;
+                        }
+                        packet.resetBitPos();
+                        const uint32_t receiverLength = packet.readBits(9);
+                        const uint32_t textLength = packet.readBits(textLengthBits);
+                        destination = packet.readString(receiverLength);
+                        message = packet.readString(textLength);
+                    } break;
+                    default:
+                    {
+                        packet >> language;
+                        packet.resetBitPos();
+                        const uint32_t textLength = packet.readBits(textLengthBits);
+                        message = packet.readString(textLength);
+                    } break;
+                }
+
+                return language < NUM_LANGUAGES;
+            }
+
+            if (m_protocol.expansion < WoW::Expansion::_Cata)
+            {
+                packet >> type >> language;
+
+                // Map Classic wire enum to internal AscEmu enum
+                if (m_protocol.expansion == WoW::Expansion::_Vanilla)
+                    type = mapClassicToInternalType(type);
+
+                switch (type)
+                {
+                    case CHAT_MSG_EMOTE:
+                    case CHAT_MSG_SAY:
+                    case CHAT_MSG_YELL:
+                    case CHAT_MSG_PARTY:
+                    case CHAT_MSG_PARTY_LEADER:
+                    case CHAT_MSG_RAID:
+                    case CHAT_MSG_RAID_LEADER:
+                    case CHAT_MSG_RAID_WARNING:
+                    case CHAT_MSG_GUILD:
+                    case CHAT_MSG_OFFICER:
+                    case CHAT_MSG_BATTLEGROUND:
+                    case CHAT_MSG_BATTLEGROUND_LEADER:
+                    case CHAT_MSG_AFK:
+                    case CHAT_MSG_DND:
+                        packet >> message;
+                        break;
+                    case CHAT_MSG_WHISPER:
+                    case CHAT_MSG_CHANNEL:
+                        packet >> destination >> message;
+                        break;
+                    default: break;
+                }
+            }
+            else
+            {
+                if (m_protocol.expansion == WoW::Expansion::_Cata)
+                {
+                    type = getMessageTypeForOpcode(static_cast<uint16_t>(Version::opcodeIdForHex(packet.getOpcode(), m_protocol)));
+                    if (type == 0xFF)
+                        return false;
+
+                    //get language
+                    switch (type)
+                    {
+                        case CHAT_MSG_SAY:
+                        case CHAT_MSG_YELL:
+                        case CHAT_MSG_CHANNEL:
+                        case CHAT_MSG_WHISPER:
+                        case CHAT_MSG_GUILD:
+                        case CHAT_MSG_OFFICER:
+                        case CHAT_MSG_PARTY:
+                        case CHAT_MSG_RAID:
+                        case CHAT_MSG_BATTLEGROUND:
+                        case CHAT_MSG_RAID_WARNING:
+                            packet >> language;
+                            break;
+                        default: break;
+                    }
+
+                    if (language >= NUM_LANGUAGES)
+                        return false;
+
+                    uint32_t textLength = 0;
+                    uint32_t receiverLength = 0;
+
+                    switch (type)
+                    {
+                        case CHAT_MSG_EMOTE:
+                        case CHAT_MSG_SAY:
+                        case CHAT_MSG_YELL:
+                        case CHAT_MSG_PARTY:
+                        case CHAT_MSG_PARTY_LEADER:
+                        case CHAT_MSG_RAID:
+                        case CHAT_MSG_RAID_LEADER:
+                        case CHAT_MSG_RAID_WARNING:
+                        case CHAT_MSG_GUILD:
+                        case CHAT_MSG_OFFICER:
+                        case CHAT_MSG_BATTLEGROUND:
+                        case CHAT_MSG_BATTLEGROUND_LEADER:
+                        case CHAT_MSG_AFK:
+                        case CHAT_MSG_DND:
+                            textLength = packet.readBits(9);
+                            message = packet.readString(textLength);
+                            break;
+                        case CHAT_MSG_WHISPER:
+                        {
+                            receiverLength = packet.readBits(10);
+                            textLength = packet.readBits(9);
+                            destination = packet.readString(receiverLength);
+                            message = packet.readString(textLength);
+
+                        } break;
+                        case CHAT_MSG_CHANNEL:
+                        {
+                            receiverLength = packet.readBits(10);
+                            textLength = packet.readBits(9);
+                            message = packet.readString(textLength);
+                            destination = packet.readString(receiverLength);
+                        } break;
+                        default: break;
+                    }
+                }
+                else // Mop
+                {
+                    type = getMessageTypeForOpcode(static_cast<uint16_t>(Version::opcodeIdForHex(packet.getOpcode(), m_protocol)));
+                    if (type == 0xFF)
+                        return false;
+
+                    //get language
+                    switch (type)
+                    {
+                        case CHAT_MSG_SAY:
+                        case CHAT_MSG_YELL:
+                        case CHAT_MSG_CHANNEL:
+                        case CHAT_MSG_WHISPER:
+                        case CHAT_MSG_GUILD:
+                        case CHAT_MSG_OFFICER:
+                        case CHAT_MSG_PARTY:
+                        case CHAT_MSG_RAID:
+                        case CHAT_MSG_BATTLEGROUND:
+                        case CHAT_MSG_RAID_WARNING:
+                            packet >> language;
+                            break;
+                        default: break;
+                    }
+
+                    if (language >= NUM_LANGUAGES)
+                        return false;
+
+                    uint32_t textLength = 0;
+                    uint32_t receiverLength = 0;
+
+                    switch (type)
+                    {
+                        case CHAT_MSG_EMOTE:
+                        case CHAT_MSG_SAY:
+                        case CHAT_MSG_YELL:
+                        case CHAT_MSG_PARTY:
+                        case CHAT_MSG_PARTY_LEADER:
+                        case CHAT_MSG_RAID:
+                        case CHAT_MSG_RAID_LEADER:
+                        case CHAT_MSG_RAID_WARNING:
+                        case CHAT_MSG_GUILD:
+                        case CHAT_MSG_OFFICER:
+                        case CHAT_MSG_BATTLEGROUND:
+                        case CHAT_MSG_BATTLEGROUND_LEADER:
+                        case CHAT_MSG_AFK:
+                        case CHAT_MSG_DND:
+                            textLength = packet.readBits(8);
+                            message = packet.readString(textLength);
+                            break;
+                        case CHAT_MSG_WHISPER:
+                        {
+                            textLength = packet.readBits(8);
+                            receiverLength = packet.readBits(9);
+                            message = packet.readString(textLength);
+                            destination = packet.readString(receiverLength);
+
+                        } break;
+                        case CHAT_MSG_CHANNEL:
+                        {
+                            receiverLength = packet.readBits(9);
+                            textLength = packet.readBits(8);
+                            message = packet.readString(textLength);
+                            destination = packet.readString(receiverLength);
+                        } break;
+                        default: break;
+                    }
+                }
+            }
 
             return true;
         }

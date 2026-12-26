@@ -1,22 +1,19 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
     class CmsgItemrefundrequest : public ManagedPacket
     {
-#if VERSION_STRING > TBC
     public:
-        uint64_t itemGuid;
+        WoWGuid itemGuid;
 
         CmsgItemrefundrequest() : CmsgItemrefundrequest(0)
         {
@@ -28,17 +25,58 @@ namespace AscEmu::Packets
         {
         }
 
-    protected:
-        bool internalSerialise(WorldPacket& /*packet*/) override
+        bool deserialise(WorldPacket& packet) override
         {
-            return false;
+            if (packet.remaining() < expectedSize())
+                return false;
+
+            return internalDeserialise(packet);
+        }
+
+    protected:
+        size_t expectedSize() const override
+        {
+            if (m_protocol.expansion <= WoW::Expansion::_Cata)
+                return m_minimum_size;
+            else if (m_protocol.isMop())
+                return 1; // packed guid: mask byte + only the non-zero guid bytes (1..9 bytes)
+            return 0;
         }
 
         bool internalDeserialise(WorldPacket& packet) override
         {
-            packet >> itemGuid;
-            return true;
+            if (m_protocol.isMop())
+            {
+                itemGuid[2] = packet.readBit();
+                itemGuid[4] = packet.readBit();
+                itemGuid[1] = packet.readBit();
+                itemGuid[6] = packet.readBit();
+                itemGuid[3] = packet.readBit();
+                itemGuid[0] = packet.readBit();
+                itemGuid[5] = packet.readBit();
+                itemGuid[7] = packet.readBit();
+
+                packet.readByteSeq(itemGuid[3]);
+                packet.readByteSeq(itemGuid[5]);
+                packet.readByteSeq(itemGuid[6]);
+                packet.readByteSeq(itemGuid[2]);
+                packet.readByteSeq(itemGuid[7]);
+                packet.readByteSeq(itemGuid[0]);
+                packet.readByteSeq(itemGuid[1]);
+                packet.readByteSeq(itemGuid[4]);
+
+                return true;
+            }
+            else if (m_protocol.expansion >= WoW::Expansion::_WotLK)
+            {
+                uint64_t unpackedGuid;
+                packet >> unpackedGuid;
+                itemGuid.init(unpackedGuid);
+
+                return true;
+            }
+
+            return false;
         }
-#endif
     };
 }

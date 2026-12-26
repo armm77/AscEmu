@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -23,26 +23,40 @@ class Player;
 
 struct LootStoreItem
 {
-    explicit LootStoreItem(ItemProperties const* _itemproto, std::vector<float> _chance, uint32_t _mincount, uint32_t _maxcount);
+    LootStoreItem() = default;
+    explicit LootStoreItem(ItemProperties const* _itemproto, float _chance, uint32_t _mincount, uint32_t _maxcount);
+    // currency variant: _currencyId reuses the itemId field, itemproto stays null
+    explicit LootStoreItem(uint32_t _currencyId, float _chance, uint32_t _mincount, uint32_t _maxcount);
 
-    // the item that drops
+    // the item that drops (or the CurrencyTypes.dbc id, when isCurrency is set)
     uint32_t itemId = 0;
     // Item properties
     ItemProperties const* itemproto = nullptr;
     // chance to drop the Item
-    std::vector<float> chance;
+    float chance = 0.0f;
     // minimum quantity to drop
     uint32_t mincount = 0;
     // maximum quantity to drop
     uint32_t maxcount = 0;
 
     // rolls a chance and determines if the item can be added to the loottable
-    bool roll(uint8_t difficulty) const;
+    bool roll() const;
 
     // determines if a item is a quest drop
     bool needs_quest = false;
     // determines if an item starts a quest
     bool starts_quest = false;
+    // true when itemId is really a CurrencyTypes.dbc id, not an item entry
+    bool isCurrency = false;
+};
+
+// Currency loot drop, tracked separately from LootItem/items - own slot space, addressed via
+// CMSG_LOOT_CURRENCY.
+struct LootCurrency
+{
+    uint32_t currencyId = 0;
+    uint32_t count = 0;
+    bool is_looted = false;
 };
 
 struct LootItem

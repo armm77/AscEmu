@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -16,7 +16,7 @@ class SERVER_DECL Summon : public Creature
 {
 public:
     Summon(uint64_t guid, WDB::Structures::SummonPropertiesEntry const* properties);
-    virtual ~Summon();
+    ~Summon() override;
 
     virtual void load(CreatureProperties const* creatureProperties, Unit* unitOwner, LocationVector const& position, uint32_t duration, uint32_t spellId);
 
@@ -41,18 +41,20 @@ public:
     uint32_t getLifeTime() const;
     void setLifeTime(uint32_t time);
 
-    // Resets life time and time left
+    // Resets lifetime and time left
     void setNewLifeTime(uint32_t time);
-
-    Group* getGroup() const;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Override Object functions
-    virtual void OnPushToWorld() override;
-    void OnPreRemoveFromWorld() override;
+    //virtual void onPreAttachToWorld() override;
+    void onAttachToWorld() override;
+
+    void onPreDetachFromWorld() override;
+    //virtual void onDetachFromWorld() override;
+
     bool isSummon() const override;
     void onRemoveInRangeObject(Object* object) override;
-    virtual void Update(unsigned long /*time_passed*/) override;
+    void Update(unsigned long /*time_passed*/) override;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Override Unit functions
@@ -76,7 +78,7 @@ protected:
     // This determines how Despawning of our Summon is Handled
     CreatureSummonDespawnType m_despawnType = MANUAL_DESPAWN;
 
-    // Summon Information from DBC, when this is nullptr its mostly an Scripted Summon
+    // Summon Information from DBC, when this is nullptr it's mostly a Scripted Summon
     WDB::Structures::SummonPropertiesEntry const* const m_summonProperties;
 
     // Duration Left
@@ -86,13 +88,13 @@ protected:
 };
 
 //////////////////////////////////////////////////////////////////////////////////////////
-// Class that implements guardians
+// Class that implements guardians.
 // Guardians are summons that follow and protect their owner
 class GuardianSummon : public Summon
 {
 public:
     GuardianSummon(uint64_t GUID, WDB::Structures::SummonPropertiesEntry const* properties);
-    ~GuardianSummon();
+    ~GuardianSummon() override;
 
     void load(CreatureProperties const* properties_, Unit* unitOwner, LocationVector const& position, uint32_t duration, uint32_t spellid) override;
 };
@@ -104,7 +106,7 @@ class CompanionSummon : public Summon
 {
 public:
     CompanionSummon(uint64_t GUID, WDB::Structures::SummonPropertiesEntry const* properties);
-    ~CompanionSummon();
+    ~CompanionSummon() override;
 
     void load(CreatureProperties const* properties_, Unit* unitOwner, LocationVector const& position, uint32_t duration, uint32_t spellid) override;
 };
@@ -116,7 +118,7 @@ class PossessedSummon : public Summon
 {
 public:
     PossessedSummon(uint64_t GUID, WDB::Structures::SummonPropertiesEntry const* properties);
-    ~PossessedSummon();
+    ~PossessedSummon() override;
 
     void load(CreatureProperties const* properties_, Unit* unitOwner, LocationVector const& position, uint32_t duration, uint32_t spellid) override;
 };
@@ -128,7 +130,7 @@ class WildSummon : public Summon
 {
 public:
     WildSummon(uint64_t GUID, WDB::Structures::SummonPropertiesEntry const* properties);
-    ~WildSummon();
+    ~WildSummon() override;
 
     void load(CreatureProperties const* properties_, Unit* unitOwner, LocationVector const& position, uint32_t duration, uint32_t spellid) override;
 };
@@ -139,7 +141,7 @@ class TotemSummon : public Summon
 {
 public:
     TotemSummon(uint64_t guid, WDB::Structures::SummonPropertiesEntry const* properties);
-    ~TotemSummon();
+    ~TotemSummon() override;
 
     void load(CreatureProperties const* properties_, Unit* unitOwner, LocationVector const& position, uint32_t duration, uint32_t spellId) override;
 
@@ -147,13 +149,19 @@ public:
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Override Object functions
-    void OnPushToWorld() override;
+
+    //virtual void onPreAttachToWorld() override;
+    void onAttachToWorld() override;
+
+    void onPreDetachFromWorld() override;
+    //virtual void onDetachFromWorld() override;
+
     bool isTotem() const override;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Misc
     //\brief: Sets up the spells the totem will cast. This code was almost directly copied
     //        from SpellEffects.cpp, it requires further refactoring!
-    //        For example totems should cast like other units..
+    //        For example totems should cast like other units.
     void setupSpells();
 };

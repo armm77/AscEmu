@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -239,9 +239,6 @@ void SummonHandler::notifyOnOwnerAttacked(Unit* attacker)
         if (summon->getAIInterface()->getReactState() != REACT_PASSIVE)
         {
             summon->getAIInterface()->onHostileAction(attacker);
-            // todo: handle this in pet system
-            if (auto* const pet = summon->isPet() ? dynamic_cast<Pet*>(summon) : nullptr)
-                pet->HandleAutoCastEvent(AUTOCAST_EVENT_OWNER_ATTACKED);
         }
     }
 }

@@ -1,14 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
+#include "ManagedPacket.h"
 #include <cstdint>
 
-#include "ManagedPacket.h"
-#include "WorldPacket.h"
 
 namespace AscEmu::Packets
 {
@@ -22,11 +21,11 @@ namespace AscEmu::Packets
         uint32_t itemEntry;
         uint32_t splitedAmount = 0;
 
-        //banktobank specific
+        // banktobank specific
         uint8_t destTabId = 0;
         uint8_t destSlotId = 0;
 
-        //banktoplayer specific
+        // banktoplayer specific
         uint8_t playerBag = 0;
         uint8_t playerSlotId = 255;
         uint8_t toCharNum = 1;
@@ -50,41 +49,77 @@ namespace AscEmu::Packets
         }
 
     protected:
-        bool internalSerialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
-
         bool internalDeserialise(WorldPacket& packet) override
         {
-            packet >> bankGuid >> bankToBank;
-            if (bankToBank)
+            if (m_protocol.isWoD() || m_protocol.isLegion())
             {
-                packet >> destTabId >> destSlotId;
-                packet.read_skip<uint32_t>();
+                // banker, bank item, second bank item, inventory position, to slot, count, then the bank only and the
+                // auto store bits
+                WoWGuid128 banker;
+                packet >> banker;
+                bankGuid = WoWGuid::fromGuid128(banker).getRawGuid();
 
-                packet >> tabId >> slotId >> itemEntry;
-                packet.read_skip<uint8_t>();
+                uint8_t bankTab = 0, bankSlot = 0, bankTab1 = 0, bankSlot1 = 0, containerSlot = 0, containerItemSlot = 0, toSlot = 0;
+                packet >> bankTab >> bankSlot >> itemEntry >> bankTab1 >> bankSlot1;
+                packet.readSkip<uint32_t>();        // second item
+                packet.readSkip<uint32_t>();        // bank item count
+                packet >> containerSlot >> containerItemSlot >> toSlot >> splitedAmount;
 
-                packet >> splitedAmount;
-            }
-            else
-            {
-                packet >> tabId >> slotId >> itemEntry >> autoStore;
-                if (autoStore)
+                packet.resetBitPos();
+                bankToBank = packet.readBit() ? 1 : 0;
+                autoStore = packet.readBit() ? 1 : 0;
+
+                if (bankToBank)
                 {
-                    packet.read_skip<uint32_t>();
-                    packet.read_skip<uint8_t>();
-                    packet.read_skip<uint32_t>();
+                    tabId = bankTab1;
+                    slotId = bankSlot1;
+                    destTabId = bankTab;
+                    destSlotId = bankSlot;
                 }
                 else
                 {
-                    packet >> playerBag >> playerSlotId >> toCharNum >> splitedAmount;
+                    tabId = bankTab;
+                    slotId = bankSlot;
+                    playerBag = containerSlot;
+                    playerSlotId = containerItemSlot;
+                    toChar = toSlot != 0;
                 }
-
-                toChar = toCharNum > 0;
+                return true;
             }
-            return true;
+
+            if (m_protocol.expansion < WoW::Expansion::_Mop)
+            {
+                packet >> bankGuid >> bankToBank;
+                if (bankToBank)
+                {
+                    packet >> destTabId >> destSlotId;
+                    packet.readSkip<uint32_t>();
+
+                    packet >> tabId >> slotId >> itemEntry;
+                    packet.readSkip<uint8_t>();
+
+                    packet >> splitedAmount;
+                }
+                else
+                {
+                    packet >> tabId >> slotId >> itemEntry >> autoStore;
+                    if (autoStore)
+                    {
+                        packet.readSkip<uint32_t>();
+                        packet.readSkip<uint8_t>();
+                        packet.readSkip<uint32_t>();
+                    }
+                    else
+                    {
+                        packet >> playerBag >> playerSlotId >> toCharNum >> splitedAmount;
+                    }
+
+                    toChar = toCharNum > 0;
+                }
+                return true;
+            }
+
+            return false;
         }
     };
 }

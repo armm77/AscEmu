@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -10,7 +10,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Log.hpp"
 #include "Logger.hpp"
 #include "Utilities/Util.hpp"
-#include "Config/Config.h"
+#include "Config/Config.hpp"
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // World functions
@@ -75,7 +75,6 @@ void WorldPacketLog::disablePacketLog()
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // SessionLog functions
-
 SessionLog::SessionLog(const char* filename, bool open)
 {
 #if defined(linux) || defined(__linux) || defined(FreeBSD) || defined(__FreeBSD__) || defined(__APPLE__)
@@ -118,24 +117,5 @@ void SessionLog::closeSessionLog()
         fflush(mSessionLogFile);
         fclose(mSessionLogFile);
         mSessionLogFile = nullptr;
-    }
-}
-
-void SessionLog::write(const char* format, ...)
-{
-    if (mSessionLogFile != nullptr)
-    {
-        char out[32768];
-        va_list ap;
-
-        va_start(ap, format);
-
-        std::string current_time = "[" + Util::GetCurrentDateTimeString() + "] ";
-        sprintf(out, current_time.c_str());
-
-        size_t l = strlen(out);
-        vsnprintf(&out[l], 32768 - l, format, ap);
-        fprintf(mSessionLogFile, "%s\n", out);
-        va_end(ap);
     }
 }

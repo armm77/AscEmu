@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -181,7 +181,6 @@ bool Give5kGold(uint8_t /*effectIndex*/, Spell* s)
     return true;
 }
 
-#if VERSION_STRING >= WotLK
 bool NorthRendInscriptionResearch(uint8_t /*effectIndex*/, Spell* s)
 {
     // http://www.wowwiki.com/Minor_Inscription_Research :
@@ -214,19 +213,21 @@ bool NorthRendInscriptionResearch(uint8_t /*effectIndex*/, Spell* s)
                         SpellInfo const* se2 = sSpellMgr.getSpellInfo(itm->Spells[0].Id);
                         if (se2 && se2->getEffect(0) == SPELL_EFFECT_USE_GLYPH)
                         {
-#if VERSION_STRING > TBC
-                            auto glyph_properties = sGlyphPropertiesStore.lookupEntry(se2->getEffectMiscValue(0));
-                            if (glyph_properties)
+                            // Glyphs existed since WotLK
+                            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
                             {
-                                if (glyph_properties->Type == glyphType)
+                                auto glyph_properties = sGlyphPropertiesStore.lookupEntry(se2->getEffectMiscValue(0));
+                                if (glyph_properties)
                                 {
-                                    if (!s->getPlayerCaster()->hasSpell(skill_line_ability->spell))
+                                    if (glyph_properties->Type == glyphType)
                                     {
-                                        discoverableGlyphs.push_back(skill_line_ability->spell);
+                                        if (!s->getPlayerCaster()->hasSpell(skill_line_ability->spell))
+                                        {
+                                            discoverableGlyphs.push_back(skill_line_ability->spell);
+                                        }
                                     }
                                 }
                             }
-#endif
                         }
                     }
                 }
@@ -242,11 +243,9 @@ bool NorthRendInscriptionResearch(uint8_t /*effectIndex*/, Spell* s)
 
     return true;
 }
-#endif
 
 bool DeadlyThrowInterrupt(uint8_t /*effectIndex*/, Aura* a, bool apply)
 {
-
     if (!apply)
         return true;
 
@@ -284,7 +283,7 @@ bool WaitingToResurrect(uint8_t /*effectIndex*/, Aura* a, bool apply)
 
     Player* p_target = static_cast<Player*>(u_target);
 
-    if (apply)        // already applied in opcode handler
+    if (apply) // already applied in opcode handler
         return true;
 
     uint64_t crtguid = p_target->getAreaSpiritHealerGuid();
@@ -292,7 +291,7 @@ bool WaitingToResurrect(uint8_t /*effectIndex*/, Aura* a, bool apply)
     WoWGuid wowGuid;
     wowGuid.init(crtguid);
 
-    Creature* pCreature = p_target->IsInWorld() ? p_target->getWorldMap()->getCreature(wowGuid.getGuidLowPart()) : nullptr;
+    Creature* pCreature = p_target->IsInWorld() ? p_target->getWorldMapCreature(wowGuid.getRawGuid()) : nullptr;
 
     if (pCreature == nullptr || p_target->getBattleground() == nullptr)
         return true;
@@ -335,7 +334,7 @@ bool EatenRecently(uint8_t /*effectIndex*/, Aura* pAura, bool apply)
     if (pAura == nullptr)
         return true;
 
-    auto unit_caster = pAura->GetUnitCaster();
+    auto unit_caster = pAura->getUnitCaster();
     if (unit_caster == nullptr || unit_caster->isPlayer())
         return true;
 
@@ -362,11 +361,11 @@ bool Temper(uint8_t /*effectIndex*/, Spell* pSpell)
     Unit* pHated = pSpell->getUnitCaster()->getThreatManager().getCurrentVictim();
 
     MapScriptInterface* pMap = pSpell->getUnitCaster()->getWorldMap()->getInterface();
-    Creature* pCreature1 = pMap->spawnCreature(28695, LocationVector(1335.296265f, -89.237503f, 56.717800f, 1.994538f), true, true, 0, 0, 1);
+    Creature* pCreature1 = pMap->spawnCreature(28695, LocationVector(1335.296265f, -89.237503f, 56.717800f, 1.994538f));
     if (pCreature1)
         pCreature1->getAIInterface()->onHostileAction(pHated);
 
-    Creature* pCreature2 = pMap->spawnCreature(28695, LocationVector(1340.615234f, -89.083313f, 56.717800f, 0.028982f), true, true, 0, 0, 1);
+    Creature* pCreature2 = pMap->spawnCreature(28695, LocationVector(1340.615234f, -89.083313f, 56.717800f, 0.028982f));
     if (pCreature2)
         pCreature2->getAIInterface()->onHostileAction(pHated);
 
@@ -424,22 +423,22 @@ bool CrystalSpikes(uint8_t /*effectIndex*/, Spell* pSpell)
 
     for (uint8_t i = 1; i < 6; ++i)
     {
-        pCaster->getWorldMap()->getInterface()->spawnCreature(CN_CRYSTAL_SPIKE, LocationVector(pCaster->GetPositionX() + (3 * i) + Util::getRandomUInt(2), pCaster->GetPositionY() + (3 * i) + Util::getRandomUInt(2), pCaster->GetPositionZ(), pCaster->GetOrientation()), true, false, 0, 0);
+        pCaster->getWorldMap()->getInterface()->spawnCreature(CN_CRYSTAL_SPIKE, LocationVector(pCaster->GetPositionX() + (3 * i) + Util::getRandomUInt(2), pCaster->GetPositionY() + (3 * i) + Util::getRandomUInt(2), pCaster->GetPositionZ(), pCaster->GetOrientation()));
     }
 
     for (uint8_t i = 1; i < 6; ++i)
     {
-        pCaster->getWorldMap()->getInterface()->spawnCreature(CN_CRYSTAL_SPIKE, LocationVector(pCaster->GetPositionX() - (3 * i) - Util::getRandomUInt(2), pCaster->GetPositionY() + (3 * i) + Util::getRandomUInt(2), pCaster->GetPositionZ(), pCaster->GetOrientation()), true, false, 0, 0);
+        pCaster->getWorldMap()->getInterface()->spawnCreature(CN_CRYSTAL_SPIKE, LocationVector(pCaster->GetPositionX() - (3 * i) - Util::getRandomUInt(2), pCaster->GetPositionY() + (3 * i) + Util::getRandomUInt(2), pCaster->GetPositionZ(), pCaster->GetOrientation()));
     }
 
     for (uint8_t i = 1; i < 6; ++i)
     {
-        pCaster->getWorldMap()->getInterface()->spawnCreature(CN_CRYSTAL_SPIKE, LocationVector(pCaster->GetPositionX() + (3 * i) + Util::getRandomUInt(2), pCaster->GetPositionY() - (3 * i) - Util::getRandomUInt(2), pCaster->GetPositionZ(), pCaster->GetOrientation()), true, false, 0, 0);
+        pCaster->getWorldMap()->getInterface()->spawnCreature(CN_CRYSTAL_SPIKE, LocationVector(pCaster->GetPositionX() + (3 * i) + Util::getRandomUInt(2), pCaster->GetPositionY() - (3 * i) - Util::getRandomUInt(2), pCaster->GetPositionZ(), pCaster->GetOrientation()));
     }
 
     for (uint8_t i = 1; i < 6; ++i)
     {
-        pCaster->getWorldMap()->getInterface()->spawnCreature(CN_CRYSTAL_SPIKE, LocationVector(pCaster->GetPositionX() - (3 * i) - Util::getRandomUInt(2), pCaster->GetPositionY() - (3 * i) - Util::getRandomUInt(2), pCaster->GetPositionZ(), pCaster->GetOrientation()), true, false, 0, 0);
+        pCaster->getWorldMap()->getInterface()->spawnCreature(CN_CRYSTAL_SPIKE, LocationVector(pCaster->GetPositionX() - (3 * i) - Util::getRandomUInt(2), pCaster->GetPositionY() - (3 * i) - Util::getRandomUInt(2), pCaster->GetPositionZ(), pCaster->GetOrientation()));
     }
 
     return true;
@@ -486,7 +485,7 @@ bool TeleportToCoordinates(uint8_t /*effectIndex*/, Spell* s)
     TeleportCoords const* teleport_coord = sMySQLStore.getTeleportCoord(s->getSpellInfo()->getId());
     if (teleport_coord == nullptr)
     {
-        DLLLogDetail("Spell %u ( %s ) has a TeleportToCoordinates scripted effect, but has no coordinates to teleport to. ", s->getSpellInfo()->getId(), s->getSpellInfo()->getName().c_str());
+        DLLLogDetail("Spell {} ({}) has a TeleportToCoordinates scripted effect, but has no coordinates to teleport to. ", s->getSpellInfo()->getId(), s->getSpellInfo()->getName());
         return true;
     }
 
@@ -609,7 +608,7 @@ bool SOTATeleporter(uint8_t /*effectIndex*/, Spell* s)
         }
     }
 
-    dest.ChangeCoords({ sotaTransDest[closest_platform][0], sotaTransDest[closest_platform][1], sotaTransDest[closest_platform][2], sotaTransDest[closest_platform][3] });
+    dest.changeCoords({ sotaTransDest[closest_platform][0], sotaTransDest[closest_platform][1], sotaTransDest[closest_platform][2], sotaTransDest[closest_platform][3] });
 
     plr->safeTeleport(plr->GetMapId(), plr->GetInstanceID(), dest);
     return true;
@@ -705,11 +704,11 @@ void SetupLegacyMiscSpellhandlers(ScriptMgr* mgr)
 
     mgr->register_script_effect(46642, &Give5kGold);
 
-#if VERSION_STRING >= WotLK
-    mgr->register_script_effect(61288, &NorthRendInscriptionResearch);
-
-    mgr->register_script_effect(61177, &NorthRendInscriptionResearch);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        mgr->register_script_effect(61288, &NorthRendInscriptionResearch);
+        mgr->register_script_effect(61177, &NorthRendInscriptionResearch);
+    }
 
     mgr->register_dummy_aura(32748, &DeadlyThrowInterrupt);
 

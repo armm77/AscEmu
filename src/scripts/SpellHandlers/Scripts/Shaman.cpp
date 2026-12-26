@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -11,6 +11,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/SpellMgr.hpp"
 #include "Spell/SpellProc.hpp"
 #include "Spell/SpellScript.hpp"
+#include "Utilities/Narrow.hpp"
 
 enum ShamanSpells
 {
@@ -30,18 +31,45 @@ public:
     }
 };
 
-#if VERSION_STRING >= TBC
 class EarthShieldDummy : public SpellScript
 {
 public:
     SpellScriptEffectDamage doCalculateEffect(Spell* spell, uint8_t effIndex, int32_t* dmg) override
     {
-        if (effIndex != EFF_INDEX_0 || spell->getUnitCaster() == nullptr)
+        if (effIndex != EFF_INDEX_0 || spell->getUnitCaster() == nullptr || spell->getUnitTarget() == nullptr)
+            return SpellScriptEffectDamage::DAMAGE_DEFAULT;
+
+        // No longer snapshotted in WoD
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
             return SpellScriptEffectDamage::DAMAGE_DEFAULT;
 
         // Calculate healing done here so correct percent modifiers are applied
-        *dmg = static_cast<int32_t>(std::ceil(spell->getUnitCaster()->applySpellHealingBonus(spell->getSpellInfo(), *dmg, 1.0f, false, spell)));
+        // Casted by the unit who owns the aura
+        *dmg = Util::float2int32(spell->getUnitTarget()->applySpellHealingBonusDone(spell->getUnitCaster(), spell->getSpellInfo(), effIndex, *dmg, false, spell));
         return SpellScriptEffectDamage::DAMAGE_NO_BONUSES;
+    }
+
+    void onAuraCreate(Aura* aur) override
+    {
+        // No longer snapshotted in WoD
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+            return;
+
+        // Calculate crit chance by proc spell
+        // e.g. Tidal Mastery does not affect dummy spell
+        // TBC calculates crit by target, wotlk+ by caster
+        const auto procSpellInfo = sSpellMgr.getSpellInfo(SPELL_EARTH_SHIELD_HEAL);
+        if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+        {
+            aur->setCritChance(aur->getOwner()->getSpellCriticalChanceDone(procSpellInfo, nullptr, aur));
+        }
+        else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            if (auto* const caster = aur->getUnitCaster())
+                aur->setCritChance(caster->getSpellCriticalChanceDone(procSpellInfo, nullptr, aur));
+            else
+                aur->setCritChance(aur->getOwner()->getSpellCriticalChanceDone(procSpellInfo, nullptr, aur));
+        }
     }
 
     SpellScriptCheckDummy onAuraDummyEffect(Aura* aur, AuraEffectModifier* aurEff, bool apply) override
@@ -66,7 +94,10 @@ class EarthShield : public ElementalShield
 public:
     void onCreateSpellProc(SpellProc* spellProc, Object* obj) override
     {
-        spellProc->setCastedByProcCreator(true);
+        // Spell is actually casted by unit who owns the aura but heal effect is done by shaman
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            spellProc->setOriginalCasterGuidForProcSpell(spellProc->getCasterGuid());
+
         spellProc->setCastedOnProcOwner(true);
 
         ElementalShield::onCreateSpellProc(spellProc, obj);
@@ -79,49 +110,44 @@ public:
             return false;
 
         // should not proc on absorb
-        if (damageInfo.realDamage <= 0)
+        if (damageInfo.realDamage == 0)
             return false;
 
         return true;
     }
 
+    SpellScriptExecuteState onCastProcSpell(SpellProc* spellProc, Unit* /*caster*/, Unit* /*victim*/, Spell* spellToProc) override
+    {
+        // No longer snapshotted in WoD
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+            return SpellScriptExecuteState::EXECUTE_OK;
+
+        // Set proc spell to use snapshotted crit
+        if (auto* const mainAura = spellProc->getCreatedByAura())
+            spellToProc->setTriggeredByAura(mainAura);
+
+        return SpellScriptExecuteState::EXECUTE_OK;
+    }
+
     SpellScriptEffectDamage doCalculateEffect(Spell* /*spell*/, uint8_t /*effIndex*/, int32_t* /*dmg*/) override
     {
-        // Fully calculated in main aura
-        return SpellScriptEffectDamage::DAMAGE_FULL_RECALCULATION;
+        // Fully calculated in main aura TBC - Mop
+        // No longer snapshotted in WoD
+        return WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD) ?
+            SpellScriptEffectDamage::DAMAGE_DEFAULT :
+            SpellScriptEffectDamage::DAMAGE_FULL_RECALCULATION;
     }
 };
-#endif
 
 class LightningShieldDummy : public SpellScript
 {
 public:
-    SpellInfo const* getDamageSpellForDummyRank(SpellInfo const* dummyInfo) const
-    {
-        const auto* dmgInfo = sSpellMgr.getSpellInfo(SPELL_LIGHTNING_SHIELD_DMG_R1);
-        if (!dummyInfo->hasSpellRanks() || dmgInfo == nullptr || !dmgInfo->hasSpellRanks())
-            return dmgInfo;
-
-        const auto dummyRank = dummyInfo->getRankInfo()->getRank();
-        return dmgInfo->getRankInfo()->getSpellWithRank(dummyRank);
-    }
-
-    SpellScriptEffectDamage doCalculateEffect(Spell* spell, uint8_t effIndex, int32_t* dmg) override
-    {
-        if (effIndex != EFF_INDEX_0 || spell->getUnitCaster() == nullptr)
-            return SpellScriptEffectDamage::DAMAGE_DEFAULT;
-
-        // Calculate damage done here so correct percent modifiers are applied
-        *dmg = static_cast<int32_t>(std::ceil(spell->getUnitCaster()->applySpellDamageBonus(spell->getSpellInfo(), *dmg, 1.0f, false, spell)));
-        return SpellScriptEffectDamage::DAMAGE_NO_BONUSES;
-    }
-
     SpellScriptExecuteState beforeAuraEffect(Aura* aur, AuraEffectModifier* aurEff, bool apply) override
     {
         if (!apply)
             return SpellScriptExecuteState::EXECUTE_OK;
 
-        const auto damageSpell = getDamageSpellForDummyRank(aur->getSpellInfo());
+        const auto damageSpell = sSpellMgr.getEquivalentSpellRankFor(aur->getSpellInfo(), sSpellMgr.getSpellInfo(SPELL_LIGHTNING_SHIELD_DMG_R1));
         if (damageSpell == nullptr)
             return SpellScriptExecuteState::EXECUTE_PREVENT;
 
@@ -137,7 +163,7 @@ public:
 
     void onAuraRemove(Aura* aur, AuraRemoveMode /*mode*/) override
     {
-        if (const auto damageSpell = getDamageSpellForDummyRank(aur->getSpellInfo()))
+        if (const auto damageSpell = sSpellMgr.getEquivalentSpellRankFor(aur->getSpellInfo(), sSpellMgr.getSpellInfo(SPELL_LIGHTNING_SHIELD_DMG_R1)))
             aur->getOwner()->removeProcTriggerSpell(damageSpell->getId(), aur->getCasterGuid());
     }
 };
@@ -148,16 +174,10 @@ public:
     bool canProc(SpellProc* /*spellProc*/, Unit* /*victim*/, SpellInfo const* /*castingSpell*/, DamageInfo damageInfo) override
     {
         // should not proc on absorb
-        if (damageInfo.realDamage <= 0)
+        if (damageInfo.realDamage == 0)
             return false;
 
         return true;
-    }
-
-    SpellScriptEffectDamage doCalculateEffect(Spell* /*spell*/, uint8_t /*effIndex*/, int32_t* /*dmg*/) override
-    {
-        // Fully calculated in main aura
-        return SpellScriptEffectDamage::DAMAGE_FULL_RECALCULATION;
     }
 };
 
@@ -166,11 +186,15 @@ void setupShamanSpells(ScriptMgr* mgr)
     // Call legacy script setup
     SetupLegacyShamanSpells(mgr);
 
-#if VERSION_STRING >= TBC
-    mgr->register_spell_script(SPELL_EARTH_SHIELD_R1, new EarthShieldDummy);
-    mgr->register_spell_script(SPELL_EARTH_SHIELD_HEAL, new EarthShield);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+    {
+        mgr->register_spell_script(SPELL_EARTH_SHIELD_R1, new EarthShieldDummy);
+        mgr->register_spell_script(SPELL_EARTH_SHIELD_HEAL, new EarthShield);
+    }
 
-    mgr->register_spell_script(SPELL_LIGHTNING_SHIELD_DUMMY_R1, new LightningShieldDummy);
-    mgr->register_spell_script(SPELL_LIGHTNING_SHIELD_DMG_R1, new LightningShield);
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Legion))
+    {
+        mgr->register_spell_script(SPELL_LIGHTNING_SHIELD_DUMMY_R1, new LightningShieldDummy);
+        mgr->register_spell_script(SPELL_LIGHTNING_SHIELD_DMG_R1, new LightningShield);
+    }
 }

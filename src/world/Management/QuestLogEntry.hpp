@@ -1,12 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 #include <set>
+#include <cstdint>
 
 class QueryBuffer;
 class Field;
@@ -18,6 +19,7 @@ struct QuestProperties;
 enum QuestLogState : uint32_t
 {
     QLS_None = 0x00,
+    QLS_Completed = 0x01,           // quest slot state flag used by the 5.4.8 client
     QLS_Failed = 0x02,
     QLS_Accepted = 0x04,
     QLS_ObjectiveCompleted = 0x01000000
@@ -42,6 +44,9 @@ public:
     void setStateComplete();
 
     uint32_t getMobCountByIndex(uint8_t index) const;
+    // the progress the client shows for an objective's storage index (QuestMgr::buildQuestObjectiveList): 0-3 the mob,
+    // object and spell counters, 4 on the required items in order, counted in the bags (not the bank) and capped at the amount
+    uint32_t getObjectiveProgressByStorageIndex(uint8_t storageIndex) const;
     void setMobCountForIndex(uint8_t index, uint32_t count);
     void incrementMobCountForIndex(uint8_t index);
 

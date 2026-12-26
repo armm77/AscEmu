@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -18,10 +18,10 @@ void Logon::loadLogonConfigValues(bool reload /*false*/)
 
 float Logon::getCPUUsage()
 {
-    return perfcounter.GetCurrentCPUUsage();
+    return m_perfcounter.currentCpuUsage();
 }
 
 float Logon::getRAMUsage()
 {
-    return perfcounter.GetCurrentRAMUsage();
+    return m_perfcounter.currentRamUsage();
 }

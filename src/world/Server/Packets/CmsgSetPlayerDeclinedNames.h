@@ -1,13 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
-#include <cstdint>
 
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -15,28 +14,64 @@ namespace AscEmu::Packets
     {
     public:
         uint64_t guid;
-        std::string name;
+        std::vector<std::string> declinedNames;
 
-        CmsgSetPlayerDeclinedNames() : CmsgSetPlayerDeclinedNames(0, "")
+        CmsgSetPlayerDeclinedNames() : CmsgSetPlayerDeclinedNames(0)
         {
         }
 
-        CmsgSetPlayerDeclinedNames(uint64_t guid, std::string name) :
+        CmsgSetPlayerDeclinedNames(uint64_t guid) :
             ManagedPacket(CMSG_SET_PLAYER_DECLINED_NAMES, 8),
-            guid(guid),
-            name(name)
+            guid(guid)
         {
         }
 
-        bool internalSerialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
-
+    protected:
         bool internalDeserialise(WorldPacket& packet) override
         {
-            packet >> guid >> name;
-            return true;
+            declinedNames.clear();
+            if (m_protocol.expansion == WoW::Expansion::_Mop)
+            {
+                WoWGuid unpackedGuid;
+                unpackedGuid[0] = packet.readBit();
+                unpackedGuid[2] = packet.readBit();
+                unpackedGuid[1] = packet.readBit();
+                unpackedGuid[7] = packet.readBit();
+                unpackedGuid[5] = packet.readBit();
+                unpackedGuid[6] = packet.readBit();
+                unpackedGuid[4] = packet.readBit();
+                unpackedGuid[3] = packet.readBit();
+
+                uint32_t nameLength[5];
+                for (int i = 0; i < 5; ++i)
+                    nameLength[i] = packet.readBits(7);
+
+                for (int i = 0; i < 5; ++i)
+                    declinedNames.push_back(nameLength[i] ? packet.readString(nameLength[i]) : std::string());
+
+                packet.readByteSeq(unpackedGuid[0]);
+                packet.readByteSeq(unpackedGuid[7]);
+                packet.readByteSeq(unpackedGuid[3]);
+                packet.readByteSeq(unpackedGuid[6]);
+                packet.readByteSeq(unpackedGuid[4]);
+                packet.readByteSeq(unpackedGuid[2]);
+                packet.readByteSeq(unpackedGuid[1]);
+                packet.readByteSeq(unpackedGuid[5]);
+
+                guid = unpackedGuid.getRawGuid();
+                return true;
+            }
+            else
+            {
+                packet >> guid;
+                for (int i = 0; i < 5; ++i)
+                {
+                    std::string name;
+                    packet >> name;
+                    declinedNames.push_back(name);
+                }
+                return true;
+            }
         }
     };
 }

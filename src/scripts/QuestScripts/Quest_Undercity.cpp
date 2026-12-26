@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2008-2015 Sun++ Team <http://www.sunplusplus.info>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
@@ -20,6 +20,7 @@
  */
 
 #include "Setup.h"
+#include "Map/Management/SpawnManager.hpp"
 #include "Map/Maps/WorldMap.hpp"
 #include "Objects/Units/Creatures/AIInterface.h"
 #include "Objects/Units/Creatures/Creature.h"
@@ -48,12 +49,7 @@ public:
             creat->setNpcFlags(UNIT_NPC_FLAG_NONE);
 
             // Players can't interact with Sylvanas for 180000 ms.
-#if VERSION_STRING < Mop
-            sEventMgr.AddEvent(static_cast<Unit*>(creat), &Unit::setNpcFlags, static_cast<uint32_t>(2), EVENT_SCRIPT_UPDATE_EVENT, 180000, 0, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
-#else
             sEventMgr.AddEvent(static_cast<Unit*>(creat), &Unit::setNpcFlags, static_cast<uint64_t>(2), EVENT_SCRIPT_UPDATE_EVENT, 180000, 0, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
-
-#endif
         }
     }
 
@@ -63,17 +59,16 @@ public:
         if (p == nullptr)
             return;
 
-        Creature* creature = pThis->getWorldMap()->createCreature(entry);
-        creature->m_spawn = nullptr;
-        creature->Load(p, posX, posY, posZ);
-        creature->SetOrientation(posO);
+        Creature* creature = pThis->getWorldMap()->getSpawnManager().createCreature(entry, LocationVector(posX, posY, posZ, posO));
+        if (!creature)
+            return;
         creature->getAIInterface()->setCombatDisabled(true);
         creature->getAIInterface()->setMeleeDisabled(true);
         creature->getAIInterface()->setTargetingDisabled(true);
-        creature->PushToWorld(pThis->getWorldMap());
-        creature->Despawn(180000, 0);
         creature->setFactionTemplate(35);
         creature->setServersideFaction();
+        creature->PushToWorld(pThis->getWorldMap());
+        creature->Despawn(180000, 0);
     }
 };
 

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -10,33 +10,41 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/SpellInfo.hpp"
 #include "Spell/SpellMgr.hpp"
 #include "Spell/SpellScript.hpp"
+#include "Utilities/Narrow.hpp"
 
 enum MageSpells
 {
-    SPELL_ARCANE_MISSILES_PROC  = 79683,
-    SPELL_DEEP_FREEZE_DAMAGE    = 71757,
-    SPELL_GLYPH_OF_THE_PENGUIN  = 52648,
-    SPELL_HOT_STREAK_BUFF       = 48108,
-    SPELL_HOT_STREAK_R1         = 44445,
-    SPELL_IMPACT_DUMMY          = 64343,
-    SPELL_IMPACT_STUN           = 12355,
-    SPELL_INVISIBILITY          = 66,
-    SPELL_INVISIBILITY_REAL     = 32612,
-    SPELL_MASTER_OF_ELEMENTS_R1 = 29074,
-    SPELL_MASTER_OF_ELEMENTS    = 29077,
-    SPELL_POLYMORPH_R1          = 118,
-    SPELL_POLYMORPH_TURTLE      = 28271,
-    SPELL_POLYMORPH_PIG         = 28272,
-    SPELL_POLYMORPH_SERPENT     = 61025,
-    SPELL_POLYMORPH_BLACK_CAT   = 61305,
-    SPELL_POLYMORPH_RABBIT      = 61721,
-    SPELL_POLYMORPH_TURKEY      = 61780,
+    SPELL_ARCANE_MISSILES_PROC          = 79683,
+    SPELL_DEEP_FREEZE_DAMAGE            = 71757,
+    SPELL_FIRE_WARD_R1                  = 543,
+    SPELL_MAGE_WARD                     = 543, // Cata
+    SPELL_FROST_WARD_R1                 = 6143,
+    SPELL_GLYPH_OF_THE_PENGUIN          = 52648,
+    SPELL_HOT_STREAK_BUFF               = 48108,
+    SPELL_HOT_STREAK_R1                 = 44445,
+    SPELL_ICE_BARRIER_R1                = 11426,
+    SPELL_IMPACT_DUMMY                  = 64343,
+    SPELL_IMPACT_STUN                   = 12355,
+    SPELL_INCASTERS_ABSORPTION_DUMMY_R1 = 44394,
+    SPELL_INCASTERS_ABSORPTION          = 44413,
+    SPELL_INCASTERS_ABSORPTION_KNOCBACK = 86261,
+    SPELL_INVISIBILITY                  = 66,
+    SPELL_INVISIBILITY_REAL             = 32612,
+    SPELL_MANA_SHIELD_R1                = 1463,
+    SPELL_MASTER_OF_ELEMENTS_R1         = 29074,
+    SPELL_MASTER_OF_ELEMENTS            = 29077,
+    SPELL_POLYMORPH_R1                  = 118,
+    SPELL_POLYMORPH_TURTLE              = 28271,
+    SPELL_POLYMORPH_PIG                 = 28272,
+    SPELL_POLYMORPH_SERPENT             = 61025,
+    SPELL_POLYMORPH_BLACK_CAT           = 61305,
+    SPELL_POLYMORPH_RABBIT              = 61721,
+    SPELL_POLYMORPH_TURKEY              = 61780,
 
-    ICON_POLYMORPH_SHEEP        = 82,
-    CREATURE_CHILLY             = 29726, // Penguin NPC for Glyph of the Penguin
+    ICON_POLYMORPH_SHEEP                = 82,
+    CREATURE_CHILLY                     = 29726, // Penguin NPC for Glyph of the Penguin
 };
 
-#if VERSION_STRING >= Cata
 class ArcaneMissilesProc : public SpellScript
 {
 public:
@@ -46,9 +54,7 @@ public:
         return 40;
     }
 };
-#endif
 
-#if VERSION_STRING >= WotLK
 class DeepFreezeDamage : public SpellScript
 {
 public:
@@ -58,9 +64,7 @@ public:
         return false;
     }
 };
-#endif
 
-#if VERSION_STRING >= WotLK
 class HotStreakDummy : public SpellScript
 {
 public:
@@ -112,10 +116,7 @@ public:
 private:
     uint8_t critsInRow = 0;
 };
-#endif
 
-#if VERSION_STRING < Mop
-#if VERSION_STRING >= WotLK
 class ImpactDummy : public SpellScript
 {
 public:
@@ -146,7 +147,6 @@ public:
         return SpellScriptExecuteState::EXECUTE_PREVENT;
     }
 };
-#endif
 
 class Impact : public SpellScript
 {
@@ -154,13 +154,13 @@ public:
     void onCreateSpellProc(SpellProc* proc, Object* /*obj*/) override
     {
         // TODO: classic and tbc masks
-#if VERSION_STRING >= WotLK
-        // Should proc only from Fire Blast
-        proc->setProcClassMask(EFF_INDEX_0, 0x2);
-#endif
+        if (WoW::isServerContentAtLeast(WoW::Expansion::_WotLK))
+        {
+            // Should proc only from Fire Blast
+            proc->setProcClassMask(EFF_INDEX_0, 0x2);
+        }
     }
 
-#if VERSION_STRING < WotLK
     bool canProc(SpellProc* /*spellProc*/, Unit* /*victim*/, SpellInfo const* /*castingSpell*/, DamageInfo damageInfo) override
     {
         if (damageInfo.weaponType == RANGED)
@@ -168,9 +168,31 @@ public:
 
         return damageInfo.fullDamage > 0;
     }
-#endif
 };
-#endif
+
+class IncastersAbsorption : public SpellScript
+{
+public:
+    SpellScriptEffectDamage doCalculateEffect(Spell* spell, uint8_t effIndex, int32_t* damage) override
+    {
+        auto* const unitTarget = spell->getUnitTarget();
+        if (unitTarget == nullptr || effIndex != EFF_INDEX_0)
+            return SpellScriptEffectDamage::DAMAGE_DEFAULT;
+
+        // If target has existing Incanter's Absorption, they will stack
+        const auto* const incasterEff = unitTarget->getAuraEffectWithAnyRankOfAndByEffect(SPELL_AURA_MOD_DAMAGE_DONE, SPELL_INCASTERS_ABSORPTION);
+        if (incasterEff == nullptr)
+            return SpellScriptEffectDamage::DAMAGE_DEFAULT;
+
+        // But when stacking it gets the effective amount from old aura
+        // and adds it to new aura
+        // Formula: New SP + (Old SP * (Remaining Aura Duration / 10))
+        // Also round duration to nearest integer
+        const auto remainingDur = (incasterEff->getAura()->getTimeLeft() + 500) / 1000;
+        *damage += incasterEff->getEffectDamage() * remainingDur / 10;
+        return SpellScriptEffectDamage::DAMAGE_DEFAULT;
+    }
+};
 
 class Invisibility : public SpellScript
 {
@@ -202,7 +224,47 @@ public:
     }
 };
 
-#if VERSION_STRING < Mop
+// Wotlk: Called on batched absorb for Mana Shield, Frost Ward, Fire Ward and Ice Barrier
+// Cata: Called on batched absorb for Mana Shield and Mage Ward
+// Handles Incaster's Absorption
+class MageAbsorbShields : public SpellScript
+{
+public:
+    SpellScriptExecuteState onAuraAbsorb(Aura* aur, AuraEffectModifier* /*aurEff*/, uint32_t* absorbed, uint32_t* /*dmg*/, bool initialCheck) override
+    {
+        if (initialCheck)
+            return SpellScriptExecuteState::EXECUTE_OK;
+
+        // Check if owner has Incanter's Absorption talent
+        const auto* const incasterDummyEff = aur->getOwner()->getAuraEffectWithAnyRankOfAndByEffect(SPELL_AURA_DUMMY, SPELL_INCASTERS_ABSORPTION_DUMMY_R1);
+        if (incasterDummyEff == nullptr)
+            return SpellScriptExecuteState::EXECUTE_OK;
+
+        SpellForcedBasePoints forcedBasePoints;
+        forcedBasePoints.set(EFF_INDEX_0, *absorbed * incasterDummyEff->getEffectDamage() / 100);
+        aur->getOwner()->castSpell(aur->getOwner(), SPELL_INCASTERS_ABSORPTION, forcedBasePoints, true);
+        return SpellScriptExecuteState::EXECUTE_OK;
+    }
+};
+
+// Handles knockback effect for Incaster's Absorption
+class ManaShield : public MageAbsorbShields
+{
+public:
+    void onAuraRemove(Aura* aur, AuraRemoveMode mode)
+    {
+        if (mode != AURA_REMOVE_ON_ABSORBED)
+            return;
+
+        // Check if owner has Incanter's Absorption talent
+        const auto* const incasterDummyEff = aur->getOwner()->getAuraEffectWithAnyRankOfAndByEffect(SPELL_AURA_DUMMY, SPELL_INCASTERS_ABSORPTION_DUMMY_R1);
+        if (incasterDummyEff == nullptr)
+            return;
+
+        aur->getOwner()->castSpell(aur->getOwner(), SPELL_INCASTERS_ABSORPTION_KNOCBACK, true);
+    }
+};
+
 class MasterOfElementsDummy : public SpellScript
 {
 public:
@@ -238,16 +300,19 @@ public:
     {
         if (castingSpell == nullptr || damageInfo.weaponType == RANGED)
             return false;
-#if VERSION_STRING < WotLK
-        // Can proc only from fire or frost school
-        if (castingSpell->getSchoolMask() & SCHOOL_MASK_FIRE || castingSpell->getSchoolMask() & SCHOOL_MASK_FROST)
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            // Can proc only from fire or frost school in Classic - TBC
+            if (castingSpell->getSchoolMask() & SCHOOL_MASK_FIRE || castingSpell->getSchoolMask() & SCHOOL_MASK_FROST)
+                return true;
+            return false;
+        }
+        else
+        {
+            // Reset aura before continuing
+            originalAura = nullptr;
             return true;
-        return false;
-#else
-        // Reset aura before continuing
-        originalAura = nullptr;
-        return true;
-#endif
+        }
     }
 
     bool canProcOnTriggered(SpellProc* /*spellProc*/, Unit* /*victim*/, SpellInfo const* /*castingSpell*/, Aura* triggeredFromAura) override
@@ -275,12 +340,8 @@ public:
                 if (aurEff->getAuraEffectType() == SPELL_AURA_NONE)
                     continue;
 
-#if VERSION_STRING == Classic
-                if (aurEff->getAuraEffectType() == SPELL_AURA_PERIODIC_TRIGGER_SPELL)
-#else
                 if (aurEff->getAuraEffectType() == SPELL_AURA_PERIODIC_TRIGGER_SPELL ||
                     aurEff->getAuraEffectType() == SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE)
-#endif
                 {
                     ticks = originalAura->getPeriodicTickCountForEffect(aurEff->getEffectIndex());
                     break;
@@ -299,7 +360,7 @@ public:
         if (manaReturn <= 0)
             return SpellScriptExecuteState::EXECUTE_PREVENT;
 
-        manaReturn = static_cast<int32_t>(std::round(manaReturn * spellProc->getOverrideEffectDamage(EFF_INDEX_0) / 100.0f));
+        manaReturn = Util::float2int32(manaReturn * spellProc->getOverrideEffectDamage(EFF_INDEX_0) / 100.0f);
         return SpellScriptExecuteState::EXECUTE_OK;
     }
 
@@ -314,7 +375,6 @@ private:
     Aura* originalAura = nullptr;
     int32_t manaReturn = 0;
 };
-#endif
 
 class Polymorph : public SpellScript
 {
@@ -336,7 +396,7 @@ public:
             aur->getOwner()->addUnitStateFlag(UNIT_STATE_POLYMORPHED);
 
             // Glyph of the Penguin
-            const auto caster = aur->GetUnitCaster();
+            const auto* caster = aur->getUnitCaster();
             if (caster != nullptr && caster->hasAurasWithId(SPELL_GLYPH_OF_THE_PENGUIN) && aur->getSpellInfo()->getSpellIconID() == ICON_POLYMORPH_SHEEP)
             {
                 // Override misc value (Sheep) with Penguin npc
@@ -354,48 +414,88 @@ public:
 
 void setupMageSpells(ScriptMgr* mgr)
 {
+    const auto contentExp = WoW::getContentExpansion(WoW::getServerExpansion());
+    const bool isAtLeastTbc = WoW::isServerContentAtLeast(WoW::Expansion::_TBC);
+    const bool isAtLeastWotlk = WoW::isServerContentAtLeast(WoW::Expansion::_WotLK);
+    const bool isAtLeastCata = WoW::isServerContentAtLeast(WoW::Expansion::_Cata);
+    const bool isWotlk = (contentExp == WoW::Expansion::_WotLK);
+    const bool isCata = (contentExp == WoW::Expansion::_Cata);
+    const bool isBeforeMop = WoW::isServerContentBefore(WoW::Expansion::_Mop);
+
     // Call legacy script setup
     SetupLegacyMageSpells(mgr);
 
-#if VERSION_STRING >= Cata
-    mgr->register_spell_script(SPELL_ARCANE_MISSILES_PROC, new ArcaneMissilesProc);
-#endif
-
-#if VERSION_STRING >= WotLK
-    mgr->register_spell_script(SPELL_DEEP_FREEZE_DAMAGE, new DeepFreezeDamage);
-#endif
-
-#if VERSION_STRING >= WotLK
-    mgr->register_spell_script(SPELL_HOT_STREAK_R1, new HotStreakDummy);
-    mgr->register_spell_script(SPELL_HOT_STREAK_BUFF, new HotStreak);
-#endif
-
-#if VERSION_STRING < Mop
-#if VERSION_STRING >= WotLK
-    mgr->register_spell_script(SPELL_IMPACT_DUMMY, new ImpactDummy);
-#endif
-    mgr->register_spell_script(SPELL_IMPACT_STUN, new Impact);
-#endif
-
-    mgr->register_spell_script(SPELL_INVISIBILITY, new Invisibility);
-
-#if VERSION_STRING < Mop
-    mgr->register_spell_script(SPELL_MASTER_OF_ELEMENTS_R1, new MasterOfElementsDummy);
-    mgr->register_spell_script(SPELL_MASTER_OF_ELEMENTS, new MasterOfElements);
-#endif
-
-    uint32_t polymorphIds[] =
+    if (isAtLeastCata && WoW::isServerContentBefore(WoW::Expansion::_BfA))
     {
-        SPELL_POLYMORPH_R1,
-        SPELL_POLYMORPH_TURTLE,
-        SPELL_POLYMORPH_PIG,
-#if VERSION_STRING >= WotLK
-        SPELL_POLYMORPH_SERPENT,
-        SPELL_POLYMORPH_BLACK_CAT,
-        SPELL_POLYMORPH_RABBIT,
-        SPELL_POLYMORPH_TURKEY,
-#endif
-        0
-    };
-    mgr->register_spell_script(polymorphIds, new Polymorph);
+        mgr->register_spell_script(SPELL_ARCANE_MISSILES_PROC, new ArcaneMissilesProc);
+    }
+
+    if (isAtLeastWotlk && isBeforeMop)
+    {
+        mgr->register_spell_script(SPELL_DEEP_FREEZE_DAMAGE, new DeepFreezeDamage);
+        mgr->register_spell_script(SPELL_HOT_STREAK_R1, new HotStreakDummy);
+        mgr->register_spell_script(SPELL_HOT_STREAK_BUFF, new HotStreak);
+        mgr->register_spell_script(SPELL_INCASTERS_ABSORPTION, new IncastersAbsorption);
+    }
+
+    if (isBeforeMop)
+    {
+        if (isAtLeastWotlk)
+        {
+            mgr->register_spell_script(SPELL_IMPACT_DUMMY, new ImpactDummy);
+        }
+        mgr->register_spell_script(SPELL_IMPACT_STUN, new Impact);
+        mgr->register_spell_script(SPELL_MASTER_OF_ELEMENTS_R1, new MasterOfElementsDummy);
+        mgr->register_spell_script(SPELL_MASTER_OF_ELEMENTS, new MasterOfElements);
+    }
+
+    if (isAtLeastTbc)
+    {
+        mgr->register_spell_script(SPELL_INVISIBILITY, new Invisibility);
+    }
+
+    if (isWotlk)
+    {
+        uint32_t mageAbsorbShieldIds[] =
+        {
+            SPELL_MANA_SHIELD_R1,
+            SPELL_FROST_WARD_R1,
+            SPELL_FIRE_WARD_R1,
+            SPELL_ICE_BARRIER_R1,
+            0
+        };
+        mgr->register_spell_script(mageAbsorbShieldIds, new MageAbsorbShields);
+    }
+    else if (isCata)
+    {
+        mgr->register_spell_script(SPELL_MAGE_WARD, new MageAbsorbShields);
+        mgr->register_spell_script(SPELL_MANA_SHIELD_R1, new ManaShield);
+    }
+
+    if (isAtLeastWotlk)
+    {
+        uint32_t polymorphIds[] =
+        {
+            SPELL_POLYMORPH_R1,
+            SPELL_POLYMORPH_TURTLE,
+            SPELL_POLYMORPH_PIG,
+            SPELL_POLYMORPH_SERPENT,
+            SPELL_POLYMORPH_BLACK_CAT,
+            SPELL_POLYMORPH_RABBIT,
+            SPELL_POLYMORPH_TURKEY,
+            0
+        };
+        mgr->register_spell_script(polymorphIds, new Polymorph);
+    }
+    else
+    {
+        uint32_t polymorphIds[] =
+        {
+            SPELL_POLYMORPH_R1,
+            SPELL_POLYMORPH_TURTLE,
+            SPELL_POLYMORPH_PIG,
+            0
+        };
+        mgr->register_spell_script(polymorphIds, new Polymorph);
+    }
 }

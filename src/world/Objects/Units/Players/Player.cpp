@@ -1,19 +1,22 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
+#include <charconv>
 #include <zlib.h>
 
 #include "Player.hpp"
+#include "PlayerTraits.hpp"
+#include "Objects/Units/Creatures/AIInterface.h"
 
 #include "TradeData.hpp"
 #include "Chat/ChatDefines.hpp"
-#include "Data/WoWPlayer.hpp"
 #include "Chat/Channel.hpp"
 #include "Chat/ChannelMgr.hpp"
 #include "Macros/CorpseMacros.hpp"
 #include "Management/ArenaTeam.hpp"
+#include "Management/CUFProfileMgr.h"
 #include "Management/AuctionHouse.h"
 #include "Management/Charter.hpp"
 #include "Management/Group.h"
@@ -28,6 +31,10 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Map/Area/AreaManagementGlobals.hpp"
 #include "Map/Area/AreaStorage.hpp"
 #include "Map/Management/MapMgr.hpp"
+#include "Map/Management/ObjectFactory.hpp"
+#include "Map/Visibility/VisibilityTypes.hpp"
+#include "Map/Visibility/VisibilitySystem.hpp"
+#include "Map/Maps/WorldMap.hpp"
 #include "Objects/GameObject.h"
 #include "Management/ObjectMgr.hpp"
 #include "Management/QuestMgr.h"
@@ -39,8 +46,10 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Container.hpp"
 #include "Objects/DynamicObject.hpp"
 #include "Server/Opcodes.hpp"
-#include "Server/Packets/SmsgActivateTaxiReply.h"
+#include "Server/Packets/SmsgGossipComplete.h"
 #include "Server/Packets/SmsgTaxinodeStatus.h"
+#include "Server/Packets/SmsgUpdateInstanceOwnership.h"
+#include "Server/Packets/SmsgUpdateLastInstance.h"
 #include "Server/Packets/MsgTalentWipeConfirm.h"
 #include "Server/Packets/SmsgPetUnlearnConfirm.h"
 #include "Server/Packets/MsgSetDungeonDifficulty.h"
@@ -81,7 +90,6 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgStableResult.h"
 #include "Server/Packets/SmsgPetSpells.h"
 #include "Server/World.h"
-#include "Server/WorldSocket.h"
 #include "Server/Packets/SmsgContactList.h"
 #include "Server/Packets/SmsgFriendStatus.h"
 #include "Spell/Definitions/AuraInterruptFlags.hpp"
@@ -105,6 +113,10 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgAttackSwingBadFacing.h"
 #include "Server/Packets/SmsgAttackSwingNotInRange.h"
 #include "Server/Packets/SmsgBindPointUpdate.h"
+#include "Server/Packets/SmsgLoadEquipmentSet.h"
+#include "Server/Packets/SmsgSetupCurrency.h"
+#include "Server/Packets/SmsgUpdateCurrency.h"
+#include "Server/Packets/SmsgWeeklyResetCurrency.h"
 #include "Server/Packets/SmsgCancelCombat.h"
 #include "Server/Packets/SmsgCharacterLoginFailed.h"
 #include "Server/Packets/SmsgCorpseReclaimDelay.h"
@@ -129,6 +141,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgTriggerMovie.h"
 #include "Server/Packets/SmsgTriggerCinematic.h"
 #include "Server/Packets/SmsgSpellCooldown.h"
+#include "Server/Packets/SmsgSpellCategoryCooldown.h"
 #include "Server/Packets/SmsgStartMirrorTimer.h"
 #include "Server/Packets/SmsgSummonRequest.h"
 #include "Server/Packets/SmsgSupercededSpell.h"
@@ -138,6 +151,26 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgTransferPending.h"
 #include "Server/Packets/SmsgTutorialFlags.h"
 #include "Server/Packets/SmsgUpdateWorldState.h"
+#include "Server/Packets/SmsgCancelAutoRepeat.h"
+#include "Server/Packets/SmsgUpdateTalentData.h"
+#include "Server/Packets/SmsgSetActiveMover.h"
+#include "Server/Packets/SmsgRaidInstanceMessage.h"
+#include "Server/Packets/SmsgInstanceResetFailed.h"
+#include "Server/Packets/SmsgResetFailedNotify.h"
+#include "Server/Packets/SmsgPetTameFailure.h"
+#include "Server/Packets/SmsgInitWorldStates.h"
+#include "Server/Packets/SmsgEquipmentSetSaved.h"
+#include "Server/Packets/SmsgEquipmentSetList.h"
+#include "Server/Packets/SmsgLoadCufProfiles.h"
+#include "Management/BattlePets/BattlePetCollection.hpp"
+#include "Management/Achievements/AchievementEvents.hpp"
+#include "Server/Packets/SmsgWorldServerInfo.h"
+#include "Server/Packets/SmsgUpdateActionButtons.h"
+#include "Server/Packets/SmsgLootList.h"
+#include "Server/Packets/SmsgLootResponse.h"
+#include "Server/Packets/SmsgInitializeFactions.h"
+#include "Server/Packets/SmsgInstanceSaveCreated.h"
+#include "Server/Packets/SmsgRaidInstanceInfo.h"
 #include "Server/Script/CreatureAIScript.hpp"
 #include "Server/Script/ScriptMgr.hpp"
 #include "Server/Warden/SpeedDetector.h"
@@ -148,9 +181,11 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Movement/MovementGenerators/FlightPathMovementGenerator.h"
 #include "Objects/GameObjectProperties.hpp"
 #include "Objects/Units/Creatures/Corpse.hpp"
+#include "Objects/Units/Creatures/CreatureLevelTuning.hpp"
 #include "Objects/Units/Creatures/Summons/SummonHandler.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/EventMgr.h"
+#include "Server/ClientProtocol.hpp"
 #include "Server/WorldSession.h"
 #include "Server/WorldSessionLog.hpp"
 #include "Server/Script/HookInterface.hpp"
@@ -160,15 +195,173 @@ This file is released under the MIT license. See README-MIT for more information
 #include <cstdarg>
 
 #include "Utilities/Narrow.hpp"
+#include "Utilities/MathConstants.hpp"
 
-#if VERSION_STRING > TBC
-    #include "Management/AchievementMgr.h"
-#endif
+#include "Management/AchievementMgr.h"
 #include <Server/Packets/SmsgMoveUpdateTeleport.h>
 #include <Server/Packets/MsgMoveTeleport.h>
 #include <Server/Packets/MsgMoveTeleportAck.h>
 
+#include "Server/PacketBroadcast.hpp"
+
+#include <algorithm>
+#include <sstream>
+#include <vector>
+
+#include "Management/Battleground/BattlegroundDefines.hpp"
+#include "Version/ObjectLayout.hpp"
+
+using Version::GameObjectField;
+using Version::UnitField;
+
+using Version::ObjectField;
+using Version::PlayerField;
+
 using namespace AscEmu::Packets;
+
+static uint32_t getInitialSpecialization(uint8_t playerClass);
+
+namespace
+{
+    void sendMapTransferFailure(Player* player, uint32_t mapId, EnterState state)
+    {
+        if (!player || !player->getSession())
+            return;
+
+        auto abortReason = INSTANCE_ABORT_ERROR;
+        switch (state)
+        {
+            case CANNOT_ENTER_DIFFICULTY_UNAVAILABLE:
+                abortReason = INSTANCE_ABORT_HEROIC_MODE_NOT_AVAILABLE;
+                break;
+            case CANNOT_ENTER_INSTANCE_BIND_MISMATCH:
+                abortReason = INSTANCE_ABORT_ERROR;
+                break;
+            case CANNOT_ENTER_TOO_MANY_INSTANCES:
+                abortReason = INSTANCE_ABORT_TOO_MANY;
+                break;
+            case CANNOT_ENTER_MAX_PLAYERS:
+                abortReason = INSTANCE_ABORT_FULL;
+                break;
+            case CANNOT_ENTER_ENCOUNTER:
+                abortReason = INSTANCE_ABORT_ENCOUNTER;
+                break;
+            case CANNOT_ENTER_NOT_IN_RAID:
+                abortReason = INSTANCE_ABORT_NOT_IN_RAID_GROUP;
+                break;
+            case CANNOT_ENTER_XPACK01:
+            case CANNOT_ENTER_XPACK02:
+                abortReason = INSTANCE_ABORT_EXPANSION;
+                break;
+            default:
+                break;
+        }
+
+        SmsgTransferAborted packet(mapId, abortReason);
+        player->sendManagedPacket(packet);
+    }
+
+    [[nodiscard]] QueryResult* getQueryResult(const QueryResultVector& results, size_t index) noexcept
+    {
+        return index < results.size() ? results[index].result.get() : nullptr;
+    }
+
+    [[nodiscard]] bool parseUint32(std::string_view text, uint32_t& out) noexcept
+    {
+        if (text.empty())
+            return false;
+
+        const char* begin = text.data();
+        const char* end = begin + text.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, out);
+        return ec == std::errc{} && ptr == end;
+    }
+
+    [[nodiscard]] bool parseInt32(std::string_view text, int32_t& out) noexcept
+    {
+        if (text.empty())
+            return false;
+
+        const char* begin = text.data();
+        const char* end = begin + text.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, out);
+        return ec == std::errc{} && ptr == end;
+    }
+
+    // Requires trailing delimiter (matches legacy strchr loops).
+    [[nodiscard]] bool nextTerminatedToken(std::string_view& remaining, char delimiter, std::string_view& token) noexcept
+    {
+        const size_t pos = remaining.find(delimiter);
+        if (pos == std::string_view::npos)
+            return false;
+
+        token = remaining.substr(0, pos);
+        remaining.remove_prefix(pos + 1);
+        return true;
+    }
+
+    // Allows final token without trailing delimiter (matches legacy std::getline loops).
+    [[nodiscard]] bool nextTokenAllowLast(std::string_view& remaining, char delimiter, std::string_view& token) noexcept
+    {
+        if (remaining.empty())
+            return false;
+
+        const size_t pos = remaining.find(delimiter);
+        if (pos == std::string_view::npos)
+        {
+            token = remaining;
+            remaining = {};
+            return true;
+        }
+
+        token = remaining.substr(0, pos);
+        remaining.remove_prefix(pos + 1);
+        return true;
+    }
+
+    [[nodiscard]] size_t parseSpaceSeparatedPair(std::string_view raw, uint32_t (&out)[2], bool allowSigned) noexcept
+    {
+        out[0] = 0;
+        out[1] = 0;
+        size_t parsedCount = 0;
+
+        for (uint32_t& target : out)
+        {
+            while (!raw.empty() && raw.front() == ' ')
+                raw.remove_prefix(1);
+
+            if (raw.empty())
+                break;
+
+            const size_t spacePos = raw.find(' ');
+            const std::string_view token = (spacePos == std::string_view::npos) ? raw : raw.substr(0, spacePos);
+
+            bool ok = false;
+            if (allowSigned)
+            {
+                int32_t value = 0;
+                ok = parseInt32(token, value);
+                if (ok)
+                    target = static_cast<uint32_t>(value);
+            }
+            else
+            {
+                ok = parseUint32(token, target);
+            }
+
+            if (!ok)
+                break;
+
+            ++parsedCount;
+
+            if (spacePos == std::string_view::npos)
+                break;
+            raw.remove_prefix(spacePos + 1);
+        }
+
+        return parsedCount;
+    }
+}
 using namespace MapManagement::AreaManagement;
 using namespace InstanceDifficulty;
 
@@ -182,6 +375,7 @@ CachedCharacterInfo::CachedCharacterInfo(Field const* fields)
     AscEmu::Util::Strings::capitalize(characterNameDB);
 
     name = characterNameDB;
+    surname = fields[9].asCString();
     race = fields[2].asUint8();
     cl = fields[3].asUint8();
     lastLevel = fields[4].asUint32();
@@ -204,55 +398,51 @@ CachedCharacterInfo::~CachedCharacterInfo()
 
 Player::Player(uint32_t guid) :
     m_updateMgr(this, static_cast<size_t>(worldConfig.server.compressionThreshold), 40000, 30000, 1000),
+    m_TradeData(nullptr),
+    m_groupUpdateFlags(GROUP_UPDATE_FLAG_NONE),
+    m_speedCheatDetector(std::make_unique<SpeedCheatDetector>()),
     m_nextSave(Util::getMSTime() + worldConfig.getIntRate(INTRATE_SAVE)),
     m_mailBox(std::make_unique<Mailbox>(guid)),
-    m_speedCheatDetector(std::make_unique<SpeedCheatDetector>()),
-    m_groupUpdateFlags(GROUP_UPDATE_FLAG_NONE),
-    m_TradeData(nullptr)
+    m_cufProfiles(std::make_unique<CUFProfileMgr>(guid))
 {
     //////////////////////////////////////////////////////////////////////////
     m_objectType |= TYPE_PLAYER;
     m_objectTypeId = TYPEID_PLAYER;
-    m_valuesCount = getSizeOfStructure(WoWPlayer);
+    m_valuesCount = Version::layouts().player.valueCount();
     //////////////////////////////////////////////////////////////////////////
 
     //\todo Why is there a pointer to the same thing in a derived class? ToDo: sort this out..
     m_uint32Values = _fields;
-    memset(m_uint32Values, 0, (getSizeOfStructure(WoWPlayer)) * sizeof(uint32_t));
-    m_updateMask.SetCount(getSizeOfStructure(WoWPlayer));
+    memset(m_uint32Values, 0, (Version::layouts().player.valueCount()) * sizeof(uint32_t));
+    m_updateMask.SetCount(Version::layouts().player.valueCount());
 
     setObjectType(TYPEID_PLAYER);
     setGuidLow(guid);
 
-#if VERSION_STRING >= WotLK
     setRuneRegen(0, 0.100000f);
     setRuneRegen(1, 0.100000f);
     setRuneRegen(2, 0.100000f);
     setRuneRegen(3, 0.100000f);
-#endif
 
     m_playerControler = this;
 
     setAttackPowerMultiplier(0.f);
     setRangedAttackPowerMultiplier(0.f);
 
-    m_sentTeleportPosition.ChangeCoords({ 999999.0f, 999999.0f, 999999.0f });
+    m_sentTeleportPosition.changeCoords({999999.0f, 999999.0f, 999999.0f});
 
     // Zyres: initialise here because ItemInterface needs the guid from object data
     m_itemInterface = std::make_unique<ItemInterface>(this);
-#if VERSION_STRING > TBC
     // make_unique does not work with private ctor -Appled
     m_achievementMgr = std::unique_ptr<AchievementMgr>(new AchievementMgr(this));
-#endif
+    m_traits = std::make_unique<PlayerTraits>(this);
     m_taxi = std::make_unique<TaxiPath>();
 
     m_underwaterLastDamage = Util::getMSTime();
     m_explorationTimer = Util::getMSTime();
 
     std::fill(m_questlog.begin(), m_questlog.end(), nullptr);
-#if VERSION_STRING >= Cata
     std::fill(_voidStorageItems.begin(), _voidStorageItems.end(), nullptr);
-#endif
 
     // Override initialization from Unit class
     getThreatManager().initialize();
@@ -288,13 +478,82 @@ Player::~Player()
     removeGarbageItems();
 }
 
+void Player::resetPossessionBeforeRelocation()
+{
+    if (!getCharmGuid())
+        return;
+
+    unPossess();
+
+    // unPossess() should clear the charm guid in the normal path. Keep this
+    // as a defensive fallback for stale/broken states where the possessed unit
+    // can no longer be resolved.
+    if (getCharmGuid())
+        setCharmGuid(0);
+
+    if (isCastingSpell())
+        interruptSpell();
+}
+
+void Player::resetVisibilityBeforeRelocation()
+{
+    if (!IsInWorld() || !m_WorldMap)
+        return;
+
+    m_WorldMap->resetVisibilityForPlayerRelocation(this);
+}
+
+void Player::refreshVisibilityAfterRelocation()
+{
+    if (!IsInWorld() || !m_WorldMap)
+        return;
+
+    // resetVisibilityBeforeRelocation() removes the stale viewer/activator
+    // subscriptions from the old position. Re-apply the normal player interest
+    // profile at the new position before processing pending creates.
+    const WoWGuid guid = GetNewGUID();
+    if (auto h = m_WorldMap->getSpatialIndex().handleByGuid(guid); h.id)
+    {
+        auto profile = m_WorldMap->getVisibilitySystem().buildInterestProfile(this);
+        m_WorldMap->getVisibilitySystem().applyInterestProfile(h, profile);
+    }
+
+    // A same-map teleport/repop can relocate the player without an immediate
+    // client movement packet. Force the visibility/activation state to the new
+    // position now, otherwise nearby creatures may remain inactive until the
+    // ghost moves once.
+    m_WorldMap->onObjectMoved(this);
+    m_WorldMap->processPendingVisibilityChangesForViewer(guid, 512, 512);
+}
+
+void Player::collectVisibleObjectGuidsForRelocation(std::vector<WoWGuid>& out) const
+{
+    std::set<uint64_t> unique;
+
+    for (uint64_t raw : visible_.any)
+        unique.insert(raw);
+
+
+    out.reserve(out.size() + unique.size());
+    for (uint64_t raw : unique)
+        out.emplace_back(WoWGuid(raw));
+}
+
+void Player::clearVisibleObjectCachesForRelocation()
+{
+    _visReset();
+    _visAdd(GetNewGUID());
+}
+
 //////////////////////////////////////////////////////////////////////////////////////////
 // Essential functions
 void Player::Update(unsigned long time_passed)
 {
     if (getSession() && !getSession()->GetSocket())
     {
-        getSession()->LogoutPlayer(false);
+        // Lost connection: save like the session's own logout paths do, otherwise the character keeps
+        // online = 1 in the database and loses everything since its last save.
+        getSession()->LogoutPlayer(true);
         return;
     }
 
@@ -303,6 +562,8 @@ void Player::Update(unsigned long time_passed)
 
     Unit::Update(time_passed);
     uint32_t mstime = Util::getMSTime();
+
+    m_achievementMgr->updateCriteriaTimers(static_cast<uint32_t>(time_passed));
 
     if (m_attacking)
     {
@@ -473,89 +734,83 @@ void Player::Update(unsigned long time_passed)
     }
 }
 
-void Player::AddToWorld()
+void Player::onPreAttachToWorld()
 {
-    if (auto transport = this->GetTransport())
+    // When a released ghost enters the instance that contains the corpse, the
+    // corpse must be converted before this player receives the destination
+    // map's initial visibility/create packets. ObjectFactory builds that
+    // visibility between onPreAttachToWorld() and onAttachToWorld(), while the
+    // actual resurrection happens later in onWorldPortAck().
+    if (m_WorldMap && isDead() && hasCorpseData() &&
+        m_WorldMap->getBaseMap()->isInstanceableMap() &&
+        getCorpseMapId() == m_WorldMap->getBaseMap()->getMapId())
     {
-        this->SetPosition(transport->GetPositionX() + GetTransOffsetX(),
-            transport->GetPositionY() + GetTransOffsetY(),
-            transport->GetPositionZ() + GetTransOffsetZ(),
-            GetOrientation(), false);
+        if (Corpse* corpse = m_WorldMap->getRegistry().getCorpseByOwner(getGuidLow()))
+        {
+            if (corpse->getCorpseState() == CORPSE_STATE_BODY)
+            {
+                corpse->spawnBones();
+                if (corpse->IsInWorld())
+                    sObjectMgr.addCorpseDespawnTime(corpse);
+            }
+        }
     }
 
-    // If we join an invalid instance and get booted out, this will prevent our stats from doubling :P
-    if (IsInWorld())
-        return;
-
-    m_beingPushed = true;
-    Object::AddToWorld();
-
-    if (m_WorldMap == nullptr)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Dragonflight))
     {
-        m_beingPushed = false;
-        ejectFromInstance();
-        return;
+        if (WoW::isServerExpansion(WoW::Expansion::_WoWForever))
+        {
+            // 1.60: one specialization per class, its talents are a trait config
+            if (const uint32_t classSpecialization = getClassSpecializations(static_cast<uint8_t>(getClass()))[0])
+            {
+                getActiveSpec().setSpecializationId(classSpecialization);
+                setCurrentSpecId(classSpecialization);
+            }
+            m_traits->prepareCombatConfig();
+        }
+        // a character without a chosen specialization logs in with the initial one of its class
+        else if (getActiveSpec().getSpecializationId() == 0)
+        {
+            if (const uint32_t initialSpecialization = getInitialSpecialization(static_cast<uint8_t>(getClass())))
+            {
+                getActiveSpec().setSpecializationId(initialSpecialization);
+                setCurrentSpecId(initialSpecialization);
+            }
+        }
     }
 
-    if (m_session)
-        m_session->SetInstance(m_WorldMap->getInstanceId());
-
-#if VERSION_STRING > TBC
-    sendInstanceDifficultyPacket(m_WorldMap->getDifficulty());
-#endif
-}
-
-void Player::AddToWorld(WorldMap* pMapMgr)
-{
-    if (auto transport = this->GetTransport())
-    {
-        auto t_loc = transport->GetPosition();
-        this->SetPosition(t_loc.x + this->GetTransOffsetX(),
-            t_loc.y + this->GetTransOffsetY(),
-            t_loc.z + this->GetTransOffsetZ(),
-            this->GetOrientation(), false);
-    }
-
-    // If we join an invalid instance and get booted out, this will prevent our stats from doubling :P
-    if (IsInWorld())
-        return;
-
-    m_beingPushed = true;
-    Object::AddToWorld(pMapMgr);
-
-    if (m_WorldMap == nullptr)
-    {
-        m_beingPushed = false;
-        ejectFromInstance();
-        return;
-    }
-
-    if (m_session)
-        m_session->SetInstance(m_WorldMap->getInstanceId());
-
-#if VERSION_STRING > TBC
-    sendInstanceDifficultyPacket(m_WorldMap->getDifficulty());
-#endif
-}
-
-void Player::OnPrePushToWorld()
-{
     sendInitialLogonPackets();
-#if VERSION_STRING > TBC
-    m_achievementMgr->sendAllAchievementData(this);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        m_achievementMgr->sendAllAchievementData(this);
 
     // Send initial power regen modifiers before push
     updateManaRegeneration(true);
     updateRageRegeneration(true);
     updateFocusRegeneration(true);
     updateEnergyRegeneration(true);
-#if VERSION_STRING >= WotLK
-    updateRunicPowerRegeneration(true);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        updateRunicPowerRegeneration(true);
+
+    m_beingPushed = true;
+
+    if (m_WorldMap == nullptr)
+    {
+        m_beingPushed = false;
+        ejectFromInstance();
+    }
+    else
+    {
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            sendInstanceDifficultyPacket(m_WorldMap->getDifficulty());
+    }
+
+    _visReset();
+    visible().reserve(256);
+
+    Object::onPreAttachToWorld();
 }
 
-void Player::OnPushToWorld()
+void Player::onAttachToWorld()
 {
     uint8_t class_ = getClass();
     uint8_t startlevel = 1;
@@ -563,27 +818,28 @@ void Player::OnPushToWorld()
     // Process create packet
     processPendingUpdates();
 
-    if (m_teleportState == 2)   // Worldport Ack
+    // the speed and the time sync follow the create packet of the player
+    resendSpeed();
+    resetTimeSync();
+    sendTimeSync();
+
+    if (getTeleportState() == TeleportState::ATTACHING) // Worldport Ack
         onWorldPortAck();
 
     speedCheatReset();
     m_beingPushed = false;
     addItemsToWorld();
 
-#if VERSION_STRING < Mop
     // set fly if cheat is active
     setMoveCanFly(m_cheats.hasFlyCheat);
-#endif
 
     getMovementManager()->initialize();
 
     // Update PVP Situation
     setupPvPOnLogin();
 
-    if (m_playerInfo->lastOnline + 900 < UNIXTIME)    // did we logged out for more than 15 minutes?
+    if (m_playerInfo->lastOnline + 900 < UNIXTIME) // did we logged out for more than 15 minutes?
         getItemInterface()->RemoveAllConjured();
-
-    Unit::OnPushToWorld();
 
     sHookInterface.OnEnterWorld(this);
 
@@ -593,13 +849,12 @@ void Player::OnPushToWorld()
         m_WorldMap->getScript()->OnPlayerEnter(this);
     }
 
-    if (m_teleportState == 1 || m_enteringWorld)        // First world enter
+    if (getTeleportState() == TeleportState::PENDING_ACK || m_enteringWorld) // First world enter
         completeLoading();
 
     m_enteringWorld = false;
-    m_teleportState = 0;
+    setTeleportState(TeleportState::NONE);
 
-#if VERSION_STRING < Mop
     // can only fly in outlands or northrend (northrend requires cold weather flying)
     if (m_flyingAura && ((m_mapId != 530) && (m_mapId != 571 || !hasSpell(54197) && getDeathState() == ALIVE)))
     {
@@ -609,7 +864,6 @@ void Player::OnPushToWorld()
 
     // send weather
     sWeatherMgr.sendWeather(this);
-#endif
 
     setHealth(m_loadHealth > getMaxHealth() ? getMaxHealth() : m_loadHealth);
     if (getPowerType() == POWER_TYPE_MANA)
@@ -629,29 +883,29 @@ void Player::OnPushToWorld()
         // Sometimes power types aren't initialized - so initialize it again
         switch (getClass())
         {
-            case WARRIOR:
-                setMaxPower(POWER_TYPE_RAGE, 1000);
-                setPower(POWER_TYPE_RAGE, 0);
-                break;
-            case ROGUE:
-                setMaxPower(POWER_TYPE_ENERGY, 100);
-                setPower(POWER_TYPE_ENERGY, 100);
-                break;
-#if VERSION_STRING >= WotLK
-            case DEATHKNIGHT:
-                setMaxPower(POWER_TYPE_RUNES, 8);
-                setMaxPower(POWER_TYPE_RUNIC_POWER, 1000);
-                setPower(POWER_TYPE_RUNES, 8);
-                break;
-#endif
-#if VERSION_STRING >= Cata
-            case HUNTER:
+        case WARRIOR:
+            setMaxPower(POWER_TYPE_RAGE, 1000);
+            setPower(POWER_TYPE_RAGE, 0);
+            break;
+        case ROGUE:
+            setMaxPower(POWER_TYPE_ENERGY, 100);
+            setPower(POWER_TYPE_ENERGY, 100);
+            break;
+        case DEATHKNIGHT:
+            setMaxPower(POWER_TYPE_RUNES, 8);
+            setMaxPower(POWER_TYPE_RUNIC_POWER, 1000);
+            setPower(POWER_TYPE_RUNES, 8);
+            break;
+        case HUNTER:
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            {
                 setPower(POWER_TYPE_FOCUS, 0);
                 setMaxPower(POWER_TYPE_FOCUS, 100);
-#endif
-            default:
-                setPower(POWER_TYPE_MANA, getMaxPower(POWER_TYPE_MANA));
-                break;
+            }
+            [[fallthrough]];
+        default:
+            setPower(POWER_TYPE_MANA, getMaxPower(POWER_TYPE_MANA));
+            break;
         }
         m_firstLogin = false;
 
@@ -682,6 +936,7 @@ void Player::OnPushToWorld()
     getItemInterface()->sendEnchantDurations();
 
     sendInitialWorldstates();
+    sendPhaseShift();
 
     if (m_resetTalents)
     {
@@ -691,37 +946,32 @@ void Player::OnPushToWorld()
 
     summonTemporarilyUnsummonedPet();
 
-#if VERSION_STRING == Mop
-    updateVisibility();
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        getSession()->getBattlePets().sendJournal();
 
-    WorldPacket data(SMSG_LOAD_CUF_PROFILES, 1);
-    data.writeBits(0, 20);
-    data.flushBits();
-    sendPacket(&data);
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        SmsgLoadCufProfiles cufProfilesPacket(m_cufProfiles.get());
+        getSession()->sendManagedPacket(cufProfilesPacket);
+    }
 
-    data.Initialize(SMSG_BATTLE_PET_JOURNAL);
-    data.writeBits(0, 19);
-    data.writeBit(0);
-    data.writeBits(0, 25);
-    data.flushBits();
-    data << uint16_t(0);
-    sendPacket(&data);
-
-    data.Initialize(SMSG_BATTLE_PET_JOURNAL_LOCK_ACQUIRED);
-    sendPacket(&data);
-
-#endif
-
-#if VERSION_STRING < Mop
     sendTaxiNodeStatusMultiple();
     continueTaxiFlight();
-#endif
+
+    Unit::onAttachToWorld();
 }
 
-void Player::removeFromWorld()
+void Player::onPreDetachFromWorld()
 {
+    // Logout, map detach and forced relocation must never leave a controlled NPC
+    // behind as temporary viewer/activator. This is harmless if teleport/death
+    // already cleared the possession earlier.
+    resetPossessionBeforeRelocation();
+
     if (m_sendOnlyRaidgroup)
         event_RemoveEvents(EVENT_PLAYER_EJECT_FROM_INSTANCE);
+
+    _visReset();
 
     m_loadHealth = getHealth();
     m_loadMana = getPower(POWER_TYPE_MANA);
@@ -740,7 +990,7 @@ void Player::removeFromWorld()
     //clear buyback
     getItemInterface()->EmptyBuyBack();
 
-    // Keep current pet active, Unit::RemoveFromWorld removes other summons
+    // Keep current pet active, removes other summons
     unSummonPetTemporarily();
 
     if (m_summonedObject)
@@ -752,37 +1002,35 @@ void Player::removeFromWorld()
         else
         {
             if (m_summonedObject->IsInWorld())
-                m_summonedObject->RemoveFromWorld(true);
-
-            delete m_summonedObject;
+                m_summonedObject->destroy();
         }
         m_summonedObject = nullptr;
     }
 
-    if (IsInWorld())
-    {
-        removeItemsFromWorld();
-        Unit::RemoveFromWorld(false);
-    }
+    removeItemsFromWorld();
 
     m_changingMaps = true;
     m_playerInfo->lastOnline = UNIXTIME; // don't destroy conjured items yet
+
+    Unit::onPreDetachFromWorld();
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Data
-uint64_t Player::getDuelArbiter() const { return playerData()->duel_arbiter; }
-void Player::setDuelArbiter(uint64_t guid) { write(playerData()->duel_arbiter, guid); }
+uint64_t Player::getDuelArbiter() const { return getField<uint64_t>(PlayerField::DuelArbiter); }
+void Player::setDuelArbiter(uint64_t guid) { setField<uint64_t>(PlayerField::DuelArbiter, guid); }
 
-uint32_t Player::getPlayerFlags() const { return playerData()->player_flags; }
+uint32_t Player::getPlayerFlags() const { return getField<uint32_t>(PlayerField::PlayerFlags); }
+
 void Player::setPlayerFlags(uint32_t flags)
 {
-    write(playerData()->player_flags, flags);
+    setField<uint32_t>(PlayerField::PlayerFlags, flags);
 
-#if VERSION_STRING == TBC
-    // TODO Fix this later
-    return;
-#endif
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+    {
+        // TODO Fix this later
+        return;
+    }
 
     // Update player flags also to group
     if (!IsInWorld() || getGroup() == nullptr)
@@ -790,272 +1038,381 @@ void Player::setPlayerFlags(uint32_t flags)
 
     addGroupUpdateFlag(GROUP_UPDATE_FLAG_STATUS);
 }
+
 void Player::addPlayerFlags(uint32_t flags) { setPlayerFlags(getPlayerFlags() | flags); }
 void Player::removePlayerFlags(uint32_t flags) { setPlayerFlags(getPlayerFlags() & ~flags); }
 bool Player::hasPlayerFlags(uint32_t flags) const { return (getPlayerFlags() & flags) != 0; }
 
 uint32_t Player::getGuildId() const
 {
-#if VERSION_STRING < Cata
-    return playerData()->guild_id;
-#else
-    return static_cast<uint32_t>(objectData()->data);
-#endif
+    // own player field before Cata, the low part of the object data field since
+    if (hasField(PlayerField::GuildId))
+        return getField<uint32_t>(PlayerField::GuildId);
+
+    return static_cast<uint32_t>(getField<uint64_t>(ObjectField::Data));
 }
+
 void Player::setGuildId(uint32_t guildId)
 {
-#if VERSION_STRING < Cata
-    write(playerData()->guild_id, guildId);
-#else
-    write(objectData()->data, WoWGuid(guildId, 0, HIGHGUID_TYPE_GUILD).getRawGuid());
-
-    if (guildId)
-        addPlayerFlags(PLAYER_FLAG_GUILD_LVL_ENABLED);
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        setField<uint32_t>(PlayerField::GuildId, guildId);
+    }
     else
-        removePlayerFlags(PLAYER_FLAG_GUILD_LVL_ENABLED);
+    {
+        setField<uint64_t>(ObjectField::Data, WoWGuid(guildId, 0, HIGHGUID_TYPE_GUILD).getRawGuid());
 
-    write(objectData()->field_type.parts.guild_id, static_cast<uint16_t>(guildId != 0 ? 1 : 0));
-#endif
+        if (guildId)
+            addPlayerFlags(PLAYER_FLAG_GUILD_LVL_ENABLED);
+        else
+            removePlayerFlags(PLAYER_FLAG_GUILD_LVL_ENABLED);
+
+        setField<uint16_t>(ObjectField::FieldTypeGuildId, static_cast<uint16_t>(guildId != 0 ? 1 : 0));
+    }
 }
 
-uint32_t Player::getGuildRank() const { return playerData()->guild_rank; }
-void Player::setGuildRank(uint32_t guildRank) { write(playerData()->guild_rank, guildRank); }
+uint32_t Player::getGuildRank() const { return getField<uint32_t>(PlayerField::GuildRank); }
+void Player::setGuildRank(uint32_t guildRank) { setField<uint32_t>(PlayerField::GuildRank, guildRank); }
 
-#if VERSION_STRING >= Cata
-uint32_t Player::getGuildLevel() const { return playerData()->guild_level; }
-void Player::setGuildLevel(uint32_t guildLevel) { write(playerData()->guild_level, guildLevel); }
-#endif
+uint32_t Player::getGuildLevel() const { return getField<uint32_t>(PlayerField::GuildLevel); }
+void Player::setGuildLevel(uint32_t guildLevel) { setField<uint32_t>(PlayerField::GuildLevel, guildLevel); }
 
 //bytes begin
-uint32_t Player::getPlayerBytes() const { return playerData()->player_bytes.raw; }
-void Player::setPlayerBytes(uint32_t bytes) { write(playerData()->player_bytes.raw, bytes); }
+uint32_t Player::getPlayerBytes() const { return getField<uint32_t>(PlayerField::PlayerBytes); }
+void Player::setPlayerBytes(uint32_t bytes) { setField<uint32_t>(PlayerField::PlayerBytes, bytes); }
 
-uint8_t Player::getSkinColor() const { return playerData()->player_bytes.s.skin_color; }
-void Player::setSkinColor(uint8_t color) { write(playerData()->player_bytes.s.skin_color, color); }
+uint8_t Player::getSkinColor() const { return getField<uint8_t>(PlayerField::PlayerBytesSkinColor); }
+void Player::setSkinColor(uint8_t color) { setField<uint8_t>(PlayerField::PlayerBytesSkinColor, color); }
 
-uint8_t Player::getFace() const { return playerData()->player_bytes.s.face; }
-void Player::setFace(uint8_t face) { write(playerData()->player_bytes.s.face, face); }
+uint8_t Player::getFace() const { return getField<uint8_t>(PlayerField::PlayerBytesFace); }
+void Player::setFace(uint8_t face) { setField<uint8_t>(PlayerField::PlayerBytesFace, face); }
 
-uint8_t Player::getHairStyle() const { return playerData()->player_bytes.s.hair_style; }
-void Player::setHairStyle(uint8_t style) { write(playerData()->player_bytes.s.hair_style, style); }
+uint8_t Player::getHairStyle() const { return getField<uint8_t>(PlayerField::PlayerBytesHairStyle); }
+void Player::setHairStyle(uint8_t style) { setField<uint8_t>(PlayerField::PlayerBytesHairStyle, style); }
 
-uint8_t Player::getHairColor() const { return playerData()->player_bytes.s.hair_color; }
-void Player::setHairColor(uint8_t color) { write(playerData()->player_bytes.s.hair_color, color); }
+uint8_t Player::getHairColor() const { return getField<uint8_t>(PlayerField::PlayerBytesHairColor); }
+void Player::setHairColor(uint8_t color) { setField<uint8_t>(PlayerField::PlayerBytesHairColor, color); }
 //bytes end
 
 //bytes2 begin
-uint32_t Player::getPlayerBytes2() const { return playerData()->player_bytes_2.raw; }
-void Player::setPlayerBytes2(uint32_t bytes2) { write(playerData()->player_bytes_2.raw, bytes2); }
+uint32_t Player::getPlayerBytes2() const { return getField<uint32_t>(PlayerField::PlayerBytes2); }
 
-uint8_t Player::getFacialFeatures() const { return playerData()->player_bytes_2.s.facial_hair; }
-void Player::setFacialFeatures(uint8_t feature) { write(playerData()->player_bytes_2.s.facial_hair, feature); }
+// the bytes as the database stores them (Mop order: facial features, -, bank slots, rest state)
+uint32_t Player::getStoredPlayerBytes2() const
+{
+    if (WoW::isServerExpansion(WoW::Expansion::_Legion))
+        return uint32_t(getFacialFeatures()) | (uint32_t(getBankSlots()) << 16) | (uint32_t(getRestState()) << 24);
+    else
+        return getPlayerBytes2();
+}
+void Player::setPlayerBytes2(uint32_t bytes2) { setField<uint32_t>(PlayerField::PlayerBytes2, bytes2); }
 
-uint8_t Player::getBankSlots() const { return playerData()->player_bytes_2.s.bank_slots; }
-void Player::setBankSlots(uint8_t slots) { write(playerData()->player_bytes_2.s.bank_slots, slots); }
+uint8_t Player::getFacialFeatures() const { return getField<uint8_t>(PlayerField::PlayerBytes2FacialHair); }
+void Player::setFacialFeatures(uint8_t feature) { setField<uint8_t>(PlayerField::PlayerBytes2FacialHair, feature); }
 
-uint8_t Player::getRestState() const { return playerData()->player_bytes_2.s.rest_state; }
-void Player::setRestState(uint8_t state) { write(playerData()->player_bytes_2.s.rest_state, state); }
+uint8_t Player::getBankSlots() const { return getField<uint8_t>(PlayerField::PlayerBytes2BankSlots); }
+void Player::setBankSlots(uint8_t slots) { setField<uint8_t>(PlayerField::PlayerBytes2BankSlots, slots); }
+
+uint8_t Player::getRestState() const { return getField<uint8_t>(PlayerField::PlayerBytes2RestState); }
+void Player::setRestState(uint8_t state) { setField<uint8_t>(PlayerField::PlayerBytes2RestState, state); }
 //bytes2 end
 
 //bytes3 begin
-uint32_t Player::getPlayerBytes3() const { return playerData()->player_bytes_3.raw; }
-void Player::setPlayerBytes3(uint32_t bytes3) { write(playerData()->player_bytes_3.raw, bytes3); }
+uint32_t Player::getPlayerBytes3() const { return getField<uint32_t>(PlayerField::PlayerBytes3); }
+void Player::setPlayerBytes3(uint32_t bytes3) { setField<uint32_t>(PlayerField::PlayerBytes3, bytes3); }
 
-uint8_t Player::getPlayerGender() const { return playerData()->player_bytes_3.s.gender; }
-void Player::setPlayerGender(uint8_t gender) { write(playerData()->player_bytes_3.s.gender, gender); }
+uint8_t Player::getPlayerGender() const { return getField<uint8_t>(PlayerField::PlayerBytes3Gender); }
+void Player::setPlayerGender(uint8_t gender) { setField<uint8_t>(PlayerField::PlayerBytes3Gender, gender); }
 
-uint8_t Player::getDrunkValue() const { return playerData()->player_bytes_3.s.drunk_value; }
-void Player::setDrunkValue(uint8_t value) { write(playerData()->player_bytes_3.s.drunk_value, value); }
+uint8_t Player::getDrunkValue() const { return getField<uint8_t>(PlayerField::PlayerBytes3DrunkValue); }
+void Player::setDrunkValue(uint8_t value) { setField<uint8_t>(PlayerField::PlayerBytes3DrunkValue, value); }
 
-uint8_t Player::getPvpRank() const { return playerData()->player_bytes_3.s.pvp_rank; }
-void Player::setPvpRank(uint8_t rank) { write(playerData()->player_bytes_3.s.pvp_rank, rank); }
+uint8_t Player::getPvpRank() const { return getField<uint8_t>(PlayerField::PlayerBytes3PvpRank); }
+void Player::setPvpRank(uint8_t rank) { setField<uint8_t>(PlayerField::PlayerBytes3PvpRank, rank); }
 
-#if VERSION_STRING >= TBC
-uint8_t Player::getArenaFaction() const { return playerData()->player_bytes_3.s.arena_faction; }
-void Player::setArenaFaction(uint8_t faction) { write(playerData()->player_bytes_3.s.arena_faction, faction); }
-#endif
+uint8_t Player::getArenaFaction() const { return getField<uint8_t>(PlayerField::PlayerBytes3ArenaFaction); }
+void Player::setArenaFaction(uint8_t faction) { setField<uint8_t>(PlayerField::PlayerBytes3ArenaFaction, faction); }
 //bytes3 end
 
-uint32_t Player::getDuelTeam() const { return playerData()->duel_team; }
-void Player::setDuelTeam(uint32_t team) { write(playerData()->duel_team, team); }
+uint32_t Player::getDuelTeam() const { return getField<uint32_t>(PlayerField::DuelTeam); }
+void Player::setDuelTeam(uint32_t team) { setField<uint32_t>(PlayerField::DuelTeam, team); }
 
-uint32_t Player::getGuildTimestamp() const { return playerData()->guild_timestamp; }
-void Player::setGuildTimestamp(uint32_t timestamp) { write(playerData()->guild_timestamp, timestamp); }
+uint32_t Player::getGuildTimestamp() const { return getField<uint32_t>(PlayerField::GuildTimestamp); }
+void Player::setGuildTimestamp(uint32_t timestamp) { setField<uint32_t>(PlayerField::GuildTimestamp, timestamp); }
 
 //QuestLog start
-uint32_t Player::getQuestLogEntryForSlot(uint8_t slot) const { return playerData()->quests[slot].quest_id; }
-void Player::setQuestLogEntryBySlot(uint8_t slot, uint32_t questEntry) { write(playerData()->quests[slot].quest_id, questEntry); }
+uint32_t Player::getQuestLogEntryForSlot(uint8_t slot) const { return getField<uint32_t>(PlayerField::QuestsQuestId, slot); }
+void Player::setQuestLogEntryBySlot(uint8_t slot, uint32_t questEntry) { setField<uint32_t>(PlayerField::QuestsQuestId, questEntry, slot); }
 
-#if VERSION_STRING > Classic
-uint32_t Player::getQuestLogStateForSlot(uint8_t slot) const { return playerData()->quests[slot].state; }
-void Player::setQuestLogStateBySlot(uint8_t slot, uint32_t state) { write(playerData()->quests[slot].state, state); }
-#else
 uint32_t Player::getQuestLogStateForSlot(uint8_t slot) const
 {
-    //\todo: get last 1*8 bits as state
-    return playerData()->quests[slot].required_count_state;
+    if (hasField(PlayerField::QuestsState))
+        return getField<uint32_t>(PlayerField::QuestsState, slot);
+
+    //\todo: classic keeps the state in the last 8 bits of the required count field
+    return getField<uint32_t>(PlayerField::QuestsRequiredCountState, slot);
 }
 
 void Player::setQuestLogStateBySlot(uint8_t slot, uint32_t state)
 {
-    //\todo: write last 1*8 bits as state
-    write(playerData()->quests[slot].required_count_state, state);
-}
-#endif
+    if (hasField(PlayerField::QuestsState))
+    {
+        setField<uint32_t>(PlayerField::QuestsState, state, slot);
+        return;
+    }
 
-#if VERSION_STRING > TBC
-uint64_t Player::getQuestLogRequiredMobOrGoForSlot(uint8_t slot) const { return playerData()->quests[slot].required_mob_or_go; }
-void Player::setQuestLogRequiredMobOrGoBySlot(uint8_t slot, uint64_t mobOrGoCount) { write(playerData()->quests[slot].required_mob_or_go, mobOrGoCount); }
-#elif VERSION_STRING == TBC
-uint32_t Player::getQuestLogRequiredMobOrGoForSlot(uint8_t slot) const { return playerData()->quests[slot].required_mob_or_go; }
-void Player::setQuestLogRequiredMobOrGoBySlot(uint8_t slot, uint32_t mobOrGoCount) { write(playerData()->quests[slot].required_mob_or_go, mobOrGoCount); }
-#else
-uint32_t Player::getQuestLogRequiredMobOrGoForSlot(uint8_t slot) const
-{
-    //\todo: get first 4*6 bits as required count
-    return playerData()->quests[slot].required_count_state;
+    //\todo: classic keeps the state in the last 8 bits of the required count field
+    setField<uint32_t>(PlayerField::QuestsRequiredCountState, state, slot);
 }
-void Player::setQuestLogRequiredMobOrGoBySlot(uint8_t slot, uint32_t mobOrGoCount)
-{
-    //\todo: write first 4*6 bits as required count
-    write(playerData()->quests[slot].required_count_state, mobOrGoCount);
-}
-#endif
 
-uint32_t Player::getQuestLogExpireTimeForSlot(uint8_t slot) const { return playerData()->quests[slot].expire_time; }
-void Player::setQuestLogExpireTimeBySlot(uint8_t slot, uint32_t expireTime) { write(playerData()->quests[slot].expire_time, expireTime); }
+uint64_t Player::getQuestLogRequiredMobOrGoForSlot(uint8_t slot) const
+{
+    // own field since TBC (32 bit wide there), the first bits of the count/state field in classic
+    if (hasField(PlayerField::QuestsRequiredMobOrGo))
+        return getField<uint64_t>(PlayerField::QuestsRequiredMobOrGo, slot);
+
+    //\todo: classic keeps the required count in the first 4*6 bits of the count/state field
+    return getField<uint32_t>(PlayerField::QuestsRequiredCountState, slot);
+}
+
+void Player::setQuestLogRequiredMobOrGoBySlot(uint8_t slot, uint64_t mobOrGoCount)
+{
+    if (hasField(PlayerField::QuestsRequiredMobOrGo))
+    {
+        setField<uint64_t>(PlayerField::QuestsRequiredMobOrGo, mobOrGoCount, slot);
+        return;
+    }
+
+    //\todo: classic keeps the required count in the first 4*6 bits of the count/state field
+    setField<uint32_t>(PlayerField::QuestsRequiredCountState, static_cast<uint32_t>(mobOrGoCount), slot);
+}
+
+uint32_t Player::getQuestLogExpireTimeForSlot(uint8_t slot) const { return getField<uint32_t>(PlayerField::QuestsExpireTime, slot); }
+void Player::setQuestLogExpireTimeBySlot(uint8_t slot, uint32_t expireTime) { setField<uint32_t>(PlayerField::QuestsExpireTime, expireTime, slot); }
 //QuestLog end
 
 //VisibleItem start
-uint32_t Player::getVisibleItemEntry(uint32_t slot) const { return playerData()->visible_items[slot].entry; }
-void Player::setVisibleItemEntry(uint32_t slot, uint32_t entry) { write(playerData()->visible_items[slot].entry, entry); }
-
-#if VERSION_STRING > TBC
-uint16_t Player::getVisibleItemEnchantment(uint32_t slot, uint8_t pos) const
+namespace
 {
-    if (pos > TEMP_ENCHANTMENT_SLOT)
-        return 0;
-
-    return playerData()->visible_items[slot].enchantment.raw[pos];
+    // before WotLK the enchantments follow the entry inside the visible item
+    uint32_t visibleItemEnchantmentOffset(uint8_t pos)
+    {
+        const auto& layout = Version::layoutFor<PlayerField>();
+        const uint32_t entryOffset = static_cast<uint32_t>(layout.get(PlayerField::VisibleItemsEntry).offset - layout.get(PlayerField::VisibleItems).offset);
+        return entryOffset + 4u * (1u + pos);
+    }
 }
-void Player::setVisibleItemEnchantment(uint32_t slot, uint8_t pos, uint16_t enchantment)
+
+uint32_t Player::getVisibleItemEntry(uint32_t slot) const { return getField<uint32_t>(PlayerField::VisibleItemsEntry, slot); }
+void Player::setVisibleItemEntry(uint32_t slot, uint32_t entry) { setField<uint32_t>(PlayerField::VisibleItemsEntry, entry, slot); }
+
+uint32_t Player::getVisibleItemEnchantment(uint32_t slot, uint8_t pos) const
 {
-    if (pos > TEMP_ENCHANTMENT_SLOT)
+    // two uint16 slots (permanent, temporary) since WotLK, an array of uint32 per item before
+    if (hasField(PlayerField::VisibleItemsEnchantment))
+    {
+        if (pos > TEMP_ENCHANTMENT_SLOT)
+            return 0;
+
+        return getField<uint16_t>(PlayerField::VisibleItemsEnchantment, slot, pos * 2);
+    }
+
+    return getField<uint32_t>(PlayerField::VisibleItems, slot, visibleItemEnchantmentOffset(pos));
+}
+
+void Player::setVisibleItemEnchantment(uint32_t slot, uint8_t pos, uint32_t enchantment)
+{
+    if (hasField(PlayerField::VisibleItemsEnchantment))
+    {
+        if (pos > TEMP_ENCHANTMENT_SLOT)
+            return;
+
+        setField<uint16_t>(PlayerField::VisibleItemsEnchantment, static_cast<uint16_t>(enchantment), slot, pos * 2);
         return;
+    }
 
-    write(playerData()->visible_items[slot].enchantment.raw[pos], enchantment);
+    setField<uint32_t>(PlayerField::VisibleItems, enchantment, slot, visibleItemEnchantmentOffset(pos));
 }
-#else
-uint32_t Player::getVisibleItemEnchantment(uint32_t slot, uint8_t pos) const { return playerData()->visible_items[slot].enchantment[pos]; }
-void Player::setVisibleItemEnchantment(uint32_t slot, uint8_t pos, uint32_t enchantment)  { write(playerData()->visible_items[slot].enchantment[pos], enchantment); }
-#endif
 //VisibleItem end
 
-uint64_t Player::getInventorySlotItemGuid(uint8_t slot) const { return playerData()->inventory_slot[slot]; }
-void Player::setInventorySlotItemGuid(uint8_t slot, uint64_t guid) { write(playerData()->inventory_slot[slot], guid); }
+uint64_t Player::getInventorySlotItemGuid(uint8_t slot) const { return getField<uint64_t>(PlayerField::InventorySlot, slot); }
+void Player::setInventorySlotItemGuid(uint8_t slot, uint64_t guid) { setField<uint64_t>(PlayerField::InventorySlot, guid, slot); }
 
-uint64_t Player::getPackSlotItemGuid(uint8_t slot) const { return playerData()->pack_slot[slot]; }
-void Player::setPackSlotItemGuid(uint8_t slot, uint64_t guid) { write(playerData()->pack_slot[slot], guid); }
+uint64_t Player::getPackSlotItemGuid(uint8_t slot) const { return getField<uint64_t>(PlayerField::PackSlot, slot); }
+void Player::setPackSlotItemGuid(uint8_t slot, uint64_t guid) { setField<uint64_t>(PlayerField::PackSlot, guid, slot); }
 
-uint64_t Player::getBankSlotItemGuid(uint8_t slot) const { return playerData()->bank_slot[slot]; }
-void Player::setBankSlotItemGuid(uint8_t slot, uint64_t guid) { write(playerData()->bank_slot[slot], guid); }
+uint64_t Player::getBankSlotItemGuid(uint8_t slot) const { return getField<uint64_t>(PlayerField::BankSlot, slot); }
+void Player::setBankSlotItemGuid(uint8_t slot, uint64_t guid) { setField<uint64_t>(PlayerField::BankSlot, guid, slot); }
 
-uint64_t Player::getBankBagSlotItemGuid(uint8_t slot) const { return playerData()->bank_bag_slot[slot]; }
-void Player::setBankBagSlotItemGuid(uint8_t slot, uint64_t guid) { write(playerData()->bank_bag_slot[slot], guid); }
+uint64_t Player::getBankBagSlotItemGuid(uint8_t slot) const { return getField<uint64_t>(PlayerField::BankBagSlot, slot); }
+void Player::setBankBagSlotItemGuid(uint8_t slot, uint64_t guid) { setField<uint64_t>(PlayerField::BankBagSlot, guid, slot); }
 
-uint64_t Player::getVendorBuybackSlot(uint8_t slot) const { return playerData()->vendor_buy_back_slot[slot]; }
-void Player::setVendorBuybackSlot(uint8_t slot, uint64_t guid) { write(playerData()->vendor_buy_back_slot[slot], guid); }
+uint64_t Player::getVendorBuybackSlot(uint8_t slot) const { return getField<uint64_t>(PlayerField::VendorBuyBackSlot, slot); }
+void Player::setVendorBuybackSlot(uint8_t slot, uint64_t guid) { setField<uint64_t>(PlayerField::VendorBuyBackSlot, guid, slot); }
 
-#if VERSION_STRING < Cata
-uint64_t Player::getKeyRingSlotItemGuid(uint8_t slot) const { return playerData()->key_ring_slot[slot]; }
-void Player::setKeyRingSlotItemGuid(uint8_t slot, uint64_t guid) { write(playerData()->key_ring_slot[slot], guid); }
-#endif
+uint64_t Player::getProfessionSlotItemGuid(uint8_t slot) const { return getField<uint64_t>(PlayerField::ProfessionSlot, slot); }
+void Player::setProfessionSlotItemGuid(uint8_t slot, uint64_t guid) { setField<uint64_t>(PlayerField::ProfessionSlot, guid, slot); }
 
-#if VERSION_STRING == TBC
-uint64_t Player::getVanityPetSlotItemGuid(uint8_t slot) const { return playerData()->vanity_pet_slot[slot]; }
-void Player::setVanityPetSlotItemGuid(uint8_t slot, uint64_t guid) { write(playerData()->vanity_pet_slot[slot], guid); }
-#endif
+uint64_t Player::getKeyRingSlotItemGuid(uint8_t slot) const { return getField<uint64_t>(PlayerField::KeyRingSlot, slot); }
+void Player::setKeyRingSlotItemGuid(uint8_t slot, uint64_t guid) { setField<uint64_t>(PlayerField::KeyRingSlot, guid, slot); }
 
-#if VERSION_STRING == WotLK
-uint64_t Player::getCurrencyTokenSlotItemGuid(uint8_t slot) const { return playerData()->currencytoken_slot[slot]; }
-void Player::setCurrencyTokenSlotItemGuid(uint8_t slot, uint64_t guid) { write(playerData()->currencytoken_slot[slot], guid); }
-#endif
+uint64_t Player::getVanityPetSlotItemGuid(uint8_t slot) const { return getField<uint64_t>(PlayerField::VanityPetSlot, slot); }
+void Player::setVanityPetSlotItemGuid(uint8_t slot, uint64_t guid) { setField<uint64_t>(PlayerField::VanityPetSlot, guid, slot); }
 
-uint64_t Player::getFarsightGuid() const { return playerData()->farsight_guid; }
-void Player::setFarsightGuid(uint64_t farsightGuid) { write(playerData()->farsight_guid, farsightGuid); }
+uint64_t Player::getCurrencyTokenSlotItemGuid(uint8_t slot) const { return getField<uint64_t>(PlayerField::CurrencytokenSlot, slot); }
+void Player::setCurrencyTokenSlotItemGuid(uint8_t slot, uint64_t guid) { setField<uint64_t>(PlayerField::CurrencytokenSlot, guid, slot); }
 
-#if VERSION_STRING > Classic
-uint64_t Player::getKnownTitles(uint8_t index) const { return playerData()->field_known_titles[index]; }
-void Player::setKnownTitles(uint8_t index, uint64_t title) { write(playerData()->field_known_titles[index], title); }
-#endif
+uint64_t Player::getFarsightGuid() const { return getField<uint64_t>(PlayerField::FarsightGuid); }
+void Player::setFarsightGuid(uint64_t farsightGuid) { setField<uint64_t>(PlayerField::FarsightGuid, farsightGuid); }
 
-#if VERSION_STRING > Classic
-uint32_t Player::getChosenTitle() const { return playerData()->chosen_title; }
-void Player::setChosenTitle(uint32_t title) { write(playerData()->chosen_title, title); }
-#endif
+uint64_t Player::getKnownTitles(uint8_t index) const { return getField<uint64_t>(PlayerField::FieldKnownTitles, index); }
+void Player::setKnownTitles(uint8_t index, uint64_t title) { setField<uint64_t>(PlayerField::FieldKnownTitles, title, index); }
 
-#if VERSION_STRING == WotLK
-uint64_t Player::getKnownCurrencies() const { return playerData()->field_known_currencies; }
-void Player::setKnownCurrencies(uint64_t currencies) { write(playerData()->field_known_currencies, currencies); }
-#endif
+uint32_t Player::getChosenTitle() const { return getField<uint32_t>(PlayerField::ChosenTitle); }
+void Player::setChosenTitle(uint32_t title) { setField<uint32_t>(PlayerField::ChosenTitle, title); }
 
-uint32_t Player::getXp() const { return playerData()->xp; }
-void Player::setXp(uint32_t xp) { write(playerData()->xp, xp); }
-void Player::addXP(uint32_t xp) { write(playerData()->xp, getXp() + xp); }
+uint64_t Player::getKnownCurrencies() const { return getField<uint64_t>(PlayerField::FieldKnownCurrencies); }
+void Player::setKnownCurrencies(uint64_t currencies) { setField<uint64_t>(PlayerField::FieldKnownCurrencies, currencies); }
 
-uint32_t Player::getNextLevelXp() const { return playerData()->next_level_xp; }
-void Player::setNextLevelXp(uint32_t xp) { write(playerData()->next_level_xp, xp); }
+uint32_t Player::getXp() const { return getField<uint32_t>(PlayerField::Xp); }
+void Player::setXp(uint32_t xp) { setField<uint32_t>(PlayerField::Xp, xp); }
+void Player::addXP(uint32_t xp) { setField<uint32_t>(PlayerField::Xp, getXp() + xp); }
 
-#if VERSION_STRING < Cata
-uint16_t Player::getSkillInfoId(uint32_t index) const { return playerData()->skill_info[index].id; }
-uint16_t Player::getSkillInfoStep(uint32_t index) const { return playerData()->skill_info[index].step; }
-uint16_t Player::getSkillInfoCurrentValue(uint32_t index) const { return playerData()->skill_info[index].current_value; }
-uint16_t Player::getSkillInfoMaxValue(uint32_t index) const { return playerData()->skill_info[index].max_value; }
-uint16_t Player::getSkillInfoBonusTemporary(uint32_t index) const { return playerData()->skill_info[index].bonus_temporary; }
-uint16_t Player::getSkillInfoBonusPermanent(uint32_t index) const { return playerData()->skill_info[index].bonus_permanent; }
-void Player::setSkillInfoId(uint32_t index, uint16_t id) { write(playerData()->skill_info[index].id, id); }
-void Player::setSkillInfoStep(uint32_t index, uint16_t step) { write(playerData()->skill_info[index].step, step); }
-void Player::setSkillInfoCurrentValue(uint32_t index, uint16_t current) { write(playerData()->skill_info[index].current_value, current); }
-void Player::setSkillInfoMaxValue(uint32_t index, uint16_t max) { write(playerData()->skill_info[index].max_value, max); }
-void Player::setSkillInfoBonusTemporary(uint32_t index, uint16_t bonus) { write(playerData()->skill_info[index].bonus_temporary, bonus); }
-void Player::setSkillInfoBonusPermanent(uint32_t index, uint16_t bonus) { write(playerData()->skill_info[index].bonus_permanent, bonus); }
-#else
-uint16_t Player::getSkillInfoId(uint32_t index, uint8_t offset) const { return *(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_line[index]) + offset); }
-uint16_t Player::getSkillInfoStep(uint32_t index, uint8_t offset) const { return *(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_step[index]) + offset); }
-uint16_t Player::getSkillInfoCurrentValue(uint32_t index, uint8_t offset) const { return *(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_rank[index]) + offset); }
-uint16_t Player::getSkillInfoMaxValue(uint32_t index, uint8_t offset) const { return *(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_max_rank[index]) + offset); }
-uint16_t Player::getSkillInfoBonusTemporary(uint32_t index, uint8_t offset) const { return *(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_mod[index]) + offset); }
-uint16_t Player::getSkillInfoBonusPermanent(uint32_t index, uint8_t offset) const { return *(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_talent[index]) + offset); }
-uint32_t Player::getProfessionSkillLine(uint32_t index) const { return playerData()->profession_skill_line[index]; }
-void Player::setSkillInfoId(uint32_t index, uint8_t offset, uint16_t id) { write(*(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_line[index]) + offset), id); }
-void Player::setSkillInfoStep(uint32_t index, uint8_t offset, uint16_t step) { write(*(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_step[index]) + offset), step); }
-void Player::setSkillInfoCurrentValue(uint32_t index, uint8_t offset, uint16_t current) { write(*(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_rank[index]) + offset), current); }
-void Player::setSkillInfoMaxValue(uint32_t index, uint8_t offset, uint16_t max) { write(*(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_max_rank[index]) + offset), max); }
-void Player::setSkillInfoBonusTemporary(uint32_t index, uint8_t offset, uint16_t bonus) { write(*(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_mod[index]) + offset), bonus); }
-void Player::setSkillInfoBonusPermanent(uint32_t index, uint8_t offset, uint16_t bonus) { write(*(((uint16_t*)&playerData()->field_skill_info.skill_info_parts.skill_talent[index]) + offset), bonus); }
-void Player::setProfessionSkillLine(uint32_t index, uint32_t value) { write(playerData()->profession_skill_line[index], value); }
-#endif
+uint32_t Player::getNextLevelXp() const { return getField<uint32_t>(PlayerField::NextLevelXp); }
+void Player::setNextLevelXp(uint32_t xp) { setField<uint32_t>(PlayerField::NextLevelXp, xp); }
+
+// one skill position for every version: array elements of uint16 fields before Cata, two uint16
+// halves per uint32 array element since (position / 2 selects the element, position % 2 the half)
+namespace
+{
+    constexpr uint32_t skillHalfOffset(uint32_t index) { return (index & 1) * 2; }
+}
+
+uint32_t Player::getSkillFieldPositionCount() const
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillLine))
+        return Version::fieldCount(PlayerField::FieldSkillInfoSkillLine) * 2;
+
+    return Version::fieldCount(PlayerField::SkillInfo);
+}
+
+uint16_t Player::getSkillInfoId(uint32_t index) const
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillLine))
+        return getField<uint16_t>(PlayerField::FieldSkillInfoSkillLine, index / 2, skillHalfOffset(index));
+
+    return getField<uint16_t>(PlayerField::SkillInfoId, index);
+}
+
+uint16_t Player::getSkillInfoStep(uint32_t index) const
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillStep))
+        return getField<uint16_t>(PlayerField::FieldSkillInfoSkillStep, index / 2, skillHalfOffset(index));
+
+    return getField<uint16_t>(PlayerField::SkillInfoStep, index);
+}
+
+uint16_t Player::getSkillInfoCurrentValue(uint32_t index) const
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillRank))
+        return getField<uint16_t>(PlayerField::FieldSkillInfoSkillRank, index / 2, skillHalfOffset(index));
+
+    return getField<uint16_t>(PlayerField::SkillInfoCurrentValue, index);
+}
+
+uint16_t Player::getSkillInfoMaxValue(uint32_t index) const
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillMaxRank))
+        return getField<uint16_t>(PlayerField::FieldSkillInfoSkillMaxRank, index / 2, skillHalfOffset(index));
+
+    return getField<uint16_t>(PlayerField::SkillInfoMaxValue, index);
+}
+
+uint16_t Player::getSkillInfoBonusTemporary(uint32_t index) const
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillMod))
+        return getField<uint16_t>(PlayerField::FieldSkillInfoSkillMod, index / 2, skillHalfOffset(index));
+
+    return getField<uint16_t>(PlayerField::SkillInfoBonusTemporary, index);
+}
+
+uint16_t Player::getSkillInfoBonusPermanent(uint32_t index) const
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillTalent))
+        return getField<uint16_t>(PlayerField::FieldSkillInfoSkillTalent, index / 2, skillHalfOffset(index));
+
+    return getField<uint16_t>(PlayerField::SkillInfoBonusPermanent, index);
+}
+
+void Player::setSkillInfoId(uint32_t index, uint16_t id)
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillLine))
+        setField<uint16_t>(PlayerField::FieldSkillInfoSkillLine, id, index / 2, skillHalfOffset(index));
+    else
+        setField<uint16_t>(PlayerField::SkillInfoId, id, index);
+}
+
+void Player::setSkillInfoStep(uint32_t index, uint16_t step)
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillStep))
+        setField<uint16_t>(PlayerField::FieldSkillInfoSkillStep, step, index / 2, skillHalfOffset(index));
+    else
+        setField<uint16_t>(PlayerField::SkillInfoStep, step, index);
+}
+
+void Player::setSkillInfoCurrentValue(uint32_t index, uint16_t current)
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillRank))
+        setField<uint16_t>(PlayerField::FieldSkillInfoSkillRank, current, index / 2, skillHalfOffset(index));
+    else
+        setField<uint16_t>(PlayerField::SkillInfoCurrentValue, current, index);
+}
+
+void Player::setSkillInfoMaxValue(uint32_t index, uint16_t max)
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillMaxRank))
+        setField<uint16_t>(PlayerField::FieldSkillInfoSkillMaxRank, max, index / 2, skillHalfOffset(index));
+    else
+        setField<uint16_t>(PlayerField::SkillInfoMaxValue, max, index);
+}
+
+void Player::setSkillInfoBonusTemporary(uint32_t index, uint16_t bonus)
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillMod))
+        setField<uint16_t>(PlayerField::FieldSkillInfoSkillMod, bonus, index / 2, skillHalfOffset(index));
+    else
+        setField<uint16_t>(PlayerField::SkillInfoBonusTemporary, bonus, index);
+}
+
+void Player::setSkillInfoBonusPermanent(uint32_t index, uint16_t bonus)
+{
+    if (hasField(PlayerField::FieldSkillInfoSkillTalent))
+        setField<uint16_t>(PlayerField::FieldSkillInfoSkillTalent, bonus, index / 2, skillHalfOffset(index));
+    else
+        setField<uint16_t>(PlayerField::SkillInfoBonusPermanent, bonus, index);
+}
+
+uint32_t Player::getProfessionSkillLine(uint32_t index) const { return getField<uint32_t>(PlayerField::ProfessionSkillLine, index); }
+void Player::setProfessionSkillLine(uint32_t index, uint32_t value) { setField<uint32_t>(PlayerField::ProfessionSkillLine, value, index); }
 
 uint32_t Player::getFreeTalentPoints() const
 {
-#if VERSION_STRING < Cata
-    return playerData()->character_points_1;
-#else
+    // a character points field before Cata, kept in the active spec since
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return getField<uint32_t>(PlayerField::CharacterPoints1);
+
     return m_specs[m_talentActiveSpec].getTalentPoints();
-#endif
 }
 
-#if VERSION_STRING < Cata
-void Player::setFreeTalentPoints(uint32_t points) { write(playerData()->character_points_1, points); }
-#endif
+void Player::setFreeTalentPoints(uint32_t points) { setField<uint32_t>(PlayerField::CharacterPoints1, points); }
 
 uint32_t Player::getFreePrimaryProfessionPoints() const
 {
-#if VERSION_STRING < Cata
-    return playerData()->character_points_2;
-#else
-    return playerData()->character_points_1;
-#endif
+    // the second character points field before Cata, the first one since (talent points left the fields)
+    if (hasField(PlayerField::CharacterPoints2))
+        return getField<uint32_t>(PlayerField::CharacterPoints2);
+
+    return getField<uint32_t>(PlayerField::CharacterPoints1);
 }
 
 void Player::setFreePrimaryProfessionPoints(uint32_t points)
@@ -1063,11 +1420,13 @@ void Player::setFreePrimaryProfessionPoints(uint32_t points)
     if (points > worldConfig.player.maxProfessions)
         points = worldConfig.player.maxProfessions;
 
-#if VERSION_STRING < Cata
-    write(playerData()->character_points_2, points);
-#else
-    write(playerData()->character_points_1, points);
-#endif
+    if (hasField(PlayerField::CharacterPoints2))
+    {
+        setField<uint32_t>(PlayerField::CharacterPoints2, points);
+        return;
+    }
+
+    setField<uint32_t>(PlayerField::CharacterPoints1, points);
 }
 
 void Player::modFreePrimaryProfessionPoints(int32_t amount)
@@ -1081,247 +1440,246 @@ void Player::modFreePrimaryProfessionPoints(int32_t amount)
     setFreePrimaryProfessionPoints(value);
 }
 
-uint32_t Player::getTrackCreature() const { return playerData()->track_creatures; }
-void Player::setTrackCreature(uint32_t id) { write(playerData()->track_creatures, id); }
+uint32_t Player::getTrackCreature() const { return getField<uint32_t>(PlayerField::TrackCreatures); }
+void Player::setTrackCreature(uint32_t id) { setField<uint32_t>(PlayerField::TrackCreatures, id); }
 
-uint32_t Player::getTrackResource() const { return playerData()->track_resources; }
-void Player::setTrackResource(uint32_t id) { write(playerData()->track_resources, id); }
+uint32_t Player::getTrackResource() const { return getField<uint32_t>(PlayerField::TrackResources); }
+void Player::setTrackResource(uint32_t id) { setField<uint32_t>(PlayerField::TrackResources, id); }
 
-float Player::getBlockPercentage() const { return playerData()->block_pct; }
-void Player::setBlockPercentage(float value) { write(playerData()->block_pct, value); }
+float Player::getBlockPercentage() const { return getField<float>(PlayerField::BlockPct); }
+void Player::setBlockPercentage(float value) { setField<float>(PlayerField::BlockPct, value); }
 
-float Player::getDodgePercentage() const { return playerData()->dodge_pct; }
-void Player::setDodgePercentage(float value) { write(playerData()->dodge_pct, value); }
+float Player::getDodgePercentage() const { return getField<float>(PlayerField::DodgePct); }
+void Player::setDodgePercentage(float value) { setField<float>(PlayerField::DodgePct, value); }
 
-float Player::getParryPercentage() const { return playerData()->parry_pct; }
-void Player::setParryPercentage(float value) { write(playerData()->parry_pct, value); }
+float Player::getParryPercentage() const { return getField<float>(PlayerField::ParryPct); }
+void Player::setParryPercentage(float value) { setField<float>(PlayerField::ParryPct, value); }
 
-#if VERSION_STRING >= TBC
-uint32_t Player::getExpertise() const { return playerData()->expertise; }
-void Player::setExpertise(uint32_t value) { write(playerData()->expertise, value); }
+uint32_t Player::getExpertise() const { return getField<uint32_t>(PlayerField::Expertise); }
+void Player::setExpertise(uint32_t value) { setField<uint32_t>(PlayerField::Expertise, value); }
 void Player::modExpertise(int32_t value) { setExpertise(getExpertise() + value); }
 
-uint32_t Player::getOffHandExpertise() const { return playerData()->offhand_expertise; }
-void Player::setOffHandExpertise(uint32_t value) { write(playerData()->offhand_expertise, value); }
+uint32_t Player::getOffHandExpertise() const { return getField<uint32_t>(PlayerField::OffhandExpertise); }
+void Player::setOffHandExpertise(uint32_t value) { setField<uint32_t>(PlayerField::OffhandExpertise, value); }
 void Player::modOffHandExpertise(int32_t value) { setOffHandExpertise(getOffHandExpertise() + value); }
-#endif
 
-float Player::getMeleeCritPercentage() const { return playerData()->crit_pct; }
-void Player::setMeleeCritPercentage(float value) { write(playerData()->crit_pct, value); }
+float Player::getMeleeCritPercentage() const { return getField<float>(PlayerField::CritPct); }
+void Player::setMeleeCritPercentage(float value) { setField<float>(PlayerField::CritPct, value); }
 
-float Player::getRangedCritPercentage() const { return playerData()->ranged_crit_pct; }
-void Player::setRangedCritPercentage(float value) { write(playerData()->ranged_crit_pct, value); }
+float Player::getRangedCritPercentage() const { return getField<float>(PlayerField::RangedCritPct); }
+void Player::setRangedCritPercentage(float value) { setField<float>(PlayerField::RangedCritPct, value); }
 
-#if VERSION_STRING >= TBC
-float Player::getOffHandCritPercentage() const { return playerData()->offhand_crit_pct; }
-void Player::setOffHandCritPercentage(float value) { write(playerData()->offhand_crit_pct, value); }
+float Player::getOffHandCritPercentage() const { return getField<float>(PlayerField::OffhandCritPct); }
+void Player::setOffHandCritPercentage(float value) { setField<float>(PlayerField::OffhandCritPct, value); }
 
-float Player::getSpellCritPercentage(uint8_t school) const { return playerData()->spell_crit_pct[school]; }
-void Player::setSpellCritPercentage(uint8_t school, float value) { write(playerData()->spell_crit_pct[school], value); }
+float Player::getSpellCritPercentage(uint8_t school) const { return getField<float>(PlayerField::SpellCritPct, school); }
+void Player::setSpellCritPercentage(uint8_t school, float value) { setField<float>(PlayerField::SpellCritPct, value, school); }
 
-uint32_t Player::getShieldBlock() const { return playerData()->shield_block; }
-void Player::setShieldBlock(uint32_t value) { write(playerData()->shield_block, value); }
-#endif
+uint32_t Player::getShieldBlock() const { return getField<uint32_t>(PlayerField::ShieldBlock); }
+void Player::setShieldBlock(uint32_t value) { setField<uint32_t>(PlayerField::ShieldBlock, value); }
 
-#if VERSION_STRING >= WotLK
-float Player::getShieldBlockCritPercentage() const { return playerData()->shield_block_crit_pct; }
-void Player::setShieldBlockCritPercentage(float value) { write(playerData()->shield_block_crit_pct, value); }
-#endif
+float Player::getShieldBlockCritPercentage() const { return getField<float>(PlayerField::ShieldBlockCritPct); }
+void Player::setShieldBlockCritPercentage(float value) { setField<float>(PlayerField::ShieldBlockCritPct, value); }
 
 uint32_t Player::getExploredZone(uint32_t idx) const
 {
-    if (idx < WOWPLAYER_EXPLORED_ZONES_COUNT)
-        return playerData()->explored_zones[idx];
+    if (idx < Version::fieldCount(PlayerField::ExploredZones))
+        return getField<uint32_t>(PlayerField::ExploredZones, idx);
     return 0;
 }
 
 void Player::setExploredZone(uint32_t idx, uint32_t data)
 {
-    if (idx < WOWPLAYER_EXPLORED_ZONES_COUNT)
-        write(playerData()->explored_zones[idx], data);
+    if (idx < Version::fieldCount(PlayerField::ExploredZones))
+        setField<uint32_t>(PlayerField::ExploredZones, data, idx);
 }
 
-uint32_t Player::getSelfResurrectSpell() const { return playerData()->self_resurrection_spell; }
-void Player::setSelfResurrectSpell(uint32_t spell) { write(playerData()->self_resurrection_spell, spell); }
+uint32_t Player::getSelfResurrectSpell() const { return getField<uint32_t>(PlayerField::SelfResurrectionSpell); }
+void Player::setSelfResurrectSpell(uint32_t spell) { setField<uint32_t>(PlayerField::SelfResurrectionSpell, spell); }
 
-uint32_t Player::getWatchedFaction() const { return playerData()->field_watched_faction_idx; }
-void Player::setWatchedFaction(uint32_t factionId) { write(playerData()->field_watched_faction_idx, factionId); }
+uint32_t Player::getWatchedFaction() const { return getField<uint32_t>(PlayerField::FieldWatchedFactionIdx); }
+void Player::setWatchedFaction(uint32_t factionId) { setField<uint32_t>(PlayerField::FieldWatchedFactionIdx, factionId); }
 
-#if VERSION_STRING == TBC
-float Player::getManaRegeneration() const { return playerData()->field_mod_mana_regen; }
-void Player::setManaRegeneration(float value) { write(playerData()->field_mod_mana_regen, value); }
+float Player::getManaRegeneration() const { return getField<float>(PlayerField::FieldModManaRegen); }
+void Player::setManaRegeneration(float value) { setField<float>(PlayerField::FieldModManaRegen, value); }
 
-float Player::getManaRegenerationWhileCasting() const { return playerData()->field_mod_mana_regen_interrupt; }
-void Player::setManaRegenerationWhileCasting(float value) { write(playerData()->field_mod_mana_regen_interrupt, value); }
-#endif
+float Player::getManaRegenerationWhileCasting() const { return getField<float>(PlayerField::FieldModManaRegenInterrupt); }
+void Player::setManaRegenerationWhileCasting(float value) { setField<float>(PlayerField::FieldModManaRegenInterrupt, value); }
 
 uint32_t Player::getMaxLevel() const
 {
-#if VERSION_STRING > Classic
-    return playerData()->field_max_level;
-#else
+    if (hasField(PlayerField::FieldMaxLevel))
+        return getField<uint32_t>(PlayerField::FieldMaxLevel);
+
     return m_classicMaxLevel;
-#endif
 }
 
 void Player::setMaxLevel(uint32_t level)
 {
-#if VERSION_STRING > Classic
-    write(playerData()->field_max_level, level);
-#else
-    m_classicMaxLevel = level;
-#endif 
+    if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        setField<uint32_t>(PlayerField::FieldMaxLevel, level);
+    else
+        m_classicMaxLevel = level;
 }
 
-#if VERSION_STRING >= WotLK
-float Player::getRuneRegen(uint8_t rune) const { return playerData()->rune_regen[rune]; }
-void Player::setRuneRegen(uint8_t rune, float regen) { write(playerData()->rune_regen[rune], regen); }
-#endif
+float Player::getRuneRegen(uint8_t rune) const { return getField<float>(PlayerField::RuneRegen, rune); }
+void Player::setRuneRegen(uint8_t rune, float regen) { setField<float>(PlayerField::RuneRegen, regen, rune); }
 
-uint32_t Player::getRestStateXp() const { return playerData()->rest_state_xp; }
-void Player::setRestStateXp(uint32_t xp)  { write(playerData()->rest_state_xp, xp); }
+uint32_t Player::getRestStateXp() const { return getField<uint32_t>(PlayerField::RestStateXp); }
+void Player::setRestStateXp(uint32_t xp) { setField<uint32_t>(PlayerField::RestStateXp, xp); }
 
-#if VERSION_STRING < Cata
-uint32_t Player::getCoinage() const { return playerData()->field_coinage; }
-void Player::setCoinage(uint32_t coinage) { write(playerData()->field_coinage, coinage); }
-bool Player::hasEnoughCoinage(uint32_t coinage) const { return getCoinage() >= coinage; }
-void Player::modCoinage(int32_t coinage)
-{
-    setCoinage(getCoinage() + coinage);
-}
-#else
-uint64_t Player::getCoinage() const { return playerData()->field_coinage; }
-void Player::setCoinage(uint64_t coinage) { write(playerData()->field_coinage, coinage); }
+// a 32 bit field before Cata, 64 bit since; the field size caps the access
+uint64_t Player::getCoinage() const { return getField<uint64_t>(PlayerField::FieldCoinage); }
+void Player::setCoinage(uint64_t coinage) { setField<uint64_t>(PlayerField::FieldCoinage, coinage); }
 bool Player::hasEnoughCoinage(uint64_t coinage) const { return getCoinage() >= coinage; }
+
 void Player::modCoinage(int64_t coinage)
 {
     setCoinage(getCoinage() + coinage);
 }
-#endif
 
-#if VERSION_STRING == Classic
-uint32_t Player::getResistanceBuffModPositive(uint8_t type) const { return playerData()->resistance_buff_mod_positive[type]; }
-void Player::setResistanceBuffModPositive(uint8_t type, uint32_t value) { write(playerData()->resistance_buff_mod_positive[type], value); }
+// own player fields in classic, the unit fields since TBC
+uint32_t Player::getResistanceBuffModPositive(uint8_t type) const
+{
+    if (hasField(PlayerField::ResistanceBuffModPositive))
+        return getField<uint32_t>(PlayerField::ResistanceBuffModPositive, type);
 
-uint32_t Player::getResistanceBuffModNegative(uint8_t type) const { return playerData()->resistance_buff_mod_negative[type]; }
-void Player::setResistanceBuffModNegative(uint8_t type, uint32_t value) { write(playerData()->resistance_buff_mod_negative[type], value); }
-#endif
+    return Unit::getResistanceBuffModPositive(type);
+}
 
-uint32_t Player::getModDamageDonePositive(uint16_t school) const { return playerData()->field_mod_damage_done_positive[school]; }
-void Player::setModDamageDonePositive(uint16_t school, uint32_t value) { write(playerData()->field_mod_damage_done_positive[school], value); }
+void Player::setResistanceBuffModPositive(uint8_t type, uint32_t value)
+{
+    if (hasField(PlayerField::ResistanceBuffModPositive))
+    {
+        setField<uint32_t>(PlayerField::ResistanceBuffModPositive, value, type);
+        return;
+    }
+
+    Unit::setResistanceBuffModPositive(type, value);
+}
+
+uint32_t Player::getResistanceBuffModNegative(uint8_t type) const
+{
+    if (hasField(PlayerField::ResistanceBuffModNegative))
+        return getField<uint32_t>(PlayerField::ResistanceBuffModNegative, type);
+
+    return Unit::getResistanceBuffModNegative(type);
+}
+
+void Player::setResistanceBuffModNegative(uint8_t type, uint32_t value)
+{
+    if (hasField(PlayerField::ResistanceBuffModNegative))
+    {
+        setField<uint32_t>(PlayerField::ResistanceBuffModNegative, value, type);
+        return;
+    }
+
+    Unit::setResistanceBuffModNegative(type, value);
+}
+
+uint32_t Player::getModDamageDonePositive(uint16_t school) const { return getField<uint32_t>(PlayerField::FieldModDamageDonePositive, school); }
+void Player::setModDamageDonePositive(uint16_t school, uint32_t value) { setField<uint32_t>(PlayerField::FieldModDamageDonePositive, value, school); }
 void Player::modModDamageDonePositive(uint16_t school, int32_t value) { setModDamageDonePositive(school, getModDamageDonePositive(school) + value); }
 
-uint32_t Player::getModDamageDoneNegative(uint16_t school) const { return playerData()->field_mod_damage_done_negative[school]; }
-void Player::setModDamageDoneNegative(uint16_t school, uint32_t value) { write(playerData()->field_mod_damage_done_negative[school], value); }
+uint32_t Player::getModDamageDoneNegative(uint16_t school) const { return getField<uint32_t>(PlayerField::FieldModDamageDoneNegative, school); }
+void Player::setModDamageDoneNegative(uint16_t school, uint32_t value) { setField<uint32_t>(PlayerField::FieldModDamageDoneNegative, value, school); }
 void Player::modModDamageDoneNegative(uint16_t school, int32_t value) { setModDamageDoneNegative(school, getModDamageDoneNegative(school) + value); }
 
-float Player::getModDamageDonePct(uint8_t shool) const { return playerData()->field_mod_damage_done_pct[shool]; }
-void Player::setModDamageDonePct(float damagePct, uint8_t shool) { write(playerData()->field_mod_damage_done_pct[shool], damagePct); }
+float Player::getModDamageDonePct(uint8_t school) const { return getField<float>(PlayerField::FieldModDamageDonePct, school); }
+void Player::setModDamageDonePct(float damagePct, uint8_t school) { setField<float>(PlayerField::FieldModDamageDonePct, damagePct, school); }
+void Player::modModDamageDonePct(float damagePct, uint8_t school) { setModDamageDonePct(getModDamageDonePct(school) + damagePct, school); }
 
-#if VERSION_STRING >= TBC
-uint32_t Player::getModHealingDone() const { return playerData()->field_mod_healing_done; }
-void Player::setModHealingDone(uint32_t value) { write(playerData()->field_mod_healing_done, value); }
+uint32_t Player::getModHealingDone() const { return getField<uint32_t>(PlayerField::FieldModHealingDone); }
+void Player::setModHealingDone(uint32_t value) { setField<uint32_t>(PlayerField::FieldModHealingDone, value); }
 void Player::modModHealingDone(int32_t value) { setModHealingDone(getModHealingDone() + value); }
 
-uint32_t Player::getModTargetResistance() const { return playerData()->field_mod_target_resistance; }
-void Player::setModTargetResistance(uint32_t value) { write(playerData()->field_mod_target_resistance, value); }
+uint32_t Player::getModTargetResistance() const { return getField<uint32_t>(PlayerField::FieldModTargetResistance); }
+void Player::setModTargetResistance(uint32_t value) { setField<uint32_t>(PlayerField::FieldModTargetResistance, value); }
 void Player::modModTargetResistance(int32_t value) { setModTargetResistance(getModTargetResistance() + value); }
 
-uint32_t Player::getModTargetPhysicalResistance() const { return playerData()->field_mod_target_physical_resistance; }
-void Player::setModTargetPhysicalResistance(uint32_t value) { write(playerData()->field_mod_target_physical_resistance, value); }
+uint32_t Player::getModTargetPhysicalResistance() const { return getField<uint32_t>(PlayerField::FieldModTargetPhysicalResistance); }
+void Player::setModTargetPhysicalResistance(uint32_t value) { setField<uint32_t>(PlayerField::FieldModTargetPhysicalResistance, value); }
 void Player::modModTargetPhysicalResistance(int32_t value) { setModTargetPhysicalResistance(getModTargetPhysicalResistance() + value); }
-#endif
 
-uint32_t Player::getPlayerFieldBytes() const { return playerData()->player_field_bytes.raw; }
-void Player::setPlayerFieldBytes(uint32_t bytes) { write(playerData()->player_field_bytes.raw, bytes); }
+uint32_t Player::getPlayerFieldBytes() const { return getField<uint32_t>(PlayerField::PlayerFieldBytes); }
+void Player::setPlayerFieldBytes(uint32_t bytes) { setField<uint32_t>(PlayerField::PlayerFieldBytes, bytes); }
 
-uint8_t Player::getPlayerFieldBytesMiscFlag() const { return playerData()->player_field_bytes.s.misc_flags; }
-void Player::setPlayerFieldBytesMiscFlag(uint8_t miscFlag) { write(playerData()->player_field_bytes.s.misc_flags, miscFlag); }
+uint8_t Player::getPlayerFieldBytesMiscFlag() const { return getField<uint8_t>(PlayerField::PlayerFieldBytesMiscFlags); }
+void Player::setPlayerFieldBytesMiscFlag(uint8_t miscFlag) { setField<uint8_t>(PlayerField::PlayerFieldBytesMiscFlags, miscFlag); }
 void Player::addPlayerFieldBytesMiscFlag(uint8_t miscFlag) { setPlayerFieldBytesMiscFlag(getPlayerFieldBytesMiscFlag() | miscFlag); }
 void Player::removePlayerFieldBytesMiscFlag(uint8_t miscFlag) { setPlayerFieldBytesMiscFlag(getPlayerFieldBytesMiscFlag() & ~miscFlag); }
 
-uint8_t Player::getEnabledActionBars() const { return playerData()->player_field_bytes.s.enabled_action_bars; }
-void Player::setEnabledActionBars(uint8_t actionBarId) { write(playerData()->player_field_bytes.s.enabled_action_bars, actionBarId); }
+uint8_t Player::getEnabledActionBars() const { return getField<uint8_t>(PlayerField::PlayerFieldBytesEnabledActionBars); }
+void Player::setEnabledActionBars(uint8_t actionBarId) { setField<uint8_t>(PlayerField::PlayerFieldBytesEnabledActionBars, actionBarId); }
 
-#if VERSION_STRING < Cata
-uint32_t Player::getAmmoId() const { return playerData()->ammo_id; }
-void Player::setAmmoId(uint32_t id) { write(playerData()->ammo_id, id); }
-#endif
+uint32_t Player::getAmmoId() const { return getField<uint32_t>(PlayerField::AmmoId); }
+void Player::setAmmoId(uint32_t id) { setField<uint32_t>(PlayerField::AmmoId, id); }
 
-uint32_t Player::getBuybackPriceSlot(uint8_t slot) const { return playerData()->field_buy_back_price[slot]; }
-void Player::setBuybackPriceSlot(uint8_t slot, uint32_t price) { write(playerData()->field_buy_back_price[slot], price); }
+uint32_t Player::getBuybackPriceSlot(uint8_t slot) const { return getField<uint32_t>(PlayerField::FieldBuyBackPrice, slot); }
+void Player::setBuybackPriceSlot(uint8_t slot, uint32_t price) { setField<uint32_t>(PlayerField::FieldBuyBackPrice, price, slot); }
 
-uint32_t Player::getBuybackTimestampSlot(uint8_t slot) const { return playerData()->field_buy_back_timestamp[slot]; }
-void Player::setBuybackTimestampSlot(uint8_t slot, uint32_t timestamp) { write(playerData()->field_buy_back_timestamp[slot], timestamp); }
+uint32_t Player::getBuybackTimestampSlot(uint8_t slot) const { return getField<uint32_t>(PlayerField::FieldBuyBackTimestamp, slot); }
+void Player::setBuybackTimestampSlot(uint8_t slot, uint32_t timestamp) { setField<uint32_t>(PlayerField::FieldBuyBackTimestamp, timestamp, slot); }
 
-#if VERSION_STRING > Classic
-uint32_t Player::getFieldKills() const { return playerData()->field_kills.raw; }
-void Player::setFieldKills(uint32_t kills) { write(playerData()->field_kills.raw, kills); }
-#endif
+uint32_t Player::getFieldKills() const { return getField<uint32_t>(PlayerField::FieldKills); }
+void Player::setFieldKills(uint32_t kills) { setField<uint32_t>(PlayerField::FieldKills, kills); }
 
-#if VERSION_STRING > Classic
-#if VERSION_STRING < Cata
-    uint32_t Player::getContributionToday() const { return playerData()->field_contribution_today; }
-    void Player::setContributionToday(uint32_t contribution) { write(playerData()->field_contribution_today, contribution); }
+uint32_t Player::getContributionToday() const { return getField<uint32_t>(PlayerField::FieldContributionToday); }
+void Player::setContributionToday(uint32_t contribution) { setField<uint32_t>(PlayerField::FieldContributionToday, contribution); }
 
-    uint32_t Player::getContributionYesterday() const { return playerData()->field_contribution_yesterday; }
-    void Player::setContributionYesterday(uint32_t contribution) { write(playerData()->field_contribution_yesterday, contribution); }
-#endif
-#endif
+uint32_t Player::getContributionYesterday() const { return getField<uint32_t>(PlayerField::FieldContributionYesterday); }
+void Player::setContributionYesterday(uint32_t contribution) { setField<uint32_t>(PlayerField::FieldContributionYesterday, contribution); }
 
-uint32_t Player::getLifetimeHonorableKills() const { return playerData()->field_lifetime_honorable_kills; }
-void Player::setLifetimeHonorableKills(uint32_t kills) { write(playerData()->field_lifetime_honorable_kills, kills); }
+uint32_t Player::getLifetimeHonorableKills() const { return getField<uint32_t>(PlayerField::FieldLifetimeHonorableKills); }
+void Player::setLifetimeHonorableKills(uint32_t kills) { setField<uint32_t>(PlayerField::FieldLifetimeHonorableKills, kills); }
 
-#if VERSION_STRING != Mop
-uint32_t Player::getPlayerFieldBytes2() const { return playerData()->player_field_bytes_2.raw; }
-void Player::setPlayerFieldBytes2(uint32_t bytes) { write(playerData()->player_field_bytes_2.raw, bytes); }
+uint32_t Player::getPlayerFieldBytes2() const { return getField<uint32_t>(PlayerField::PlayerFieldBytes2); }
+void Player::setPlayerFieldBytes2(uint32_t bytes) { setField<uint32_t>(PlayerField::PlayerFieldBytes2, bytes); }
 
-uint8_t Player::getAuraVision() const { return playerData()->player_field_bytes_2.s.aura_vision; }
-void Player::setAuraVision(uint8_t auraVision) { write(playerData()->player_field_bytes_2.s.aura_vision, auraVision); }
+uint8_t Player::getAuraVision() const { return getField<uint8_t>(PlayerField::PlayerFieldBytes2AuraVision); }
+void Player::setAuraVision(uint8_t auraVision) { setField<uint8_t>(PlayerField::PlayerFieldBytes2AuraVision, auraVision); }
 void Player::addAuraVision(uint8_t auraVision) { setAuraVision(getAuraVision() | auraVision); }
 void Player::removeAuraVision(uint8_t auraVision) { setAuraVision(getAuraVision() & ~auraVision); }
-#endif
 
-uint32_t Player::getCombatRating(uint8_t combatRating) const { return playerData()->field_combat_rating[combatRating]; }
-void Player::setCombatRating(uint8_t combatRating, uint32_t value) { write(playerData()->field_combat_rating[combatRating], value); }
+uint32_t Player::getCombatRating(uint8_t combatRating) const { return getField<uint32_t>(PlayerField::FieldCombatRating, combatRating); }
+
+void Player::setCombatRating(uint8_t combatRating, uint32_t value)
+{
+    if (combatRating >= getMaxPlayerCombatRatings())
+        return;
+
+    setField<uint32_t>(PlayerField::FieldCombatRating, value, combatRating);
+}
+
 void Player::modCombatRating(uint8_t combatRating, int32_t value) { setCombatRating(combatRating, getCombatRating(combatRating) + value); }
 
-#if VERSION_STRING > Classic
     // field_arena_team_info start
-uint32_t Player::getArenaTeamId(uint8_t teamSlot) const { return playerData()->field_arena_team_info[teamSlot].team_id; }
-void Player::setArenaTeamId(uint8_t teamSlot, uint32_t teamId) { write(playerData()->field_arena_team_info[teamSlot].team_id, teamId); }
+uint32_t Player::getArenaTeamId(uint8_t teamSlot) const { return getField<uint32_t>(PlayerField::FieldArenaTeamInfoTeamId, teamSlot); }
+void Player::setArenaTeamId(uint8_t teamSlot, uint32_t teamId) { setField<uint32_t>(PlayerField::FieldArenaTeamInfoTeamId, teamId, teamSlot); }
 
-uint32_t Player::getArenaTeamMemberRank(uint8_t teamSlot) const { return playerData()->field_arena_team_info[teamSlot].member_rank; }
-void Player::setArenaTeamMemberRank(uint8_t teamSlot, uint32_t rank) { write(playerData()->field_arena_team_info[teamSlot].member_rank, rank); }
+uint32_t Player::getArenaTeamMemberRank(uint8_t teamSlot) const { return getField<uint32_t>(PlayerField::FieldArenaTeamInfoMemberRank, teamSlot); }
+void Player::setArenaTeamMemberRank(uint8_t teamSlot, uint32_t rank) { setField<uint32_t>(PlayerField::FieldArenaTeamInfoMemberRank, rank, teamSlot); }
     // field_arena_team_info end
-#endif
 
-#if VERSION_STRING > Classic
-#if VERSION_STRING < Cata
-uint32_t Player::getHonorCurrency() const { return playerData()->field_honor_currency; }
-void Player::setHonorCurrency(uint32_t amount) { write(playerData()->field_honor_currency, amount); }
+uint32_t Player::getHonorCurrency() const { return getField<uint32_t>(PlayerField::FieldHonorCurrency); }
+void Player::setHonorCurrency(uint32_t amount) { setField<uint32_t>(PlayerField::FieldHonorCurrency, amount); }
 void Player::modHonorCurrency(int32_t value) { setArenaCurrency(getArenaCurrency() + value); }
 
-uint32_t Player::getArenaCurrency() const { return playerData()->field_arena_currency; }
-void Player::setArenaCurrency(uint32_t amount) { write(playerData()->field_arena_currency, amount); }
+uint32_t Player::getArenaCurrency() const { return getField<uint32_t>(PlayerField::FieldArenaCurrency); }
+void Player::setArenaCurrency(uint32_t amount) { setField<uint32_t>(PlayerField::FieldArenaCurrency, amount); }
 void Player::modArenaCurrency(int32_t value) { setArenaCurrency(getArenaCurrency() + value); }
-#endif
-#endif
 
-#if VERSION_STRING >= WotLK
-uint32_t Player::getNoReagentCost(uint8_t index) const { return playerData()->no_reagent_cost[index]; }
-void Player::setNoReagentCost(uint8_t index, uint32_t value) { write(playerData()->no_reagent_cost[index], value); }
+uint32_t Player::getNoReagentCost(uint8_t index) const { return getField<uint32_t>(PlayerField::NoReagentCost, index); }
+void Player::setNoReagentCost(uint8_t index, uint32_t value) { setField<uint32_t>(PlayerField::NoReagentCost, value, index); }
 
-uint32_t Player::getGlyphSlot(uint16_t slot) const { return playerData()->field_glyph_slots[slot]; }
-void Player::setGlyphSlot(uint16_t slot, uint32_t glyph) { write(playerData()->field_glyph_slots[slot], glyph); }
+uint32_t Player::getGlyphSlot(uint16_t slot) const { return getField<uint32_t>(PlayerField::FieldGlyphSlots, slot); }
+void Player::setGlyphSlot(uint16_t slot, uint32_t glyph) { setField<uint32_t>(PlayerField::FieldGlyphSlots, glyph, slot); }
 
-uint32_t Player::getGlyph(uint16_t slot) const { return playerData()->field_glyphs[slot]; }
-void Player::setGlyph(uint16_t slot, uint32_t glyph) { write(playerData()->field_glyphs[slot], glyph); }
+uint32_t Player::getGlyph(uint16_t slot) const { return getField<uint32_t>(PlayerField::FieldGlyphs, slot); }
+void Player::setGlyph(uint16_t slot, uint32_t glyph) { setField<uint32_t>(PlayerField::FieldGlyphs, glyph, slot); }
 
-uint32_t Player::getGlyphsEnabled() const { return playerData()->glyphs_enabled; }
-void Player::setGlyphsEnabled(uint32_t glyphs) { write(playerData()->glyphs_enabled, glyphs); }
-#endif
-
+uint32_t Player::getGlyphsEnabled() const { return getField<uint32_t>(PlayerField::GlyphsEnabled); }
+void Player::setGlyphsEnabled(uint32_t glyphs) { setField<uint32_t>(PlayerField::GlyphsEnabled, glyphs); }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Movement
@@ -1334,6 +1692,7 @@ void Player::resendSpeed()
         m_resendSpeed = false;
     }
 }
+
 bool Player::isMoving() const { return m_isMoving; }
 
 uint32_t Player::getMountSpellId() const { return m_mountSpellId; }
@@ -1346,7 +1705,7 @@ void Player::setMountVehicleId(uint32_t id) { m_mountVehicleId = id; }
 void Player::handleAuraInterruptForMovementFlags(MovementInfo const& movementInfo)
 {
     uint32_t auraInterruptFlags = 0;
-    if (movementInfo.hasMovementFlag(MOVEFLAG_MOTION_MASK))
+    if (movementInfo.hasMovementFlag(motionMovementFlags()))
         auraInterruptFlags |= AURA_INTERRUPT_ON_MOVEMENT;
 
     if (!(movementInfo.hasMovementFlag(MOVEFLAG_SWIMMING)) || movementInfo.hasMovementFlag(MOVEFLAG_FALLING))
@@ -1361,22 +1720,23 @@ void Player::handleAuraInterruptForMovementFlags(MovementInfo const& movementInf
     removeAllAurasByAuraInterruptFlag(auraInterruptFlags);
 }
 
-bool Player::isInCity() const
-{
-    if (const auto at = GetArea())
-    {
-        ::WDB::Structures::AreaTableEntry const* zt = nullptr;
-        if (at->zone)
-            zt = MapManagement::AreaManagement::AreaStorage::GetAreaById(at->zone);
-
-        bool areaIsCity = at->flags & MapManagement::AreaManagement::AREA_CITY_AREA || at->flags & MapManagement::AreaManagement::AREA_CITY;
-        bool zoneIsCity = zt && (zt->flags & MapManagement::AreaManagement::AREA_CITY_AREA || zt->flags & MapManagement::AreaManagement::AREA_CITY);
-
-        return (areaIsCity || zoneIsCity);
-    }
-
-    return false;
-}
+// Zyres: not used
+//bool Player::isInCity() const
+//{
+//    if (const auto at = GetArea())
+//    {
+//        ::WDB::Structures::AreaTableEntry const* zt = nullptr;
+//        if (at->zone)
+//            zt = MapManagement::AreaManagement::AreaStorage::getAreaById(at->zone);
+//
+//        bool areaIsCity = at->flags & MapManagement::AreaManagement::AREA_CITY_AREA || at->flags & MapManagement::AreaManagement::AREA_CITY;
+//        bool zoneIsCity = zt && (zt->flags & MapManagement::AreaManagement::AREA_CITY_AREA || zt->flags & MapManagement::AreaManagement::AREA_CITY);
+//
+//        return (areaIsCity || zoneIsCity);
+//    }
+//
+//    return false;
+//}
 
 void Player::handleBreathing(MovementInfo const& movementInfo, WorldSession* session)
 {
@@ -1416,11 +1776,7 @@ void Player::handleBreathing(MovementInfo const& movementInfo, WorldSession* ses
         m_underwaterState |= UNDERWATERSTATE_SWIMMING;
     }
 
-#if VERSION_STRING <= WotLK
-    if (!movementInfo.hasMovementFlag(MOVEFLAG_SWIMMING) && movementInfo.flags != MOVEFLAG_MOVE_STOP && m_underwaterState & UNDERWATERSTATE_SWIMMING)
-#else
     if (!movementInfo.hasMovementFlag(MOVEFLAG_SWIMMING) && movementInfo.flags != MOVEFLAG_NONE && m_underwaterState & UNDERWATERSTATE_SWIMMING)
-#endif
     {
         if (movementInfo.getPosition()->z + m_noseLevel > session->m_wLevel)
         {
@@ -1509,22 +1865,21 @@ void Player::initialiseNoseLevel()
         else
             m_noseLevel = 1.04f;
         break;
-#if VERSION_STRING >= Cata
     case RACE_GOBLIN:
         if (getGender())
             m_noseLevel = 1.06f;
         else
             m_noseLevel = 1.04f;
         break;
-#endif
     case RACE_TROLL:
         if (getGender())
             m_noseLevel = 2.02f;
         else
             m_noseLevel = 1.93f;
         break;
-#if VERSION_STRING > Classic
-    case RACE_BLOODELF:
+        case RACE_BLOODELF:
+        case RACE_SKYBORNE_ALLIANCE:
+        case RACE_SKYBORNE_HORDE:
         if (getGender())
             m_noseLevel = 1.83f;
         else
@@ -1536,15 +1891,12 @@ void Player::initialiseNoseLevel()
         else
             m_noseLevel = 2.36f;
         break;
-#endif
-#if VERSION_STRING >= Cata
     case RACE_WORGEN:
         if (getGender())
             m_noseLevel = 1.72f;
         else
             m_noseLevel = 1.78f;
         break;
-#endif
     }
 }
 
@@ -1555,12 +1907,13 @@ void Player::handleKnockback(Object* object, float horizontal, float vertical)
 
     float angle = calcRadAngle(object->GetPositionX(), object->GetPositionY(), GetPositionX(), GetPositionY());
     if (object == this)
-        angle = static_cast<float>(M_PI + GetOrientation());
+        angle = (AscEmu::Math::PiF + GetOrientation());
 
     float sin = sinf(angle);
     float cos = cosf(angle);
 
-    getSession()->SendPacket(SmsgMoveKnockBack(GetNewGUID(), Util::getMSTime(), cos, sin, horizontal, -vertical).serialise().get());
+    SmsgMoveKnockBack managedPacket(GetNewGUID(), Util::getMSTime(), cos, sin, horizontal, -vertical);
+    getSession()->sendManagedPacket(managedPacket);
 
     m_blinked = true;
     speedCheatDelay(10000);
@@ -1570,9 +1923,13 @@ bool Player::teleport(const LocationVector& vec, WorldMap* map)
 {
     if (map)
     {
-        if (map->getPlayer(this->getGuidLow()))
+        resetPossessionBeforeRelocation();
+
+        if (map->getPlayer(this->GetNewGUID()))
         {
+            resetVisibilityBeforeRelocation();
             this->SetPosition(vec);
+            refreshVisibilityAfterRelocation();
         }
         else
         {
@@ -1598,26 +1955,60 @@ void Player::eventTeleport(uint32_t mapId, LocationVector position, uint32_t ins
 
 bool Player::safeTeleport(uint32_t mapId, uint32_t instanceId, const LocationVector& vec)
 {
-    // do not teleport to an unallowed mapId
-    if (const auto mapInfo = sMySQLStore.getWorldMapInfo(mapId))
+    const bool changesWorld = mapId != m_mapId ||
+        (instanceId && static_cast<uint32_t>(m_instanceId) != instanceId);
+
+    if (changesWorld)
     {
-        if (mapInfo->flags & WMI_INSTANCE_XPACK_01 && !m_session->HasFlag(ACCOUNT_FLAG_XPACK_01) && !m_session->HasFlag(ACCOUNT_FLAG_XPACK_02))
+        const EnterState denyReason = sMapMgr.canPlayerEnter(mapId, 0, this, false, instanceId);
+        if (denyReason != CAN_ENTER)
         {
-            sendChatMessage(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, getSession()->LocalizedWorldSrv(SS_MUST_HAVE_BC));
+            sendMapTransferFailure(this, mapId, denyReason);
             return false;
         }
 
-        if (mapInfo->flags & WMI_INSTANCE_XPACK_02 && !m_session->HasFlag(ACCOUNT_FLAG_XPACK_02))
+        WorldMap* targetMap = sMapMgr.createMap(mapId, this, instanceId);
+        if (!targetMap)
         {
-            sendChatMessage(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, getSession()->LocalizedWorldSrv(SS_MUST_HAVE_WOTLK));
+            sendMapTransferFailure(this, mapId, CANNOT_ENTER_INSTANCE_BIND_MISMATCH);
+            return false;
+        }
+
+        if (targetMap->getBaseMap()->isInstanceMap() &&
+            !targetMap->getBaseMap()->isBattlegroundOrArena())
+        {
+            if (const EnterState targetDenyReason = targetMap->cannotEnter(this))
+            {
+                sendMapTransferFailure(this, mapId, targetDenyReason);
+                return false;
+            }
+        }
+
+        instanceId = targetMap->getInstanceId();
+    }
+
+    if (const auto mapInfo = sMySQLStore.getWorldMapInfo(mapId))
+    {
+        if (mapInfo->flags & WMI_INSTANCE_XPACK_01 &&
+            !m_session->HasFlag(ACCOUNT_FLAG_XPACK_01) &&
+            !m_session->HasFlag(ACCOUNT_FLAG_XPACK_02))
+        {
+            sendChatMessage(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, getSession()->localizedWorldSrv(SS_MUST_HAVE_BC));
+            return false;
+        }
+
+        if (mapInfo->flags & WMI_INSTANCE_XPACK_02 &&
+            !m_session->HasFlag(ACCOUNT_FLAG_XPACK_02))
+        {
+            sendChatMessage(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, getSession()->localizedWorldSrv(SS_MUST_HAVE_WOTLK));
             return false;
         }
     }
 
-    // hide waypoints otherwise it will crash when trying to unload map
+    resetPossessionBeforeRelocation();
+
     if (m_aiInterfaceWaypoint != nullptr)
         m_aiInterfaceWaypoint->hideWayPoints(this);
-
     m_aiInterfaceWaypoint = nullptr;
 
     speedCheatDelay(10000);
@@ -1626,89 +2017,137 @@ bool Player::safeTeleport(uint32_t mapId, uint32_t instanceId, const LocationVec
     {
         sEventMgr.RemoveEvents(this, EVENT_PLAYER_TELEPORT);
         setMountDisplayId(0);
-
         removeUnitFlags(UNIT_FLAG_MOUNTED_TAXI);
         removeUnitFlags(UNIT_FLAG_LOCK_PLAYER);
-
         setSpeedRate(TYPE_RUN, getSpeedRate(TYPE_RUN, true), true);
     }
 
     if (obj_movement_info.transport_guid)
     {
-        if (const auto transporter = sTransportHandler.getTransporter(WoWGuid::getGuidLowPartFromUInt64(obj_movement_info.transport_guid)))
-        {
+        if (const auto transporter = sTransportHandler.getTransporter(obj_movement_info.transport_guid))
             transporter->RemovePassenger(this);
-            obj_movement_info.transport_guid = 0;
-        }
+        else
+            obj_movement_info.clearTransportData();
     }
 
-    bool instance = false;
-    if (instanceId && static_cast<uint32_t>(m_instanceId) != instanceId)
-    {
-        instance = true;
-        this->SetInstanceID(instanceId);
-    }
-    else if (m_mapId != mapId)
-    {
-        instance = true;
-    }
-
-    // make sure player does not drown when teleporting from under water
     if (m_underwaterState & UNDERWATERSTATE_UNDERWATER)
         m_underwaterState &= ~UNDERWATERSTATE_UNDERWATER;
 
     // can only fly in outlands or northrend (northrend requires cold weather flying)
-    if (m_flyingAura && ((m_mapId != 530) && (m_mapId != 571 || !hasSpell(54197) && getDeathState() == ALIVE)))
+    if (m_flyingAura && ((m_mapId != 530) && (m_mapId != 571 || (!hasSpell(54197) && getDeathState() == ALIVE))))
     {
         removeAllAurasById(m_flyingAura);
         m_flyingAura = 0;
     }
 
-#ifdef FT_VEHICLES
     callExitVehicle();
-#endif
 
-    if (m_bg && m_bg->getWorldMap() && getWorldMap() && getWorldMap()->getBaseMap()->getMapInfo()->mapid != mapId)
+    if (m_bg && m_bg->getWorldMap() && getWorldMap() &&
+        getWorldMap()->getBaseMap()->getMapInfo()->mapid != mapId)
     {
-        m_bg->removePlayer(this, false);
+        // the battleground must not start a second teleport inside this one
+        m_bg->removePlayer(this, false, false);
     }
 
-    _Relocate(mapId, vec, true, instance, instanceId);
+    if (!changesWorld && IsInWorld())
+        resetVisibilityBeforeRelocation();
+
+    if (changesWorld)
+        setTeleportState(TeleportState::PENDING_ACK);
+
+    _Relocate(mapId, vec, true, changesWorld, instanceId);
 
     speedCheatReset();
 
-    forceZoneUpdate();
+    if (!changesWorld)
+    {
+        refreshVisibilityAfterRelocation();
+        forceZoneUpdate();
+    }
 
     return true;
 }
 
 void Player::safeTeleport(WorldMap* mgr, const LocationVector& vec)
 {
-    if (mgr)
-    {
-        speedCheatDelay(10000);
+    if (!mgr)
+        return;
 
-        // can only fly in outlands or northrend (northrend requires cold weather flying)
-        if (m_flyingAura && ((m_mapId != 530) && (m_mapId != 571 || !hasSpell(54197) && getDeathState() == ALIVE)))
+    // Use the already resolved map and keep transport data during the transfer.
+    const uint32_t mapId = mgr->getBaseMap()->getMapId();
+    const uint32_t instanceId = mgr->getInstanceId();
+
+    const bool changesWorld = (mapId != m_mapId || instanceId != static_cast<uint32_t>(m_instanceId));
+
+    if (mgr->getBaseMap()->isInstanceMap() &&
+        !mgr->getBaseMap()->isBattlegroundOrArena())
+    {
+        if (const EnterState denyReason = mgr->cannotEnter(this))
         {
-            removeAllAurasById(m_flyingAura);
-            m_flyingAura = 0;
+            sendMapTransferFailure(this, mapId, denyReason);
+            return;
+        }
+    }
+
+    if (const auto mapInfo = sMySQLStore.getWorldMapInfo(mapId))
+    {
+        if (mapInfo->flags & WMI_INSTANCE_XPACK_01 &&
+            !m_session->HasFlag(ACCOUNT_FLAG_XPACK_01) &&
+            !m_session->HasFlag(ACCOUNT_FLAG_XPACK_02))
+        {
+            sendChatMessage(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, getSession()->localizedWorldSrv(SS_MUST_HAVE_BC));
+            return;
         }
 
-        if (IsInWorld())
-            removeFromWorld();
+        if (mapInfo->flags & WMI_INSTANCE_XPACK_02 &&
+            !m_session->HasFlag(ACCOUNT_FLAG_XPACK_02))
+        {
+            sendChatMessage(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, getSession()->localizedWorldSrv(SS_MUST_HAVE_WOTLK));
+            return;
+        }
+    }
 
-        m_mapId = mgr->getBaseMap()->getMapId();
-        m_instanceId = mgr->getInstanceId();
+    resetPossessionBeforeRelocation();
+    speedCheatDelay(10000);
 
-        getSession()->SendPacket(SmsgTransferPending(mgr->getBaseMap()->getMapId()).serialise().get());
-        getSession()->SendPacket(SmsgNewWorld(mgr->getBaseMap()->getMapId(), vec).serialise().get());
+    // Can only fly in Outland or Northrend
+    // (Northrend requires Cold Weather Flying while alive).
+    if (m_flyingAura &&
+        ((m_mapId != 530) &&
+            (m_mapId != 571 || (!hasSpell(54197) && getDeathState() == ALIVE))))
+    {
+        removeAllAurasById(m_flyingAura);
+        m_flyingAura = 0;
+    }
 
-        setTransferStatus(TRANSFER_PENDING);
-        m_sentTeleportPosition = vec;
-        SetPosition(vec);
+    // Do not remove transport passengers here or their transport data is lost.
+    leaveCurrentWorldMapForTransfer();
 
-        speedCheatReset();
+    resetMovementStateForTeleport();
+
+    SetMapId(mapId);
+    SetInstanceID(instanceId);
+    setTransferStatus(TRANSFER_PENDING);
+    setTeleportState(TeleportState::PENDING_ACK);
+    m_sentTeleportPosition = vec;
+    SetPosition(vec);
+
+    // Transporters already sent their own transfer-pending packet.
+    if (!GetTransport())
+    {
+        SmsgTransferPending managedPacket(mapId);
+        getSession()->sendManagedPacket(managedPacket);
+    }
+
+    SmsgNewWorld managedPacket(mapId, vec);
+    getSession()->sendManagedPacket(managedPacket);
+
+    speedCheatReset();
+
+    // Rebuild visibility only on same-map teleports; cross-world updates wait for WorldportAck
+    if (!changesWorld)
+    {
+        refreshVisibilityAfterRelocation();
         forceZoneUpdate();
     }
 }
@@ -1717,31 +2156,31 @@ void Player::setTransferStatus(uint8_t status) { m_transferStatus = status; }
 uint8_t Player::getTransferStatus() const { return m_transferStatus; }
 bool Player::isTransferPending() const { return getTransferStatus() == TRANSFER_PENDING; }
 
-uint32_t Player::getTeleportState() const { return m_teleportState; }
-
 void Player::sendTeleportPacket(LocationVector position)
 {
-    sendPacket(MsgMoveTeleport(GetNewGUID(), position, obj_movement_info).serialise().get());
+    MsgMoveTeleport managedPacket(GetNewGUID(), position, obj_movement_info);
+    m_session->sendManagedPacket(managedPacket);
 
     LocationVector oldPos = LocationVector(GetPositionX(), GetPositionY(), GetPositionZ(), GetOrientation());
 
     SetPosition(position.x, position.y, position.z, position.o);
 
-#if VERSION_STRING >= Cata
-    sendMessageToSet(SmsgMoveUpdateTeleport(GetNewGUID(), obj_movement_info).serialise().get(), false);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        SmsgMoveUpdateTeleport updateTeleport(GetNewGUID(), obj_movement_info);
+        PacketBroadcast::sendToSet(*this, updateTeleport, false);
+    }
 }
 
 void Player::sendTeleportAckPacket(LocationVector position)
 {
     setTransferStatus(TRANSFER_PENDING);
 
-    getSession()->SendPacket(MsgMoveTeleportAck(GetNewGUID(), position, obj_movement_info).serialise().get());
+    MsgMoveTeleportAck managedPacket(GetNewGUID(), position, obj_movement_info);
+    m_session->sendManagedPacket(managedPacket);
 
-#if VERSION_STRING == TBC
-    sendTeleportPacket(position);
-#endif
-
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+        sendTeleportPacket(position);
 }
 
 void Player::onWorldPortAck()
@@ -1790,9 +2229,8 @@ void Player::indoorCheckUpdate(uint32_t time)
                 if (isMounted() && !m_taxi->getCurrentTaxiPath())
                     dismount();
 
-                for (uint16_t x = AuraSlots::POSITIVE_SLOT_START; x < AuraSlots::POSITIVE_SLOT_END; ++x)
+                for (const auto& aur : getPositiveAuraRange())
                 {
-                    auto* const aur = getAuraWithAuraSlot(x);
                     if (aur && aur->getSpellInfo()->getAttributes() & ATTRIBUTES_ONLY_OUTDOORS)
                         aur->removeAura();
                 }
@@ -1807,7 +2245,7 @@ void Player::setFallDisabledUntil(time_t time) { m_fallDisabledUntil = time; }
 
 void Player::setMapEntryPoint(uint32_t mapId)
 {
-    if (IS_INSTANCE(GetMapId()))
+    if (isInstance(GetMapId()))
         return;
 
     if (MySQLStructure::MapInfo const* mapInfo = sMySQLStore.getWorldMapInfo(mapId))
@@ -1818,37 +2256,46 @@ void Player::setMapEntryPoint(uint32_t mapId)
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Instance, Zone, Area, Phase
-void Player::setPhase(uint8_t command, uint32_t newPhase)
+
+void Player::sendPhaseShift()
 {
-    Unit::setPhase(command, newPhase);
+    if (!getSession())
+        return;
 
-    if (getSession())
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return;
+
+    const uint32_t currentPhase = GetPhase();
+    uint32_t phaseFlags = 0;
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-#if VERSION_STRING == WotLK
-        sendPacket(SmsgPhaseShiftChange(newPhase, getGuid()).serialise().get());
-#elif VERSION_STRING > WotLK
-
-        uint32_t phaseFlags = 0;
-
         for (uint32_t i = 0; i < sPhaseStore.getNumRows(); ++i)
         {
             if (WDB::Structures::PhaseEntry const* phase = sPhaseStore.lookupEntry(i))
             {
-                if (phase->PhaseShift == newPhase)
+                if (phase->PhaseShift == currentPhase)
                 {
                     phaseFlags = phase->Flags;
                     break;
                 }
             }
         }
-
-        sendPacket(SmsgPhaseShiftChange(newPhase, getGuid(), phaseFlags, GetMapId()).serialise().get());
-#endif
     }
+
+    SmsgPhaseShiftChange managedPacket(currentPhase, getGuid(), phaseFlags, GetMapId());
+    getSession()->sendManagedPacket(managedPacket);
+}
+
+void Player::setPhase(uint8_t command, uint32_t newPhase)
+{
+    Unit::setPhase(command, newPhase);
+
+    sendPhaseShift();
 
     getSummonInterface()->setPhase(command, newPhase);
 
-    if (Unit* charm = m_WorldMap->getUnit(getCharmGuid()))
+    if (Unit* charm = getWorldMapUnit(getCharmGuid()))
         charm->setPhase(command, newPhase);
 }
 
@@ -1870,9 +2317,9 @@ void Player::zoneUpdate(uint32_t zoneId)
             m_WorldMap->getScript()->OnZoneChange(this, zoneId, oldzone);
 
         auto at = GetArea();
-        if (at && (at->team == AREAC_SANCTUARY || at->flags & AREA_SANCTUARY))
+        if (at && (at->team == AREAC_SANCTUARY || at->flags & AREA_FLAG_SANCTUARY))
         {
-            Unit* pUnit = (getTargetGuid() == 0) ? nullptr : (m_WorldMap ? m_WorldMap->getUnit(getTargetGuid()) : nullptr);
+            Unit* pUnit = (getTargetGuid() == 0) ? nullptr : (m_WorldMap ? getWorldMapUnit(getTargetGuid()) : nullptr);
             if (pUnit && m_duelPlayer != pUnit)
             {
                 eventAttackStop();
@@ -1939,16 +2386,16 @@ bool Player::hasOverlayUncovered(uint32_t overlayId)
 {
     if (auto overlay = sWorldMapOverlayStore.lookupEntry(overlayId))
     {
-        if (overlay->areaID && hasAreaExplored(AreaStorage::GetAreaById(overlay->areaID)))
+        if (overlay->areaID && hasAreaExplored(AreaStorage::getAreaById(overlay->areaID)))
             return true;
 
-        if (overlay->areaID_2 && hasAreaExplored(AreaStorage::GetAreaById(overlay->areaID_2)))
+        if (overlay->areaID_2 && hasAreaExplored(AreaStorage::getAreaById(overlay->areaID_2)))
             return true;
 
-        if (overlay->areaID_3 && hasAreaExplored(AreaStorage::GetAreaById(overlay->areaID_3)))
+        if (overlay->areaID_3 && hasAreaExplored(AreaStorage::getAreaById(overlay->areaID_3)))
             return true;
 
-        if (overlay->areaID_4 && hasAreaExplored(AreaStorage::GetAreaById(overlay->areaID_4)))
+        if (overlay->areaID_4 && hasAreaExplored(AreaStorage::getAreaById(overlay->areaID_4)))
             return true;
     }
 
@@ -1963,10 +2410,7 @@ void Player::eventExploration()
     if (!IsInWorld())
         return;
 
-    if (m_position.x > Map::Terrain::_maxX || m_position.x < Map::Terrain::_minX || m_position.y > Map::Terrain::_maxY || m_position.y < Map::Terrain::_minY)
-        return;
-
-    if (getWorldMap()->getCellByCoords(GetPositionX(), GetPositionY()) == nullptr)
+    if (m_position.x > visibility::Terrain::MaxX || m_position.x < visibility::Terrain::MinX || m_position.y > visibility::Terrain::MaxY || m_position.y < visibility::Terrain::MinY)
         return;
 
     if (auto areaTableEntry = this->GetArea())
@@ -1983,7 +2427,7 @@ void Player::eventExploration()
             addGroupUpdateFlag(GROUP_UPDATE_FULL);
 
             if (getGroup())
-                getGroup()->UpdateOutOfRangePlayer(this, true, nullptr);
+                getGroup()->UpdateOutOfRangePlayer(this, true);
         }
 
         if (areaTableEntry->zone == 0 && m_zoneId != areaTableEntry->id)
@@ -1997,10 +2441,10 @@ void Player::eventExploration()
 
         bool rest_on = false;
 
-        if (areaTableEntry->flags & AREA_CITY_AREA || areaTableEntry->flags & AREA_CITY)
+        if (areaTableEntry->flags & MapManagement::AreaManagement::AREA_FLAG_CAPITAL)
         {
             // check faction
-            if (areaTableEntry->team == AREAC_ALLIANCE_TERRITORY && isTeamAlliance() || (areaTableEntry->team == AREAC_HORDE_TERRITORY && isTeamHorde()))
+            if ((areaTableEntry->team == AREAC_ALLIANCE_TERRITORY && isTeamAlliance()) || (areaTableEntry->team == AREAC_HORDE_TERRITORY && isTeamHorde()))
                 rest_on = true;
             else if (areaTableEntry->team != AREAC_ALLIANCE_TERRITORY && areaTableEntry->team != AREAC_HORDE_TERRITORY)
                 rest_on = true;
@@ -2010,10 +2454,10 @@ void Player::eventExploration()
             //second AT check for subzones.
             if (areaTableEntry->zone)
             {
-                auto at2 = AreaStorage::GetAreaById(areaTableEntry->zone);
-                if (at2 && (at2->flags & AREA_CITY_AREA || at2->flags & AREA_CITY))
+                auto at2 = AreaStorage::getAreaById(areaTableEntry->zone);
+                if (at2 && (at2->flags & MapManagement::AreaManagement::AREA_FLAG_CAPITAL))
                 {
-                    if (at2->team == AREAC_ALLIANCE_TERRITORY && isTeamAlliance() || (at2->team == AREAC_HORDE_TERRITORY && isTeamHorde()))
+                    if ((at2->team == AREAC_ALLIANCE_TERRITORY && isTeamAlliance()) || (at2->team == AREAC_HORDE_TERRITORY && isTeamHorde()))
                         rest_on = true;
                     else if (at2->team != AREAC_ALLIANCE_TERRITORY && at2->team != AREAC_HORDE_TERRITORY)
                         rest_on = true;
@@ -2039,9 +2483,7 @@ void Player::eventExploration()
             uint32_t explore_xp = areaTableEntry->area_level * 10;
             explore_xp *= Util::float2int32(worldConfig.getFloatRate(RATE_EXPLOREXP));
 
-#if VERSION_STRING > TBC
             updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EXPLORE_AREA, getAreaId());
-#endif
 
             if (getLevel() < getMaxLevel() && explore_xp > 0)
             {
@@ -2058,7 +2500,7 @@ void Player::eventExploration()
 
 void Player::ejectFromInstance()
 {
-    if (getBGEntryPosition().isSet() && !IS_INSTANCE(getBGEntryMapId()))
+    if (hasValidBGEntryPoint() && !isInstance(getBGEntryMapId()))
         if (safeTeleport(getBGEntryMapId(), getBGEntryInstanceId(), getBGEntryPosition()))
             return;
 
@@ -2067,15 +2509,10 @@ void Player::ejectFromInstance()
 
 bool Player::exitInstance()
 {
-    if (getBGEntryPosition().isSet())
-    {
-        removeFromWorld();
-        safeTeleport(getBGEntryMapId(), getBGEntryInstanceId(), getBGEntryPosition());
+    if (!hasValidBGEntryPoint())
+        return false;
 
-        return true;
-    }
-
-    return false;
+    return safeTeleport(getBGEntryMapId(), getBGEntryInstanceId(), getBGEntryPosition());
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -2102,7 +2539,7 @@ std::string Player::getBanReason() const { return m_banreason; }
 GameObject* Player::getSelectedGo() const
 {
     if (m_GMSelectedGO)
-        return getWorldMap()->getGameObject(static_cast<uint32_t>(m_GMSelectedGO));
+        return getWorldMapGameObject(m_GMSelectedGO);
 
     return nullptr;
 }
@@ -2148,7 +2585,8 @@ void Player::sendSummonRequest(uint32_t requesterId, uint32_t zoneId, uint32_t m
     m_summonData.summonerId = requesterId;
     m_summonData.mapId = mapId;
 
-    m_session->SendPacket(SmsgSummonRequest(requesterId, zoneId, 120000).serialise().get());
+    SmsgSummonRequest managedPacket(requesterId, zoneId, 120000);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 void Player::setAFKReason(std::string reason) { afkReason = reason; }
@@ -2181,45 +2619,43 @@ bool Player::create(CharCreate& charCreateContent)
 {
     m_name = charCreateContent.name;
     AscEmu::Util::Strings::capitalize(m_name);
+    m_surname = charCreateContent.surname;
+    AscEmu::Util::Strings::capitalize(m_surname);
 
     //\todo: Zyres: we already have a method to check if the race/class combination is valid (somewhere in the char list generation).
     m_playerCreateInfo = sMySQLStore.getPlayerCreateInfo(charCreateContent._race, charCreateContent._class);
     if (m_playerCreateInfo == nullptr)
     {
         m_session->Disconnect();
-#if VERSION_STRING > TBC
-        if (charCreateContent._class == DEATHKNIGHT)
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && charCreateContent._class == DEATHKNIGHT)
             sLogger.failure("Account Name: {} tried to create a deathknight, however your playercreateinfo table does not support this class, please update your database.", m_session->GetAccountName());
         else
-#endif
             sLogger.failure("Account Name: {} tried to create an invalid character with race {} and class {}, if this is intended please update your playercreateinfo table inside your database.", m_session->GetAccountName(), charCreateContent._race, charCreateContent._class);
         return false;
     }
 
     // check that the account creates only new ones with available races, if we're making some
-#if VERSION_STRING > Classic
-    if (charCreateContent._race >= RACE_BLOODELF && !(m_session->_accountFlags & ACCOUNT_FLAG_XPACK_01))
-#else
-    if (charCreateContent._race >= RACE_TROLL)
-#endif
+    const bool raceLocked = WoW::isServerExpansion(WoW::Expansion::_Vanilla)
+        ? charCreateContent._race >= RACE_TROLL
+        : charCreateContent._race >= RACE_BLOODELF && !(m_session->_accountFlags & ACCOUNT_FLAG_XPACK_01);
+    if (raceLocked)
     {
+        sLogger.failure("Account {} tried to create race {}, but Account flag is {}!", m_session->GetAccountName(), charCreateContent._race, m_session->_accountFlags);
         m_session->Disconnect();
         return false;
     }
 
-#if VERSION_STRING > TBC
     // check that the account can create deathknights, if we're making one
-    if (charCreateContent._class == DEATHKNIGHT && !(m_session->_accountFlags & ACCOUNT_FLAG_XPACK_02))
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && (charCreateContent._class == DEATHKNIGHT && !(m_session->_accountFlags & ACCOUNT_FLAG_XPACK_02)))
     {
         sLogger.failure("Account {} tried to create a DeathKnight, but Account flag is {}!", m_session->GetAccountName(), m_session->_accountFlags);
         m_session->Disconnect();
         return false;
     }
-#endif
 
     m_mapId = m_playerCreateInfo->mapId;
     setZoneId(m_playerCreateInfo->zoneId);
-    m_position.ChangeCoords({ m_playerCreateInfo->positionX, m_playerCreateInfo->positionY, m_playerCreateInfo->positionZ, m_playerCreateInfo->orientation });
+    m_position.changeCoords({ m_playerCreateInfo->positionX, m_playerCreateInfo->positionY, m_playerCreateInfo->positionZ, m_playerCreateInfo->orientation });
 
     setBindPoint(m_playerCreateInfo->positionX, m_playerCreateInfo->positionY, m_playerCreateInfo->positionZ, m_playerCreateInfo->orientation, m_playerCreateInfo->mapId, m_playerCreateInfo->zoneId);
     m_isResting = 0;
@@ -2232,12 +2668,12 @@ bool Player::create(CharCreate& charCreateContent)
     if (!m_dbcRace || !m_dbcClass)
     {
         // information not found
-        sCheatLog.writefromsession(m_session, "tried to create invalid player with race %u and class %u, dbc m_playerCreateInfo not found", charCreateContent._race, charCreateContent._class);
+        sCheatLog.writefromsession(m_session, "Attempted character creation with invalid data. Race: {}, Class: {}. PlayerCreateInfo not found in DBC.", charCreateContent._race, charCreateContent._class);
         m_session->Disconnect();
         return false;
     }
 
-    if (m_dbcRace->team_id == 7)
+    if (m_dbcRace->teamId == 7)
         m_team = 0;
     else
         m_team = 1;
@@ -2247,27 +2683,26 @@ bool Player::create(CharCreate& charCreateContent)
     //memcpy(m_taxiMask, m_playerCreateInfo->taximask, sizeof(m_taxiMask));
 
     if (auto playerClassLevelStats = sMySQLStore.getPlayerClassLevelStats(1, charCreateContent._class))
+    {
         setMaxHealth(playerClassLevelStats->health);
+        setMaxPower(POWER_TYPE_MANA, playerClassLevelStats->mana);     // the new character starts with full mana
+    }
     else
         sLogger.failure("No class levelstats found!");
 
     if (const auto raceEntry = sChrRacesStore.lookupEntry(charCreateContent._race))
-        setFaction(raceEntry->faction_id);
+        setFaction(raceEntry->factionId);
     else
         setFaction(0);
 
-#if VERSION_STRING > TBC
-    if (charCreateContent._class != DEATHKNIGHT || worldConfig.player.playerStartingLevel > 55)
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) || charCreateContent._class != DEATHKNIGHT || worldConfig.player.playerStartingLevel > 55)
     {
         setLevel(worldConfig.player.playerStartingLevel);
     }
-#if VERSION_STRING > TBC
     else
     {
         setLevel(55);
     }
-#endif
 
     setRace(charCreateContent._race);
     setClass(charCreateContent._class);
@@ -2311,12 +2746,12 @@ bool Player::create(CharCreate& charCreateContent)
     // add dbc items
     if (const auto charStartOutfitEntry = getStartOutfitByRaceClass(charCreateContent._race, charCreateContent._class, charCreateContent.gender))
     {
-        for (uint8_t j = 0; j < OUTFIT_ITEMS; ++j)
+        for (int32_t const rawItemId : charStartOutfitEntry->itemId)
         {
-            if (charStartOutfitEntry->ItemId[j] <= 0)
+            if (rawItemId <= 0)
                 continue;
 
-            const uint32_t itemId = charStartOutfitEntry->ItemId[j];
+            auto const itemId = static_cast<uint32_t>(rawItemId);
 
             const auto itemProperties = sMySQLStore.getItemProperties(itemId);
             if (!itemProperties)
@@ -2336,11 +2771,11 @@ bool Player::create(CharCreate& charCreateContent)
                 if (itemProperties->InventoryType == 0)
                 {
                     if (const auto itemDB2Properties = sItemStore.lookupEntry(itemId))
-                        itemSlot = getItemInterface()->GetItemSlotByType(itemDB2Properties->InventoryType);
+                        itemSlot = getItemInterface()->GetItemSlotByType(itemDB2Properties->inventoryType);
                 }
                 else
                 {
-                    itemSlot = getItemInterface()->GetItemSlotByType(itemProperties->InventoryType);
+                    itemSlot = getItemInterface()->GetItemSlotByType(itemProperties);
                 }
 
                 //use safeadd only for equipmentset items... all other items will go to a free bag slot.
@@ -2395,7 +2830,9 @@ WDB::Structures::ChrRacesEntry const* Player::getDbcRaceEntry() { return m_dbcRa
 WDB::Structures::ChrClassesEntry const* Player::getDbcClassEntry() { return m_dbcClass; };
 
 utf8_string Player::getName() const { return m_name; }
-void Player::setName(utf8_string name) { m_name = name; }
+void Player::setName(utf8_string name) { m_name = std::move(name); }
+utf8_string Player::getSurname() const { return m_surname; }
+void Player::setSurname(std::string surname) { m_surname = std::move(surname); }
 
 uint32_t Player::getLoginFlag() const { return m_loginFlag; }
 void Player::setLoginFlag(uint32_t flag) { m_loginFlag = flag; }
@@ -2407,12 +2844,12 @@ void Player::setInitialDisplayIds(uint8_t gender, uint8_t race)
         switch (gender)
         {
             case GENDER_MALE:
-                setDisplayId(raceEntry->model_male);
-                setNativeDisplayId(raceEntry->model_male);
+                setDisplayId(raceEntry->modelMale);
+                setNativeDisplayId(raceEntry->modelMale);
                 break;
             case GENDER_FEMALE:
-                setDisplayId(raceEntry->model_female);
-                setNativeDisplayId(raceEntry->model_female);
+                setDisplayId(raceEntry->modelFemale);
+                setNativeDisplayId(raceEntry->modelFemale);
                 break;
             default:
                 sLogger.failure("Gender {} is not valid for Player charecters!", gender);
@@ -2450,11 +2887,12 @@ void Player::applyLevelInfo(uint32_t newLevel)
             calcStat(i);
         }
 
-#if VERSION_STRING >= WotLK
-        for (uint8_t i = 0; i < INVENTORY_SLOT_BAG_END; ++i)
-            if (Item* pItem = getItemInterface()->GetInventoryItem(i))
-                applyItemMods(pItem, i, true, false, true);
-#endif
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            for (uint8_t i = 0; i < INVENTORY_SLOT_BAG_END; ++i)
+                if (Item* pItem = getItemInterface()->GetInventoryItem(i))
+                    applyItemMods(pItem, i, true, false, true);
+        }
         updateStats();
 
         setHealth(getMaxHealth());
@@ -2462,9 +2900,8 @@ void Player::applyLevelInfo(uint32_t newLevel)
         setPower(POWER_TYPE_MANA, getMaxPower(POWER_TYPE_MANA));
         setPower(POWER_TYPE_FOCUS, getMaxPower(POWER_TYPE_FOCUS));
         setPower(POWER_TYPE_ENERGY, getMaxPower(POWER_TYPE_ENERGY));
-#if VERSION_STRING >= WotLK
-        setPower(POWER_TYPE_RUNES, getMaxPower(POWER_TYPE_RUNES));
-#endif
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            setPower(POWER_TYPE_RUNES, getMaxPower(POWER_TYPE_RUNES));
 
         sendLevelupInfoPacket(
             newLevel,
@@ -2477,10 +2914,9 @@ void Player::applyLevelInfo(uint32_t newLevel)
             m_levelInfo->Stat[STAT_SPIRIT] - previousLevelInfo->Stat[STAT_SPIRIT]);
     }
 
-#if VERSION_STRING >= TBC
     // Classic does not have any level dependant flight paths
-    initTaxiNodesForLevel();
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        initTaxiNodesForLevel();
 
     updateSkillMaximumValues();
 
@@ -2491,10 +2927,9 @@ void Player::applyLevelInfo(uint32_t newLevel)
 
     m_playerInfo->lastLevel = previousLevel;
 
-#if VERSION_STRING >= WotLK
     updateGlyphs();
     updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_REACH_LEVEL);
-#endif
+    startAchievementCriteria(Achievements::StartReachLevel, getLevel());
 
     if (m_firstLogin)
         sHookInterface.OnFirstEnterWorld(this);
@@ -2512,9 +2947,18 @@ void Player::applyLevelInfo(uint32_t newLevel)
         }
     }
 
-    smsg_TalentsInfo(false);
+    sendTalentsInfo();
 
     m_playedTime[0] = 0;
+
+    // creatures with a level range show the new level at once
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Legion) && IsInWorld() && newLevel != previousLevel)
+    {
+        const uint32_t levelIndex = Version::layouts().unit.index(UnitField::Level);
+        for (const auto& inRangeObject : getInRangeObjectsSet())
+            if (auto* creature = inRangeObject != nullptr ? inRangeObject->ToCreature() : nullptr; CreatureLevelTuning::isScaling(creature))
+                creature->forceBuildUpdateValueForField(levelIndex, this);
+    }
 }
 
 bool Player::isClassMage() const { return false; }
@@ -2534,11 +2978,11 @@ PlayerTeam Player::getBgTeam() const { return m_bgTeam == TEAM_ALLIANCE ? TEAM_A
 void Player::setTeam(uint32_t team) { m_team = team; m_bgTeam = team; }
 void Player::setBgTeam(uint32_t team) { m_bgTeam = team; }
 
-uint32_t Player::getInitialTeam() const { return m_dbcRace->team_id == 7 ? TEAM_ALLIANCE : TEAM_HORDE; }
+uint32_t Player::getInitialTeam() const { return m_dbcRace->teamId == 7 ? TEAM_ALLIANCE : TEAM_HORDE; }
 
 void Player::resetTeam()
 {
-    m_team = m_dbcRace->team_id == 7 ? TEAM_ALLIANCE : TEAM_HORDE;
+    m_team = m_dbcRace->teamId == 7 ? TEAM_ALLIANCE : TEAM_HORDE;
     m_bgTeam = m_team;
 }
 
@@ -2644,17 +3088,17 @@ CachedCharacterInfo* Player::getPlayerInfo() const { return m_playerInfo; }
 
 void Player::changeLooks(uint64_t guid, uint8_t gender, uint8_t skin, uint8_t face, uint8_t hairStyle, uint8_t hairColor, uint8_t facialHair)
 {
-    auto result = CharacterDatabase.Query("SELECT bytes2 FROM `characters` WHERE guid = '%u'", static_cast<uint32_t>(guid));
+    auto result = CharacterDatabase.query("SELECT bytes2 FROM `characters` WHERE guid = '%u'", static_cast<uint32_t>(guid));
     if (!result)
         return;
 
-    Field* fields = result->Fetch();
+    Field* fields = result->fetch();
 
     uint32_t player_bytes2 = fields[0].asUint32();
     player_bytes2 &= ~0xFF;
     player_bytes2 |= facialHair;
 
-    CharacterDatabase.Execute("UPDATE `characters` SET gender = '%u', bytes = '%u', bytes2 = '%u' WHERE guid = '%u'", gender, skin | (face << 8) | (hairStyle << 16) | (hairColor << 24), player_bytes2, (uint32_t)guid);
+    CharacterDatabase.execute("UPDATE `characters` SET gender = '%u', bytes = '%u', bytes2 = '%u' WHERE guid = '%u'", gender, skin | (face << 8) | (hairStyle << 16) | (hairColor << 24), player_bytes2, (uint32_t)guid);
 }
 
 void Player::changeLanguage(uint64_t guid, uint8_t race)
@@ -2689,101 +3133,111 @@ void Player::changeLanguage(uint64_t guid, uint8_t race)
                 return 7341;
             case SKILL_LANG_GUTTERSPEAK:
                 return 17737;
-#if VERSION_STRING >= TBC
             case SKILL_LANG_DRAENEI:
                 return 29932;
-#endif
-#if VERSION_STRING >= Cata
             case SKILL_LANG_GOBLIN:
                 return 69269;
             case SKILL_LANG_GILNEAN:
                 return 69270;
-#endif
-#if VERSION_STRING >= Mop
             case SKILL_LANG_PANDAREN_NEUTRAL:
                 return 108127;
             case SKILL_LANG_PANDAREN_ALLIANCE:
                 return 108130;
             case SKILL_LANG_PANDAREN_HORDE:
                 return 108131;
-#endif
         }
 
         return 0;
     };
 
-#if VERSION_STRING < TBC
-    CharacterDatabase.Execute("DELETE FROM `playerspells` WHERE GUID = '%u' AND SpellID IN ('%u', '%u', '%u', '%u', '%u','%u', '%u', '%u', '%u');", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH), getSpellIdForLanguage(SKILL_LANG_TAURAHE), getSpellIdForLanguage(SKILL_LANG_TROLL), getSpellIdForLanguage(SKILL_LANG_GUTTERSPEAK), getSpellIdForLanguage(SKILL_LANG_THALASSIAN), getSpellIdForLanguage(SKILL_LANG_COMMON), getSpellIdForLanguage(SKILL_LANG_DARNASSIAN), getSpellIdForLanguage(SKILL_LANG_DWARVEN), getSpellIdForLanguage(SKILL_LANG_GNOMISH));
-#elif VERSION_STRING < Cata
-    CharacterDatabase.Execute("DELETE FROM `playerspells` WHERE GUID = '%u' AND SpellID IN ('%u', '%u', '%u', '%u', '%u','%u', '%u', '%u', '%u', '%u');", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH), getSpellIdForLanguage(SKILL_LANG_TAURAHE), getSpellIdForLanguage(SKILL_LANG_TROLL), getSpellIdForLanguage(SKILL_LANG_GUTTERSPEAK), getSpellIdForLanguage(SKILL_LANG_THALASSIAN), getSpellIdForLanguage(SKILL_LANG_COMMON), getSpellIdForLanguage(SKILL_LANG_DARNASSIAN), getSpellIdForLanguage(SKILL_LANG_DRAENEI), getSpellIdForLanguage(SKILL_LANG_DWARVEN), getSpellIdForLanguage(SKILL_LANG_GNOMISH));
-#elif VERSION_STRING == Cata
-    CharacterDatabase.Execute("DELETE FROM `playerspells` WHERE GUID = '%u' AND SpellID IN ('%u', '%u', '%u', '%u', '%u','%u', '%u', '%u', '%u', '%u');", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH), getSpellIdForLanguage(SKILL_LANG_TAURAHE), getSpellIdForLanguage(SKILL_LANG_TROLL), getSpellIdForLanguage(SKILL_LANG_GUTTERSPEAK), getSpellIdForLanguage(SKILL_LANG_THALASSIAN), getSpellIdForLanguage(SKILL_LANG_COMMON), getSpellIdForLanguage(SKILL_LANG_DARNASSIAN), getSpellIdForLanguage(SKILL_LANG_DRAENEI), getSpellIdForLanguage(SKILL_LANG_DWARVEN), getSpellIdForLanguage(SKILL_LANG_GNOMISH), getSpellIdForLanguage(SKILL_LANG_GILNEAN), getSpellIdForLanguage(SKILL_LANG_GOBLIN));
-#elif VERSION_STRING == Mop
-    CharacterDatabase.Execute("DELETE FROM `playerspells` WHERE GUID = '%u' AND SpellID IN ('%u', '%u', '%u', '%u', '%u','%u', '%u', '%u', '%u', '%u');", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH), getSpellIdForLanguage(SKILL_LANG_TAURAHE), getSpellIdForLanguage(SKILL_LANG_TROLL), getSpellIdForLanguage(SKILL_LANG_GUTTERSPEAK), getSpellIdForLanguage(SKILL_LANG_THALASSIAN), getSpellIdForLanguage(SKILL_LANG_COMMON), getSpellIdForLanguage(SKILL_LANG_DARNASSIAN), getSpellIdForLanguage(SKILL_LANG_DRAENEI), getSpellIdForLanguage(SKILL_LANG_DWARVEN), getSpellIdForLanguage(SKILL_LANG_GNOMISH), getSpellIdForLanguage(SKILL_LANG_GILNEAN), getSpellIdForLanguage(SKILL_LANG_GOBLIN), getSpellIdForLanguage(SKILL_LANG_PANDAREN_NEUTRAL), getSpellIdForLanguage(SKILL_LANG_PANDAREN_ALLIANCE), getSpellIdForLanguage(SKILL_LANG_PANDAREN_HORDE));
-#endif
+    std::vector<uint32_t> languageSpellIds =
+    {
+        getSpellIdForLanguage(SKILL_LANG_ORCISH),
+        getSpellIdForLanguage(SKILL_LANG_TAURAHE),
+        getSpellIdForLanguage(SKILL_LANG_TROLL),
+        getSpellIdForLanguage(SKILL_LANG_GUTTERSPEAK),
+        getSpellIdForLanguage(SKILL_LANG_THALASSIAN),
+        getSpellIdForLanguage(SKILL_LANG_COMMON),
+        getSpellIdForLanguage(SKILL_LANG_DARNASSIAN),
+        getSpellIdForLanguage(SKILL_LANG_DWARVEN),
+        getSpellIdForLanguage(SKILL_LANG_GNOMISH),
+    };
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        languageSpellIds.push_back(getSpellIdForLanguage(SKILL_LANG_DRAENEI));
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        languageSpellIds.push_back(getSpellIdForLanguage(SKILL_LANG_GILNEAN));
+        languageSpellIds.push_back(getSpellIdForLanguage(SKILL_LANG_GOBLIN));
+    }
+
+    std::ostringstream spellIdList;
+    for (size_t i = 0; i < languageSpellIds.size(); ++i)
+    {
+        if (i != 0)
+            spellIdList << ", ";
+
+        spellIdList << languageSpellIds[i];
+    }
+
+    CharacterDatabase.execute("DELETE FROM `playerspells` WHERE GUID = '%u' AND SpellID IN (%s);", static_cast<uint32_t>(guid), spellIdList.str().c_str());
+    
     switch (race)
     {
         case RACE_DWARF:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_DWARVEN));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_DWARVEN));
             break;
-#if VERSION_STRING > Classic
         case RACE_DRAENEI:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_DRAENEI));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_DRAENEI));
             break;
-#endif
         case RACE_GNOME:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_GNOMISH));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_GNOMISH));
             break;
         case RACE_NIGHTELF:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_DARNASSIAN));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_DARNASSIAN));
             break;
         case RACE_UNDEAD:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_GUTTERSPEAK));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_GUTTERSPEAK));
             break;
         case RACE_TAUREN:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_TAURAHE));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_TAURAHE));
             break;
         case RACE_TROLL:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_TROLL));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_TROLL));
             break;
-#if VERSION_STRING > Classic
         case RACE_BLOODELF:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_THALASSIAN));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_THALASSIAN));
             break;
-#endif
-#if VERSION_STRING >= Cata
         case RACE_WORGEN:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_GILNEAN));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_GILNEAN));
             break;
         case RACE_GOBLIN:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_GOBLIN));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_GOBLIN));
             break;
-#endif
-#if VERSION_STRING >= Mop
         case RACE_PANDAREN_NEUTRAL:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_PANDAREN_NEUTRAL));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_PANDAREN_NEUTRAL));
             break;
         case RACE_PANDAREN_ALLIANCE:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_PANDAREN_ALLIANCE));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_COMMON));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_PANDAREN_ALLIANCE));
             break;
         case RACE_PANDAREN_HORDE:
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
-            CharacterDatabase.Execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_PANDAREN_HORDE));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_ORCISH));
+            CharacterDatabase.execute("INSERT INTO `playerspells` (GUID, SpellID) VALUES ('%u', '%u')", static_cast<uint32_t>(guid), getSpellIdForLanguage(SKILL_LANG_PANDAREN_HORDE));
             break;
-#endif
     }
 }
 
@@ -2791,105 +3245,55 @@ void Player::sendInitialLogonPackets()
 {
     sLogger.debug("Player {} gets prepared for login.", getName());
 
-#if VERSION_STRING == Mop
-    m_session->SendPacket(SmsgBindPointUpdate(getBindPosition(), getBindMapId(), getBindZoneId()).serialise().get());
+    SmsgBindPointUpdate bindPointPacket(getBindPosition(), getBindMapId(), getBindZoneId());
+    m_session->sendManagedPacket(bindPointPacket);
 
     std::vector<uint32_t> tutorials;
     for (auto tutorial : m_tutorials)
         tutorials.push_back(tutorial);
 
-    m_session->SendPacket(SmsgTutorialFlags(tutorials).serialise().get());
+    SmsgTutorialFlags tutorialPacket(tutorials);
+    m_session->sendManagedPacket(tutorialPacket);
 
-    smsg_TalentsInfo(false);
+    sendTalentsInfo();
 
-    WorldPacket data(SMSG_WORLD_SERVER_INFO, 4 + 4 + 1 + 1);
-    data.writeBit(0);
-    data.writeBit(0);
-    data.writeBit(0);
-    data.writeBit(0);
-    data.flushBits();
-
-    data << uint8_t(0);
-    data << uint32_t(0);       // reset weekly quest time
-    data << uint32_t(0);
-    getSession()->SendPacket(&data);
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        SmsgWorldServerInfo worldServerInfoPacket;
+        getSession()->sendManagedPacket(worldServerInfoPacket);
+    }
 
     sendSmsgInitialSpells();
 
-    getSession()->SendPacket(SmsgSendUnlearnSpells().serialise().get());
+    SmsgSendUnlearnSpells unlearnPacket;
+    m_session->sendManagedPacket(unlearnPacket);
 
     sendActionBars(0);
 
     sendSmsgInitialFactions();
 
-    data.Initialize(SMSG_LOAD_EQUIPMENT_SET);
-    data.writeBits(0, 19);
-    getSession()->SendPacket(&data);
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        SmsgLoadEquipmentSet equipmentSetPacket;
+        getSession()->sendManagedPacket(equipmentSetPacket);
+    }
 
-    m_session->SendPacket(SmsgLoginSetTimeSpeed(Util::getGameTime(), 0.0166666669777748f).serialise().get());
-
-    updateSpeed();
-
-    m_session->SendPacket(SmsgUpdateWorldState(0xC77, worldConfig.arena.arenaProgress, 0xF3D, worldConfig.arena.arenaSeason).serialise().get());
-
-    data.Initialize(SMSG_SET_FORCED_REACTIONS, 1 + 4 + 4);
-    data.writeBits(0, 6);
-    data.flushBits();
-    getSession()->SendPacket(&data);
-
-    data.Initialize(SMSG_SETUP_CURRENCY, 3 + 1 + 4 + 4 + 4 + 4);
-    data.writeBits(0, 21);
-    getSession()->SendPacket(&data);
-
-    WoWGuid guid = getGuid();
-    data.Initialize(SMSG_MOVE_SET_ACTIVE_MOVER);
-    data.writeBit(guid[5]);
-    data.writeBit(guid[1]);
-    data.writeBit(guid[4]);
-    data.writeBit(guid[2]);
-    data.writeBit(guid[3]);
-    data.writeBit(guid[7]);
-    data.writeBit(guid[0]);
-    data.writeBit(guid[6]);
-
-    data.WriteByteSeq(guid[4]);
-    data.WriteByteSeq(guid[6]);
-    data.WriteByteSeq(guid[2]);
-    data.WriteByteSeq(guid[0]);
-    data.WriteByteSeq(guid[3]);
-    data.WriteByteSeq(guid[7]);
-    data.WriteByteSeq(guid[5]);
-    data.WriteByteSeq(guid[1]);
-    getSession()->SendPacket(&data);
-
-#else
-    m_session->SendPacket(SmsgBindPointUpdate(getBindPosition(), getBindMapId(), getBindZoneId()).serialise().get());
-
-    std::vector<uint32_t> tutorials;
-    for (auto tutorial : m_tutorials)
-        tutorials.push_back(tutorial);
-
-    m_session->SendPacket(SmsgTutorialFlags(tutorials).serialise().get());
-
-#if VERSION_STRING > TBC
-    smsg_TalentsInfo(false);
-#endif
-
-    sendSmsgInitialSpells();
-
-    m_session->SendPacket(SmsgSendUnlearnSpells().serialise().get());
-
-    sendActionBars(0);
-    sendSmsgInitialFactions();
-
-    m_session->SendPacket(SmsgLoginSetTimeSpeed(Util::getGameTime(), 0.0166666669777748f).serialise().get());
+    SmsgLoginSetTimeSpeed timeSpeedPacket(Util::getGameTime(), 0.0166666669777748f);
+    m_session->sendManagedPacket(timeSpeedPacket);
 
     updateSpeed();
 
-#if VERSION_STRING > TBC
-    m_session->SendPacket(SmsgUpdateWorldState(0xC77, worldConfig.arena.arenaProgress, 0xF3D, worldConfig.arena.arenaSeason).serialise().get());
-#endif
-#endif
+    SmsgUpdateWorldState worldStatePacket(0xC77, worldConfig.arena.arenaProgress, 0xF3D, worldConfig.arena.arenaSeason);
+    m_session->sendManagedPacket(worldStatePacket);
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        sendSmsgSetupCurrency();
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        SmsgSetActiveMover moverPacket(getGuid());
+        getSession()->sendManagedPacket(moverPacket);
+    }
 
     sLogger.info("WORLD: Sent initial logon packets for {}.", getName());
 }
@@ -2904,7 +3308,10 @@ void Player::removePendingPlayer()
     if (m_session)
     {
         uint8_t respons = E_CHAR_LOGIN_NO_CHARACTER;
-        sendPacket(SmsgCharacterLoginFailed(respons).serialise().get());
+
+        SmsgCharacterLoginFailed managedPacket(respons);
+        m_session->sendManagedPacket(managedPacket);
+
         m_session->m_loggingInPlayer = nullptr;
     }
 
@@ -2932,6 +3339,12 @@ void Player::sendPacket(WorldPacket* packet)
         m_session->SendPacket(packet);
 }
 
+void Player::sendManagedPacket(ManagedPacket& packet)
+{
+    if (m_session != nullptr)
+        m_session->sendManagedPacket(packet);
+}
+
 void Player::outPacketToSet(uint16_t opcode, uint16_t length, const void* data, bool sendToSelf)
 {
     if (!IsInWorld())
@@ -2940,20 +3353,18 @@ void Player::outPacketToSet(uint16_t opcode, uint16_t length, const void* data, 
     if (sendToSelf)
         outPacket(opcode, length, data);
 
-    for (const auto& objectPlayer : getInRangePlayersSet())
+    thread_local std::vector<Player*> s_recipients;
+    m_WorldMap->collectVisibilityRecipientsForObject(GetNewGUID(), s_recipients);
+
+    for (Player* player : s_recipients)
     {
-        if (Player* player = static_cast<Player*>(objectPlayer))
-        {
-            if (m_isGmInvisible)
-            {
-                if (player->getSession()->hasPermissions())
-                    player->outPacket(opcode, length, data);
-            }
-            else
-            {
-                player->outPacket(opcode, length, data);
-            }
-        }
+        if (!player || player == this || player->getSession() == nullptr)
+            continue;
+
+        if (m_isGmInvisible && !player->getSession()->hasPermissions())
+            continue;
+
+        player->outPacket(opcode, length, data);
     }
 }
 
@@ -2965,32 +3376,30 @@ void Player::sendMessageToSet(WorldPacket* data, bool sendToSelf, bool sendToOwn
     if (sendToSelf)
         sendPacket(data);
 
-    for (const auto& objectPlayer : getInRangePlayersSet())
+    thread_local std::vector<Player*> s_recipients;
+    m_WorldMap->collectVisibilityRecipientsForObject(GetNewGUID(), s_recipients);
+
+    for (Player* player : s_recipients)
     {
-        if (Player* player = static_cast<Player*>(objectPlayer))
+        if (!player || player == this || player->getSession() == nullptr)
+            continue;
+
+        if (sendToOwnTeam && player->getTeam() != getTeam())
+            continue;
+
+        if (!player->isInSamePhase(this))
+            continue;
+
+        if (data->getOpcode() != SMSG_MESSAGECHAT)
         {
-            if (player->getSession() == nullptr)
+            if (m_isGmInvisible && !player->getSession()->hasPermissions())
                 continue;
 
-            if (sendToOwnTeam && player->getTeam() != getTeam())
-                continue;
-
-            if ((player->GetPhase() & GetPhase()) == 0)
-                continue;
-
-            if (data->GetOpcode() != SMSG_MESSAGECHAT)
-            {
-                if (m_isGmInvisible && !player->getSession()->hasPermissions())
-                    continue;
-
-                if (player->isVisibleObject(getGuid()))
-                    player->sendPacket(data);
-            }
-            else
-            {
-                if (!player->isIgnored(getGuidLow()))
-                    player->sendPacket(data);
-            }
+            player->sendPacket(data);
+        }
+        else if (!player->isIgnored(getGuidLow()))
+        {
+            player->sendPacket(data);
         }
     }
 }
@@ -3059,11 +3468,10 @@ bool Player::compressAndSendUpdateBuffer(uint32_t size, const uint8_t* update_bu
     // fill in the full size of the compressed stream
     *(uint32_t*)&buffer[0] = size;
 
-#if VERSION_STRING < Cata
-    m_session->OutPacket(SMSG_COMPRESSED_UPDATE_OBJECT, static_cast<uint16_t>(stream.total_out) + 4, buffer.get());
-#else
-    m_session->OutPacket(SMSG_UPDATE_OBJECT, static_cast<uint16_t>(stream.total_out) + 4, buffer.get());
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        m_session->OutPacket(SMSG_COMPRESSED_UPDATE_OBJECT, static_cast<uint16_t>(stream.total_out) + 4, buffer.get());
+    else
+        m_session->OutPacket(SMSG_UPDATE_OBJECT, static_cast<uint16_t>(stream.total_out) + 4, buffer.get());
 
     return true;
 }
@@ -3083,236 +3491,232 @@ UpdateMask Player::m_visibleUpdateMask;
 
 void Player::initVisibleUpdateBits()
 {
-#if VERSION_STRING == Mop
-    Player::m_visibleUpdateMask.SetCount(getSizeOfStructure(WoWPlayer));
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, guid) + 1);
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, data));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, data) + 1);
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, field_type.raw));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, entry));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, dynamic_field));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, scale_x));
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, charm_guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, charm_guid) + 1);
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, summon_guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, summon_guid) + 1);
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, charmed_by_guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, charmed_by_guid) + 1);
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, target_guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, target_guid) + 1);
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, channel_object_guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, channel_object_guid) + 1);
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, health));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_1));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_2));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_3));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_4));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_5));
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_health));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_1));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_2));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_3));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_4));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_5));
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_slot_display, 0));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_slot_display, 1));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_slot_display, 2));
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, level));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, faction_template));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, field_bytes_0));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, unit_flags));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, unit_flags_2));
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, base_attack_time, 0));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, base_attack_time, 1));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, bounding_radius));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, combat_reach));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, display_id));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, native_display_id));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, mount_display_id));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, field_bytes_1));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, pet_number));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, pet_name_timestamp));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, channel_object_guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, channel_object_guid) + 1);
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, channel_spell));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, mod_cast_speed));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, npc_flags));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, hover_height));
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, player_flags));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, player_bytes));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, player_bytes_2));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, player_bytes_3));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, guild_timestamp));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, duel_team));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, duel_arbiter));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, duel_arbiter) + 1);
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, guild_rank));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, guild_level));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, base_mana));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, field_bytes_2));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, aura_state));
-
-    for (uint16_t i = 0; i < EQUIPMENT_SLOT_END; ++i)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
     {
-        uint32_t offset = i * 2;
+        Player::m_visibleUpdateMask.SetCount(Version::layouts().player.valueCount());
 
-        Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, visible_items) + offset);
-        Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, visible_items) + 1 + offset);
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::Guid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::Guid) + 1);
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::Data));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::Data) + 1);
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::FieldType));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::Entry));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::DynamicField));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::ScaleX));
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::CharmGuid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::CharmGuid) + 1);
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::SummonGuid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::SummonGuid) + 1);
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::CharmedByGuid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::CharmedByGuid) + 1);
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::TargetGuid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::TargetGuid) + 1);
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::ChannelObjectGuid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::ChannelObjectGuid) + 1);
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Health));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power1));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power2));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power3));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power4));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power5));
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxHealth));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower1));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower2));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower3));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower4));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower5));
+
+        // every value of the visible item slots, 6.x+ carries two per slot
+        for (uint16_t i = 0; i < Version::fieldCount(UnitField::VirtualItemSlotDisplay); ++i)
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::VirtualItemSlotDisplay, i));
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Level));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::FactionTemplate));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::FieldBytes0));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::UnitFlags));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::UnitFlags2));
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::BaseAttackTime, 0));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::BaseAttackTime, 1));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::BoundingRadius));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::CombatReach));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::DisplayId));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::NativeDisplayId));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MountDisplayId));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::FieldBytes1));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::PetNumber));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::PetNameTimestamp));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::ChannelObjectGuid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::ChannelObjectGuid) + 1);
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::ChannelSpell));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::ModCastSpeed));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::NpcFlags));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::HoverHeight));
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::PlayerFlags));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::PlayerBytes));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::PlayerBytes2));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::PlayerBytes3));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::GuildTimestamp));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::DuelTeam));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::DuelArbiter));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::DuelArbiter) + 1);
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::GuildRank));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::GuildLevel));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::BaseMana));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::FieldBytes2));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::AuraState));
+
+        for (uint16_t i = 0; i < EQUIPMENT_SLOT_END; ++i)
+        {
+            uint32_t offset = i * 2;
+
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::VisibleItems) + offset);
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::VisibleItems) + 1 + offset);
+        }
+
+        uint16_t questIdOffset = 15;
+        for (uint32_t i = Version::layouts().player.index(PlayerField::Quests); i < Version::layouts().player.index(PlayerField::VisibleItems); i += questIdOffset)
+            Player::m_visibleUpdateMask.SetBit(i);
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::ChosenTitle));
     }
-
-    uint16_t questIdOffset = 5;
-    for (uint16_t i = getOffsetForStructuredField(WoWPlayer, quests); i < getOffsetForStructuredField(WoWPlayer, visible_items); i += questIdOffset)
-        Player::m_visibleUpdateMask.SetBit(i);
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, chosen_title));
-
-#else
-    Player::m_visibleUpdateMask.SetCount(getSizeOfStructure(WoWPlayer));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, guid) + 1);
-#if VERSION_STRING < Cata
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, type));
-#else
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, field_type.raw));
-#endif
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, entry));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWObject, scale_x));
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, summon_guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, summon_guid) + 1);
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, target_guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, target_guid) + 1);
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, health));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_1));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_2));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_3));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_4));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_5));
-#if VERSION_STRING == WotLK
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_6));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, power_7));
-#endif
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_health));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_1));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_2));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_3));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_4));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_5));
-#if VERSION_STRING == WotLK
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_6));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, max_power_7));
-#endif
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_slot_display, 0));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_slot_display, 1));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_slot_display, 2));
-
-#if VERSION_STRING <= TBC
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_info, 0));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_info, 0) + 1);
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_info, 1));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_info, 1) + 1);
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_info, 2));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, virtual_item_info, 2) + 1);
-#endif
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, level));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, faction_template));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, field_bytes_0));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, unit_flags));
-#if VERSION_STRING != Classic
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, unit_flags_2));
-#endif
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, base_attack_time, 0));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredArrayField(WoWUnit, base_attack_time, 1) + 1);
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, bounding_radius));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, combat_reach));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, display_id));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, native_display_id));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, mount_display_id));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, field_bytes_1));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, pet_number));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, pet_name_timestamp));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, channel_object_guid));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, channel_object_guid) + 1);
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, channel_spell));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, dynamic_flags));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, npc_flags));
-#if VERSION_STRING > TBC
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, hover_height));
-#endif
-
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, player_flags));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, player_bytes));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, player_bytes_2));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, player_bytes_3));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, guild_timestamp));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, duel_team));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, duel_arbiter));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, duel_arbiter) + 1);
-#if VERSION_STRING < Cata
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, guild_id));
-#endif
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, guild_rank));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, base_mana));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, field_bytes_2));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWUnit, aura_state));
-
-#if VERSION_STRING == TBC
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWGameObject, display_id));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWGameObject, flags));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWGameObject, state));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWGameObject, level));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWGameObject, art_kit));
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWGameObject, animation_progress));
-#endif
-
-    for (uint16_t i = 0; i < EQUIPMENT_SLOT_END; ++i)
+    else
     {
-#if VERSION_STRING > TBC
-        uint32_t offset = i * 2;
-#else
-        uint32_t offset = i * 16;
-#endif
-        // visible_items includes creator guid, so add + 2 since we are not sending that as update field
-        Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, visible_items) + 2 + offset);
-        Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, visible_items) + 2 + 1 + offset);
+        Player::m_visibleUpdateMask.SetCount(Version::layouts().player.valueCount());
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::Guid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::Guid) + 1);
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::Type));
+        else
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::FieldType));
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::Entry));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().object.index(ObjectField::ScaleX));
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::SummonGuid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::SummonGuid) + 1);
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::TargetGuid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::TargetGuid) + 1);
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Health));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power1));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power2));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power3));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power4));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power5));
+        if (WoW::isServerExpansion(WoW::Expansion::_WotLK))
+        {
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power6));
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Power7));
+        }
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxHealth));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower1));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower2));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower3));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower4));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower5));
+        if (WoW::isServerExpansion(WoW::Expansion::_WotLK))
+        {
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower6));
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MaxPower7));
+        }
+
+        // every value of the visible item slots, 6.x+ carries two per slot
+        for (uint16_t i = 0; i < Version::fieldCount(UnitField::VirtualItemSlotDisplay); ++i)
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::VirtualItemSlotDisplay, i));
+
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::VirtualItemInfo, 0));
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::VirtualItemInfo, 0) + 1);
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::VirtualItemInfo, 1));
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::VirtualItemInfo, 1) + 1);
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::VirtualItemInfo, 2));
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::VirtualItemInfo, 2) + 1);
+        }
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::Level));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::FactionTemplate));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::FieldBytes0));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::UnitFlags));
+        if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::UnitFlags2));
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::BaseAttackTime, 0));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::BaseAttackTime, 1) + 1);
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::BoundingRadius));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::CombatReach));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::DisplayId));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::NativeDisplayId));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::MountDisplayId));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::FieldBytes1));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::PetNumber));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::PetNameTimestamp));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::ChannelObjectGuid));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::ChannelObjectGuid) + 1);
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::ChannelSpell));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::DynamicFlags));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::NpcFlags));
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::HoverHeight));
+
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::PlayerFlags));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::PlayerBytes));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::PlayerBytes2));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::PlayerBytes3));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::GuildTimestamp));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::DuelTeam));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::DuelArbiter));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::DuelArbiter) + 1);
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::GuildId));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::GuildRank));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::BaseMana));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::FieldBytes2));
+        Player::m_visibleUpdateMask.SetBit(Version::layouts().unit.index(UnitField::AuraState));
+
+        if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+        {
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().gameObject.index(GameObjectField::DisplayId));
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().gameObject.index(GameObjectField::Flags));
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().gameObject.index(GameObjectField::State));
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().gameObject.index(GameObjectField::Level));
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().gameObject.index(GameObjectField::ArtKit));
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().gameObject.index(GameObjectField::AnimationProgress));
+        }
+
+        for (uint16_t i = 0; i < EQUIPMENT_SLOT_END; ++i)
+        {
+            uint32_t offset = i * (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) ? 2 : 16);
+            // visible_items includes creator guid, so add + 2 since we are not sending that as update field
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::VisibleItems) + 2 + offset);
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::VisibleItems) + 2 + 1 + offset);
+        }
+
+        // values per quest slot
+        uint16_t questIdOffset = 5;
+        if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+            questIdOffset = 3;
+        else if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+            questIdOffset = 4;
+
+        for (uint32_t i = Version::layouts().player.index(PlayerField::Quests); i < Version::layouts().player.index(PlayerField::VisibleItems); i += questIdOffset)
+            Player::m_visibleUpdateMask.SetBit(i);
+
+        if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+            Player::m_visibleUpdateMask.SetBit(Version::layouts().player.index(PlayerField::ChosenTitle));
     }
-
-#if VERSION_STRING == Classic
-    uint16_t questIdOffset = 3;
-#elif VERSION_STRING == TBC
-    uint16_t questIdOffset = 4;
-#else
-    uint16_t questIdOffset = 5;
-#endif
-
-    for (uint16_t i = getOffsetForStructuredField(WoWPlayer, quests); i < getOffsetForStructuredField(WoWPlayer, visible_items); i += questIdOffset)
-        Player::m_visibleUpdateMask.SetBit(i);
-
-#if VERSION_STRING != Classic
-    Player::m_visibleUpdateMask.SetBit(getOffsetForStructuredField(WoWPlayer, chosen_title));
-#endif
-#endif
 }
 
 void Player::copyAndSendDelayedPacket(WorldPacket* data) { m_updateMgr.queueDelayedPacket(std::make_unique<WorldPacket>(*data)); }
@@ -3351,35 +3755,6 @@ void Player::setUpdateBits(UpdateMask* updateMask, Player* target) const
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
-// Visiblility
-void Player::addVisibleObject(uint64_t guid) { m_visibleObjects.insert(guid); }
-void Player::removeVisibleObject(uint64_t guid)
-{
-    if (isVisibleObject(guid))
-    {
-        m_visibleObjects.erase(guid);
-#if VERSION_STRING <= TBC
-        if (WoWGuid(guid).isGameObject() && !WoWGuid(guid).isTransport() && !WoWGuid(guid).isTransporter())
-            sendDestroyObjectPacket(guid);
-#endif
-    }
-}
-bool Player::isVisibleObject(uint64_t guid) { return m_visibleObjects.contains(guid); }
-
-void Player::removeIfVisiblePushOutOfRange(uint64_t guid)
-{
-    if (m_visibleObjects.contains(guid))
-    {
-        m_visibleObjects.erase(guid);
-#if VERSION_STRING <= TBC
-        if (WoWGuid(guid).isGameObject() && !WoWGuid(guid).isTransport() && !WoWGuid(guid).isTransporter())
-            sendDestroyObjectPacket(guid);
-#endif
-        getUpdateMgr().pushOutOfRangeGuid(guid);
-    }
-}
-
-//////////////////////////////////////////////////////////////////////////////////////////
 // Stats
 void Player::setInitialPlayerData()
 {
@@ -3410,42 +3785,43 @@ void Player::setInitialPlayerData()
         {
             setMaxPower(POWER_TYPE_RAGE, 1000);
         } break;
-#if VERSION_STRING >= Cata
         case HUNTER:
         {
-            setMaxPower(POWER_TYPE_FOCUS, 100);
+            // focus since 4.x, mana before
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                setMaxPower(POWER_TYPE_FOCUS, 100);
+            else
+                setMaxPower(POWER_TYPE_MANA, getBaseMana());
         } break;
-#endif
         case ROGUE:
         {
             setMaxPower(POWER_TYPE_ENERGY, 100);
         } break;
-#if VERSION_STRING >= WotLK
         case DEATHKNIGHT:
         {
             setMaxPower(POWER_TYPE_RUNES, 8);
             setMaxPower(POWER_TYPE_RUNIC_POWER, 1000);
         } break;
-#endif
         default:
         {
-#if VERSION_STRING >= Cata
             // Another switch case to set secondary powers
-            switch (getClass())
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
             {
-                case PALADIN:
-                    setMaxPower(POWER_TYPE_HOLY_POWER, 3);
-                    break;
-                case WARLOCK:
-                    setMaxPower(POWER_TYPE_SOUL_SHARDS, 3);
-                    break;
-                case DRUID:
-                    setMaxPower(POWER_TYPE_ECLIPSE, 100);
-                    break;
-                default:
-                    break;
+                switch (getClass())
+                {
+                    case PALADIN:
+                        setMaxPower(POWER_TYPE_HOLY_POWER, 3);
+                        break;
+                    case WARLOCK:
+                        setMaxPower(POWER_TYPE_SOUL_SHARDS, 3);
+                        break;
+                    case DRUID:
+                        setMaxPower(POWER_TYPE_ECLIPSE, 100);
+                        break;
+                    default:
+                        break;
+                }
             }
-#endif
             setMaxPower(POWER_TYPE_MANA, getBaseMana());
         } break;
     }
@@ -3473,22 +3849,16 @@ void Player::setInitialPlayerData()
     setParryPercentage(0.0f);
     setMeleeCritPercentage(0.0f);
     setRangedCritPercentage(0.0f);
-#if VERSION_STRING >= TBC
     setExpertise(0);
     setOffHandExpertise(0);
     setOffHandCritPercentage(0.0f);
     setShieldBlock(0);
-#endif
-#if VERSION_STRING >= WotLK
     setShieldBlockCritPercentage(0.0f);
-#endif
 
-#if VERSION_STRING >= TBC
     setModHealingDone(0);
 
     setModTargetResistance(0);
     setModTargetPhysicalResistance(0);
-#endif
 
     setModCastSpeed(1.0f);
 
@@ -3498,23 +3868,19 @@ void Player::setInitialPlayerData()
         setModDamageDoneNegative(i, 0);
         setModDamageDonePct(1.0f, i);
 
-#if VERSION_STRING >= TBC
         setSpellCritPercentage(i, 0.0f);
-#endif
         setResistance(i, 0);
 
         setPowerCostModifier(i, 0);
         setPowerCostMultiplier(i, 0.0f);
     }
 
-#if VERSION_STRING >= WotLK
-    for (uint8_t i = 0; i < WOWPLAYER_NO_REAGENT_COST_COUNT; ++i)
+    for (uint8_t i = 0; i < Version::fieldCount(PlayerField::NoReagentCost); ++i)
     {
         setNoReagentCost(i, 0);
     }
-#endif
 
-    for (uint8_t i = 0; i < MAX_PCR; ++i)
+    for (uint8_t i = 0; i < getMaxPlayerCombatRatings(); ++i)
         setCombatRating(i, 0);
 
     for (uint8_t i = 0; i < STAT_COUNT; ++i)
@@ -3528,11 +3894,10 @@ void Player::setInitialPlayerData()
     setMaxLevel(worldConfig.player.playerLevelCap);
 
     addUnitFlags(UNIT_FLAG_PVP_ATTACKABLE);
-#if VERSION_STRING == TBC
-    setPositiveAuraLimit(POS_AURA_LIMIT_PVP_ATTACKABLE);
-#elif VERSION_STRING >= WotLK
-    addUnitFlags2(UNIT_FLAG2_ENABLE_POWER_REGEN);
-#endif
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+        setPositiveAuraLimit(POS_AURA_LIMIT_PVP_ATTACKABLE);
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        addUnitFlags2(UNIT_FLAG2_ENABLE_POWER_REGEN);
 
     // Set current health and power after stats are loaded
     setHealth(getMaxHealth());
@@ -3540,27 +3905,28 @@ void Player::setInitialPlayerData()
     setPower(POWER_TYPE_RAGE, 0);
     setPower(POWER_TYPE_FOCUS, getMaxPower(POWER_TYPE_FOCUS));
     setPower(POWER_TYPE_ENERGY, getMaxPower(POWER_TYPE_ENERGY));
-#if VERSION_STRING >= WotLK
-    setPower(POWER_TYPE_RUNES, getMaxPower(POWER_TYPE_RUNES));
-    setPower(POWER_TYPE_RUNIC_POWER, 0);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        setPower(POWER_TYPE_RUNES, getMaxPower(POWER_TYPE_RUNES));
+        setPower(POWER_TYPE_RUNIC_POWER, 0);
+    }
 }
 
 void Player::regeneratePlayerPowers(uint16_t diff)
 {
-#if VERSION_STRING < WotLK
     // Rage
-    m_rageRegenerateTimer += diff;
-    if (m_rageRegenerateTimer >= REGENERATION_INTERVAL_RAGE)
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        regeneratePower(POWER_TYPE_RAGE, m_rageRegenerateTimer);
-        m_rageRegenerateTimer = 0;
+        m_rageRegenerateTimer += diff;
+        if (m_rageRegenerateTimer >= REGENERATION_INTERVAL_RAGE)
+        {
+            regeneratePower(POWER_TYPE_RAGE, m_rageRegenerateTimer);
+            m_rageRegenerateTimer = 0;
+        }
     }
-#endif
 
-#if VERSION_STRING >= Cata
     // Holy Power
-    if (isClassPaladin())
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && isClassPaladin())
     {
         m_holyPowerRegenerateTimer += diff;
         if (m_holyPowerRegenerateTimer >= REGENERATION_INTERVAL_HOLY_POWER)
@@ -3569,7 +3935,6 @@ void Player::regeneratePlayerPowers(uint16_t diff)
             m_holyPowerRegenerateTimer = 0;
         }
     }
-#endif
 
     // Food/Drink visual effect
     // Confirmed from sniffs that the timer keeps going on even when there is no food/drink aura
@@ -3580,7 +3945,7 @@ void Player::regeneratePlayerPowers(uint16_t diff)
         {
             for (const auto& aurEff : getAuraEffectList(auraEffect))
             {
-                if (aurEff->getAura()->IsPassive() || aurEff->getAura()->isNegative())
+                if (aurEff->getAura()->isPassive() || aurEff->getAura()->isNegative())
                     continue;
                 if (aurEff->getAura()->getSpellInfo()->getAuraInterruptFlags() & AURA_INTERRUPT_ON_STAND_UP)
                     return true;
@@ -3602,12 +3967,10 @@ void Player::regeneratePlayerPowers(uint16_t diff)
     }
 }
 
-#if VERSION_STRING >= Cata
 void Player::resetHolyPowerTimer()
 {
     m_holyPowerRegenerateTimer = 0;
 }
-#endif
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Database stuff
@@ -3627,12 +3990,12 @@ bool Player::loadSpells(QueryResult* result)
 
     do
     {
-        const auto fields = result->Fetch();
+        const auto fields = result->fetch();
         const auto spellId = fields[0].asUint32();
 
         // addSpell will validate spell id
         addSpell(spellId);
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     return true;
 }
@@ -3644,14 +4007,14 @@ bool Player::loadSkills(QueryResult* result)
 
     do
     {
-        const auto fields = result->Fetch();
+        const auto fields = result->fetch();
 
         const auto skillid = fields[0].asUint16();
         const auto currval = fields[1].asUint16();
         const auto maxval = fields[2].asUint16();
 
         addSkillLine(skillid, currval, maxval);
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     return true;
 }
@@ -3670,7 +4033,7 @@ bool Player::loadReputations(QueryResult* result)
 
     do
     {
-        const auto field = result->Fetch();
+        const auto field = result->fetch();
 
         const auto id = field[0].asUint32();
         const auto flag = field[1].asUint8();
@@ -3678,12 +4041,67 @@ bool Player::loadReputations(QueryResult* result)
         const auto standing = field[3].asInt32();
 
         const auto faction = sFactionStore.lookupEntry(id);
-        if (faction == nullptr || faction->RepListId < 0 || faction->RepListId >= PLAYER_REPUTATION_COUNT)
+        if (faction == nullptr || faction->reputationIndex < 0 || faction->reputationIndex >= getPlayerReputationCount())
             continue;
 
         const auto [repItr, _] = m_reputation.insert_or_assign(id, std::make_unique<FactionReputation>(standing, flag, basestanding));
-        m_reputationByListId[faction->RepListId] = repItr->second.get();
-    } while (result->NextRow());
+        m_reputationByListId[faction->reputationIndex] = repItr->second.get();
+    } while (result->nextRow());
+
+    return true;
+}
+
+uint32_t Player::getCurrency(uint32_t id, bool usePrecision/* = true*/) const
+{
+    const auto itr = m_currencies.find(id);
+    if (itr == m_currencies.end())
+        return 0;
+
+    const auto* const currency = sCurrencyTypesStore.lookupEntry(id);
+    const uint32_t precision = (usePrecision && currency != nullptr && (currency->Flags & CURRENCY_FLAG_USES_PRECISION)) ? CURRENCY_PRECISION : 1;
+
+    return itr->second.quantity / precision;
+}
+
+uint32_t Player::getTrackedCurrency(uint32_t id) const
+{
+    const auto itr = m_currencies.find(id);
+    return itr != m_currencies.end() ? itr->second.trackedQuantity : 0;
+}
+
+bool Player::hasCurrency(uint32_t id, uint32_t count) const
+{
+    const auto itr = m_currencies.find(id);
+    return itr != m_currencies.end() && itr->second.quantity >= count;
+}
+
+bool Player::loadCurrencies(QueryResult* result)
+{
+    if (result == nullptr)
+        return true;
+
+    do
+    {
+        const auto field = result->fetch();
+
+        const auto id = field[0].asUint32();
+        const auto quantity = field[1].asUint32();
+        const auto weeklyQuantity = field[2].asUint32();
+        const auto trackedQuantity = field[3].asUint32();
+        const auto flags = field[4].asUint8();
+
+        if (sCurrencyTypesStore.lookupEntry(id) == nullptr)
+            continue;
+
+        PlayerCurrency currency;
+        currency.state = PlayerCurrency::State::Unchanged;
+        currency.quantity = quantity;
+        currency.weeklyQuantity = weeklyQuantity;
+        currency.trackedQuantity = trackedQuantity;
+        currency.flags = flags;
+
+        m_currencies.insert_or_assign(id, currency);
+    } while (result->nextRow());
 
     return true;
 }
@@ -3776,7 +4194,7 @@ void Player::sendSmsgInitialSpells()
         smsgInitialSpells.addSpellCooldown(itr2->first, itr2->second.ItemId, static_cast<uint16_t>(itr2->first), 0, itr2->second.ExpireTime - mstime);
     }
 
-    getSession()->SendPacket(smsgInitialSpells.serialise().get());
+    getSession()->sendManagedPacket(smsgInitialSpells);
 }
 
 void Player::sendPreventSchoolCast(uint32_t spellSchool, uint32_t timeMs)
@@ -3801,7 +4219,8 @@ void Player::sendPreventSchoolCast(uint32_t spellSchool, uint32_t timeMs)
             }
         }
     }
-    getSession()->SendPacket(SmsgSpellCooldown(getGuid(), 0x0, spellCoodlownMap).serialise().get());
+    SmsgSpellCooldown managedPacket(getGuid(), 0x0, spellCoodlownMap);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 void Player::resetSpells()
@@ -3850,6 +4269,80 @@ SpellSet const& Player::getShapeshiftSpells() const
     return m_shapeshiftSpells;
 }
 
+void Player::addPetAuraSpell(uint32_t spellId, bool castedByPet/* = false*/, bool isTemporary/* = false*/)
+{
+    if (spellId == 0)
+        return;
+
+    m_petAuraSpells.try_emplace(spellId, castedByPet, isTemporary);
+
+    // If pet is already active and alive, cast it right away
+    if (auto* const pet = getPet(); pet != nullptr && pet->isAlive() && pet->isPermanentSummon())
+    {
+        if (castedByPet)
+            pet->castSpell(pet->getGuid(), spellId, true);
+        else
+            castSpell(pet->getGuid(), spellId, true);
+    }
+}
+
+void Player::removePetAuraSpell(uint32_t spellId)
+{
+    const auto itr = std::as_const(m_petAuraSpells).find(spellId);
+    if (itr == m_petAuraSpells.cend())
+        return;
+
+    const auto wasCastedByPet = itr->second.castedByPet;
+    m_petAuraSpells.erase(itr);
+
+    if (wasCastedByPet)
+    {
+        if (const auto* pet = getPet())
+            pet->removeAllAurasById(spellId, pet->getGuid());
+    }
+    else
+    {
+        removeAllAurasById(spellId, getGuid());
+    }
+}
+
+void Player::castPetAuraSpells()
+{
+    auto* const pet = getPet();
+    if (pet == nullptr || !pet->isAlive() || !pet->isPermanentSummon())
+        return;
+
+    for (const auto& [spellId, data] : m_petAuraSpells)
+    {
+        if (data.castedByPet)
+            pet->castSpell(pet->getGuid(), spellId, true);
+        else
+            castSpell(pet->getGuid(), spellId, true);
+    }
+}
+
+void Player::removePetAuraSpells()
+{
+    for (auto itr = m_petAuraSpells.cbegin(); itr != m_petAuraSpells.cend();)
+    {
+        const auto& [spellId, data] = (*itr);
+        if (data.castedByPet)
+        {
+            if (const auto* pet = getPet())
+                pet->removeAllAurasById(spellId, pet->getGuid());
+        }
+        else
+        {
+            removeAllAurasById(spellId, getGuid());
+        }
+
+        if (data.temporary)
+            itr = m_petAuraSpells.erase(itr);
+        else
+            ++itr;
+    }
+}
+
 void Player::sendAvailSpells(WDB::Structures::SpellShapeshiftFormEntry const* shapeshiftFormEntry, bool active)
 {
     if (active)
@@ -3861,16 +4354,16 @@ void Player::sendAvailSpells(WDB::Structures::SpellShapeshiftFormEntry const* sh
         SmsgPetActionsArray actions{};
         for (uint8_t i = 0; i < 8; ++i)
         {
-#if VERSION_STRING >= TBC
-            actions[i] = packPetActionButtonData(shapeshiftFormEntry->spells[i], PET_SPELL_STATE_DEFAULT);
-#else
-            actions[i] = 0;
-#endif
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+                actions[i] = packPetActionButtonData(shapeshiftFormEntry->spells[i], PET_SPELL_STATE_DEFAULT);
+            else
+                actions[i] = 0;
         }
         actions[8] = 0;
         actions[9] = 0;
 
-        getSession()->SendPacket(SmsgPetSpells(getGuid(), 0, 0, 0, 0, 0, std::move(actions), SmsgPetSpellsVector()).serialise().get());
+        SmsgPetSpells managedPacket(getGuid(), 0, 0, 0, 0, 0, std::move(actions), SmsgPetSpellsVector());
+        getSession()->sendManagedPacket(managedPacket);
     }
     else
     {
@@ -3889,16 +4382,23 @@ bool Player::isInFeralForm()
     return (s == FORM_BEAR || s == FORM_DIREBEAR || s == FORM_CAT);     //Shady: actually ghostwolf form doesn't use weapon too.
 }
 
-#if VERSION_STRING >= TBC
 bool Player::isInDisallowedMountForm() const
 {
+    // 1.x: a fixed list of forms
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+    {
+        const auto form = UnitBytes_ShapeshiftForm(getShapeShiftForm());
+        return form != FORM_NORMAL && form != FORM_BATTLESTANCE && form != FORM_BERSERKERSTANCE && form != FORM_DEFENSIVESTANCE &&
+            form != FORM_SHADOW && form != FORM_STEALTH;
+    }
+
     if (auto form = UnitBytes_ShapeshiftForm(getShapeShiftForm()))
     {
         WDB::Structures::SpellShapeshiftFormEntry const* shapeshift = sSpellShapeshiftFormStore.lookupEntry(form);
         if (!shapeshift)
             return true;
 
-        if (!(shapeshift->Flags & 0x1))
+        if (!(shapeshift->flags & 0x1))
             return true;
     }
 
@@ -3909,27 +4409,19 @@ bool Player::isInDisallowedMountForm() const
     if (!display)
         return true;
 
-    WDB::Structures::CreatureDisplayInfoExtraEntry const* displayExtra = sCreatureDisplayInfoExtraStore.lookupEntry(display->ExtendedDisplayInfoID);
+    WDB::Structures::CreatureDisplayInfoExtraEntry const* displayExtra = sCreatureDisplayInfoExtraStore.lookupEntry(display->extendedDisplayInfoId);
     if (!displayExtra)
         return true;
 
-    WDB::Structures::CreatureModelDataEntry const* model = sCreatureModelDataStore.lookupEntry(display->ModelID);
-    WDB::Structures::ChrRacesEntry const* race = sChrRacesStore.lookupEntry(displayExtra->Race);
+    WDB::Structures::CreatureModelDataEntry const* model = sCreatureModelDataStore.lookupEntry(display->modelId);
+    WDB::Structures::ChrRacesEntry const* race = sChrRacesStore.lookupEntry(displayExtra->race);
 
-    if (model && !(model->Flags & 0x80))
+    if (model && !(model->flags & 0x80))
         if (race && !(race->flags & 0x4))
             return true;
 
     return false;
 }
-#else
-bool Player::isInDisallowedMountForm() const
-{
-    auto form = UnitBytes_ShapeshiftForm(getShapeShiftForm());
-    return form != FORM_NORMAL && form != FORM_BATTLESTANCE && form != FORM_BERSERKERSTANCE && form != FORM_DEFENSIVESTANCE &&
-        form != FORM_SHADOW && form != FORM_STEALTH;
-}
-#endif
 
 void Player::updateAutoRepeatSpell()
 {
@@ -3977,13 +4469,13 @@ void Player::updateAutoRepeatSpell()
 
 bool Player::canUseFlyingMountHere()
 {
-#if VERSION_STRING == Classic
-    return false;
-#else
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        return false;
+
     auto areaEntry = GetArea();
     if (areaEntry == nullptr)
         // If area is null, try finding any area from the zone with zone id
-        areaEntry = MapManagement::AreaManagement::AreaStorage::GetAreaById(getZoneId());
+        areaEntry = MapManagement::AreaManagement::AreaStorage::getAreaById(getZoneId());
     if (areaEntry == nullptr)
         return false;
 
@@ -4023,7 +4515,6 @@ bool Player::canUseFlyingMountHere()
             return false;
     }
     return true;
-#endif
 }
 
 bool Player::canDualWield2H() const
@@ -4117,6 +4608,18 @@ void Player::addSpellCooldown(SpellInfo const* spellInfo, Item const* itemCaster
     const auto curTime = Util::getMSTime();
     const auto spellId = spellInfo->getId();
 
+    // SPELL_AURA_MOD_SPELL_CATEGORY_COOLDOWN: sum of all active auras reducing this spell's category.
+    // Applies to both the category cooldown and the plain cooldown of any spell that has a category.
+    int32_t categoryCooldownMod = 0;
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && spellInfo->getCategory() > 0)
+    {
+        for (auto const* aurEff : getAuraEffectList(SPELL_AURA_MOD_CATEGORY_COOLDOWN))
+        {
+            if (static_cast<uint32_t>(aurEff->getEffectMiscValue()) == spellInfo->getCategory())
+                categoryCooldownMod += aurEff->getEffectDamage();
+        }
+    }
+
     // Set category cooldown
     int32_t spellCategoryCooldown = static_cast<int32_t>(spellInfo->getCategoryRecoveryTime());
     if (spellCategoryCooldown > 0 && spellInfo->getCategory() > 0)
@@ -4124,6 +4627,8 @@ void Player::addSpellCooldown(SpellInfo const* spellInfo, Item const* itemCaster
         // Add cooldown modifiers
         if (castingSpell != nullptr)
             applySpellModifiers(SPELLMOD_COOLDOWN_DECREASE, &spellCategoryCooldown, spellInfo, castingSpell);
+
+        spellCategoryCooldown = std::max(spellCategoryCooldown + categoryCooldownMod, 0);
 
         _addCategoryCooldown(spellInfo->getCategory(), spellCategoryCooldown + curTime, spellId, itemCaster != nullptr ? itemCaster->getEntry() : 0);
     }
@@ -4136,11 +4641,16 @@ void Player::addSpellCooldown(SpellInfo const* spellInfo, Item const* itemCaster
         if (castingSpell != nullptr)
             applySpellModifiers(SPELLMOD_COOLDOWN_DECREASE, &spellCooldown, spellInfo, castingSpell);
 
+        if (spellInfo->getCategory() > 0)
+            spellCooldown = std::max(spellCooldown + categoryCooldownMod, 0);
+
         _addCooldown(COOLDOWN_TYPE_SPELL, spellId, spellCooldown + curTime, spellId, itemCaster != nullptr ? itemCaster->getEntry() : 0);
     }
 
-    // Send cooldown packet
-    sendSpellCooldownPacket(spellInfo, spellCooldown > spellCategoryCooldown ? spellCooldown : spellCategoryCooldown, false);
+    // Send cooldown packet - pass the category through so sibling spells sharing it (e.g. potions,
+    // "Elemental Shock"-style spell groups) are also reported as on cooldown to the client.
+    sendSpellCooldownPacket(spellInfo, spellCooldown > spellCategoryCooldown ? spellCooldown : spellCategoryCooldown, false,
+        spellCategoryCooldown > 0 ? spellInfo->getCategory() : 0);
 }
 
 void Player::addGlobalCooldown(SpellInfo const* spellInfo, Spell* castingSpell, const bool sendPacket/* = false*/)
@@ -4174,7 +4684,7 @@ void Player::addGlobalCooldown(SpellInfo const* spellInfo, Spell* castingSpell, 
         sendSpellCooldownPacket(spellInfo, 0, true);
 }
 
-void Player::sendSpellCooldownPacket(SpellInfo const* spellInfo, const uint32_t duration, const bool isGcd)
+void Player::sendSpellCooldownPacket(SpellInfo const* spellInfo, const uint32_t duration, const bool isGcd, uint32_t sharedCategory/* = 0*/)
 {
     std::vector<SmsgSpellCooldownMap> spellMap;
 
@@ -4184,7 +4694,59 @@ void Player::sendSpellCooldownPacket(SpellInfo const* spellInfo, const uint32_t 
 
     spellMap.push_back(mapMembers);
 
-    sendMessageToSet(SmsgSpellCooldown(GetNewGUID(), isGcd, spellMap).serialise().get(), true);
+    // Every other known spell sharing this category needs to be reported on cooldown too, otherwise
+    // the client never greys out their action-bar icons - Player::hasSpellOnCooldown() already
+    // rejects casting them server-side (it checks by category), but the client was never told, so
+    // this was purely a missing-notification bug, not a missing-enforcement one.
+    if (sharedCategory > 0)
+    {
+        for (const auto& knownSpellId : m_spellSet)
+        {
+            if (knownSpellId == spellInfo->getId())
+                continue;
+
+            SpellInfo const* siblingInfo = sSpellMgr.getSpellInfo(knownSpellId);
+            if (siblingInfo == nullptr || siblingInfo->getCategory() != sharedCategory)
+                continue;
+
+            SmsgSpellCooldownMap siblingEntry;
+            siblingEntry.spellId = knownSpellId;
+            siblingEntry.duration = duration;
+            spellMap.push_back(siblingEntry);
+        }
+    }
+
+    SmsgSpellCooldown managedPacket(GetNewGUID(), isGcd, spellMap);
+    PacketBroadcast::sendToSet(*this, managedPacket, true);
+}
+
+void Player::sendSpellCategoryCooldowns() const
+{
+    std::vector<SpellCategoryCooldownEntry> entries;
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        for (auto const* aurEff : getAuraEffectList(SPELL_AURA_MOD_CATEGORY_COOLDOWN))
+        {
+            const uint32_t category = static_cast<uint32_t>(aurEff->getEffectMiscValue());
+
+            const auto itr = std::find_if(entries.begin(), entries.end(), [category](SpellCategoryCooldownEntry const& entry)
+                {
+                    return entry.category == category;
+                });
+
+            if (itr == entries.end())
+                entries.push_back({ category, -aurEff->getEffectDamage() });
+            else
+                itr->modCooldown -= aurEff->getEffectDamage();
+        }
+    }
+
+    if (m_session == nullptr)
+        return;
+
+    SmsgSpellCategoryCooldown managedPacket(std::move(entries));
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::clearCooldownForSpell(uint32_t spellId)
@@ -4194,7 +4756,8 @@ void Player::clearCooldownForSpell(uint32_t spellId)
         return;
 
     // Send cooldown clear packet
-    getSession()->SendPacket(SmsgClearCooldown(spellId, getGuid()).serialise().get());
+    SmsgClearCooldown managedPacket(spellId, getGuid());
+    getSession()->sendManagedPacket(managedPacket);
 
     for (uint8_t i = 0; i < NUM_COOLDOWN_TYPES; ++i)
     {
@@ -4234,7 +4797,8 @@ void Player::resetAllCooldowns()
         for (auto itr = m_cooldownMap[i].begin(); itr != m_cooldownMap[i].end();)
         {
             auto spellId = (*itr).second.SpellId;
-            getSession()->SendPacket(SmsgClearCooldown(spellId, getGuid()).serialise().get());
+            SmsgClearCooldown managedPacket(spellId, getGuid());
+            getSession()->sendManagedPacket(managedPacket);
             itr = m_cooldownMap[i].erase(itr);
         }
     }
@@ -4334,7 +4898,6 @@ bool Player::hasSpellWithAuraNameAndBasePoints(uint32_t auraName, uint32_t baseP
                     return true;
             }
         }
-
     }
 
     return false;
@@ -4401,11 +4964,11 @@ void Player::_loadPlayerCooldowns(QueryResult* result)
 
     do
     {
-        uint32_t type = result->Fetch()[0].asUint32();
-        uint32_t misc = result->Fetch()[1].asUint32();
-        uint32_t rtime = result->Fetch()[2].asUint32();
-        uint32_t spellid = result->Fetch()[3].asUint32();
-        uint32_t itemid = result->Fetch()[4].asUint32();
+        uint32_t type = result->fetch()[0].asUint32();
+        uint32_t misc = result->fetch()[1].asUint32();
+        uint32_t rtime = result->fetch()[2].asUint32();
+        uint32_t spellid = result->fetch()[3].asUint32();
+        uint32_t itemid = result->fetch()[4].asUint32();
 
         if (type >= NUM_COOLDOWN_TYPES)
             continue;
@@ -4426,8 +4989,7 @@ void Player::_loadPlayerCooldowns(QueryResult* result)
         playerCooldown.ItemId = itemid;
         playerCooldown.SpellId = spellid;
         m_cooldownMap[type].insert(std::make_pair(misc, playerCooldown));
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 }
 
 void Player::_savePlayerCooldowns(QueryBuffer* buf)
@@ -4435,9 +4997,9 @@ void Player::_savePlayerCooldowns(QueryBuffer* buf)
     uint32_t mstime = Util::getMSTime();
 
     if (buf != nullptr)
-        buf->AddQuery("DELETE FROM playercooldowns WHERE player_guid = %u", getGuidLow());
+        buf->addQuery("DELETE FROM playercooldowns WHERE player_guid = %u", getGuidLow());
     else
-        CharacterDatabase.Execute("DELETE FROM playercooldowns WHERE player_guid = %u", getGuidLow());
+        CharacterDatabase.execute("DELETE FROM playercooldowns WHERE player_guid = %u", getGuidLow());
 
     for (uint32_t index = 0; index < NUM_COOLDOWN_TYPES; ++index)
     {
@@ -4458,12 +5020,12 @@ void Player::_savePlayerCooldowns(QueryBuffer* buf)
 
             if (buf != nullptr)
             {
-                buf->AddQuery("INSERT INTO playercooldowns VALUES(%u, %u, %u, %u, %u, %u)", getGuidLow(),
+                buf->addQuery("INSERT INTO playercooldowns VALUES(%u, %u, %u, %u, %u, %u)", getGuidLow(),
                     index, nextCooldownItr->first, seconds + (uint32_t)UNIXTIME, nextCooldownItr->second.SpellId, nextCooldownItr->second.ItemId);
             }
             else
             {
-                CharacterDatabase.Execute("INSERT INTO playercooldowns VALUES(%u, %u, %u, %u, %u, %u)", getGuidLow(),
+                CharacterDatabase.execute("INSERT INTO playercooldowns VALUES(%u, %u, %u, %u, %u, %u)", getGuidLow(),
                     index, nextCooldownItr->first, seconds + (uint32_t)UNIXTIME, nextCooldownItr->second.SpellId, nextCooldownItr->second.ItemId);
             }
         }
@@ -4508,19 +5070,15 @@ void Player::advanceSkillLine(uint16_t skillLine, uint16_t amount/* = 1*/)
         skillStep = itr->second.MaximumValue / 75U;
 
     // Update skill fields
-#if VERSION_STRING >= Cata
-    if (itr->second.Skill->type != SKILL_TYPE_WEAPON)
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) || itr->second.Skill->type != SKILL_TYPE_WEAPON)
     {
         _updateSkillFieldOnValueChange(itr->second.FieldPosition, skillStep, itr->second.CurrentValue, itr->second.MaximumValue);
     }
 
     sHookInterface.OnAdvanceSkillLine(this, skillLine, itr->second.CurrentValue);
 
-#ifdef FT_ACHIEVEMENTS
     updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LEARN_SKILL_LEVEL, skillLine, skillStep);
     updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_REACH_SKILL_LEVEL, skillLine, itr->second.CurrentValue);
-#endif
 
     learnSkillSpells(skillLine, itr->second.CurrentValue);
 }
@@ -4535,15 +5093,15 @@ void Player::addSkillLine(uint16_t skillLine, uint16_t currentValue, uint16_t ma
         return;
 
     uint16_t skillStep = 0;
-    currentValue = currentValue > DBC_PLAYER_SKILL_MAX ? DBC_PLAYER_SKILL_MAX : currentValue;
-    maxValue = maxValue > DBC_PLAYER_SKILL_MAX ? DBC_PLAYER_SKILL_MAX : maxValue;
+    const uint16_t maxPlayerSkill = getMaxPlayerSkill();
+    currentValue = std::min(currentValue, maxPlayerSkill);
+    maxValue = std::min(maxValue, maxPlayerSkill);
 
     if (!initializeProfession)
         currentValue = currentValue < 1 ? 1U : currentValue;
 
-    const auto onLearnedNewSkill = [&](uint16_t curVal, uint16_t skillStep, bool isPrimaryProfession) -> void
+    const auto onLearnedNewSkill = [&](uint16_t curVal, [[maybe_unused]] uint16_t skillStep, bool isPrimaryProfession) -> void
     {
-#if VERSION_STRING >= Cata
         // Profession skill line
         if (isPrimaryProfession)
         {
@@ -4552,7 +5110,6 @@ void Player::addSkillLine(uint16_t skillLine, uint16_t currentValue, uint16_t ma
             else if (getProfessionSkillLine(1) == 0 && getProfessionSkillLine(0) != skillLine)
                 setProfessionSkillLine(1, skillLine);
         }
-#endif
         // Set profession points
         if (isPrimaryProfession)
             modFreePrimaryProfessionPoints(-1);
@@ -4570,11 +5127,8 @@ void Player::addSkillLine(uint16_t skillLine, uint16_t currentValue, uint16_t ma
                     continue;
 
                 if (aurEff->getAuraEffectType() != SPELL_AURA_MOD_SKILL &&
-                    aurEff->getAuraEffectType() != SPELL_AURA_MOD_SKILL_TALENT
-#if VERSION_STRING >= TBC
-                    && aurEff->getAuraEffectType() != SPELL_AURA_MOD_ALL_WEAPON_SKILLS
-#endif
-                    )
+                    aurEff->getAuraEffectType() != SPELL_AURA_MOD_SKILL_TALENT &&
+                    (!WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) || aurEff->getAuraEffectType() != SPELL_AURA_MOD_ALL_WEAPON_SKILLS))
                     continue;
 
                 const auto effType = aurEff->getAuraEffectType();
@@ -4586,10 +5140,8 @@ void Player::addSkillLine(uint16_t skillLine, uint16_t currentValue, uint16_t ma
         if (!noSpellLearning)
             learnSkillSpells(skillLine, curVal);
 
-#ifdef FT_ACHIEVEMENTS
         updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LEARN_SKILL_LEVEL, skillLine, skillStep, 0);
         updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_REACH_SKILL_LEVEL, skillLine, currentValue, 0);
-#endif
     };
 
     auto itr = m_skills.find(skillLine);
@@ -4614,26 +5166,14 @@ void Player::addSkillLine(uint16_t skillLine, uint16_t currentValue, uint16_t ma
         // Find a skill field position for skill
         auto foundPosition = false;
         PlayerSkillFieldPosition fieldPosition;
-        for (uint16_t i = 0; i < WOWPLAYER_SKILL_INFO_COUNT; ++i)
+        for (uint16_t i = 0; i < getSkillFieldPositionCount(); ++i)
         {
-#if VERSION_STRING >= Cata
-            const uint16_t field = i / 2;
-            const uint8_t offset = i & 1;
-            if (getSkillInfoId(field, offset) == 0)
-            {
-                fieldPosition.field = field;
-                fieldPosition.offset = offset;
-                foundPosition = true;
-                break;
-            }
-#else
             if (getSkillInfoId(i) == 0)
             {
                 fieldPosition.index = i;
                 foundPosition = true;
                 break;
             }
-#endif
         }
 
         if (!foundPosition)
@@ -4654,21 +5194,12 @@ void Player::addSkillLine(uint16_t skillLine, uint16_t currentValue, uint16_t ma
         m_skills.insert(std::make_pair(skillLine, newSkill));
 
         // Update skill fields
-#if VERSION_STRING < Cata
         // field 0
         setSkillInfoId(fieldPosition.index, skillLine);
         setSkillInfoStep(fieldPosition.index, skillStep);
         // field 1
         setSkillInfoCurrentValue(fieldPosition.index, newSkill.CurrentValue);
         setSkillInfoMaxValue(fieldPosition.index, newSkill.MaximumValue);
-#else
-        // field 0
-        setSkillInfoId(fieldPosition.field, fieldPosition.offset, skillLine);
-        setSkillInfoStep(fieldPosition.field, fieldPosition.offset, skillStep);
-        // field 1
-        setSkillInfoCurrentValue(fieldPosition.field, fieldPosition.offset, newSkill.CurrentValue);
-        setSkillInfoMaxValue(fieldPosition.field, fieldPosition.offset, newSkill.MaximumValue);
-#endif
         // field 2
         _updateSkillBonusFields(fieldPosition, 0, 0);
 
@@ -4729,7 +5260,7 @@ void Player::learnInitialSkills()
             continue;
 
         const auto skillLine = sSkillLineStore.lookupEntry(skill.skillid);
-        if (skillLine == nullptr)
+        if (skillLine == nullptr || hasSkillLine(skill.skillid, true))
             continue;
 
         // Set current skill values for Death Knight's weapon skills
@@ -4749,7 +5280,8 @@ void Player::learnSkillSpells(uint16_t skillLine, uint16_t currentValue)
     const auto skillRange = sSpellMgr.getSkillEntryRangeForSkill(skillLine);
     for (const auto& [_, skillEntry] : skillRange)
     {
-        if (skillEntry->acquireMethod != 1 && skillEntry->acquireMethod != 2)
+        // 1 = with the skill rank, 2 = with the skill, 4 = with the skill unless a player condition of the spell says otherwise (no conditions here)
+        if (skillEntry->acquireMethod != 1 && skillEntry->acquireMethod != 2 && skillEntry->acquireMethod != 4)
             continue;
 
         // Check race mask
@@ -4787,6 +5319,24 @@ void Player::modifySkillBonus(uint16_t skillLine, int16_t amount, bool permanent
     _updateSkillBonusFields(itr->second.FieldPosition, static_cast<uint16_t>(itr->second.TemporaryBonusValue), static_cast<uint16_t>(itr->second.PermanentBonusValue));
 }
 
+void Player::applySkillStep(uint16_t skillLine, uint16_t step)
+{
+    const auto skillEntry = sSkillLineStore.lookupEntry(skillLine);
+    if (skillEntry == nullptr)
+        return;
+
+    // Set new skill maximum value for professions only
+    // Other types will be handled on skill apply
+    uint16_t max = 0;
+    if (skillEntry->type == SKILL_TYPE_PROFESSION || skillEntry->type == SKILL_TYPE_SECONDARY)
+        max = static_cast<uint16_t>(step * 75);
+
+    if (hasSkillLine(skillLine))
+        modifySkillMaximum(skillLine, max);
+    else
+        addSkillLine(skillLine, 1, max);
+}
+
 void Player::modifySkillMaximum(uint16_t skillLine, uint16_t maxValue)
 {
     if (skillLine == 0)
@@ -4808,16 +5358,12 @@ void Player::modifySkillMaximum(uint16_t skillLine, uint16_t maxValue)
     if (oldMaxValue != itr->second.MaximumValue || valuesChanged)
     {
         // Update skill fields
-#if VERSION_STRING >= Cata
-        if (itr->second.Skill->type != SKILL_TYPE_WEAPON)
-#endif
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) || itr->second.Skill->type != SKILL_TYPE_WEAPON)
         {
             _updateSkillFieldOnValueChange(itr->second.FieldPosition, skillStep, itr->second.CurrentValue, itr->second.MaximumValue);
         }
 
-#ifdef FT_ACHIEVEMENTS
         updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LEARN_SKILL_LEVEL, skillLine, skillStep, 0);
-#endif
 
         // Current skill value did not change
         if (oldCurValue == itr->second.CurrentValue)
@@ -4825,9 +5371,7 @@ void Player::modifySkillMaximum(uint16_t skillLine, uint16_t maxValue)
 
         sHookInterface.OnAdvanceSkillLine(this, skillLine, itr->second.CurrentValue);
 
-#ifdef FT_ACHIEVEMENTS
         updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_REACH_SKILL_LEVEL, skillLine, itr->second.CurrentValue, 0);
-#endif
 
         learnSkillSpells(skillLine, itr->second.CurrentValue);
     }
@@ -4847,7 +5391,6 @@ void Player::removeSkillLine(uint16_t skillLine)
     if (itr->second.Skill->type == SKILL_TYPE_PROFESSION)
         modFreePrimaryProfessionPoints(1);
 
-#if VERSION_STRING >= Cata
     // Clear profession skill line
     if (getProfessionSkillLine(0) == itr->second.Skill->id)
         setProfessionSkillLine(0, 0);
@@ -4855,7 +5398,7 @@ void Player::removeSkillLine(uint16_t skillLine)
         setProfessionSkillLine(1, 0);
 
     // Since cata, profession skills are never actually removed, they are only "deactivated"
-    if (itr->second.Skill->type == SKILL_TYPE_PROFESSION || itr->second.Skill->type == SKILL_TYPE_SECONDARY)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && (itr->second.Skill->type == SKILL_TYPE_PROFESSION || itr->second.Skill->type == SKILL_TYPE_SECONDARY))
     {
         itr->second.MaximumValue = 75;
         itr->second.CurrentValue = 0;
@@ -4863,26 +5406,17 @@ void Player::removeSkillLine(uint16_t skillLine)
         itr->second.PermanentBonusValue = 0;
     }
     else
-#endif
     {
         m_skills.erase(itr);
     }
 
     // Update skill fields
-#if VERSION_STRING < Cata
     // field 0
     setSkillInfoId(fieldPosition.index, 0);
     setSkillInfoStep(fieldPosition.index, 0);
     // field 1
     setSkillInfoCurrentValue(fieldPosition.index, 0);
     setSkillInfoMaxValue(fieldPosition.index, 0);
-#else
-    // field 0
-    setSkillInfoStep(fieldPosition.field, fieldPosition.offset, 0);
-    // field 1
-    setSkillInfoCurrentValue(fieldPosition.field, fieldPosition.offset, 0);
-    setSkillInfoMaxValue(fieldPosition.field, fieldPosition.offset, 0);
-#endif
     // field 2
     _updateSkillBonusFields(fieldPosition, 0, 0);
 
@@ -4947,11 +5481,7 @@ void Player::updateSkillMaximumValues()
         _verifySkillValues(itr.second.Skill, &itr.second.CurrentValue, &itr.second.MaximumValue, &skillStep, &valuesChanged);
 
         // Update skill fields
-#if VERSION_STRING < Cata
-        if (valuesChanged)
-#else
-        if (valuesChanged && itr.second.Skill->type != SKILL_TYPE_WEAPON)
-#endif
+        if (valuesChanged && (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) || itr.second.Skill->type != SKILL_TYPE_WEAPON))
             _updateSkillFieldOnValueChange(itr.second.FieldPosition, skillStep, itr.second.CurrentValue, itr.second.MaximumValue);
     }
 }
@@ -4965,15 +5495,38 @@ float Player::getSkillUpChance(uint16_t id)
     return itr->second.GetSkillUpChance();
 }
 
-#if VERSION_STRING >= Cata
 void Player::setInitialPlayerProfessions()
 {
+    // expansion lines known (own client data or the skill_line table): every profession line incl. the expansion lines and the secondary professions, the trainer frame looks all of them up
+    if (WoW::hasOwnClientData(WoW::getServerExpansion()) || !sSkillLineChildren.empty())
+    {
+        std::vector<uint32_t> secondaryLines = {SKILL_FIRST_AID, SKILL_COOKING, SKILL_FISHING, SKILL_ARCHAEOLOGY};
+        for (const auto parent : {SKILL_FIRST_AID, SKILL_COOKING, SKILL_FISHING, SKILL_ARCHAEOLOGY})
+            if (const auto children = sSkillLineChildren.find(static_cast<uint32_t>(parent)); children != sSkillLineChildren.end())
+                secondaryLines.insert(secondaryLines.end(), children->second.begin(), children->second.end());
+
+        // the ids are no dense range: the lines come from the rows and get their slots in id order
+        std::vector<uint32_t> professionLines;
+        for (auto const& [skillId, skillLine] : sSkillLineStore)
+        {
+            if (skillLine.type == SKILL_TYPE_PROFESSION || std::find(secondaryLines.begin(), secondaryLines.end(), skillId) != secondaryLines.end())
+                professionLines.push_back(skillId);
+        }
+        std::sort(professionLines.begin(), professionLines.end());
+
+        for (const auto skillId : professionLines)
+        {
+            if (!hasSkillLine(static_cast<uint16_t>(skillId), true))
+                addSkillLine(static_cast<uint16_t>(skillId), 0, 0, false, true);
+        }
+        return;
+    }
+
     // Since cata player must have profession skills initialized even if the player does not have them
-#if VERSION_STRING == Cata
-    for (uint16_t skillId = SKILL_FROST; skillId != SKILL_PET_HYDRA; ++skillId)
-#elif VERSION_STRING == Mop
-    for (uint16_t skillId = SKILL_SWORDS; skillId != SKILL_DIREHORN; ++skillId)
-#endif
+    const bool cataSkillRange = WoW::isServerExpansion(WoW::Expansion::_Cata);
+    const uint16_t firstSkill = cataSkillRange ? SKILL_FROST : SKILL_SWORDS;
+    const uint16_t lastSkill = cataSkillRange ? SKILL_PET_HYDRA : SKILL_DIREHORN;
+    for (uint16_t skillId = firstSkill; skillId != lastSkill; ++skillId)
     {
         const auto skillLine = sSkillLineStore.lookupEntry(skillId);
         if (skillLine == nullptr)
@@ -4986,7 +5539,6 @@ void Player::setInitialPlayerProfessions()
             addSkillLine(skillId, 0, 0, false, true);
     }
 }
-#endif
 
 uint32_t Player::getArmorProficiency() const
 {
@@ -5069,67 +5621,82 @@ void Player::applyItemProficienciesFromSpell(SpellInfo const* spellInfo, bool ap
     }
 }
 
-#ifdef FT_GLYPHS
 void Player::updateGlyphs()
 {
-#if VERSION_STRING == WotLK
-    for (uint32_t i = 0; i < sGlyphSlotStore.getNumRows(); ++i)
-    {
-        const auto glyphSlot = sGlyphSlotStore.lookupEntry(i);
-        if (glyphSlot == nullptr)
-            continue;
+    // glyphs came with 3.x
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return;
 
-        if (glyphSlot->Slot > 0)
-            setGlyphSlot(static_cast<uint16_t>(glyphSlot->Slot - 1), glyphSlot->Id);
-    }
-#elif VERSION_STRING == Mop
-    for (uint32_t i = 0; i < sGlyphSlotStore.getNumRows(); ++i)
+    if (WoW::isServerExpansion(WoW::Expansion::_WotLK))
     {
-        const auto glyphSlot = sGlyphSlotStore.lookupEntry(i);
-        if (glyphSlot == nullptr)
-            continue;
+        for (uint32_t i = 0; i < sGlyphSlotStore.getNumRows(); ++i)
+        {
+            const auto glyphSlot = sGlyphSlotStore.lookupEntry(i);
+            if (glyphSlot == nullptr)
+                continue;
 
-        if (glyphSlot->Slot > 0)
-            setGlyphSlot(static_cast<uint16_t>(glyphSlot->Slot - 1), glyphSlot->Id);
+            if (glyphSlot->Slot > 0)
+                setGlyphSlot(static_cast<uint16_t>(glyphSlot->Slot - 1), glyphSlot->Id);
+        }
     }
-#else
-    uint16_t slot = 0;
-    for (uint32_t i = 0; i < sGlyphSlotStore.getNumRows(); ++i)
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
     {
-        const auto glyphSlot = sGlyphSlotStore.lookupEntry(i);
-        if (glyphSlot != nullptr)
-            setGlyphSlot(slot++, glyphSlot->Id);
+        uint16_t slot = 0;
+        for (uint32_t i = 0; i < sGlyphSlotStore.getNumRows() && slot < Version::fieldCount(PlayerField::FieldGlyphSlots); ++i)
+        {
+            const auto glyphSlot = sGlyphSlotStore.lookupEntry(i);
+            if (glyphSlot != nullptr)
+                setGlyphSlot(slot++, glyphSlot->Id);
+        }
     }
-#endif
+    else
+    {
+        uint16_t slot = 0;
+        for (uint32_t i = 0; i < sGlyphSlotStore.getNumRows(); ++i)
+        {
+            const auto glyphSlot = sGlyphSlotStore.lookupEntry(i);
+            if (glyphSlot != nullptr)
+                setGlyphSlot(slot++, glyphSlot->Id);
+        }
+    }
 
-    const auto level = getLevel();
     uint32_t slotMask = 0;
 
-#if VERSION_STRING == WotLK
-    if (level >= 15)
-        slotMask |= (GS_MASK_1 | GS_MASK_2);
-    if (level >= 30)
-        slotMask |= GS_MASK_3;
-    if (level >= 50)
-        slotMask |= GS_MASK_4;
-    if (level >= 70)
-        slotMask |= GS_MASK_5;
-    if (level >= 80)
-        slotMask |= GS_MASK_6;
-#elif VERSION_STRING == Cata
-    if (level >= 25)
-        slotMask |= GS_MASK_LEVEL_25;
-    if (level >= 50)
-        slotMask |= GS_MASK_LEVEL_50;
-    if (level >= 75)
-        slotMask |= GS_MASK_LEVEL_75;
-#elif VERSION_STRING == Mop
-    // TODO
-#endif
+    const auto level = getLevel();
+    if (WoW::isServerExpansion(WoW::Expansion::_WotLK))
+    {
+        if (level >= 15)
+            slotMask |= (GS_MASK_1 | GS_MASK_2);
+        if (level >= 30)
+            slotMask |= GS_MASK_3;
+        if (level >= 50)
+            slotMask |= GS_MASK_4;
+        if (level >= 70)
+            slotMask |= GS_MASK_5;
+        if (level >= 80)
+            slotMask |= GS_MASK_6;
+    }
+    else if (WoW::isServerExpansion(WoW::Expansion::_Cata))
+    {
+        if (level >= 25)
+            slotMask |= GS_MASK_CATA_LEVEL_25;
+        if (level >= 50)
+            slotMask |= GS_MASK_CATA_LEVEL_50;
+        if (level >= 75)
+            slotMask |= GS_MASK_CATA_LEVEL_75;
+    }
+    else
+    {
+        if (level >= 25)
+            slotMask |= GS_MASK_MOP_LEVEL_25;
+        if (level >= 50)
+            slotMask |= GS_MASK_MOP_LEVEL_50;
+        if (level >= 75)
+            slotMask |= GS_MASK_MOP_LEVEL_75;
+    }
 
     setGlyphsEnabled(slotMask);
 }
-#endif
 
 uint64_t Player::getComboPointTarget() const
 {
@@ -5295,9 +5862,15 @@ void Player::_addSpell(uint32_t spellId, uint16_t fromSkill/* = 0*/, bool learni
         {
             // If previous rank was found overwrite it in client with smsg_superceded packet
             if (supercededSpellId > 0)
-                getSession()->SendPacket(SmsgSupercededSpell(supercededSpellId, spellInfo->getId()).serialise().get());
+            {
+                SmsgSupercededSpell managedPacket(supercededSpellId, spellInfo->getId());
+                getSession()->sendManagedPacket(managedPacket);
+            }
             else
-                getSession()->SendPacket(SmsgLearnedSpell(spellInfo->getId()).serialise().get());
+            {
+                SmsgLearnedSpell managedPacket(spellInfo->getId());
+                getSession()->sendManagedPacket(managedPacket);
+            }
         }
 
         // Cast talents and auto castable spells with learn spell effect
@@ -5312,9 +5885,7 @@ void Player::_addSpell(uint32_t spellId, uint16_t fromSkill/* = 0*/, bool learni
                 (getShapeShiftMask() != 0 && (spellInfo->getRequiredShapeShift() & getShapeShiftMask())) ||
                 (getShapeShiftMask() == 0 && (spellInfo->getAttributesExB() & ATTRIBUTESEXB_NOT_NEED_SHAPESHIFT)))
             {
-                // TODO: temporarily check for this custom flag, will be removed when spell system handles pets properly!
-                if (((spellInfo->custom_c_is_flags & SPELL_FLAG_IS_EXPIREING_WITH_PET) == 0) || (spellInfo->custom_c_is_flags & SPELL_FLAG_IS_EXPIREING_WITH_PET && getPet() != nullptr))
-                    castSpell(getGuid(), spellInfo, true);
+                castSpell(getGuid(), spellInfo, true);
             }
         }
     }
@@ -5346,7 +5917,6 @@ void Player::_addSpell(uint32_t spellId, uint16_t fromSkill/* = 0*/, bool learni
         }
     }
 
-#ifdef FT_ACHIEVEMENTS
     if (!IsInWorld())
         return;
 
@@ -5366,7 +5936,6 @@ void Player::_addSpell(uint32_t spellId, uint16_t fromSkill/* = 0*/, bool learni
                 updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_NUMBER_OF_MOUNTS, 778, 0, 0);
         }
     }
-#endif
 }
 
 bool Player::_removeSpell(uint32_t spellId, bool moveToDeleted, bool silently/* = false*/, bool removingPreviousRank/* = false*/, bool forceRemoveHigherRanks/* = false*/)
@@ -5399,7 +5968,7 @@ bool Player::_removeSpell(uint32_t spellId, bool moveToDeleted, bool silently/* 
     }
 
     m_spellSet.erase(itr);
-    removeAllAurasByIdForGuid(spellId, getGuid());
+    removeAllAurasById(spellId, getGuid());
 
     if (moveToDeleted)
         m_deletedSpellSet.emplace(spellId);
@@ -5424,7 +5993,10 @@ bool Player::_removeSpell(uint32_t spellId, bool moveToDeleted, bool silently/* 
             }
 
             if (IsInWorld() && !silently && activatedPreviousRank)
-                getSession()->SendPacket(SmsgSupercededSpell(spellId, previousSpell->getId()).serialise().get());
+            {
+                SmsgSupercededSpell managedPacket(spellId, previousSpell->getId());
+                getSession()->sendManagedPacket(managedPacket);
+            }
         }
     }
 
@@ -5449,20 +6021,21 @@ bool Player::_removeSpell(uint32_t spellId, bool moveToDeleted, bool silently/* 
                 break;
             case SPELL_EFFECT_TRIGGER_SPELL:
                 if (const auto triggerSpellId = spellInfo->getEffectTriggerSpell(i))
-                    removeAllAurasByIdForGuid(triggerSpellId, getGuid());
+                    removeAllAurasById(triggerSpellId, getGuid());
                 break;
-#if VERSION_STRING >= WotLK
             case SPELL_EFFECT_DUAL_WIELD_2H:
                 setDualWield2H(false);
                 break;
-#endif
             default:
                 break;
         }
     }
 
     if (IsInWorld() && !silently && !activatedPreviousRank)
-        getSession()->SendPacket(SmsgRemovedSpell(spellId).serialise().get());
+    {
+        SmsgRemovedSpell managedPacket(spellId);
+        getSession()->sendManagedPacket(managedPacket);
+    }
 
     if (spellInfo->hasSpellRanks())
     {
@@ -5477,25 +6050,27 @@ bool Player::_removeSpell(uint32_t spellId, bool moveToDeleted, bool silently/* 
 
 void Player::_verifySkillValues(WDB::Structures::SkillLineEntry const* skillEntry, uint16_t* currentValue, uint16_t* maxValue, uint16_t* skillStep, bool* requireUpdate)
 {
-    auto level_bound_skill = skillEntry->type == SKILL_TYPE_WEAPON && skillEntry->id != SKILL_DUAL_WIELD;
-#if VERSION_STRING <= WotLK
-    level_bound_skill = level_bound_skill || skillEntry->id == SKILL_LOCKPICKING;
-#endif
-#if VERSION_STRING <= TBC
-    level_bound_skill = level_bound_skill || skillEntry->id == SKILL_POISONS;
-#endif
+    auto levelBoundSkill = skillEntry->type == SKILL_TYPE_WEAPON && skillEntry->id != SKILL_DUAL_WIELD;
+
+    // Lockpicking is a level bound skill in classic, tbc and wotlk
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && skillEntry->id == SKILL_LOCKPICKING)
+        levelBoundSkill = true;
+
+    // Poisons is a level bound skill in classic and tbc
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && skillEntry->id == SKILL_POISONS)
+        levelBoundSkill = true;
 
     uint16_t newMaximum = 0;
     auto isCurrentValueMaxed = false;
     *requireUpdate = false;
 
-    if (level_bound_skill)
+    if (levelBoundSkill)
     {
         newMaximum = static_cast<uint16_t>(5 * getLevel());
-#if VERSION_STRING >= Cata
+
         // In cata all weapon skills are always maxed
-        isCurrentValueMaxed = true;
-#endif
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            isCurrentValueMaxed = true;
     }
     else if (skillEntry->type == SKILL_TYPE_LANGUAGE)
     {
@@ -5505,11 +6080,12 @@ void Player::_verifySkillValues(WDB::Structures::SkillLineEntry const* skillEntr
     else if (skillEntry->type == SKILL_TYPE_PROFESSION || skillEntry->type == SKILL_TYPE_SECONDARY)
     {
         newMaximum = *maxValue;
+        const uint16_t maxPlayerSkill = getMaxPlayerSkill();
 
         if (newMaximum == 0)
         {
             newMaximum = 75;
-            while (newMaximum < *currentValue && newMaximum < DBC_PLAYER_SKILL_MAX)
+            while (newMaximum < *currentValue && newMaximum < maxPlayerSkill)
             {
                 newMaximum += 75;
             }
@@ -5524,9 +6100,9 @@ void Player::_verifySkillValues(WDB::Structures::SkillLineEntry const* skillEntr
         isCurrentValueMaxed = true;
     }
 
-    // force to be within limits
-    if (newMaximum > DBC_PLAYER_SKILL_MAX)
-        newMaximum = DBC_PLAYER_SKILL_MAX;
+    // Force to be within limits
+    const uint16_t maxPlayerSkill = getMaxPlayerSkill();
+    newMaximum = std::min(newMaximum, maxPlayerSkill);
 
     if (*maxValue != newMaximum)
     {
@@ -5560,38 +6136,64 @@ void Player::_verifySkillValues(WDB::Structures::SkillLineEntry const* skillEntr
 
 void Player::_updateSkillFieldOnValueChange(const PlayerSkillFieldPosition fieldPosition, uint16_t skillStep, uint16_t currentValue, uint16_t maxValue)
 {
-#if VERSION_STRING < Cata
     // field 0
     setSkillInfoStep(fieldPosition.index, skillStep);
     // field 1
     setSkillInfoCurrentValue(fieldPosition.index, currentValue);
     setSkillInfoMaxValue(fieldPosition.index, maxValue);
-#else
-    // field 0
-    setSkillInfoStep(fieldPosition.field, fieldPosition.offset, skillStep);
-    // field 1
-    setSkillInfoCurrentValue(fieldPosition.field, fieldPosition.offset, currentValue);
-    setSkillInfoMaxValue(fieldPosition.field, fieldPosition.offset, maxValue);
-#endif
 }
 
 void Player::_updateSkillBonusFields(const PlayerSkillFieldPosition fieldPosition, uint16_t tempBonus, uint16_t permBonus)
 {
-#if VERSION_STRING < Cata
     // field 2
     setSkillInfoBonusTemporary(fieldPosition.index, tempBonus);
     setSkillInfoBonusPermanent(fieldPosition.index, permBonus);
-#else
-    // field 2
-    setSkillInfoBonusTemporary(fieldPosition.field, fieldPosition.offset, tempBonus);
-    setSkillInfoBonusPermanent(fieldPosition.field, fieldPosition.offset, permBonus);
-#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Talents
 void Player::learnTalent(uint32_t talentId, uint32_t talentRank)
 {
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        auto talentInfo = sTalentStore.lookupEntry(talentId);
+        if (talentInfo == nullptr)
+            return;
+
+        uint32_t maxTalentRow = getField<uint32_t>(PlayerField::MaxTalentTiers);
+
+        if (talentInfo->playerClass != getClass())
+            return;
+
+        if (talentInfo->row > maxTalentRow)
+            return;
+
+        // Check if player has already a spell in column
+        for (auto const& talent : sTalentStore | std::views::values)
+        {
+            if (talentInfo->row == talent.row && hasSpell(talent.spellId))
+                return;
+        }
+
+        uint32_t spellId = talentInfo->spellId;
+        if (spellId == 0)
+            return;
+
+        // Check if player already has the talent spell
+        if (hasSpell(spellId))
+            return;
+
+        const auto spellInfo = sSpellMgr.getSpellInfo(spellId);
+        if (spellInfo == nullptr)
+            return;
+
+        _addSpell(spellId, 0, false);
+
+        // Add the new talent to player talent map
+        getActiveSpec().addTalent(talentId, static_cast<uint8_t>(talentRank));
+        return;
+    }
+
     auto curTalentPoints = getActiveSpec().getTalentPoints();
     if (curTalentPoints == 0)
         return;
@@ -5602,32 +6204,31 @@ void Player::learnTalent(uint32_t talentId, uint32_t talentRank)
     auto talentInfo = sTalentStore.lookupEntry(talentId);
     if (talentInfo == nullptr)
         return;
-#if VERSION_STRING < Mop
-    if (sSpellMgr.isSpellDisabled(talentInfo->RankID[talentRank]))
+
+    if (sSpellMgr.isSpellDisabled(talentInfo->rankId[talentRank]))
     {
         if (IsInWorld())
-            sendCastFailedPacket(talentInfo->RankID[talentRank], SPELL_FAILED_SPELL_UNAVAILABLE, 0, 0);
+            sendCastFailedPacket(talentInfo->rankId[talentRank], SPELL_FAILED_SPELL_UNAVAILABLE, 0, 0);
         return;
     }
 
     // Check if player already has the talent with same or higher rank
     for (auto i = talentRank; i <= 4; ++i)
     {
-        if (talentInfo->RankID[i] != 0 && hasSpell(talentInfo->RankID[i]))
+        if (talentInfo->rankId[i] != 0 && hasSpell(talentInfo->rankId[i]))
             return;
     }
 
     // Check if talent tree is for player's class
-    auto talentTreeInfo = sTalentTabStore.lookupEntry(talentInfo->TalentTree);
+    auto talentTreeInfo = sTalentTabStore.lookupEntry(talentInfo->talentTree);
     if (talentTreeInfo == nullptr || !(getClassMask() & talentTreeInfo->ClassMask))
         return;
 
-#if VERSION_STRING >= Cata
     // Check if enough talent points are spent in the primary talent tree before unlocking other trees
-    if (talentInfo->TalentTree != m_FirstTalentTreeLock && m_FirstTalentTreeLock != 0)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && talentInfo->talentTree != m_FirstTalentTreeLock && m_FirstTalentTreeLock != 0)
     {
         auto pointsUsed = 0;
-        for (const auto& [talentId, rank] : getActiveSpec().getTalents())
+        for (const auto& rank : getActiveSpec().getTalents() | std::views::values)
         {
             pointsUsed += rank + 1;
         }
@@ -5636,20 +6237,19 @@ void Player::learnTalent(uint32_t talentId, uint32_t talentRank)
         if (pointsUsed < 31)
             return;
     }
-#endif
 
     // Check if talent requires another talent
-    if (talentInfo->DependsOn > 0)
+    if (talentInfo->dependsOn > 0)
     {
-        auto dependsOnTalent = sTalentStore.lookupEntry(talentInfo->DependsOn);
+        auto dependsOnTalent = sTalentStore.lookupEntry(talentInfo->dependsOn);
         if (dependsOnTalent != nullptr)
         {
             auto hasEnoughRank = false;
             for (auto i = 0; i <= 4; ++i)
             {
-                if (dependsOnTalent->RankID[i] != 0)
+                if (dependsOnTalent->rankId[i] != 0)
                 {
-                    if (hasSpell(dependsOnTalent->RankID[i]))
+                    if (hasSpell(dependsOnTalent->rankId[i]))
                     {
                         hasEnoughRank = true;
                         break;
@@ -5661,7 +6261,7 @@ void Player::learnTalent(uint32_t talentId, uint32_t talentRank)
         }
     }
 
-    auto spellId = talentInfo->RankID[talentRank];
+    auto spellId = talentInfo->rankId[talentRank];
     if (spellId == 0)
     {
         sLogger.info("Player::learnTalent: Player tried to learn talent {} (rank {}) but talent's spell id is 0.", talentId, talentRank);
@@ -5670,7 +6270,7 @@ void Player::learnTalent(uint32_t talentId, uint32_t talentRank)
 
     // Check can player yet access this talent
     uint32_t spentPoints = 0;
-    if (talentInfo->Row > 0)
+    if (talentInfo->row > 0)
     {
         // Loop through player's talents
         for (const auto& [talent, rank] : getActiveSpec().getTalents())
@@ -5679,13 +6279,13 @@ void Player::learnTalent(uint32_t talentId, uint32_t talentRank)
             if (tmpTalent == nullptr)
                 continue;
             // Skip talents from other trees
-            if (tmpTalent->TalentTree != talentInfo->TalentTree)
+            if (tmpTalent->talentTree != talentInfo->talentTree)
                 continue;
             spentPoints += rank + 1;
         }
     }
 
-    if (spentPoints < (talentInfo->Row * 5))
+    if (spentPoints < (talentInfo->row * 5))
         return;
 
     // Get current talent rank
@@ -5693,12 +6293,12 @@ void Player::learnTalent(uint32_t talentId, uint32_t talentRank)
     auto isMultiRankTalent = false;
     for (int8_t _talentRank = 4; _talentRank >= 0; --_talentRank)
     {
-        if (talentInfo->RankID[_talentRank] != 0)
+        if (talentInfo->rankId[_talentRank] != 0)
         {
             if (_talentRank > 0)
                 isMultiRankTalent = true;
 
-            if (hasSpell(talentInfo->RankID[_talentRank]))
+            if (hasSpell(talentInfo->rankId[_talentRank]))
             {
                 curTalentRank = _talentRank + 1;
                 break;
@@ -5725,30 +6325,83 @@ void Player::learnTalent(uint32_t talentId, uint32_t talentRank)
 
     _addSpell(spellId, 0, isMultiRankTalent);
 
-#if VERSION_STRING >= Cata
     // Set primary talent tree and lock others
-    if (m_FirstTalentTreeLock == 0)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && m_FirstTalentTreeLock == 0)
     {
-        m_FirstTalentTreeLock = talentInfo->TalentTree;
+        m_FirstTalentTreeLock = talentInfo->talentTree;
         // TODO: learning Mastery and spec spells
         // also need to handle them in talent reset
     }
-#endif
 
     // Add the new talent to player talent map
     getActiveSpec().addTalent(talentId, static_cast<uint8_t>(talentRank));
     setTalentPoints(curTalentPoints - requiredTalentPoints, false);
-#endif
+}
+
+// 10.x and 11.x: every class has an initial specialization (ChrSpecialization order index 4) a character carries until
+// a specialization is chosen; the client shows no talents and fails its spec checks without one
+static uint32_t getInitialSpecialization(uint8_t playerClass)
+{
+    switch (playerClass)
+    {
+        case 1:  return 1446;   // warrior
+        case 2:  return 1451;   // paladin
+        case 3:  return 1448;   // hunter
+        case 4:  return 1453;   // rogue
+        case 5:  return 1452;   // priest
+        case 6:  return 1455;   // death knight
+        case 7:  return 1444;   // shaman
+        case 8:  return 1449;   // mage
+        case 9:  return 1454;   // warlock
+        case 10: return 1450;   // monk
+        case 11: return 1447;   // druid
+        case 12: return 1456;   // demon hunter
+        case 13: return 1465;   // evoker
+        default: return 0;
+    }
+}
+
+PlayerTraits& Player::getTraits() { return *m_traits; }
+
+uint32_t Player::getCurrentSpecId() const { return getField<uint32_t>(PlayerField::CurrentSpecId); }
+void Player::setCurrentSpecId(uint32_t specializationId) { setField<uint32_t>(PlayerField::CurrentSpecId, specializationId); }
+
+void Player::setPrimaryTalentSpecialization(uint32_t specializationTabId)
+{
+    if (specializationTabId >= 4)
+        return;
+
+    // Player already chose a specialization for the currently active spec slot - this opcode only
+    // covers the initial choice, switching specs later happens through activateTalentSpec()
+    if (getActiveSpec().getSpecializationId() != 0)
+        return;
+
+    const auto specializationTabs = getClassSpecializations(static_cast<uint8_t>(getClass()));
+    const uint32_t specializationId = specializationTabs[specializationTabId];
+    if (specializationId == 0)
+        return;
+
+    getActiveSpec().setSpecializationId(specializationId);
+    setCurrentSpecId(specializationId);
+
+    sendTalentsInfo();
+    saveToDB(false);
 }
 
 void Player::resetTalents()
 {
-#if VERSION_STRING < Mop
+    // 1.60: the talents are the ranks of the combat trait config
+    if (WoW::isServerExpansion(WoW::Expansion::_WoWForever))
+        m_traits->resetCombatConfig();
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        return;
+
     // Loop through player's talents
     for (const auto& [talentId, rank] : getActiveSpec().getTalents())
     {
         if (const auto* tmpTalent = sTalentStore.lookupEntry(talentId))
-            _removeSpell(tmpTalent->RankID[rank], false, false, true, true);
+            _removeSpell(tmpTalent->rankId[rank], false, false, true, true);
     }
 
     // Unsummon current pet or set temporarily unsummoned pet offline
@@ -5762,13 +6415,10 @@ void Player::resetTalents()
 
     // Clear talents
     getActiveSpec().clearTalents();
-#if VERSION_STRING >= Cata
     m_FirstTalentTreeLock = 0;
-#endif
 
     // Reset talent point amount
     setInitialTalentPoints(true);
-#endif
 }
 
 void Player::resetAllTalents()
@@ -5794,40 +6444,34 @@ void Player::resetAllTalents()
 
 void Player::setTalentPoints(uint32_t talentPoints, bool forBothSpecs /*= true*/)
 {
-    if (!forBothSpecs)
+    if (!forBothSpecs || !WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
         getActiveSpec().setTalentPoints(talentPoints);
+    }
     else
     {
-#ifndef FT_DUAL_SPEC
-        getActiveSpec().setTalentPoints(talentPoints);
-#else
         m_specs[SPEC_PRIMARY].setTalentPoints(talentPoints);
         m_specs[SPEC_SECONDARY].setTalentPoints(talentPoints);
-#endif
     }
 
-#if VERSION_STRING < Cata
     // Send talent points also to client
-    setFreeTalentPoints(talentPoints);
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        setFreeTalentPoints(talentPoints);
 }
 
 void Player::addTalentPoints(uint32_t talentPoints, bool forBothSpecs /*= true*/)
 {
-    if (!forBothSpecs)
+    if (!forBothSpecs || !WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
         setTalentPoints(getActiveSpec().getTalentPoints() + talentPoints);
+    }
     else
     {
-#ifndef FT_DUAL_SPEC
-        setTalentPoints(getActiveSpec().getTalentPoints() + talentPoints);
-#else
         m_specs[SPEC_PRIMARY].setTalentPoints(m_specs[SPEC_PRIMARY].getTalentPoints() + talentPoints);
         m_specs[SPEC_SECONDARY].setTalentPoints(m_specs[SPEC_SECONDARY].getTalentPoints() + talentPoints);
 
-#if VERSION_STRING < Cata
-        setFreeTalentPoints(getFreeTalentPoints() + talentPoints);
-#endif
-#endif
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            setFreeTalentPoints(getFreeTalentPoints() + talentPoints);
     }
 }
 
@@ -5841,52 +6485,54 @@ void Player::setInitialTalentPoints(bool talentsResetted /*= false*/)
 
     // Calculate initial talent points based on level
     uint32_t talentPoints = 0;
-#if VERSION_STRING >= Cata
-    auto talentPointsAtLevel = sNumTalentsAtLevel.lookupEntry(getLevel());
-    if (talentPointsAtLevel != nullptr)
-        talentPoints = static_cast<uint32_t>(talentPointsAtLevel->talentPoints);
-#else
-    talentPoints = getLevel() - 9;
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        auto talentPointsAtLevel = sNumTalentsAtLevel.lookupEntry(getLevel());
+        if (talentPointsAtLevel != nullptr)
+            talentPoints = static_cast<uint32_t>(talentPointsAtLevel->talentPoints);
+    }
+    else
+    {
+        talentPoints = getLevel() - 9;
+    }
 
-#ifdef FT_DEATH_KNIGHT
     if (getClass() == DEATHKNIGHT)
     {
         if (GetMapId() == 609)
         {
             // If Death Knight is in the instanced Ebon Hold (map 609), talent points are calculated differently,
             // because Death Knights receive their talent points from their starting quest chain.
-            // However if Death Knight is not in the instanced Ebon Hold, it is safe to assume that
+            // However, if Death Knight is not in the instanced Ebon Hold, it is safe to assume that
             // the player has completed the DK starting quest chain and normal calculation can be used.
             uint32_t dkTalentPoints = 0;
-#if VERSION_STRING >= Cata
-            auto dkBaseTalentPoints = sNumTalentsAtLevel.lookupEntry(55);
-            if (dkBaseTalentPoints != nullptr)
-                dkTalentPoints = getLevel() < 55 ? 0 : talentPoints - static_cast<uint32_t>(dkBaseTalentPoints->talentPoints);
-#else
-            dkTalentPoints = getLevel() < 55 ? 0 : getLevel() - 55;
-#endif
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            {
+                auto dkBaseTalentPoints = sNumTalentsAtLevel.lookupEntry(55);
+                if (dkBaseTalentPoints != nullptr)
+                    dkTalentPoints = getLevel() < 55 ? 0 : talentPoints - static_cast<uint32_t>(dkBaseTalentPoints->talentPoints);
+            }
+            else
+            {
+                dkTalentPoints = getLevel() < 55 ? 0 : getLevel() - 55;
+            }
             // Add talent points from quests
             dkTalentPoints += m_talentPointsFromQuests;
 
-            if (dkTalentPoints < talentPoints)
-                talentPoints = dkTalentPoints;
+            talentPoints = std::min(dkTalentPoints, talentPoints);
         }
 
         // Add extra talent points if any is set in config files
         talentPoints += worldConfig.player.deathKnightStartTalentPoints;
     }
-#endif
 
     // If player's level is increased, player's already spent talent points must be subtracted from initial talent points
     uint32_t usedTalentPoints = 0;
     if (!talentsResetted)
     {
-#ifdef FT_DUAL_SPEC
-        if (m_talentSpecsCount == 2)
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && m_talentSpecsCount == 2)
         {
-            auto inactiveSpec = m_talentActiveSpec == SPEC_PRIMARY ? SPEC_SECONDARY : SPEC_PRIMARY;
-            if (m_specs[inactiveSpec].getTalents().size() > 0)
+            const auto inactiveSpec = (m_talentActiveSpec == SPEC_PRIMARY) ? SPEC_SECONDARY : SPEC_PRIMARY;
+            if (!m_specs[inactiveSpec].getTalents().empty())
             {
                 uint32_t usedTalentPoints2 = 0;
                 for (const auto& [talentId, rank] : m_specs[inactiveSpec].getTalents())
@@ -5894,27 +6540,25 @@ void Player::setInitialTalentPoints(bool talentsResetted /*= false*/)
                     usedTalentPoints2 += rank + 1;
                 }
 
-                if (usedTalentPoints2 > talentPoints)
-                    usedTalentPoints2 = talentPoints;
+                usedTalentPoints2 = std::min(usedTalentPoints2, talentPoints);
 
                 m_specs[inactiveSpec].setTalentPoints(talentPoints - usedTalentPoints2);
             }
         }
-#endif
-        if (getActiveSpec().getTalents().size() > 0)
+
+        if (!getActiveSpec().getTalents().empty())
         {
             for (const auto& [talentId, rank] : getActiveSpec().getTalents())
             {
                 usedTalentPoints += rank + 1;
             }
 
-            if (usedTalentPoints > talentPoints)
-                usedTalentPoints = talentPoints;
+            usedTalentPoints = std::min(usedTalentPoints, talentPoints);
         }
     }
 
     setTalentPoints(talentPoints - usedTalentPoints, false);
-    smsg_TalentsInfo(false);
+    sendTalentsInfo();
 }
 
 uint32_t Player::getTalentPointsFromQuests() const
@@ -5927,97 +6571,38 @@ void Player::setTalentPointsFromQuests(uint32_t talentPoints)
     m_talentPointsFromQuests = talentPoints;
 }
 
-void Player::smsg_TalentsInfo([[maybe_unused]]bool SendPetTalents)
+void Player::sendTalentsInfo()
 {
     // TODO: classic and tbc
-#if VERSION_STRING < Mop
-#if VERSION_STRING >= WotLK
-    WorldPacket data(SMSG_UPDATE_TALENT_DATA, 1000);
-    data << uint8_t(SendPetTalents ? 1 : 0);
-    if (SendPetTalents)
+    const uint8_t maxSpecs = WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) ? MAX_SPEC_COUNT : 1;
+    m_talentSpecsCount = std::min(m_talentSpecsCount, maxSpecs);
+
+    if (m_talentActiveSpec >= m_talentSpecsCount)
+        m_talentActiveSpec = SPEC_PRIMARY;
+
+    std::vector<TalentSpecEntry> specs;
+    for (uint8_t specId = 0; specId < m_talentSpecsCount; ++specId)
     {
-        if (getPet() != nullptr)
-            getPet()->SendTalentsToOwner();
-        return;
-    }
-    else
-    {
-        data << uint32_t(getActiveSpec().getTalentPoints()); // Free talent points
-        data << uint8_t(m_talentSpecsCount); // How many specs player has
-        data << uint8_t(m_talentActiveSpec); // Which spec is active right now
+        const PlayerSpec& spec = m_specs[specId];
 
-        if (m_talentSpecsCount > MAX_SPEC_COUNT)
-            m_talentSpecsCount = MAX_SPEC_COUNT;
-
-        // Loop through specs
-        for (uint8_t specId = 0; specId < m_talentSpecsCount; ++specId)
-        {
-            PlayerSpec spec = m_specs[specId];
-
-#if VERSION_STRING >= Cata
-            // Send primary talent tree
-            data << uint32_t(m_FirstTalentTreeLock);
-#endif
-
-            // How many talents player has learnt
-            data << uint8_t(spec.getTalents().size());
-            for (const auto& [talentId, rank] : spec.getTalents())
-            {
-                data << uint32_t(talentId);
-                data << uint8_t(rank);
-            }
-
-            // What kind of glyphs player has
-            data << uint8_t(GLYPHS_COUNT);
-            for (uint8_t i = 0; i < GLYPHS_COUNT; ++i)
-            {
-                data << uint16_t(getGlyph(specId, i));
-            }
-        }
-    }
-    getSession()->SendPacket(&data);
-#endif
-#else // Mop
-    WorldPacket data(SMSG_UPDATE_TALENT_DATA, 50);
-    data << uint8_t(m_talentActiveSpec); // Which spec is active right now
-    data.writeBits(m_talentSpecsCount, 19);
-
-    auto wpos = std::make_unique<size_t[]>(m_talentSpecsCount);
-    for (int i = 0; i < m_talentSpecsCount; ++i)
-    {
-        wpos[i] = data.bitwpos();
-        data.writeBits(0, 23);
+        TalentSpecEntry entry;
+        entry.primaryTalentTree = m_FirstTalentTreeLock;
+        entry.talents.assign(spec.getTalents().begin(), spec.getTalents().end());
+        entry.glyphs.assign(spec.getGlyphs().begin(), spec.getGlyphs().end());
+        entry.specializationId = spec.getSpecializationId();
+        specs.push_back(std::move(entry));
     }
 
-    data.flushBits();
-
-    for (auto specId = 0; specId < m_talentSpecsCount; ++specId)
-    {
-        PlayerSpec spec = m_specs[specId];
-
-        for (uint8_t i = 0; i < 6; ++i)
-            data << uint16_t(getGlyph(specId, i));
-
-        int32_t talentCount = 0;
-        for (const auto& [talentId, rank] : spec.getTalents())
-        {
-            data << uint16_t(talentId);
-            talentCount++;
-        }
-        data.PutBits(wpos[specId], talentCount, 23);
-        data << uint32_t(spec.getTalentPoints());
-    }
-
-    getSession()->SendPacket(&data);
-#endif
+    SmsgUpdateTalentData managedPacket(getActiveSpec().getTalentPoints(), m_talentActiveSpec, std::move(specs));
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 void Player::activateTalentSpec([[maybe_unused]]uint8_t specId)
 {
-#if VERSION_STRING < Mop
-#ifndef FT_DUAL_SPEC
-    return;
-#else
+    // Legacy dual-spec switching applies only to WotLK (3.x) and Cata (4.x)
+    if (!WoW::isServerExpansionBetween(WoW::Expansion::_WotLK, WoW::Expansion::_Cata))
+        return;
+
     if (specId >= MAX_SPEC_COUNT || m_talentActiveSpec >= MAX_SPEC_COUNT || m_talentActiveSpec == specId)
         return;
 
@@ -6031,7 +6616,7 @@ void Player::activateTalentSpec([[maybe_unused]]uint8_t specId)
     sendActionBars(2);
 
     // Remove old glyphs
-    for (uint8_t i = 0; i < GLYPHS_COUNT; ++i)
+    for (uint8_t i = 0; i < getGlyphsCount(); ++i)
     {
         const auto glyphProperties = sGlyphPropertiesStore.lookupEntry(m_specs[m_talentActiveSpec].getGlyph(i));
         if (glyphProperties != nullptr)
@@ -6043,13 +6628,13 @@ void Player::activateTalentSpec([[maybe_unused]]uint8_t specId)
     {
         const auto talentInfo = sTalentStore.lookupEntry(talentId);
         if (talentInfo != nullptr)
-            _removeSpell(talentInfo->RankID[rank], true, false, true, true);
+            _removeSpell(talentInfo->rankId[rank], true, false, true, true);
     }
 
     m_talentActiveSpec = specId;
 
     // Add new glyphs
-    for (uint8_t i = 0; i < GLYPHS_COUNT; ++i)
+    for (uint8_t i = 0; i < getGlyphsCount(); ++i)
     {
         const auto glyphProperties = sGlyphPropertiesStore.lookupEntry(m_specs[m_talentActiveSpec].getGlyph(i));
         if (glyphProperties != nullptr)
@@ -6067,14 +6652,14 @@ void Player::activateTalentSpec([[maybe_unused]]uint8_t specId)
         {
             for (uint8_t talentRank = 1; talentRank < 5; ++talentRank)
             {
-                if (talentInfo->RankID[talentRank] != 0)
+                if (talentInfo->rankId[talentRank] != 0)
                 {
                     isSingleRankTalent = false;
                     break;
                 }
             }
         }
-        _addSpell(talentInfo->RankID[rank], 0, !isSingleRankTalent);
+        _addSpell(talentInfo->rankId[rank], 0, !isSingleRankTalent);
     }
 
     // Set action buttons from new spec
@@ -6089,8 +6674,6 @@ void Player::activateTalentSpec([[maybe_unused]]uint8_t specId)
 
     // Send talent points
     setInitialTalentPoints();
-#endif
-#endif
 }
 
 uint32_t Player::getTalentResetsCount() const { return m_talentResetsCount; }
@@ -6099,10 +6682,10 @@ void Player::setTalentResetsCount(uint32_t value) { m_talentResetsCount = value;
 uint32_t Player::calcTalentResetCost(uint32_t resetnum) const
 {
     if (resetnum == 0)
-        return  10000;
+        return 10000;
 
     if (resetnum > 10)
-        return  500000;
+        return 500000;
 
     return resetnum * 50000;
 }
@@ -6127,9 +6710,9 @@ void Player::setTutorialValueForId(uint8_t id, uint32_t value)
 
 void Player::loadTutorials()
 {
-    if (auto result = CharacterDatabase.Query("SELECT * FROM tutorials WHERE playerId = %u", getGuidLow()))
+    if (auto result = CharacterDatabase.query("SELECT * FROM tutorials WHERE playerId = %u", getGuidLow()))
     {
-        auto* const fields = result->Fetch();
+        auto* const fields = result->fetch();
         for (uint8_t id = 0; id < 8; ++id)
             m_tutorials[id] = fields[id + 1].asUint32();
     }
@@ -6140,8 +6723,12 @@ void Player::saveTutorials()
 {
     if (m_tutorialsDirty)
     {
-        CharacterDatabase.Execute("DELETE FROM tutorials WHERE playerid = %u;", getGuidLow());
-        CharacterDatabase.Execute("INSERT INTO tutorials VALUES('%u','%u','%u','%u','%u','%u','%u','%u','%u');", getGuidLow(), m_tutorials[0], m_tutorials[1], m_tutorials[2], m_tutorials[3], m_tutorials[4], m_tutorials[5], m_tutorials[6], m_tutorials[7]);
+        CharacterDatabase.execute(
+            "REPLACE INTO tutorials VALUES('%u','%u','%u','%u','%u','%u','%u','%u','%u');",
+            getGuidLow(),
+            m_tutorials[0], m_tutorials[1], m_tutorials[2], m_tutorials[3],
+            m_tutorials[4], m_tutorials[5], m_tutorials[6], m_tutorials[7]
+        );
 
         m_tutorialsDirty = false;
     }
@@ -6149,7 +6736,7 @@ void Player::saveTutorials()
 
 /////////////////////////////////////////////////////////////////////////////////////////
 // Actionbar
-void Player::setActionButton(uint8_t button, uint32_t action, uint8_t type, uint8_t misc)
+void Player::setActionButton(uint8_t button, uint32_t action, uint32_t type, uint8_t misc)
 {
     if (button >= PLAYER_ACTION_BUTTON_COUNT)
         return;
@@ -6159,94 +6746,19 @@ void Player::setActionButton(uint8_t button, uint32_t action, uint8_t type, uint
     getActiveSpec().getActionButton(button).Type = type;
 }
 
-void Player::sendActionBars([[maybe_unused]]uint8_t action)
+void Player::sendActionBars([[maybe_unused]] uint8_t action)
 {
-#if VERSION_STRING < Mop
-    WorldPacket data(SMSG_UPDATE_ACTION_BUTTONS, PLAYER_ACTION_BUTTON_SIZE + 1);
-
-#if VERSION_STRING == WotLK
-    data << uint8_t(action);
-#endif
-
+    std::array<ActionButtonEntry, PLAYER_ACTION_BUTTON_COUNT> buttons{};
     for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
     {
-        // TODO: this needs investigation
-        // action, as in spell id, can be and will be over uint16_t max (65535) on wotlk and cata
-        // but if I send action in uint32_t, client ignores the button completely and leaves an empty button slot, or corrupts other slots as well
-        // however casting the action to uint16_t seems to somehow work. I tested it with a spell id over 65535.
-        // but this is not a solution and can cause undefined behaviour... (previously ActionButton::Action was stored in uint16_t)
-        // I believe client accepts at most 4 bytes per button -Appled
-        data << uint16_t(getActiveSpec().getActionButton(i).Action);
-#if VERSION_STRING < WotLK
-        data << getActiveSpec().getActionButton(i).Type;
-        data << getActiveSpec().getActionButton(i).Misc;
-#else
-        // Since Wotlk misc needs to be sent before type
-        data << getActiveSpec().getActionButton(i).Misc;
-        data << getActiveSpec().getActionButton(i).Type;
-#endif
+        const ActionButton& button = getActiveSpec().getActionButton(i);
+        buttons[i].action = button.Action;
+        buttons[i].type = button.Type;
+        buttons[i].misc = button.Misc;
     }
-#else
-    WorldPacket data(SMSG_UPDATE_ACTION_BUTTONS, (PLAYER_ACTION_BUTTON_COUNT * 8) + 1);
 
-    uint8_t buttons[PLAYER_ACTION_BUTTON_COUNT][8];
-
-    // Bits
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.writeBit(buttons[i][4]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.writeBit(buttons[i][5]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.writeBit(buttons[i][3]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.writeBit(buttons[i][1]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.writeBit(buttons[i][6]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.writeBit(buttons[i][7]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.writeBit(buttons[i][0]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.writeBit(buttons[i][2]);
-
-    // Data
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.WriteByteSeq(buttons[i][0]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.WriteByteSeq(buttons[i][1]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.WriteByteSeq(buttons[i][4]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.WriteByteSeq(buttons[i][6]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.WriteByteSeq(buttons[i][7]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.WriteByteSeq(buttons[i][2]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.WriteByteSeq(buttons[i][5]);
-
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-        data.WriteByteSeq(buttons[i][3]);
-#endif
-
-#if VERSION_STRING >= Cata
-    data << uint8_t(action);
-#endif
-
-    getSession()->SendPacket(&data);
+    SmsgUpdateActionButtons managedPacket(buttons, action);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -6255,13 +6767,8 @@ void Player::sendAuctionCommandResult(Auction* auction, uint32_t action, uint32_
 {
     const auto auctionId = auction ? auction->Id : 0;
 
-#if VERSION_STRING >= Cata
     uint64_t outBid = 0;
     uint64_t highestBid = 0;
-#else
-    uint32_t outBid = 0;
-    uint32_t highestBid = 0;
-#endif
     uint64_t highestBidderGuid = 0;
 
     if (auction)
@@ -6271,7 +6778,8 @@ void Player::sendAuctionCommandResult(Auction* auction, uint32_t action, uint32_
         highestBidderGuid = auction->highestBidderGuid;
     }
 
-    sendPacket(SmsgAuctionCommandResult(auctionId, action, errorCode, outBid, highestBid, bidError, highestBidderGuid).serialise().get());
+    SmsgAuctionCommandResult managedPacket(auctionId, action, errorCode, outBid, highestBid, bidError, highestBidderGuid);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -6327,28 +6835,16 @@ void Player::sendReportToGmMessage(std::string playerName, std::string damageLog
     sWorld.sendMessageToOnlineGms(gm_ann);
 }
 
-void Player::broadcastMessage(const char* Format, ...)
+void Player::broadcastMessage(std::string_view message)
 {
-    va_list list;
-    va_start(list, Format);
-    char Message[1024];
-    vsnprintf(Message, 1024, Format, list);
-    va_end(list);
-
-#if VERSION_STRING < Mop
-    m_session->SendPacket(SmsgMessageChat(SystemMessagePacket(Message)).serialise().get());
-#endif
+    SmsgMessageChat messagePacket(SystemMessagePacket{std::string(message)});
+    m_session->sendManagedPacket(messagePacket);
 }
 
-void Player::sendAreaTriggerMessage(const char* message, ...)
+void Player::sendAreaTriggerMessage(std::string_view message)
 {
-    va_list list;
-    va_start(list, message);
-    char msg[500];
-    vsnprintf(msg, 500, message, list);
-    va_end(list);
-
-    m_session->SendPacket(SmsgAreaTriggerMessage(0, msg, 0).serialise().get());
+    SmsgAreaTriggerMessage managedPacket(0, std::string(message), 0);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -6423,9 +6919,12 @@ bool Player::hasItem(uint32_t itemId, uint32_t amount /*= 1*/, bool checkBankAls
     return getItemInterface()->GetItemCount(itemId, checkBankAlso) >= amount;
 }
 
-#if VERSION_STRING == WotLK
 void Player::calculateHeirloomBonus(ItemProperties const* proto, int16_t slot, bool apply)
 {
+    // Todo CATA/MOP
+    if (!WoW::isServerExpansion(WoW::Expansion::_WotLK))
+        return;
+
     WDB::Structures::ScalingStatDistributionEntry const* ssd = getScalingStatDistributionFor(*proto);
     WDB::Structures::ScalingStatValuesEntry const* ssvrow = getScalingStatValuesFor(*proto);
 
@@ -6678,16 +7177,7 @@ void Player::calculateHeirloomBonus(ItemProperties const* proto, int16_t slot, b
         }
     }
 }
-#endif
 
-#if VERSION_STRING > WotLK
-void Player::calculateHeirloomBonus(ItemProperties const* proto, int16_t slot, bool apply)
-{
-    // Todo CATA/MOP
-}
-#endif
-
-#if VERSION_STRING > TBC
 WDB::Structures::ScalingStatDistributionEntry const* Player::getScalingStatDistributionFor(ItemProperties const& itemProto) const
 {
     if (!itemProto.ScalingStatsEntry)
@@ -6709,7 +7199,6 @@ WDB::Structures::ScalingStatValuesEntry const* Player::getScalingStatValuesFor(I
     uint32_t const ssd_level = std::min(uint32_t(getLevel()), ssd->maxlevel);
     return sScalingStatValuesStore.lookupEntry(ssd_level);
 }
-#endif
 
 ItemInterface* Player::getItemInterface() const
 {
@@ -6802,13 +7291,13 @@ void Player::applyItemMods(Item* item, int16_t slot, bool apply, bool justBroked
                 }
 
                 // apply spells from dbc for set
-                if (!itemSetEntry->RequiredSkillID || (getSkillLineCurrent(static_cast<uint16_t>(itemSetEntry->RequiredSkillID), true) >= itemSetEntry->RequiredSkillAmt))
+                if (!itemSetEntry->requiredSkillId || (getSkillLineCurrent(static_cast<uint16_t>(itemSetEntry->requiredSkillId), true) >= itemSetEntry->requiredSkillAmt))
                 {
                     for (uint8_t itemIndex = 0; itemIndex < 8; ++itemIndex)
                     {
-                        if (itemSet->itemscount == itemSetEntry->itemscount[itemIndex])
+                        if (itemSet->itemscount == itemSetEntry->itemsCount[itemIndex])
                         {
-                            const auto spellInfo = sSpellMgr.getSpellInfo(itemSetEntry->SpellID[itemIndex]);
+                            const auto spellInfo = sSpellMgr.getSpellInfo(itemSetEntry->spellId[itemIndex]);
                             Spell* spell = sSpellMgr.newSpell(this, spellInfo, true, nullptr);
                             SpellCastTargets targets(getGuid());
                             spell->prepare(&targets);
@@ -6822,8 +7311,8 @@ void Player::applyItemMods(Item* item, int16_t slot, bool apply, bool justBroked
                 {
                     auto* itemSet = &(*itemSetListMember);
                     for (uint8_t itemIndex = 0; itemIndex < 8; ++itemIndex)
-                        if (itemSet->itemscount == itemSetEntry->itemscount[itemIndex])
-                            removeAllAurasByIdForGuid(itemSetEntry->SpellID[itemIndex], getGuid());
+                        if (itemSet->itemscount == itemSetEntry->itemsCount[itemIndex])
+                            removeAllAurasById(itemSetEntry->spellId[itemIndex], getGuid());
 
                     if (!(--itemSet->itemscount))
                         m_itemSets.erase(itemSetListMember);
@@ -6871,13 +7360,11 @@ void Player::applyItemMods(Item* item, int16_t slot, bool apply, bool justBroked
         calcResistance(spellSchool);
     }
 
-#if VERSION_STRING > TBC
-    if (itemProperties->ScalingStatsEntry != 0)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && itemProperties->ScalingStatsEntry != 0)
     {
         calculateHeirloomBonus(itemProperties, slot, apply);
     }
     else
-#endif
     {
         // apply general stat mods
         for (auto stats : itemProperties->generalStatsMap)
@@ -6945,7 +7432,6 @@ void Player::applyItemMods(Item* item, int16_t slot, bool apply, bool justBroked
                     SpellCastTargets targets(getGuid());
                     spell->castedItemId = item->getEntry();
                     spell->prepare(&targets);
-
                 }
                 else if (itemSpell.Trigger == CHANCE_ON_HIT)
                 {
@@ -6999,10 +7485,10 @@ void Player::applyItemMods(Item* item, int16_t slot, bool apply, bool justBroked
 
     if (!apply)
     {
-        for (uint16_t posIndex = AuraSlots::POSITIVE_SLOT_START; posIndex < AuraSlots::POSITIVE_SLOT_END; ++posIndex)
+        for (const auto& m_aura : getPositiveAuraRange())
         {
-            if (auto* const m_aura = this->getAuraWithAuraSlot(posIndex))
-                if (m_aura->m_castedItemId && m_aura->m_castedItemId == itemProperties->ItemId)
+            if (m_aura != nullptr)
+                if (m_aura->getCastedItemId() && m_aura->getCastedItemId() == itemProperties->ItemId)
                     m_aura->removeAura();
         }
     }
@@ -7040,25 +7526,24 @@ void Player::die(Unit* unitAttacker, uint32_t /*damage*/, uint32_t /*spellId*/)
     if (getDeathState() != ALIVE)
         return;
 
-#ifdef FT_VEHICLES
     callExitVehicle();
-#endif
 
-#if VERSION_STRING > TBC
     if (unitAttacker != nullptr)
     {
         updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_DEATH, 1, 0, 0);
         updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_DEATH_AT_MAP, GetMapId(), 1, 0);
 
         if (unitAttacker->isPlayer())
-            updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILLED_BY_PLAYER, 1, 0, 0);
+            updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILLED_BY_PLAYER, 1, 0, 0, unitAttacker);
         else if (unitAttacker->isCreature())
-            updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILLED_BY_CREATURE, 1, 0, 0);
+            updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILLED_BY_CREATURE, 1, 0, 0, unitAttacker);
     }
-#endif
+    failAchievementCriteria(Achievements::FailDeath, 0);
 
     if (unitAttacker != nullptr && !sHookInterface.OnPreUnitDie(unitAttacker, this))
         return;
+
+    resetPossessionBeforeRelocation();
 
     if (unitAttacker != nullptr && !unitAttacker->isPlayer())
         calcDeathDurabilityLoss(0.10);
@@ -7074,8 +7559,7 @@ void Player::die(Unit* unitAttacker, uint32_t /*damage*/, uint32_t /*spellId*/)
             {
                 if (spell->getSpellInfo()->getEffect(i) == SPELL_EFFECT_PERSISTENT_AREA_AURA)
                 {
-                    const uint64_t guid = getChannelObjectGuid();
-                    DynamicObject* dynamicObject = getWorldMap()->getDynamicObject(WoWGuid::getGuidLowPartFromUInt64(guid));
+                    DynamicObject* dynamicObject = getWorldMapDynamicObject(getChannelObjectGuid());
                     if (!dynamicObject)
                         continue;
 
@@ -7110,17 +7594,17 @@ void Player::die(Unit* unitAttacker, uint32_t /*damage*/, uint32_t /*spellId*/)
     addUnitFlags(UNIT_FLAG_PVP_ATTACKABLE);
     setDynamicFlags(0);
 
-    m_session->SendPacket(SmsgCancelCombat().serialise().get());
+    SmsgCancelCombat managedPacket;
+    m_session->sendManagedPacket(managedPacket);
 
-    WorldPacket data(SMSG_CANCEL_AUTO_REPEAT, 8);
-    data << GetNewGUID();
-    sendMessageToSet(&data, false);
+    SmsgCancelAutoRepeat repeatPacket(GetNewGUID());
+    PacketBroadcast::sendToSet(*this, repeatPacket, false);
 
     if (unitAttacker != nullptr && m_WorldMap && m_WorldMap->getScript())
         m_WorldMap->getScript()->OnPlayerDeath(this, unitAttacker);
 
     uint32_t selfResSpellId = 0;
-    if (!m_bg || m_bg && !m_bg->isArena())
+    if (!m_bg || (m_bg && !m_bg->isArena()))
     {
         selfResSpellId = getSelfResurrectSpell();
 
@@ -7182,10 +7666,8 @@ void Player::die(Unit* unitAttacker, uint32_t /*damage*/, uint32_t /*spellId*/)
 
     if (getClass() == WARRIOR)
         setPower(POWER_TYPE_RAGE, 0);
-#if VERSION_STRING == WotLK
-    else if (getClass() == DEATHKNIGHT)
+    else if (WoW::isServerExpansion(WoW::Expansion::_WotLK) && getClass() == DEATHKNIGHT)
         setPower(POWER_TYPE_RUNIC_POWER, 0);
-#endif
 
     if (m_bg)
     {
@@ -7196,10 +7678,21 @@ void Player::die(Unit* unitAttacker, uint32_t /*damage*/, uint32_t /*spellId*/)
     sHookInterface.OnDeath(this);
 }
 
-void Player::setCorpseData(LocationVector position, int32_t instanceId)
+void Player::setCorpseData(LocationVector position, uint32_t mapId)
 {
     m_corpseData.location = position;
-    m_corpseData.instanceId = instanceId;
+    m_corpseData.mapId = mapId;
+    m_corpseData.valid = true;
+}
+
+void Player::clearCorpseData()
+{
+    m_corpseData = CorpseData{};
+}
+
+bool Player::hasCorpseData() const
+{
+    return m_corpseData.valid;
 }
 
 LocationVector Player::getCorpseLocation() const
@@ -7207,9 +7700,26 @@ LocationVector Player::getCorpseLocation() const
     return m_corpseData.location;
 }
 
-int32_t Player::getCorpseInstanceId() const
+uint32_t Player::getCorpseMapId() const
 {
-    return m_corpseData.instanceId;
+    return m_corpseData.mapId;
+}
+
+bool Player::loadCorpseDataFromDB()
+{
+    auto result = CharacterDatabase.query(
+        "SELECT positionx, positiony, positionz, orientation, mapId FROM corpses "
+        "WHERE data REGEXP '^([^ ]+ ){4}%llu( |$)' LIMIT 1",
+        static_cast<unsigned long long>(getGuid()));
+
+    if (!result)
+        return false;
+
+    Field* fields = result->fetch();
+    setCorpseData(
+        LocationVector(fields[0].asFloat(), fields[1].asFloat(), fields[2].asFloat(), fields[3].asFloat()),
+        fields[4].asUint32());
+    return true;
 }
 
 void Player::setAllowedToCreateCorpse(bool allowed)
@@ -7225,6 +7735,7 @@ bool Player::isAllowedToCreateCorpse() const
 void Player::createCorpse()
 {
     sObjectMgr.delinkCorpseForPlayer(this);
+    sObjectMgr.deleteCorpseRecordsForPlayer(getGuid());
 
     if (!isAllowedToCreateCorpse())
     {
@@ -7232,7 +7743,13 @@ void Player::createCorpse()
         return;
     }
 
-    const auto corpse = sObjectMgr.createCorpse();
+    if (!m_WorldMap)
+        return;
+
+    const auto corpse = m_WorldMap->getObjectFactory().createCorpse();
+    if (!corpse)
+        return;
+
     corpse->SetInstanceID(GetInstanceID());
     corpse->create(this, GetMapId(), GetPosition());
 
@@ -7283,43 +7800,95 @@ void Player::createCorpse()
     }
 
     corpse->saveToDB();
+
+    // Corpse routing only needs the map. The concrete instance is resolved through
+    // the player's/group's InstanceSaved binding when entering the dungeon.
+    setCorpseData(corpse->GetPosition(), corpse->GetMapId());
+
+    // createCorpse() only allocates the object. The corpse enters the
+    // WorldObjectRegistry/SpatialIndex/VisibilitySystem exactly once here
+    m_WorldMap->getObjectFactory().attachToWorld(corpse);
 }
 
 void Player::spawnCorpseBody()
 {
-    if (const auto corpse = sObjectMgr.getCorpseByOwner(this->getGuidLow()))
+    if (const auto corpse = (m_WorldMap ? m_WorldMap->getRegistry().getCorpseByOwner(this->getGuidLow()) : nullptr))
     {
-        if (!corpse->IsInWorld())
-        {
-            if (m_lootableOnCorpse && corpse->getDynamicFlags() != 1)
-                corpse->setDynamicFlags(1);
+        if (m_lootableOnCorpse && corpse->getDynamicFlags() != 1)
+            corpse->setDynamicFlags(1);
 
-            if (m_WorldMap == nullptr)
-                corpse->AddToWorld();
-            else
-                corpse->PushToWorld(m_WorldMap);
-        }
+        if (!corpse->IsInWorld() && m_WorldMap != nullptr)
+            m_WorldMap->getObjectFactory().attachToWorld(corpse);
 
-        setCorpseData(corpse->GetPosition(), corpse->GetInstanceID());
-    }
-    else
-    {
-        setCorpseData({ 0, 0, 0, 0 }, 0);
+        corpse->setOwnerNotifyMap(getGuid());
+
+        // Persistent corpse data is authoritative for routing. Do not overwrite
+        // it with a runtime corpse from the player's current map.
+        if (!hasCorpseData())
+            setCorpseData(corpse->GetPosition(), corpse->GetMapId());
     }
 }
 
 void Player::spawnCorpseBones()
 {
-    setCorpseData({ 0, 0, 0, 0 }, 0);
+    Corpse* corpse = nullptr;
 
-    if (const auto corpse = sObjectMgr.getCorpseByOwner(getGuidLow()))
+    if (m_WorldMap)
     {
-        if (corpse->IsInWorld() && corpse->getCorpseState() == CORPSE_STATE_BODY)
+        corpse = m_WorldMap->getRegistry().getCorpseByOwner(getGuidLow());
+
+        // Corpse ownership is stored as the full player GUID. Keep a direct
+        // fallback here so reclaim is not dependent on the registry helper's
+        // low-guid conversion. This is especially important for corpses loaded
+        // together with an unloaded instance.
+        if (!corpse)
         {
-            corpse->spawnBones();
-            sObjectMgr.addCorpseDespawnTime(corpse);
+            std::vector<Corpse*> corpses;
+            m_WorldMap->getRegistry().snapshotCorpses(corpses);
+
+            for (Corpse* candidate : corpses)
+            {
+                if (candidate && candidate->getOwnerGuid() == getGuid())
+                {
+                    corpse = candidate;
+                    break;
+                }
+            }
         }
     }
+
+    if (corpse && corpse->getCorpseState() == CORPSE_STATE_BODY)
+    {
+        // Convert the runtime corpse even when it has only just been restored
+        // with the instance. spawnBones() clears owner/equipment and removes the
+        // persistent body from the database.
+        corpse->spawnBones();
+
+        if (corpse->IsInWorld())
+        {
+            sObjectMgr.addCorpseDespawnTime(corpse);
+
+            // The entering player may already have received the corpse create
+            // packet before onWorldPortAck() performs the resurrection. Refresh
+            // visibility after the conversion so clients immediately see bones
+            // instead of the previously dressed body.
+            if (WorldMap* corpseMap = corpse->getWorldMap())
+                corpseMap->refreshVisibilityForObject(corpse);
+        }
+    }
+    else if (!corpse && hasCorpseData() && m_WorldMap &&
+             getCorpseMapId() == m_WorldMap->getBaseMap()->getMapId())
+    {
+        // The corpse belongs to this map, but no body exists in the destination
+        // WorldMap. This is the expected case when the old instance save expired:
+        // startup keeps the corpse row as an orphan (instanceId = 0) so the ghost
+        // can still route back to the correct map. Once the player successfully
+        // enters that map and is resurrected, the old body no longer has a world
+        // in which it can exist, so remove the persistent orphan now.
+        sObjectMgr.deleteCorpseRecordsForPlayer(getGuid());
+    }
+
+    clearCorpseData();
 }
 
 void Player::repopRequest()
@@ -7327,14 +7896,18 @@ void Player::repopRequest()
     sEventMgr.RemoveEvents(this, EVENT_PLAYER_CHECKFORCHEATS);
     sEventMgr.RemoveEvents(this, EVENT_PLAYER_FORCED_RESURRECT);
 
-    if (m_corpseData.instanceId != 0)
+    if (hasCorpseData())
     {
-        if (const auto corpse = sObjectMgr.getCorpseByOwner(getGuidLow()))
-            corpse->resetDeathClock();
+        const auto corpseMap = sMapMgr.findBaseMap(getCorpseMapId());
+        if (corpseMap && corpseMap->isInstanceableMap())
+        {
+            if (const auto corpse = (m_WorldMap ? m_WorldMap->getRegistry().getCorpseByOwner(getGuidLow()) : nullptr))
+                corpse->resetDeathClock();
 
-        resurrect();
-        repopAtGraveyard(GetPositionX(), GetPositionY(), GetPositionZ(), GetMapId());
-        return;
+            resurrect();
+            repopAtGraveyard(GetPositionX(), GetPositionY(), GetPositionZ(), GetMapId());
+            return;
+        }
     }
 
     if (auto transport = this->GetTransport())
@@ -7348,7 +7921,8 @@ void Player::repopRequest()
 
     setDeathState(CORPSE);
 
-    updateVisibility();
+    if (IsInWorld())
+        getWorldMap()->refreshVisibilityForObject(this);
 
     removeUnitFlags(UNIT_FLAG_SKINNABLE);
 
@@ -7358,7 +7932,7 @@ void Player::repopRequest()
 
     buildRepop();
 
-    if (!m_bg || m_bg && m_bg->hasStarted())
+    if (!m_bg || (m_bg && m_bg->hasStarted()))
     {
         if (const auto mapInfo = sMySQLStore.getWorldMapInfo(GetMapId()))
         {
@@ -7390,21 +7964,22 @@ void Player::repopRequest()
     {
         spawnCorpseBody();
 
-        if (m_corpseData.instanceId != 0)
-            if (const auto corpse = sObjectMgr.getCorpseByOwner(getGuidLow()))
+        if (hasCorpseData())
+            if (const auto corpse = (m_WorldMap ? m_WorldMap->getRegistry().getCorpseByOwner(getGuidLow()) : nullptr))
                 corpse->resetDeathClock();
 
-        m_session->SendPacket(SmsgDeathReleaseLoc(m_mapId, m_position).serialise().get());
-        m_session->SendPacket(SmsgCorpseReclaimDelay(CORPSE_RECLAIM_TIME_MS).serialise().get());
+        SmsgDeathReleaseLoc managedPacket(m_mapId, m_position);
+        getSession()->sendManagedPacket(managedPacket);
+
+        SmsgCorpseReclaimDelay managedReclaimPacket(CORPSE_RECLAIM_TIME_MS);
+        getSession()->sendManagedPacket(managedReclaimPacket);
     }
 }
 
 void Player::repopAtGraveyard(float ox, float oy, float oz, uint32_t mapId)
 {
-#if VERSION_STRING >= WotLK
-    if (hasAuraWithAuraEffect(SPELL_AURA_PREVENT_RESURRECTION))
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && hasAuraWithAuraEffect(SPELL_AURA_PREVENT_RESURRECTION))
         return;
-#endif
 
     bool first = true;
 
@@ -7422,7 +7997,7 @@ void Player::repopAtGraveyard(float ox, float oy, float oz, uint32_t mapId)
             graveyard = sMySQLStore.getGraveyard(graveyardStore.second.id);
             if (graveyard->mapId == mapId && (graveyard->factionId == getTeam() || graveyard->factionId == 3))
             {
-                temp.ChangeCoords({ graveyard->position_x, graveyard->position_y, graveyard->position_z });
+                temp.changeCoords({ graveyard->position_x, graveyard->position_y, graveyard->position_z });
                 const float distance = currentLocation.distanceSquare(temp);
                 if (first || distance < closestDistance)
                 {
@@ -7435,7 +8010,7 @@ void Player::repopAtGraveyard(float ox, float oy, float oz, uint32_t mapId)
 
         if (first && graveyard)
         {
-            finalDestination.ChangeCoords({ graveyard->position_x, graveyard->position_y, graveyard->position_z });
+            finalDestination.changeCoords({ graveyard->position_x, graveyard->position_y, graveyard->position_z });
             first = false;
         }
     }
@@ -7473,13 +8048,22 @@ void Player::resurrect()
     removePlayerFlags(PLAYER_FLAG_DEATH_WORLD_ENABLE);
     setDeathState(ALIVE);
 
-    updateVisibility();
+    if (IsInWorld())
+        getWorldMap()->refreshVisibilityForObject(this);
 
     if (m_resurrecter && IsInWorld() && m_resurrectInstanceID == static_cast<uint32_t>(GetInstanceID()))
         safeTeleport(m_resurrectMapId, m_resurrectInstanceID, m_resurrectPosition);
 
     m_resurrecter = 0;
     setMoveLandWalk();
+
+    // Recast passive spells that were not death persistent
+    for (const auto& spellId : m_spellSet)
+    {
+        const auto* spellInfo = sSpellMgr.getSpellInfo(spellId);
+        if (spellInfo != nullptr && spellInfo->isPassive() && !spellInfo->isDeathPersistent())
+            castSpell(this, spellInfo, true);
+    }
 
     for (uint8_t i = 0; i < 7; ++i)
         m_schoolImmunityList[i] = 0;
@@ -7490,9 +8074,11 @@ void Player::resurrect()
 
 void Player::buildRepop()
 {
-#if VERSION_STRING > TBC
-    getSession()->SendPacket(SmsgPreResurrect(getGuid()).serialise().get());
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        SmsgPreResurrect managedPacket(getGuid());
+        getSession()->sendManagedPacket(managedPacket);
+    }
 
     uint32_t AuraIds[] = { 20584, 9036, 8326, 0 };
     removeAllAurasById(AuraIds);
@@ -7501,18 +8087,17 @@ void Player::buildRepop()
 
     SpellCastTargets target(getGuid());
 
+    // the wisp form of the night elves comes on top of the ghost aura
     if (getRace() == RACE_NIGHTELF)
     {
-        SpellInfo const* spellInfo = sSpellMgr.getSpellInfo(9036);
+        SpellInfo const* spellInfo = sSpellMgr.getSpellInfo(20584);
         Spell* spell = sSpellMgr.newSpell(this, spellInfo, true, nullptr);
         spell->prepare(&target);
     }
-    else
-    {
-        SpellInfo const* spellInfo = sSpellMgr.getSpellInfo(8326);
-        Spell* spell = sSpellMgr.newSpell(this, spellInfo, true, nullptr);
-        spell->prepare(&target);
-    }
+
+    SpellInfo const* spellInfo = sSpellMgr.getSpellInfo(8326);
+    Spell* spell = sSpellMgr.newSpell(this, spellInfo, true, nullptr);
+    spell->prepare(&target);
 
     sendStopMirrorTimerPacket(MIRROR_TYPE_FATIGUE);
     sendStopMirrorTimerPacket(MIRROR_TYPE_BREATH);
@@ -7526,7 +8111,8 @@ void Player::buildRepop()
 
 void Player::calcDeathDurabilityLoss(double percent)
 {
-    sendPacket(SmsgDurabilityDamageDeath(static_cast<uint32_t>(percent)).serialise().get());
+    SmsgDurabilityDamageDeath managedPacket(static_cast<uint32_t>(percent));
+    getSession()->sendManagedPacket(managedPacket);
 
     for (uint8_t i = 0; i < EQUIPMENT_SLOT_END; ++i)
     {
@@ -7601,6 +8187,10 @@ uint32_t Player::getBindZoneId() const { return m_bindData.zoneId; }
 // Battleground Entry
 void Player::setBGEntryPoint(float x, float y, float z, float o, uint32_t mapId, int32_t instanceId)
 {
+    // a queue joined from inside a battleground keeps the point the player came from
+    if (const auto* baseMap = sMapMgr.findBaseMap(mapId); baseMap && baseMap->isBattlegroundOrArena() && hasValidBGEntryPoint())
+        return;
+
     m_bgEntryData.location = { x, y, z, o };
     m_bgEntryData.mapId = mapId;
     m_bgEntryData.instanceId = instanceId;
@@ -7609,6 +8199,12 @@ void Player::setBGEntryPoint(float x, float y, float z, float o, uint32_t mapId,
 LocationVector Player::getBGEntryPosition() const { return m_bgEntryData.location; }
 uint32_t Player::getBGEntryMapId() const { return m_bgEntryData.mapId; }
 int32_t Player::getBGEntryInstanceId() const { return m_bgEntryData.instanceId; }
+
+bool Player::hasValidBGEntryPoint() const
+{
+    const auto& location = m_bgEntryData.location;
+    return location.x != 0.0f || location.y != 0.0f || location.z != 0.0f || location.o != 0.0f;
+}
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Charter
@@ -7635,7 +8231,7 @@ bool Player::canSignCharter(Charter const* charter, Player* requester)
 void Player::initialiseCharters()
 {
     for (uint8_t i = 0; i < NUM_CHARTER_TYPES; ++i)
-        m_charters[i] = sObjectMgr.getCharterByGuid(getGuid(), static_cast<CharterTypes>(i));
+        m_charters[i] = sObjectMgr.getCharterByGuid(GetNewGUID(), static_cast<CharterTypes>(i));
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -7647,9 +8243,9 @@ bool Player::isInGuild() { return getGuild() != nullptr; }
 
 uint32_t Player::getGuildRankFromDB()
 {
-    if (auto result = CharacterDatabase.Query("SELECT playerid, guildRank FROM guild_members WHERE playerid = %u", WoWGuid::getGuidLowPartFromUInt64(getGuid())))
+    if (auto result = CharacterDatabase.query("SELECT playerid, guildRank FROM guild_members WHERE playerid = %u", WoWGuid::getLowGuidFromRaw(getGuid())))
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         return fields[1].asUint32();
     }
 
@@ -7665,6 +8261,7 @@ bool Player::isAlreadyInvitedToGroup() const { return m_grouIdpInviterId != 0; }
 bool Player::isInGroup() const { return m_playerInfo && m_playerInfo->m_Group; }
 
 Group* Player::getGroup() const { return m_playerInfo ? m_playerInfo->m_Group : nullptr; }
+
 bool Player::isGroupLeader() const
 {
     if (m_playerInfo->m_Group != nullptr)
@@ -7716,7 +8313,7 @@ void Player::sendUpdateToOutOfRangeGroupMembers()
         return;
 
     if (auto group = getGroup())
-        group->UpdateOutOfRangePlayer(this, true, nullptr);
+        group->UpdateOutOfRangePlayer(this, true);
 
     m_groupUpdateFlags = GROUP_UPDATE_FLAG_NONE;
 
@@ -7757,48 +8354,46 @@ void Player::leftChannel(Channel* channel)
 
 void Player::updateChannels()
 {
-    auto areaEntry = MapManagement::AreaManagement::AreaStorage::GetAreaById(getZoneId());
+    auto areaEntry = MapManagement::AreaManagement::AreaStorage::getAreaById(getZoneId());
 
-#if VERSION_STRING < WotLK
     // TODO: verify if this is needed anymore in < wotlk
     // Correct zone for Hall of Legends
-    if (GetMapId() == 450)
-        areaEntry = MapManagement::AreaManagement::AreaStorage::GetAreaById(2917);
-    // Correct zone for Champions' Hall
-    else if (GetMapId() == 449)
-        areaEntry = MapManagement::AreaManagement::AreaStorage::GetAreaById(2918);
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        if (GetMapId() == 450)
+            areaEntry = MapManagement::AreaManagement::AreaStorage::getAreaById(2917);
+        // Correct zone for Champions' Hall
+        else if (GetMapId() == 449)
+            areaEntry = MapManagement::AreaManagement::AreaStorage::getAreaById(2918);
+    }
 
     // Update only default channels
-    for (uint8_t i = 0; i < sChatChannelsStore.getNumRows(); ++i)
+    for (auto const& channelDbc : sChatChannelsStore | std::views::values)
     {
-        const auto channelDbc = sChatChannelsStore.lookupEntry(i);
-        if (channelDbc == nullptr)
-            continue;
-
         Channel* oldChannel = nullptr;
 
-        m_mutexChannel.lock();
-        for (auto _channel : m_channels)
         {
-            if (_channel->getChannelId() == i)
+            std::scoped_lock lock(m_mutexChannel);
+            for (auto* channel : m_channels)
             {
-                // Found same channel
-                oldChannel = _channel;
-                break;
+                if (channel->getChannelId() == channelDbc.id)
+                {
+                    // Found same channel
+                    oldChannel = channel;
+                    break;
+                }
             }
         }
-        m_mutexChannel.unlock();
 
-        if (sChannelMgr.canPlayerJoinDefaultChannel(this, areaEntry, channelDbc))
+        if (sChannelMgr.canPlayerJoinDefaultChannel(this, areaEntry, &channelDbc))
         {
-            auto channelName = sChannelMgr.generateChannelName(channelDbc, areaEntry);
+            auto channelName = sChannelMgr.generateChannelName(&channelDbc, areaEntry);
 
-            auto newChannel = sChannelMgr.getOrCreateChannel(channelName, this, channelDbc->id);
+            auto newChannel = sChannelMgr.getOrCreateChannel(channelName, this, channelDbc.id);
             if (newChannel == nullptr)
             {
                 // should not happen
-                sLogger.failure("Player::updateChannels : Could not create new channel {} with name {}", channelDbc->id, channelName);
+                sLogger.failure("Player::updateChannels : Could not create new channel {} with name {}", channelDbc.id, channelName);
                 continue;
             }
 
@@ -7845,11 +8440,22 @@ void Player::setArenaTeam(uint8_t type, ArenaTeam* arenaTeam)
     m_arenaTeams[type] = arenaTeam;
 
     if (arenaTeam)
-        getSession()->SystemMessage("You are now a member of the arena team'%s'.", arenaTeam->m_name.c_str());
+        getSession()->systemMessage("You are now a member of the arena team '{}'.", arenaTeam->m_name);
 }
-ArenaTeam* Player::getArenaTeam(uint8_t type) { return m_arenaTeams[type]; }
 
-bool Player::isInArenaTeam(uint8_t type) const { return m_arenaTeams[type] != nullptr; }
+ArenaTeam* Player::getArenaTeam(uint8_t type)
+{
+    if (type >= std::size(m_arenaTeams))
+        return nullptr;
+
+    return m_arenaTeams[type];
+}
+
+bool Player::isInArenaTeam(uint8_t type) const
+{
+    return type < std::size(m_arenaTeams) && m_arenaTeams[type] != nullptr;
+}
+
 void Player::initialiseArenaTeam()
 {
     for (uint8_t i = 0; i < NUM_ARENA_TEAM_TYPES; ++i)
@@ -7857,14 +8463,12 @@ void Player::initialiseArenaTeam()
         m_arenaTeams[i] = sObjectMgr.getArenaTeamByGuid(getGuidLow(), i);
         if (m_arenaTeams[i] != nullptr)
         {
-#if VERSION_STRING != Classic
             setArenaTeamId(i, m_arenaTeams[i]->m_id);
 
             if (m_arenaTeams[i]->m_leader == getGuidLow())
                 setArenaTeamMemberRank(i, 0);
             else
                 setArenaTeamMemberRank(i, 1);
-#endif
         }
     }
 }
@@ -7896,11 +8500,7 @@ void Player::removeArenaPoints(uint32_t arenaPoints, bool sendUpdate)
 
 void Player::updateArenaPoints()
 {
-#if VERSION_STRING > Classic
-#if VERSION_STRING < Cata
     this->setArenaCurrency(this->m_arenaPoints);
-#endif
-#endif
 
     this->updateKnownCurrencies(43307, true);
 }
@@ -7941,15 +8541,11 @@ void Player::removeHonor(uint32_t honorPoints, bool sendUpdate)
 
 void Player::updateHonor()
 {
-#if VERSION_STRING != Classic
     this->setFieldKills((this->m_killsToday | this->m_killsYesterday << 16));
-#if VERSION_STRING < Cata
     this->setContributionToday(this->m_honorToday);
     this->setContributionYesterday(this->m_honorYesterday);
 
     this->setHonorCurrency(this->m_honorPoints);
-#endif
-#endif
     this->setLifetimeHonorableKills(this->m_killsLifetime);
 
     this->updateKnownCurrencies(43308, true);
@@ -8032,7 +8628,7 @@ void Player::updatePvPArea()
     }
     else
     {
-        if (areaTableEntry->flags & AREA_CITY_AREA || areaTableEntry->flags & AREA_CITY)
+        if (areaTableEntry->flags & MapManagement::AreaManagement::AREA_FLAG_CAPITAL)
         {
             if ((areaTableEntry->team == AREAC_ALLIANCE_TERRITORY && isTeamHorde()) || (areaTableEntry->team == AREAC_HORDE_TERRITORY && isTeamAlliance()))
             {
@@ -8046,7 +8642,7 @@ void Player::updatePvPArea()
 
         if (areaTableEntry->zone)
         {
-            if (auto at2 = AreaStorage::GetAreaById(areaTableEntry->zone))
+            if (auto at2 = AreaStorage::getAreaById(areaTableEntry->zone))
             {
                 if ((at2->team == AREAC_ALLIANCE_TERRITORY && isTeamAlliance()) || (at2->team == AREAC_HORDE_TERRITORY && isTeamHorde()))
                 {
@@ -8056,7 +8652,7 @@ void Player::updatePvPArea()
                     return;
                 }
 
-                if (at2->flags & AREA_CITY_AREA || at2->flags & AREA_CITY)
+                if (at2->flags & MapManagement::AreaManagement::AREA_FLAG_CAPITAL)
                 {
                     if ((at2->team == AREAC_ALLIANCE_TERRITORY && isTeamHorde()) || (at2->team == AREAC_HORDE_TERRITORY && isTeamAlliance()))
                     {
@@ -8070,7 +8666,7 @@ void Player::updatePvPArea()
             }
         }
 
-        if (areaTableEntry->team == AREAC_SANCTUARY || areaTableEntry->flags & AREA_SANCTUARY)
+        if (areaTableEntry->team == AREAC_SANCTUARY || areaTableEntry->flags & AREA_FLAG_SANCTUARY)
         {
             if (isPvpFlagSet())
                 removePvpFlag();
@@ -8105,7 +8701,7 @@ void Player::updatePvPArea()
                 }
             }
 
-            if (areaTableEntry->flags & AREA_PVP_ARENA)
+            if (areaTableEntry->flags & AREA_FLAG_ARENA)
             {
                 if (!isPvpFlagSet())
                     setPvpFlag();
@@ -8129,9 +8725,8 @@ void Player::togglePvP()
             stopPvPTimer();
 
             addPlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-            removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
 
             if (!isPvpFlagSet())
                 setPvpFlag();
@@ -8141,7 +8736,7 @@ void Player::togglePvP()
             if (isPvpFlagSet())
             {
                 auto areaTableEntry = this->GetArea();
-                if (areaTableEntry && (areaTableEntry->flags & AREA_CITY_AREA || areaTableEntry->flags & AREA_CITY))
+                if (areaTableEntry && (areaTableEntry->flags & MapManagement::AreaManagement::AREA_FLAG_CAPITAL))
                 {
                     if ((areaTableEntry->team == AREAC_ALLIANCE_TERRITORY && isTeamHorde()) || (areaTableEntry->team == AREAC_HORDE_TERRITORY && isTeamAlliance()))
                     {
@@ -8157,16 +8752,14 @@ void Player::togglePvP()
                 }
 
                 removePlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-                addPlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                    addPlayerFlags(PLAYER_FLAG_PVP_TIMER);
             }
             else
             {
                 addPlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-                removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                    removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
 
                 stopPvPTimer();
                 setPvpFlag();
@@ -8188,9 +8781,8 @@ void Player::togglePvP()
                 stopPvPTimer();
 
                 addPlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-                removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                    removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
 
                 if (!isPvpFlagSet())
                     setPvpFlag();
@@ -8203,17 +8795,15 @@ void Player::togglePvP()
                     resetPvPTimer();
 
                     removePlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-                    addPlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+                    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                        addPlayerFlags(PLAYER_FLAG_PVP_TIMER);
                 }
                 else
                 {
                     // Move into PvP state.
                     addPlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-                    removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+                    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                        removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
 
                     stopPvPTimer();
                     setPvpFlag();
@@ -8224,7 +8814,7 @@ void Player::togglePvP()
         {
             if (at->zone)
             {
-                auto at2 = MapManagement::AreaManagement::AreaStorage::GetAreaById(at->zone);
+                auto at2 = MapManagement::AreaManagement::AreaStorage::getAreaById(at->zone);
                 if (at2 && ((at2->team == AREAC_ALLIANCE_TERRITORY && isTeamAlliance()) || (at2->team == AREAC_HORDE_TERRITORY && isTeamHorde())))
                 {
                     if (m_pvpTimer > 0)
@@ -8233,9 +8823,8 @@ void Player::togglePvP()
                         stopPvPTimer();
 
                         addPlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-                        removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+                        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                            removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
 
                         if (!isPvpFlagSet())
                             setPvpFlag();
@@ -8248,17 +8837,15 @@ void Player::togglePvP()
                             resetPvPTimer();
 
                             removePlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-                            addPlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+                            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                                addPlayerFlags(PLAYER_FLAG_PVP_TIMER);
                         }
                         else
                         {
                             // Move into PvP state.
                             addPlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-                            removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+                            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                                removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
 
                             stopPvPTimer();
                             setPvpFlag();
@@ -8271,16 +8858,14 @@ void Player::togglePvP()
             if (!hasPlayerFlags(PLAYER_FLAG_PVP_TOGGLE))
             {
                 addPlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-                removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                    removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
             }
             else
             {
                 removePlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
-#if VERSION_STRING >= WotLK
-                addPlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#endif
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                    addPlayerFlags(PLAYER_FLAG_PVP_TIMER);
             }
         }
     }
@@ -8294,18 +8879,21 @@ void Player::updatePvPCurrencies()
 
 bool Player::hasPvPTitle(RankTitles title)
 {
-#if VERSION_STRING > Classic
-    const auto index = static_cast<uint8_t>(title / 32);
+    if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+    {
+        const auto index = static_cast<uint8_t>(title / 32);
 
-    return (getKnownTitles(index) & 1ULL << static_cast<uint64_t>((title % 32))) != 0;
-#else
+        return (getKnownTitles(index) & 1ULL << static_cast<uint64_t>((title % 32))) != 0;
+    }
+
     return false;
-#endif
 }
 
 void Player::setKnownPvPTitle(RankTitles title, bool set)
 {
-#if VERSION_STRING > Classic
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        return;
+
     if (!set && !hasPvPTitle(title))
         return;
 
@@ -8317,8 +8905,8 @@ void Player::setKnownPvPTitle(RankTitles title, bool set)
     else
         setKnownTitles(index, current & ~1 << (title % 32));
 
-    m_session->SendPacket(SmsgTitleEarned(title, set ? 1 : 0).serialise().get());
-#endif
+    SmsgTitleEarned managedPacket(title, set ? 1 : 0);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -8345,7 +8933,7 @@ void Player::removeFromBgQueue()
         return;
 
     m_pendingBattleground->removePendingPlayer(this);
-    m_session->systemMessage(getSession()->LocalizedWorldSrv(ServerString::SS_BG_REMOVE_QUEUE_INF));
+    m_session->systemMessage(getSession()->localizedWorldSrv(ServerString::SS_BG_REMOVE_QUEUE_INF));
 }
 
 bool Player::hasWonRbgToday() const { return this->m_hasWonRbgToday; }
@@ -8353,6 +8941,9 @@ void Player::setHasWonRbgToday(bool value) { this->m_hasWonRbgToday = value; }
 
 void Player::setBgQueueType(uint32_t type) { this->m_bgQueueType = type; }
 uint32_t Player::getBgQueueType() const { return this->m_bgQueueType; }
+
+void Player::setBgQueueJoinTime(uint32_t time) { m_bgQueueJoinTime = time; }
+uint32_t Player::getBgQueueJoinTime() const { return m_bgQueueJoinTime; }
 
 bool Player::hasBgFlag() const { return m_bgHasFlag; }
 void Player::setHasBgFlag(bool set) { m_bgHasFlag = set; }
@@ -8391,30 +8982,28 @@ void Player::applyRandomBattlegroundReward(bool wonBattleground)
     this->addHonor(honorPoints, false);
     this->addArenaPoints(arenaPoints, false);
     this->updatePvPCurrencies();
+
+    // the bonus honor is configured in honorable kills, experience follows the same amount
+    if (wonBattleground)
+        HonorHandler::AddBattlegroundObjectiveXp(this, m_hasWonRbgToday ? worldConfig.bg.honorableKillsRbg : worldConfig.bg.firstRbgHonorValueToday);
+    else
+        HonorHandler::AddBattlegroundObjectiveXp(this, worldConfig.bg.honorByLosingRbg);
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        this->modifyCurrency(CURRENCY_TYPE_HONOR_POINTS, static_cast<int32_t>(honorPoints));
+        this->modifyCurrency(CURRENCY_TYPE_CONQUEST_POINTS, static_cast<int32_t>(arenaPoints));
+    }
 }
 
-uint32_t Player::getLevelGrouping()
+uint32_t Player::getLevelGrouping(uint32_t level) noexcept
 {
-    uint32_t level = getLevel();
+    return std::min<uint32_t>(level / 10, BattlegroundDef::MAX_LEVEL_GROUP - 1);
+}
 
-    if (level < 10)
-        return 0;
-    if (level < 20)
-        return 1;
-    if (level < 30)
-        return 2;
-    if (level < 40)
-        return 3;
-    if (level < 50)
-        return 4;
-    if (level < 60)
-        return 5;
-    if (level < 70)
-        return 6;
-    if (level < 80)
-        return 7;
-
-    return 8;
+uint32_t Player::getLevelGrouping() const noexcept
+{
+    return getLevelGrouping(getLevel());
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -8432,9 +9021,9 @@ void Player::acceptQuest(uint64_t guid, uint32_t quest_id)
     WoWGuid wowGuid;
     wowGuid.init(guid);
 
-    if (wowGuid.isUnit())
+    if (wowGuid.isUnit() || wowGuid.isVehicle())
     {
-        Creature* quest_giver = m_WorldMap->getCreature(wowGuid.getGuidLowPart());
+        Creature* quest_giver = getWorldMapCreature(guid);
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -8449,7 +9038,7 @@ void Player::acceptQuest(uint64_t guid, uint32_t quest_id)
     }
     else if (wowGuid.isGameObject())
     {
-        GameObject* quest_giver = m_WorldMap->getGameObject(wowGuid.getGuidLowPart());
+        GameObject* quest_giver = getWorldMapGameObject(guid);
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -8472,7 +9061,7 @@ void Player::acceptQuest(uint64_t guid, uint32_t quest_id)
     }
     else if (wowGuid.isPlayer())
     {
-        Player* quest_giver = m_WorldMap->getPlayer(static_cast<uint32_t>(guid));
+        Player* quest_giver = getWorldMapPlayer(guid);
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -8499,7 +9088,7 @@ void Player::acceptQuest(uint64_t guid, uint32_t quest_id)
 
     if (qst_giver->isCreature() && dynamic_cast<Creature*>(qst_giver)->m_escorter != nullptr)
     {
-        m_session->SystemMessage("You cannot accept this quest at this time.");
+        m_session->systemMessage("You cannot accept this quest at this time.");
         return;
     }
 
@@ -8554,7 +9143,7 @@ void Player::acceptQuest(uint64_t guid, uint32_t quest_id)
                 {
                     sendItemPushResultPacket(false, true, false,
                         getItemInterface()->LastSearchItemBagSlot(), getItemInterface()->LastSearchItemSlot(),
-                        1, item->getEntry(), item->getPropertySeed(), item->getRandomPropertiesId(), item->getStackCount());
+                        1, item->getEntry(), item->getPropertySeed(), item->getRandomPropertiesId(), getItemInterface()->GetItemCount(item->getEntry()), item->getGuid());
                 }
             }
         }
@@ -8593,6 +9182,13 @@ void Player::acceptQuest(uint64_t guid, uint32_t quest_id)
 
     sLogger.debug("WORLD: Added new QLE.");
     sHookInterface.OnQuestAccept(this, questProperties, qst_giver);
+
+    // close the quest frame of the accepted quest; without it the client kept the frame open and carried it along to the next NPC
+    if (getSession() != nullptr)
+    {
+        AscEmu::Packets::SmsgGossipComplete closePacket;
+        getSession()->sendManagedPacket(closePacket);
+    }
 }
 
 QuestLogEntry* Player::createQuestLogInSlot(QuestProperties const* questProperties, uint8_t slotId)
@@ -8629,11 +9225,17 @@ bool Player::hasQuestInQuestLog(uint32_t questId) const
 
 uint8_t Player::getFreeQuestSlot() const
 {
-    for (uint8_t slotId = 0; slotId < MAX_QUEST_LOG_SIZE; ++slotId)
+    const uint32_t maxSlots = getMaxQuestSlots();
+    for (uint8_t slotId = 0; slotId < maxSlots; ++slotId)
         if (m_questlog[slotId] == nullptr)
             return slotId;
 
-    return MAX_QUEST_LOG_SIZE + 1;
+    return static_cast<uint8_t>(maxSlots);
+}
+
+uint32_t Player::getMaxQuestSlots() const
+{
+    return WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) ? MAX_QUEST_SLOT : 20;
 }
 
 QuestLogEntry* Player::getQuestLogByQuestId(uint32_t questId) const
@@ -8656,23 +9258,32 @@ QuestLogEntry* Player::getQuestLogBySlotId(uint32_t slotId) const
 
 void Player::addQuestIdToFinishedDailies(uint32_t questId)
 {
-    std::lock_guard<std::mutex> lock(m_mutextDailies);
-    m_finishedDailies.insert(questId);
+    {
+        std::lock_guard<std::mutex> lock(m_mutextDailies);
+        m_finishedDailies.insert(questId);
+    }
+    startAchievementCriteria(Achievements::StartCompleteDailyQuest, 0);
 }
+
 std::set<uint32_t> Player::getFinishedDailies() const
 {
     std::lock_guard<std::mutex> lock(m_mutextDailies);
     return m_finishedDailies;
 }
+
 bool Player::hasQuestInFinishedDailies(uint32_t questId) const
 {
     std::lock_guard<std::mutex> lock(m_mutextDailies);
     return m_finishedDailies.find(questId) != m_finishedDailies.end();
 }
+
 void Player::resetFinishedDailies()
 {
-    std::lock_guard<std::mutex> lock(m_mutextDailies);
-    m_finishedDailies.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_mutextDailies);
+        m_finishedDailies.clear();
+    }
+    failAchievementCriteria(Achievements::FailDailyQuestsCleared, 0);
 }
 
 bool Player::hasTimedQuestInQuestSlot() const
@@ -8835,11 +9446,7 @@ void Player::updateNearbyQuestGameObjects()
             // Update dynamic flags for gameobjects with quests or item loot
             if (gameobject->isQuestGiver() || !gobProperties->itemMap.empty() || !gobProperties->goMap.empty())
             {
-#if VERSION_STRING < Mop
-                gameobject->forceBuildUpdateValueForField(getOffsetForStructuredField(WoWGameObject, dynamic), this);
-#else
-                gameobject->forceBuildUpdateValueForField(getOffsetForStructuredField(WoWObject, dynamic_field), this);
-#endif
+                gameobject->forceBuildUpdateValueForField(Version::gameObjectDynamicFlagsIndex(), this);
             }
         }
     }
@@ -8851,49 +9458,46 @@ std::set<uint32_t> Player::getFinishedQuests() const { return m_finishedQuests; 
 // Social
 void Player::loadFriendList()
 {
-    if (auto result = CharacterDatabase.Query("SELECT * FROM social_friends WHERE character_guid = %u", getGuidLow()))
+    if (auto result = CharacterDatabase.query("SELECT * FROM social_friends WHERE character_guid = %u", getGuidLow()))
     {
         do
         {
             SocialFriends socialFriend;
 
-            auto* const socialField = result->Fetch();
+            auto* const socialField = result->fetch();
             socialFriend.friendGuid = socialField[1].asUint32();
             socialFriend.note = socialField[2].asCString();
 
             m_socialIFriends.push_back(socialFriend);
-
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 }
 
 void Player::loadFriendedByOthersList()
 {
-    if (auto result = CharacterDatabase.Query("SELECT character_guid FROM social_friends WHERE friend_guid = %u", getGuidLow()))
+    if (auto result = CharacterDatabase.query("SELECT character_guid FROM social_friends WHERE friend_guid = %u", getGuidLow()))
     {
         do
         {
-            auto* const socialField = result->Fetch();
+            auto* const socialField = result->fetch();
             uint32_t friendedByGuid= socialField[0].asUint32();
 
             m_socialFriendedByGuids.push_back(friendedByGuid);
-
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 }
 
 void Player::loadIgnoreList()
 {
-    if (auto result = CharacterDatabase.Query("SELECT * FROM social_ignores WHERE character_guid = %u", getGuidLow()))
+    if (auto result = CharacterDatabase.query("SELECT * FROM social_ignores WHERE character_guid = %u", getGuidLow()))
     {
         do
         {
-            auto* const ignoreField = result->Fetch();
+            auto* const ignoreField = result->fetch();
             uint32_t ignoreGuid = ignoreField[1].asUint32();
 
             m_socialIgnoring.push_back(ignoreGuid);
-
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 }
 
@@ -8904,42 +9508,48 @@ void Player::addToFriendList(std::string name, std::string note)
         // we can not add us ;)
         if (targetPlayer->getGuidLow() == getGuidLow())
         {
-            m_session->SendPacket(SmsgFriendStatus(FRIEND_SELF, getGuid()).serialise().get());
+            SmsgFriendStatus managedPacket(FRIEND_SELF, getGuid());
+            getSession()->sendManagedPacket(managedPacket);
             return;
         }
 
         if (targetPlayer->isGMFlagSet())
         {
-            m_session->SendPacket(SmsgFriendStatus(FRIEND_NOT_FOUND).serialise().get());
+            SmsgFriendStatus managedPacket(FRIEND_NOT_FOUND);
+            getSession()->sendManagedPacket(managedPacket);
             return;
         }
 
         if (isFriended(targetPlayer->getGuidLow()))
         {
-            m_session->SendPacket(SmsgFriendStatus(FRIEND_ALREADY, targetPlayer->getGuidLow()).serialise().get());
+            SmsgFriendStatus managedPacket(FRIEND_ALREADY, targetPlayer->getGuidLow());
+            getSession()->sendManagedPacket(managedPacket);
             return;
         }
 
         if (targetPlayer->getPlayerInfo()->team != getInitialTeam() && !m_session->hasPermissions() && !worldConfig.player.isInterfactionFriendsEnabled)
         {
-            m_session->SendPacket(SmsgFriendStatus(FRIEND_ENEMY, targetPlayer->getGuidLow()).serialise().get());
+            SmsgFriendStatus managedPacket(FRIEND_ENEMY, targetPlayer->getGuidLow());
+            getSession()->sendManagedPacket(managedPacket);
             return;
         }
 
         if (targetPlayer->getSession())
         {
-            m_session->SendPacket(SmsgFriendStatus(FRIEND_ADDED_ONLINE, targetPlayer->getGuidLow(), note, 1,
-                targetPlayer->getZoneId(), targetPlayer->getLevel(), targetPlayer->getClass()).serialise().get());
+            SmsgFriendStatus managedPacket(FRIEND_ADDED_ONLINE, targetPlayer->getGuidLow(), note, 1,
+                targetPlayer->getZoneId(), targetPlayer->getLevel(), targetPlayer->getClass());
+            getSession()->sendManagedPacket(managedPacket);
         }
         else
         {
-            m_session->SendPacket(SmsgFriendStatus(FRIEND_ADDED_OFFLINE, targetPlayer->getGuidLow()).serialise().get());
+            SmsgFriendStatus managedPacket(FRIEND_ADDED_OFFLINE, targetPlayer->getGuidLow());
+            getSession()->sendManagedPacket(managedPacket);
         }
 
         // todo: missing FRIEND_LIST_FULL when friend list is full
 
-        CharacterDatabase.Execute("INSERT INTO social_friends VALUES(%u, %u, \'%s\')",
-            getGuidLow(), targetPlayer->getGuidLow(), !note.empty() ? CharacterDatabase.EscapeString(std::string(note)).c_str() : "");
+        CharacterDatabase.execute("INSERT INTO social_friends VALUES(%u, %u, \'%s\')",
+            getGuidLow(), targetPlayer->getGuidLow(), !note.empty() ? CharacterDatabase.escapeString(std::string(note)).c_str() : "");
 
         SocialFriends socialFriend;
         socialFriend.friendGuid = targetPlayer->getGuidLow();
@@ -8950,7 +9560,8 @@ void Player::addToFriendList(std::string name, std::string note)
     }
     else
     {
-        m_session->SendPacket(SmsgFriendStatus(FRIEND_NOT_FOUND).serialise().get());
+        SmsgFriendStatus managedPacket(FRIEND_NOT_FOUND);
+        getSession()->sendManagedPacket(managedPacket);
     }
 }
 
@@ -8958,9 +9569,10 @@ void Player::removeFromFriendList(uint32_t guid)
 {
     if (isFriended(guid))
     {
-        m_session->SendPacket(SmsgFriendStatus(FRIEND_REMOVED, guid).serialise().get());
+        SmsgFriendStatus managedPacket(FRIEND_REMOVED, guid);
+        getSession()->sendManagedPacket(managedPacket);
 
-        CharacterDatabase.Execute("DELETE FROM social_friends WHERE character_guid = %u AND friend_guid = %u", getGuidLow(), guid);
+        CharacterDatabase.execute("DELETE FROM social_friends WHERE character_guid = %u AND friend_guid = %u", getGuidLow(), guid);
 
         std::lock_guard<std::mutex> guard(m_mutexFriendList);
         m_socialIFriends.erase(std::remove_if(m_socialIFriends.begin(), m_socialIFriends.end(), [&](SocialFriends const& friends) {
@@ -8970,20 +9582,21 @@ void Player::removeFromFriendList(uint32_t guid)
     }
     else
     {
-        m_session->SendPacket(SmsgFriendStatus(FRIEND_NOT_FOUND).serialise().get());
+        SmsgFriendStatus managedPacket(FRIEND_NOT_FOUND);
+        getSession()->sendManagedPacket(managedPacket);
     }
 }
 
 void Player::addNoteToFriend(uint32_t guid, std::string note)
 {
     std::lock_guard<std::mutex> guard(m_mutexFriendList);
-    for (const auto friends : m_socialIFriends)
+    for (const auto& friends : m_socialIFriends)
     {
         if (friends.friendGuid == guid)
         {
             friends.note = note;
-            CharacterDatabase.Execute("UPDATE social_friends SET note = \'%s\' WHERE character_guid = %u AND friend_guid = %u",
-                !note.empty() ? CharacterDatabase.EscapeString(note).c_str() : "", getGuidLow(), guid);
+            CharacterDatabase.execute("UPDATE social_friends SET note = \'%s\' WHERE character_guid = %u AND friend_guid = %u",
+                                      !note.empty() ? CharacterDatabase.escapeString(note).c_str() : "", getGuidLow(), guid);
         }
     }
 }
@@ -8991,12 +9604,9 @@ void Player::addNoteToFriend(uint32_t guid, std::string note)
 bool Player::isFriended(uint32_t guid) const
 {
     std::lock_guard<std::mutex> guard(m_mutexFriendList);
-    for (const auto friends : m_socialIFriends)
-    {
-        if (friends.friendGuid == guid)
-            return true;
-    }
-    return false;
+    return std::ranges::any_of(m_socialIFriends, [guid](auto const& entry) {
+        return entry.friendGuid == guid;
+    });
 }
 
 void Player::sendFriendStatus(bool comesOnline)
@@ -9011,9 +9621,15 @@ void Player::sendFriendStatus(bool comesOnline)
                 if (targetPlayer->getSession())
                 {
                     if (comesOnline)
-                        targetPlayer->sendPacket(SmsgFriendStatus(FRIEND_ONLINE, getGuid(), "", 1, getAreaId(), getLevel(), getClass()).serialise().get());
+                    {
+                        SmsgFriendStatus managedPacket(FRIEND_ONLINE, getGuid(), "", 1, getAreaId(), getLevel(), getClass());
+                        targetPlayer->getSession()->sendManagedPacket(managedPacket);
+                    }
                     else
-                        targetPlayer->sendPacket(SmsgFriendStatus(FRIEND_OFFLINE, getGuid()).serialise().get());
+                    {
+                        SmsgFriendStatus managedPacket(FRIEND_OFFLINE, getGuid());
+                        targetPlayer->getSession()->sendManagedPacket(managedPacket);
+                    }
                 }
             }
         }
@@ -9054,7 +9670,6 @@ void Player::sendFriendLists(uint32_t flags)
             if (maxCount >= 50)
                 break;
         }
-
     }
 
     if (flags & 0x02)    // ignore
@@ -9077,7 +9692,8 @@ void Player::sendFriendLists(uint32_t flags)
         }
     }
 
-    sendPacket(SmsgContactList(flags, contactMemberList).serialise().get());
+    SmsgContactList contactListPacket(flags, contactMemberList);
+    m_session->sendManagedPacket(contactListPacket);
 }
 
 void Player::addToIgnoreList(std::string name)
@@ -9087,34 +9703,39 @@ void Player::addToIgnoreList(std::string name)
         // we can not add us ;)
         if (targetPlayer->getGuidLow() == getGuidLow())
         {
-            m_session->SendPacket(SmsgFriendStatus(FRIEND_IGNORE_SELF, getGuid()).serialise().get());
+            SmsgFriendStatus managedPacket(FRIEND_IGNORE_SELF, getGuid());
+            m_session->sendManagedPacket(managedPacket);
             return;
         }
 
         if (targetPlayer->isGMFlagSet())
         {
-            m_session->SendPacket(SmsgFriendStatus(FRIEND_IGNORE_NOT_FOUND).serialise().get());
+            SmsgFriendStatus managedPacket(FRIEND_IGNORE_NOT_FOUND);
+            m_session->sendManagedPacket(managedPacket);
             return;
         }
 
         if (isIgnored(targetPlayer->getGuidLow()))
         {
-            m_session->SendPacket(SmsgFriendStatus(FRIEND_IGNORE_ALREADY, targetPlayer->getGuidLow()).serialise().get());
+            SmsgFriendStatus managedPacket(FRIEND_IGNORE_ALREADY, targetPlayer->getGuidLow());
+            m_session->sendManagedPacket(managedPacket);
             return;
         }
 
         // todo: missing FRIEND_IGNORE_FULL when ignore list is full
 
-        CharacterDatabase.Execute("INSERT INTO social_ignores VALUES(%u, %u)", getGuidLow(), targetPlayer->getGuidLow());
+        CharacterDatabase.execute("INSERT INTO social_ignores VALUES(%u, %u)", getGuidLow(), targetPlayer->getGuidLow());
 
         std::lock_guard<std::mutex> guard(m_mutexIgnoreList);
         m_socialIgnoring.push_back(targetPlayer->getGuidLow());
 
-        m_session->SendPacket(SmsgFriendStatus(FRIEND_IGNORE_ADDED, targetPlayer->getGuidLow()).serialise().get());
+        SmsgFriendStatus managedPacket(FRIEND_IGNORE_ADDED, targetPlayer->getGuidLow());
+        m_session->sendManagedPacket(managedPacket);
     }
     else
     {
-        m_session->SendPacket(SmsgFriendStatus(FRIEND_IGNORE_NOT_FOUND).serialise().get());
+        SmsgFriendStatus managedPacket(FRIEND_IGNORE_NOT_FOUND);
+        m_session->sendManagedPacket(managedPacket);
     }
 }
 
@@ -9122,16 +9743,18 @@ void Player::removeFromIgnoreList(uint32_t guid)
 {
     if (isIgnored(guid))
     {
-        CharacterDatabase.Execute("DELETE FROM social_ignores WHERE character_guid = %u AND ignore_guid = %u", getGuidLow(), guid);
+        CharacterDatabase.execute("DELETE FROM social_ignores WHERE character_guid = %u AND ignore_guid = %u", getGuidLow(), guid);
 
         std::lock_guard<std::mutex> guard(m_mutexIgnoreList);
         m_socialIgnoring.erase(std::remove(m_socialIgnoring.begin(), m_socialIgnoring.end(), guid), m_socialIgnoring.end());
 
-        m_session->SendPacket(SmsgFriendStatus(FRIEND_IGNORE_REMOVED, guid).serialise().get());
+        SmsgFriendStatus managedPacket(FRIEND_IGNORE_REMOVED, guid);
+        m_session->sendManagedPacket(managedPacket);
     }
     else
     {
-        m_session->SendPacket(SmsgFriendStatus(FRIEND_IGNORE_NOT_FOUND).serialise().get());
+        SmsgFriendStatus managedPacket(FRIEND_IGNORE_NOT_FOUND);
+        m_session->sendManagedPacket(managedPacket);
     }
 }
 
@@ -9165,40 +9788,54 @@ bool Player::isGMFlagSet() const
 
 void Player::sendMovie([[maybe_unused]]uint32_t movieId)
 {
-#if VERSION_STRING > TBC
-    m_session->SendPacket(SmsgTriggerMovie(movieId).serialise().get());
-#endif
+    SmsgTriggerMovie managedPacket(movieId);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 PlayerSpec& Player::getActiveSpec()
 {
-#ifdef FT_DUAL_SPEC
     return m_specs[m_talentActiveSpec];
-#else
-    return m_spec;
-#endif
 }
 
 void Player::logIntoBattleground()
 {
+    BaseMap* baseMap = sMapMgr.findBaseMap(GetMapId());
+
+    // This login recovery only applies when the character is actually stored
+    // on a battleground/arena map. Normal world and dungeon logins must keep
+    // their saved destination untouched.
+    if (!baseMap || !baseMap->isBattlegroundOrArena())
+        return;
+
     const auto mapMgr = sMapMgr.findWorldMap(GetMapId(), GetInstanceID());
-    if (mapMgr && mapMgr->getBaseMap()->isBattlegroundOrArena())
+
+    // Battlegrounds are runtime-only. A relog may return to the exact existing
+    // battleground while it is still active.
+    if (mapMgr)
     {
         const auto battleground = reinterpret_cast<BattlegroundMap*>(mapMgr)->getBattleground();
-        if (battleground->hasEnded() && battleground->hasFreeSlots(getInitialTeam(), battleground->getType()))
-        {
-            if (!IS_INSTANCE(getBGEntryMapId()))
-            {
-                m_position.ChangeCoords(getBGEntryPosition());
-                m_mapId = getBGEntryMapId();
-            }
-            else
-            {
-                m_position.ChangeCoords(getBindPosition());
-                m_mapId = getBindMapId();
-            }
-        }
+
+        if (battleground && !battleground->hasEnded())
+            return;
     }
+
+    // The stored battleground no longer exists (for example after a server
+    // restart), has ended, or has no valid battleground object. Return to the
+    // saved entry point, otherwise to the character bind position.
+    if (hasValidBGEntryPoint() && !isInstance(getBGEntryMapId()))
+    {
+        m_position.changeCoords(getBGEntryPosition());
+        m_mapId = getBGEntryMapId();
+        m_instanceId = getBGEntryInstanceId();
+    }
+    else
+    {
+        m_position.changeCoords(getBindPosition());
+        m_mapId = getBindMapId();
+        m_instanceId = 0;
+    }
+
+    obj_movement_info.clearTransportData();
 }
 
 bool Player::logOntoTransport()
@@ -9206,7 +9843,7 @@ bool Player::logOntoTransport()
     bool success = true;
     if (!obj_movement_info.transport_guid.isEmpty())
     {
-        const auto transporter = sTransportHandler.getTransporter(WoWGuid::getGuidLowPartFromUInt64(obj_movement_info.transport_guid));
+        const auto transporter = sTransportHandler.getTransporter(obj_movement_info.transport_guid);
         if (transporter)
         {
             if (isDead())
@@ -9225,13 +9862,14 @@ bool Player::logOntoTransport()
             if (GetMapId() != transporter->GetMapId())
             {
                 SetMapId(transporter->GetMapId());
-                sendPacket(AscEmu::Packets::SmsgNewWorld(transporter->GetMapId(), positionOnTransport).serialise().get());
+                SmsgNewWorld managedPacket(transporter->GetMapId(), positionOnTransport);
+                getSession()->sendManagedPacket(managedPacket);
 
                 success = false;
             }
 
             SetPosition(positionOnTransport.x, positionOnTransport.y, positionOnTransport.z, positionOnTransport.o, false);
-            transporter->AddPassenger(this);
+            transporter->AddPassenger(this, obj_movement_info.transport_position);
         }
     }
 
@@ -9240,33 +9878,16 @@ bool Player::logOntoTransport()
 
 void Player::setLoginPosition()
 {
-    bool startOnGMIsland = false;
     if (m_session->HasGMPermissions() && m_firstLogin && sWorld.settings.gm.isStartOnGmIslandEnabled)
-        startOnGMIsland = true;
-
-    uint32_t mapId = 1;
-    float orientation = 0;
-    float position_x = 16222.6f;
-    float position_y = 16265.9f;
-    float position_z = 14.2085f;
-
-    if (startOnGMIsland)
     {
-        m_position.ChangeCoords({ position_x, position_y, position_z, orientation });
-        m_mapId = mapId;
+        // Set position to GM Island for GMs logging in for the first time if enabled in config
+        m_mapId = 1;
+        m_position.changeCoords({ 16222.6f, 16265.9f, 14.2085f, 0.0f });
 
         setBindPoint(GetPositionX(), GetPositionY(), GetPositionZ(), GetOrientation(), GetMapId(), getZoneId());
     }
-    else
-    {
-        mapId = GetMapId();
-        orientation = GetOrientation();
-        position_x = GetPositionX();
-        position_y = GetPositionY();
-        position_z = GetPositionZ();
-    }
 
-    sendLoginVerifyWorldPacket(mapId, position_x, position_y, position_z, orientation);
+    sendLoginVerifyWorldPacket();
 }
 
 void Player::setPlayerInfoIfNeeded()
@@ -9303,9 +9924,7 @@ void Player::setGuildAndGroupInfo()
             setGuildId(getPlayerInfo()->m_guild);
             setGuildRank(getPlayerInfo()->guildRank);
             guild->sendLoginInfo(getSession());
-#if VERSION_STRING >= Cata
             setGuildLevel(guild->getLevel());
-#endif
         }
     }
 
@@ -9317,24 +9936,32 @@ void Player::sendCinematicOnFirstLogin()
 {
     if (m_firstLogin && !worldConfig.player.skipCinematics)
     {
-#if VERSION_STRING > TBC
-        if (const auto charEntry = sChrClassesStore.lookupEntry(getClass()))
+        uint32_t cinematicId = 0;
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
         {
-            if (charEntry->cinematic_id != 0)
-                sendPacket(SmsgTriggerCinematic(charEntry->cinematic_id).serialise().get());
-            else if (const auto raceEntry = sChrRacesStore.lookupEntry(getRace()))
-                sendPacket(SmsgTriggerCinematic(raceEntry->cinematic_id).serialise().get());
+            if (const auto charEntry = sChrClassesStore.lookupEntry(getClass()))
+            {
+                if (charEntry->cinematicSequenceId != 0)
+                    cinematicId = charEntry->cinematicSequenceId;
+                else if (const auto raceEntry = sChrRacesStore.lookupEntry(getRace()))
+                    cinematicId = raceEntry->cinematicId;
+            }
         }
-#else
-        if (const auto raceEntry = sChrRacesStore.lookupEntry(getRace()))
-            sendPacket(SmsgTriggerCinematic(raceEntry->cinematic_id).serialise().get());
-#endif
+        else
+        {
+            if (const auto raceEntry = sChrRacesStore.lookupEntry(getRace()))
+                cinematicId = raceEntry->cinematicId;
+        }
+
+        SmsgTriggerCinematic managedPacket(cinematicId);
+        m_session->sendManagedPacket(managedPacket);
     }
 }
 
 void Player::sendTalentResetConfirmPacket()
 {
-    m_session->SendPacket(MsgTalentWipeConfirm(getGuid(), calcTalentResetCost(getTalentResetsCount())).serialise().get());
+    MsgTalentWipeConfirm managedPacket(getGuid(), calcTalentResetCost(getTalentResetsCount()));
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendPetUnlearnConfirmPacket()
@@ -9342,81 +9969,88 @@ void Player::sendPetUnlearnConfirmPacket()
     if (getPet() == nullptr)
         return;
 
-#if VERSION_STRING < Mop
-    m_session->SendPacket(SmsgPetUnlearnConfirm(getPet()->getGuid(), getPet()->getUntrainCost()).serialise().get());
-#else
-    m_session->SendPacket(SmsgPetUnlearnConfirm(getPet()->getGuid(), 0).serialise().get());
-#endif
+    SmsgPetUnlearnConfirm managedPacket(getPet()->getGuid(), getPet()->getUntrainCost());
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendDungeonDifficultyPacket()
 {
-    m_session->SendPacket(MsgSetDungeonDifficulty(m_dungeonDifficulty, 1, isInGroup()).serialise().get());
+    MsgSetDungeonDifficulty managedPacket(m_dungeonDifficulty, 1, isInGroup());
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendRaidDifficultyPacket()
 {
-#if VERSION_STRING > TBC
-    m_session->SendPacket(MsgSetRaidDifficulty(m_raidDifficulty, 1, isInGroup()).serialise().get());
-#endif
+    MsgSetRaidDifficulty managedPacket(m_raidDifficulty, 1, isInGroup());
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendResetFailedNotify(uint32_t mapid)
 {
-    WorldPacket data(SMSG_RESET_FAILED_NOTIFY, 4);
-    data << uint32_t(mapid);
-    sendPacket(&data);
+    SmsgResetFailedNotify managedPacket(mapid);
+    m_session->sendManagedPacket(managedPacket);
 }
 
-void Player::sendInstanceDifficultyPacket(uint8_t difficulty)
+void Player::sendInstanceDifficultyPacket([[maybe_unused]] uint8_t difficulty)
 {
-#if VERSION_STRING < Mop
-    m_session->SendPacket(SmsgInstanceDifficulty(difficulty).serialise().get());
-#endif
+    SmsgInstanceDifficulty managedPacket(difficulty);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendNewDrunkStatePacket(uint32_t state, uint32_t itemId)
 {
-    sendMessageToSet(SmsgCrossedInebriationThreshold(getGuid(), state, itemId).serialise().get(), true);
+    SmsgCrossedInebriationThreshold managedPacket(getGuid(), state, itemId);
+    PacketBroadcast::sendToSet(*this, managedPacket, true);
 }
 
 void Player::sendSetProficiencyPacket(uint8_t itemClass, uint32_t proficiency)
 {
-    m_session->SendPacket(SmsgSetProficiency(itemClass, proficiency).serialise().get());
+    SmsgSetProficiency managedPacket(itemClass, proficiency);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendPartyKillLogPacket(uint64_t killedGuid)
 {
-    sendMessageToSet(SmsgPartyKillLog(getGuid(), killedGuid).serialise().get(), true);
+    SmsgPartyKillLog managedPacket(getGuid(), killedGuid);
+    PacketBroadcast::sendToSet(*this, managedPacket, true);
 }
 
 void Player::sendDestroyObjectPacket(uint64_t destroyedGuid)
 {
-    m_session->SendPacket(SmsgDestroyObject(destroyedGuid).serialise().get());
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+    {
+        // 6.x and 7.x have no destroy packet, the object leaves the range with the next object update
+        getUpdateMgr().pushOutOfRangeGuid(WoWGuid(destroyedGuid));
+    }
+    else
+    {
+        SmsgDestroyObject managedPacket(destroyedGuid);
+        m_session->sendManagedPacket(managedPacket);
+    }
 }
 
 void Player::sendEquipmentSetUseResultPacket(uint8_t result)
 {
-#if VERSION_STRING > TBC
-    m_session->SendPacket(SmsgEquipmentSetUseResult(result).serialise().get());
-#endif
+    SmsgEquipmentSetUseResult managedPacket(result);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendTotemCreatedPacket(uint8_t slot, uint64_t guid, uint32_t duration, uint32_t spellId)
 {
-    m_session->SendPacket(SmsgTotemCreated(slot, guid, duration, spellId).serialise().get());
+    SmsgTotemCreated managedPacket(slot, guid, duration, spellId);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendPetTameFailure(uint8_t result) const
 {
-    WorldPacket data(SMSG_PET_TAME_FAILURE, 1);
-    data << uint8_t(result);
-    m_session->SendPacket(&data);
+    SmsgPetTameFailure managedPacket(result);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendGossipPoiPacket(float posX, float posY, uint32_t icon, uint32_t flags, uint32_t data, std::string name)
 {
-    m_session->SendPacket(SmsgGossipPoi(flags, posX, posY, icon, data, name).serialise().get());
+    SmsgGossipPoi managedPacket(flags, posX, posY, icon, data, name);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendPoiById(uint32_t id)
@@ -9432,88 +10066,116 @@ void Player::sendPoiById(uint32_t id)
 
 void Player::sendStopMirrorTimerPacket(MirrorTimerTypes type)
 {
-    m_session->SendPacket(SmsgStopMirrorTimer(type).serialise().get());
+    SmsgStopMirrorTimer managedPacket(type);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendMeetingStoneSetQueuePacket(uint32_t dungeonId, uint8_t status)
 {
-    m_session->SendPacket(SmsgMeetingstoneSetQueue(dungeonId, status).serialise().get());
+    SmsgMeetingstoneSetQueue managedPacket(dungeonId, status);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendPlayObjectSoundPacket(uint64_t objectGuid, uint32_t soundId)
 {
-    sendMessageToSet(SmsgPlayObjectSound(soundId, objectGuid).serialise().get(), true);
+    SmsgPlayObjectSound managedPacket(soundId, objectGuid);
+    managedPacket.x = GetPositionX();
+    managedPacket.y = GetPositionY();
+    managedPacket.z = GetPositionZ();
+    PacketBroadcast::sendToSet(*this, managedPacket, true);
 }
 
 void Player::sendPlaySoundPacket(uint32_t soundId)
 {
-    m_session->SendPacket(SmsgPlaySound(soundId).serialise().get());
+    SmsgPlaySound managedPacket(soundId, getGuid());
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendExploreExperiencePacket(uint32_t areaId, uint32_t experience)
 {
-    m_session->SendPacket(SmsgExplorationExperience(areaId, experience).serialise().get());
+    SmsgExplorationExperience managedPacket(areaId, experience);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendSpellCooldownEventPacket(uint32_t spellId)
 {
-    m_session->SendPacket(SmsgCooldownEvent(spellId, getGuid()).serialise().get());
+    SmsgCooldownEvent managedPacket(spellId, getGuid());
+    m_session->sendManagedPacket(managedPacket);
 }
 
-#if VERSION_STRING < Cata
 void Player::sendSpellModifierPacket(uint8_t spellGroup, uint8_t spellType, int32_t modifier, bool isPct)
 {
     if (isPct)
-        m_session->SendPacket(SmsgSetPctSpellModifier(spellGroup, spellType, modifier).serialise().get());
+    {
+        SmsgSetPctSpellModifier managedPacket(spellGroup, spellType, modifier);
+        getSession()->sendManagedPacket(managedPacket);
+    }
     else
-        m_session->SendPacket(SmsgSetFlatSpellModifier(spellGroup, spellType, modifier).serialise().get());
+    {
+        SmsgSetFlatSpellModifier managedPacket(spellGroup, spellType, modifier);
+        getSession()->sendManagedPacket(managedPacket);
+    }
 }
-#else
+
 void Player::sendSpellModifierPacket(uint8_t spellType, std::vector<std::pair<uint8_t, float>> modValues, bool isPct)
 {
     if (isPct)
-        m_session->SendPacket(SmsgSetPctSpellModifier(spellType, modValues).serialise().get());
+    {
+        SmsgSetPctSpellModifier managedPacket(spellType, modValues);
+        getSession()->sendManagedPacket(managedPacket);
+    }
     else
-        m_session->SendPacket(SmsgSetFlatSpellModifier(spellType, modValues).serialise().get());
+    {
+        SmsgSetFlatSpellModifier managedPacket(spellType, modValues);
+        getSession()->sendManagedPacket(managedPacket);
+    }
 }
-#endif
 
-void Player::sendLoginVerifyWorldPacket(uint32_t mapId, float posX, float posY, float posZ, float orientation)
+void Player::sendLoginVerifyWorldPacket()
 {
-    m_session->SendPacket(SmsgLoginVerifyWorld(mapId, LocationVector(posX, posY, posZ, orientation)).serialise().get());
+    SmsgLoginVerifyWorld managedPacket(this);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendMountResultPacket(uint32_t result)
 {
-    m_session->SendPacket(SmsgMountResult(result).serialise().get());
+    SmsgMountResult managedPacket(result);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendDismountResultPacket(uint32_t result)
 {
-    m_session->SendPacket(SmsgDismountResult(result).serialise().get());
+    SmsgDismountResult managedPacket(result);
+    m_session->sendManagedPacket(managedPacket);
 }
 
-void Player::sendCastFailedPacket(uint32_t spellId, uint8_t errorMessage, uint8_t multiCast, uint32_t extra1, uint32_t extra2 /*= 0*/)
+void Player::sendCastFailedPacket(uint32_t spellId, uint16_t errorMessage, uint8_t multiCast, uint32_t extra1, uint32_t extra2 /*= 0*/)
 {
-    m_session->SendPacket(SmsgCastFailed(multiCast, spellId, errorMessage, extra1, extra2).serialise().get());
+    SmsgCastFailed managedPacket(multiCast, spellId, errorMessage, extra1, extra2);
+    managedPacket.casterGuid = getGuid();
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendLevelupInfoPacket(uint32_t level, uint32_t hp, uint32_t mana, uint32_t stat0, uint32_t stat1, uint32_t stat2, uint32_t stat3, uint32_t stat4)
 {
-    m_session->SendPacket(SmsgLevelupInfo(level, hp, mana, stat0, stat1, stat2, stat3, stat4).serialise().get());
+    SmsgLevelupInfo managedPacket(level, hp, mana, stat0, stat1, stat2, stat3, stat4);
+    m_session->sendManagedPacket(managedPacket);
 }
 
-void Player::sendItemPushResultPacket(bool created, bool recieved, bool sendtoset, uint8_t destbagslot, uint32_t destslot, uint32_t count, uint32_t entry, uint32_t suffix, uint32_t randomprop, uint32_t stack)
+void Player::sendItemPushResultPacket(bool created, bool recieved, bool sendtoset, uint8_t destbagslot, uint32_t destslot, uint32_t count, uint32_t entry, uint32_t suffix, uint32_t randomprop, uint32_t stack, WoWGuid itemGuid)
 {
+    SmsgItemPushResult managedPacket(getGuid(), itemGuid, recieved, created, destbagslot, destslot, entry, suffix, randomprop, count, stack);
+
     if (sendtoset && isInGroup())
-        getGroup()->SendPacketToAll(SmsgItemPushResult(getGuid(), recieved, created, destbagslot, destslot, entry, suffix, randomprop, count, stack).serialise().get());
+        PacketBroadcast::sendFromGroup(*getGroup(), managedPacket);
     else
-        m_session->SendPacket(SmsgItemPushResult(getGuid(), recieved, created, destbagslot, destslot, entry, suffix, randomprop, count, stack).serialise().get());
+        getSession()->sendManagedPacket(managedPacket);
 }
 
 void Player::sendClientControlPacket(Unit* target, uint8_t allowMove)
 {
-    sendPacket(SmsgClientControlUpdate(target->GetNewGUID(), allowMove).serialise().get());
+    SmsgClientControlUpdate managedPacket(target->GetNewGUID(), allowMove);
+    m_session->sendManagedPacket(managedPacket);
 
     if (target == this)
         setMover(this);
@@ -9524,60 +10186,58 @@ void Player::sendGuildMotd()
     if (!getGuild())
         return;
 
-    sendPacket(SmsgGuildEvent(GE_MOTD, { getGuild()->getMOTD() }, 0).serialise().get());
+    SmsgGuildEvent managedPacket(GE_MOTD, { getGuild()->getMOTD() }, 0);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendEquipmentSetList()
 {
-#if VERSION_STRING > TBC
-    WorldPacket data(SMSG_EQUIPMENT_SET_LIST, 1000);
-    getItemInterface()->m_EquipmentSets.FillEquipmentSetListPacket(data);
-    m_session->SendPacket(&data);
-#endif
+    SmsgEquipmentSetList managedPacket(getItemInterface()->m_EquipmentSets.getEquipmentSets());
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendEquipmentSetSaved(uint32_t setId, uint32_t setGuid)
 {
-#if VERSION_STRING > TBC
-    WorldPacket data(SMSG_EQUIPMENT_SET_SAVED, 12);
-    data << uint32_t(setId);
-    data << WoWGuid(uint64_t(setGuid));
-    m_session->SendPacket(&data);
-#endif
+    SmsgEquipmentSetSaved managedPacket(setId, setGuid);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendEmptyPetSpellList()
 {
-    m_session->SendPacket(SmsgPetSpells(0).serialise().get());
+    SmsgPetSpells managedPacket(0);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::sendInitialWorldstates()
 {
-#if VERSION_STRING < Cata
-    WorldPacket data(SMSG_INIT_WORLD_STATES, 100);
-    m_WorldMap->getWorldStatesHandler().BuildInitWorldStatesForZone(m_zoneId, m_areaId, data);
-    m_session->SendPacket(&data);
-#endif
+    SmsgInitWorldStates managedPacket(m_mapId, m_zoneId, m_areaId);
+    managedPacket.zoneWorldStates = m_WorldMap->getWorldStatesHandler().getWorldStatesForZone(m_zoneId);
+    managedPacket.arenaSeason = worldConfig.arena.arenaSeason;
+    managedPacket.arenaProgress = worldConfig.arena.arenaProgress;
+
+    m_session->sendManagedPacket(managedPacket);
 }
 
 bool Player::isPvpFlagSet() const
 {
-#if VERSION_STRING > TBC
-    return getPvpFlags() & PVP_STATE_FLAG_PVP;
-#else
-    return getUnitFlags() & UNIT_FLAG_PVP;
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return getPvpFlags() & PVP_STATE_FLAG_PVP;
+    else
+        return getUnitFlags() & UNIT_FLAG_PVP;
 }
 
 void Player::setPvpFlag()
 {
     stopPvPTimer();
-#if VERSION_STRING > TBC
-    addPvpFlags(PVP_STATE_FLAG_PVP);
-    addPlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#else
-    addUnitFlags(UNIT_FLAG_PVP);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        addPvpFlags(PVP_STATE_FLAG_PVP);
+        addPlayerFlags(PLAYER_FLAG_PVP_TIMER);
+    }
+    else
+    {
+        addUnitFlags(UNIT_FLAG_PVP);
+    }
 
     getSummonInterface()->setPvPFlags(true);
 
@@ -9588,33 +10248,34 @@ void Player::setPvpFlag()
 void Player::removePvpFlag()
 {
     stopPvPTimer();
-#if VERSION_STRING > TBC
-    removePvpFlags(PVP_STATE_FLAG_PVP);
-    removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
-#else
-    removeUnitFlags(UNIT_FLAG_PVP);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        removePvpFlags(PVP_STATE_FLAG_PVP);
+        removePlayerFlags(PLAYER_FLAG_PVP_TIMER);
+    }
+    else
+    {
+        removeUnitFlags(UNIT_FLAG_PVP);
+    }
 
     getSummonInterface()->setPvPFlags(false);
 }
 
 bool Player::isFfaPvpFlagSet() const
 {
-#if VERSION_STRING > TBC
-    return getPvpFlags() & PVP_STATE_FLAG_FFA_PVP;
-#else
-    return hasPlayerFlags(PLAYER_FLAG_FREE_FOR_ALL_PVP);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return getPvpFlags() & PVP_STATE_FLAG_FFA_PVP;
+    else
+        return hasPlayerFlags(PLAYER_FLAG_FREE_FOR_ALL_PVP);
 }
 
 void Player::setFfaPvpFlag()
 {
     stopPvPTimer();
-#if VERSION_STRING > TBC
-    addPvpFlags(PVP_STATE_FLAG_FFA_PVP);
-#else
-    addPlayerFlags(PLAYER_FLAG_FREE_FOR_ALL_PVP);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        addPvpFlags(PVP_STATE_FLAG_FFA_PVP);
+    else
+        addPlayerFlags(PLAYER_FLAG_FREE_FOR_ALL_PVP);
 
     getSummonInterface()->setFFAPvPFlags(true);
 }
@@ -9622,56 +10283,54 @@ void Player::setFfaPvpFlag()
 void Player::removeFfaPvpFlag()
 {
     stopPvPTimer();
-#if VERSION_STRING > TBC
-    removePvpFlags(PVP_STATE_FLAG_FFA_PVP);
-#else
-    removePlayerFlags(PLAYER_FLAG_FREE_FOR_ALL_PVP);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        removePvpFlags(PVP_STATE_FLAG_FFA_PVP);
+    else
+        removePlayerFlags(PLAYER_FLAG_FREE_FOR_ALL_PVP);
 
     getSummonInterface()->setFFAPvPFlags(false);
 }
 
 bool Player::isSanctuaryFlagSet() const
 {
-#if VERSION_STRING > TBC
-    return getPvpFlags() & PVP_STATE_FLAG_SANCTUARY;
-#elif VERSION_STRING == TBC
-    return hasPlayerFlags(PLAYER_FLAG_SANCTUARY);
-#elif VERSION_STRING == Classic
-    return false;
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return getPvpFlags() & PVP_STATE_FLAG_SANCTUARY;
+    else if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+        return hasPlayerFlags(PLAYER_FLAG_SANCTUARY);
+    else
+        return false;
 }
 
 void Player::setSanctuaryFlag()
 {
-#if VERSION_STRING > TBC
-    addPvpFlags(PVP_STATE_FLAG_SANCTUARY);
-#elif VERSION_STRING == TBC
-    addPlayerFlags(PLAYER_FLAG_SANCTUARY);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        addPvpFlags(PVP_STATE_FLAG_SANCTUARY);
+    else if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+        addPlayerFlags(PLAYER_FLAG_SANCTUARY);
 
     getSummonInterface()->setSanctuaryFlags(true);
 }
 
 void Player::removeSanctuaryFlag()
 {
-#if VERSION_STRING > TBC
-    removePvpFlags(PVP_STATE_FLAG_SANCTUARY);
-#elif VERSION_STRING == TBC
-    removePlayerFlags(PLAYER_FLAG_SANCTUARY);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        removePvpFlags(PVP_STATE_FLAG_SANCTUARY);
+    else if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+        removePlayerFlags(PLAYER_FLAG_SANCTUARY);
 
     getSummonInterface()->setSanctuaryFlags(false);
 }
 
 void Player::sendPvpCredit(uint32_t honor, uint64_t victimGuid, uint32_t victimRank)
 {
-    this->sendPacket(SmsgPvpCredit(honor, victimGuid, victimRank).serialise().get());
+    SmsgPvpCredit managedPacket(honor, victimGuid, victimRank);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 void Player::sendRaidGroupOnly(uint32_t timeInMs, uint32_t type)
 {
-    this->sendPacket(SmsgRaidGroupOnly(timeInMs, type).serialise().get());
+    SmsgRaidGroupOnly managedPacket(timeInMs, type);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 void Player::setVisibleItemFields(uint32_t slot, Item* item)
@@ -9679,242 +10338,93 @@ void Player::setVisibleItemFields(uint32_t slot, Item* item)
     if (item)
     {
         setVisibleItemEntry(slot, item->getVisibleEntry());
-#if VERSION_STRING > TBC
-        setVisibleItemEnchantment(slot, PERM_ENCHANTMENT_SLOT, item->getEnchantmentId(PERM_ENCHANTMENT_SLOT));
-        setVisibleItemEnchantment(slot, TEMP_ENCHANTMENT_SLOT, item->getEnchantmentId(TEMP_ENCHANTMENT_SLOT));
-#else
-        for (uint8_t i = 0; i < MAX_INSPECTED_ENCHANTMENT_SLOT; ++i)
-            setVisibleItemEnchantment(slot, i, item->getEnchantmentId(i));
-#endif
+        if (hasField(PlayerField::VisibleItemsEnchantment))
+        {
+            setVisibleItemEnchantment(slot, PERM_ENCHANTMENT_SLOT, item->getEnchantmentId(PERM_ENCHANTMENT_SLOT));
+            setVisibleItemEnchantment(slot, TEMP_ENCHANTMENT_SLOT, item->getEnchantmentId(TEMP_ENCHANTMENT_SLOT));
+        }
+        else
+        {
+            for (uint8_t i = 0; i < MAX_INSPECTED_ENCHANTMENT_SLOT; ++i)
+                setVisibleItemEnchantment(slot, i, item->getEnchantmentId(i));
+        }
     }
     else
     {
         setVisibleItemEntry(slot, 0);
-#if VERSION_STRING > TBC
-        setVisibleItemEnchantment(slot, PERM_ENCHANTMENT_SLOT, 0);
-        setVisibleItemEnchantment(slot, TEMP_ENCHANTMENT_SLOT, 0);
-#else
-        for (uint8_t i = 0; i < MAX_INSPECTED_ENCHANTMENT_SLOT; ++i)
-            setVisibleItemEnchantment(slot, i, 0);
-#endif
+        if (hasField(PlayerField::VisibleItemsEnchantment))
+        {
+            setVisibleItemEnchantment(slot, PERM_ENCHANTMENT_SLOT, 0);
+            setVisibleItemEnchantment(slot, TEMP_ENCHANTMENT_SLOT, 0);
+        }
+        else
+        {
+            for (uint8_t i = 0; i < MAX_INSPECTED_ENCHANTMENT_SLOT; ++i)
+                setVisibleItemEnchantment(slot, i, 0);
+        }
     }
 }
 
-#if VERSION_STRING == Cata
 void Player::applyReforgeEnchantment(Item* item, bool apply)
 {
-    if (!item)
+    // Reforge is only available in Cataclysm and later expansions
+    if (!WoW::isServerExpansion(WoW::Expansion::_Cata) || item == nullptr) // TODO: Add MoP
         return;
 
-    WDB::Structures::ItemReforgeEntry const* reforge = sItemReforgeStore.lookupEntry(item->getEnchantmentId(REFORGE_ENCHANTMENT_SLOT));
-    if (!reforge)
+    const auto* reforge = sItemReforgeStore.lookupEntry(item->getEnchantmentId(REFORGE_ENCHANTMENT_SLOT));
+    if (reforge == nullptr)
         return;
 
-    auto removeValue = static_cast<int32_t>(item->getReforgableStat(ItemModType(reforge->SourceStat)) * reforge->SourceMultiplier);
-    auto addValue = static_cast<int32_t>(removeValue * reforge->FinalMultiplier);
+    auto removeValue = static_cast<int32_t>(item->getReforgableStat(ItemModType(reforge->sourceStat)) * reforge->sourceMultiplier);
+    auto addValue = static_cast<int32_t>(removeValue * reforge->finalMultiplier);
 
-    switch (reforge->SourceStat)
+    auto applyStatModifier = [this, apply](uint32_t stat, int32_t value)
     {
-    case ITEM_MOD_MANA:
-        modifyBonuses(ITEM_MOD_MANA, -removeValue, apply);
-        break;
-    case ITEM_MOD_HEALTH:
-        modifyBonuses(ITEM_MOD_HEALTH, -removeValue, apply);
-        break;
-    case ITEM_MOD_AGILITY:
-        modifyBonuses(ITEM_MOD_AGILITY, -removeValue, apply);
-        break;
-    case ITEM_MOD_STRENGTH:
-        modifyBonuses(ITEM_MOD_STRENGTH, -removeValue, apply);
-        break;
-    case ITEM_MOD_INTELLECT:
-        modifyBonuses(ITEM_MOD_INTELLECT, -removeValue, apply);
-        break;
-    case ITEM_MOD_SPIRIT:
-        modifyBonuses(ITEM_MOD_SPIRIT, -removeValue, apply);
-        break;
-    case ITEM_MOD_STAMINA:
-        modifyBonuses(ITEM_MOD_STAMINA, -removeValue, apply);
-        break;
-    case ITEM_MOD_DEFENSE_RATING:
-        modifyBonuses(ITEM_MOD_DEFENSE_RATING, -removeValue, apply);
-        break;
-    case  ITEM_MOD_DODGE_RATING:
-        modifyBonuses(ITEM_MOD_DODGE_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_PARRY_RATING:
-        modifyBonuses(ITEM_MOD_PARRY_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_SHIELD_BLOCK_RATING:
-        modifyBonuses(ITEM_MOD_SHIELD_BLOCK_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_MELEE_HIT_RATING:
-        modifyBonuses(ITEM_MOD_MELEE_HIT_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_RANGED_HIT_RATING:
-        modifyBonuses(ITEM_MOD_RANGED_HIT_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_SPELL_HIT_RATING:
-        modifyBonuses(ITEM_MOD_SPELL_HIT_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_MELEE_CRITICAL_STRIKE_RATING:
-        modifyBonuses(ITEM_MOD_MELEE_CRITICAL_STRIKE_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_RANGED_CRITICAL_STRIKE_RATING:
-        modifyBonuses(ITEM_MOD_RANGED_CRITICAL_STRIKE_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_SPELL_CRITICAL_STRIKE_RATING:
-        modifyBonuses(ITEM_MOD_SPELL_CRITICAL_STRIKE_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_SPELL_HASTE_RATING:
-        modifyBonuses(ITEM_MOD_SPELL_HASTE_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_HIT_RATING:
-        modifyBonuses(ITEM_MOD_HIT_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_CRITICAL_STRIKE_RATING:
-        modifyBonuses(ITEM_MOD_CRITICAL_STRIKE_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_RESILIENCE_RATING:
-        modifyBonuses(ITEM_MOD_RESILIENCE_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_HASTE_RATING:
-        modifyBonuses(ITEM_MOD_HASTE_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_EXPERTISE_RATING:
-        modifyBonuses(ITEM_MOD_EXPERTISE_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_ATTACK_POWER:
-        modifyBonuses(ITEM_MOD_ATTACK_POWER, -removeValue, apply);
-        break;
-    case ITEM_MOD_RANGED_ATTACK_POWER:
-        modifyBonuses(ITEM_MOD_RANGED_ATTACK_POWER, -removeValue, apply);
-        break;
-    case ITEM_MOD_MANA_REGENERATION:
-        modifyBonuses(ITEM_MOD_MANA_REGENERATION , -removeValue, apply);
-        break;
-    case ITEM_MOD_ARMOR_PENETRATION_RATING:
-        modifyBonuses(ITEM_MOD_ARMOR_PENETRATION_RATING, -removeValue, apply);
-        break;
-    case ITEM_MOD_SPELL_POWER:
-        modifyBonuses(ITEM_MOD_SPELL_POWER , -removeValue, apply);
-        break;
-    /*case ITEM_MOD_HEALTH_REGEN:   // todo dunno where these are handled
-        -int32_t(removeValue)
-        break;
-    case ITEM_MOD_SPELL_PENETRATION:
-        -int32_t(removeValue)
-        break;
-    case ITEM_MOD_BLOCK_VALUE:
-        -removeValue
-        break;*/
-    }
+        switch (stat)
+        {
+            case ITEM_MOD_MANA:
+            case ITEM_MOD_HEALTH:
+            case ITEM_MOD_AGILITY:
+            case ITEM_MOD_STRENGTH:
+            case ITEM_MOD_INTELLECT:
+            case ITEM_MOD_SPIRIT:
+            case ITEM_MOD_STAMINA:
+            case ITEM_MOD_DEFENSE_RATING:
+            case ITEM_MOD_DODGE_RATING:
+            case ITEM_MOD_PARRY_RATING:
+            case ITEM_MOD_SHIELD_BLOCK_RATING:
+            case ITEM_MOD_MELEE_HIT_RATING:
+            case ITEM_MOD_RANGED_HIT_RATING:
+            case ITEM_MOD_SPELL_HIT_RATING:
+            case ITEM_MOD_MELEE_CRITICAL_STRIKE_RATING:
+            case ITEM_MOD_RANGED_CRITICAL_STRIKE_RATING:
+            case ITEM_MOD_SPELL_CRITICAL_STRIKE_RATING:
+            case ITEM_MOD_SPELL_HASTE_RATING:
+            case ITEM_MOD_HIT_RATING:
+            case ITEM_MOD_CRITICAL_STRIKE_RATING:
+            case ITEM_MOD_RESILIENCE_RATING:
+            case ITEM_MOD_HASTE_RATING:
+            case ITEM_MOD_EXPERTISE_RATING:
+            case ITEM_MOD_ATTACK_POWER:
+            case ITEM_MOD_RANGED_ATTACK_POWER:
+            case ITEM_MOD_MANA_REGENERATION:
+            case ITEM_MOD_ARMOR_PENETRATION_RATING:
+            case ITEM_MOD_SPELL_POWER:
+                modifyBonuses(static_cast<ItemModType>(stat), value, apply);
+                break;
+            default:
+                break;
+        }
+    };
 
-    switch (reforge->FinalStat)
-    {
-    case ITEM_MOD_MANA:
-        modifyBonuses(ITEM_MOD_MANA, addValue, apply);
-        break;
-    case ITEM_MOD_HEALTH:
-        modifyBonuses(ITEM_MOD_HEALTH, addValue, apply);
-        break;
-    case ITEM_MOD_AGILITY:
-        modifyBonuses(ITEM_MOD_AGILITY, addValue, apply);
-        break;
-    case ITEM_MOD_STRENGTH:
-        modifyBonuses(ITEM_MOD_STRENGTH, addValue, apply);
-        break;
-    case ITEM_MOD_INTELLECT:
-        modifyBonuses(ITEM_MOD_INTELLECT, addValue, apply);
-        break;
-    case ITEM_MOD_SPIRIT:
-        modifyBonuses(ITEM_MOD_SPIRIT, addValue, apply);
-        break;
-    case ITEM_MOD_STAMINA:
-        modifyBonuses(ITEM_MOD_STAMINA, addValue, apply);
-        break;
-    case ITEM_MOD_DEFENSE_RATING:
-        modifyBonuses(ITEM_MOD_DEFENSE_RATING, addValue, apply);
-        break;
-    case  ITEM_MOD_DODGE_RATING:
-        modifyBonuses(ITEM_MOD_DODGE_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_PARRY_RATING:
-        modifyBonuses(ITEM_MOD_PARRY_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_SHIELD_BLOCK_RATING:
-        modifyBonuses(ITEM_MOD_SHIELD_BLOCK_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_MELEE_HIT_RATING:
-        modifyBonuses(ITEM_MOD_MELEE_HIT_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_RANGED_HIT_RATING:
-        modifyBonuses(ITEM_MOD_RANGED_HIT_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_SPELL_HIT_RATING:
-        modifyBonuses(ITEM_MOD_SPELL_HIT_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_MELEE_CRITICAL_STRIKE_RATING:
-        modifyBonuses(ITEM_MOD_MELEE_CRITICAL_STRIKE_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_RANGED_CRITICAL_STRIKE_RATING:
-        modifyBonuses(ITEM_MOD_RANGED_CRITICAL_STRIKE_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_SPELL_CRITICAL_STRIKE_RATING:
-        modifyBonuses(ITEM_MOD_SPELL_CRITICAL_STRIKE_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_SPELL_HASTE_RATING:
-        modifyBonuses(ITEM_MOD_SPELL_HASTE_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_HIT_RATING:
-        modifyBonuses(ITEM_MOD_HIT_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_CRITICAL_STRIKE_RATING:
-        modifyBonuses(ITEM_MOD_CRITICAL_STRIKE_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_RESILIENCE_RATING:
-        modifyBonuses(ITEM_MOD_RESILIENCE_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_HASTE_RATING:
-        modifyBonuses(ITEM_MOD_HASTE_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_EXPERTISE_RATING:
-        modifyBonuses(ITEM_MOD_EXPERTISE_RATING, addValue, apply);
-        break;
-    case ITEM_MOD_ATTACK_POWER:
-        modifyBonuses(ITEM_MOD_ATTACK_POWER, addValue, apply);
-        break;
-    case ITEM_MOD_RANGED_ATTACK_POWER:
-        modifyBonuses(ITEM_MOD_RANGED_ATTACK_POWER, addValue, apply);
-        break;
-    case ITEM_MOD_MANA_REGENERATION:
-        modifyBonuses(ITEM_MOD_MANA_REGENERATION, addValue, apply);
-        break;
-    case ITEM_MOD_ARMOR_PENETRATION_RATING:
-        modifyBonuses(CR_ARMOR_PENETRATION, addValue, apply);
-        break;
-    case ITEM_MOD_SPELL_POWER:
-        modifyBonuses(ITEM_MOD_SPELL_POWER, addValue, apply);
-        break;
-    /*case ITEM_MOD_HEALTH_REGEN:   // todo dunno where these are handled
-        int32_t(addValue)
-        break;
-    case ITEM_MOD_SPELL_PENETRATION:
-        int32_t(addValue)
-        break;
-    case ITEM_MOD_BLOCK_VALUE:
-        addValue
-        break;*/
-    }
+    // TODO: Handle other stats like health regen, spell penetration, block value, etc. if needed
+    // Check: ITEM_MOD_HEALTH_REGEN, ITEM_MOD_SPELL_PENETRATION, ITEM_MOD_BLOCK_VALUE:
+
+    applyStatModifier(reforge->sourceStat, -removeValue);
+    applyStatModifier(reforge->finalStat, addValue);
 
     updateStats();
 }
-#elif VERSION_STRING > Cata
-void Player::applyReforgeEnchantment(Item* item, bool apply)
-{
-    // TODO mop
-}
-#endif
 
 bool Player::isAtGroupRewardDistance(Object* pRewardSource)
 {
@@ -9922,7 +10432,7 @@ bool Player::isAtGroupRewardDistance(Object* pRewardSource)
         return false;
 
     Object* player = nullptr;
-    const auto corpse = sObjectMgr.getCorpseByOwner(getGuidLow());
+    const auto corpse = (m_WorldMap ? m_WorldMap->getRegistry().getCorpseByOwner(getGuidLow()) : nullptr);
     if (corpse)
         player = sObjectMgr.getPlayer(static_cast<uint32_t>(corpse->getOwnerGuid()));
 
@@ -9939,65 +10449,46 @@ void Player::tagUnit(Object* object)
 {
     if (object->isCreatureOrPlayer())
     {
-#if VERSION_STRING < Mop
-        object->forceBuildUpdateValueForField(getOffsetForStructuredField(WoWUnit, dynamic_flags), this);
-#else
-        object->forceBuildUpdateValueForField(getOffsetForStructuredField(WoWObject, dynamic_field), this);
-#endif
+        object->forceBuildUpdateValueForField(Version::unitDynamicFlagsIndex(), this);
     }
 }
 
-#if VERSION_STRING > TBC
 AchievementMgr* Player::getAchievementMgr() { return m_achievementMgr.get(); }
-#endif
 
 void Player::sendUpdateDataToSet(ByteBuffer* groupBuf, ByteBuffer* nonGroupBuf, bool sendToSelf)
 {
-    if (groupBuf && nonGroupBuf)
+    if (!IsInWorld())
+        return;
+
+    thread_local std::vector<Player*> s_recipients;
+    m_WorldMap->collectVisibilityRecipientsForObject(GetNewGUID(), s_recipients);
+
+    for (Player* player : s_recipients)
     {
-        for (const auto& object : getInRangePlayersSet())
+        if (!player || player == this)
+            continue;
+
+        const bool sameGroup = player->getGroup() && getGroup() && player->getGroup()->GetID() == getGroup()->GetID();
+
+        if (sameGroup)
         {
-            if (Player* player = static_cast<Player*>(object))
-            {
-                if (player->getGroup() && getGroup() && player->getGroup()->GetID() == getGroup()->GetID())
-                    player->getUpdateMgr().pushUpdateData(groupBuf, 1);
-                else
-                    player->getUpdateMgr().pushUpdateData(nonGroupBuf, 1);
-            }
+            if (groupBuf)
+                player->getUpdateMgr().pushUpdateData(groupBuf, 1);
         }
-    }
-    else
-    {
-        if (groupBuf && nonGroupBuf == nullptr)
+        else if (nonGroupBuf)
         {
-            for (const auto& object : getInRangePlayersSet())
-            {
-                if (Player* player = static_cast<Player*>(object))
-                    if (player->getGroup() && getGroup() && player->getGroup()->GetID() == getGroup()->GetID())
-                        player->getUpdateMgr().pushUpdateData(groupBuf, 1);
-            }
-        }
-        else
-        {
-            if (groupBuf == nullptr && nonGroupBuf)
-            {
-                for (const auto& object : getInRangePlayersSet())
-                {
-                    if (Player* player = static_cast<Player*>(object))
-                        if (player->getGroup() == nullptr || player->getGroup()->GetID() != getGroup()->GetID())
-                            player->getUpdateMgr().pushUpdateData(nonGroupBuf, 1);
-                }
-            }
+            player->getUpdateMgr().pushUpdateData(nonGroupBuf, 1);
         }
     }
 
-    if (sendToSelf && groupBuf != nullptr)
+    if (sendToSelf && groupBuf)
         getUpdateMgr().pushUpdateData(groupBuf, 1);
 }
 
 void Player::sendWorldStateUpdate(uint32_t worldState, uint32_t value)
 {
-    m_session->SendPacket(SmsgUpdateWorldState(worldState, value).serialise().get());
+    SmsgUpdateWorldState managedPacket(worldState, value);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 bool Player::canBuyAt(MySQLStructure::VendorRestrictions const* vendor)
@@ -10057,9 +10548,11 @@ bool Player::canTrainAt(Trainer const* trainer)
 
 void Player::sendCinematicCamera(uint32_t id)
 {
-    m_WorldMap->changeObjectLocation(this);
+    m_WorldMap->onObjectMoved(this);
     SetPosition(float(GetPositionX() + 0.01), float(GetPositionY() + 0.01), float(GetPositionZ() + 0.01), GetOrientation());
-    m_session->SendPacket(SmsgTriggerCinematic(id).serialise().get());
+
+    SmsgTriggerCinematic managedPacket(id);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 void Player::setMover(Unit* target)
@@ -10067,30 +10560,8 @@ void Player::setMover(Unit* target)
     m_session->m_MoverWoWGuid.init(target->getGuid());
     m_controledUnit = target;
 
-#if VERSION_STRING > WotLK
-    WoWGuid guid = target->getGuid();
-
-    WorldPacket data(SMSG_MOVE_SET_ACTIVE_MOVER, 9);
-    data.writeBit(guid[5]);
-    data.writeBit(guid[7]);
-    data.writeBit(guid[3]);
-    data.writeBit(guid[6]);
-    data.writeBit(guid[0]);
-    data.writeBit(guid[4]);
-    data.writeBit(guid[1]);
-    data.writeBit(guid[2]);
-
-    data.WriteByteSeq(guid[6]);
-    data.WriteByteSeq(guid[2]);
-    data.WriteByteSeq(guid[3]);
-    data.WriteByteSeq(guid[0]);
-    data.WriteByteSeq(guid[5]);
-    data.WriteByteSeq(guid[7]);
-    data.WriteByteSeq(guid[1]);
-    data.WriteByteSeq(guid[4]);
-
-    sendPacket(&data);
-#endif
+    SmsgSetActiveMover moverPacket(target->getGuid());
+    getSession()->sendManagedPacket(moverPacket);
 }
 
 void Player::resetTimeSync()
@@ -10103,25 +10574,43 @@ void Player::resetTimeSync()
 
 void Player::sendTimeSync()
 {
-    getSession()->SendPacket(SmsgTimeSyncRequest(m_timeSyncCounter++).serialise().get());
+    SmsgTimeSyncRequest managedPacket(m_timeSyncCounter++);
+    getSession()->sendManagedPacket(managedPacket);
 
     // Schedule next sync in 10 sec
     m_timeSyncTimer = 10000;
     m_timeSyncServer = Util::getMSTime();
 }
 
+void Player::handleTimeSyncResponse(uint32_t counter, uint32_t clientTicks)
+{
+    // Only the most recently sent request is tracked (sendTimeSync() post-increments
+    // m_timeSyncCounter, so the counter it last sent is m_timeSyncCounter - 1) - a response
+    // to a stale/mismatched counter (e.g. arriving late after a reset) is ignored rather than
+    // silently overwriting m_timeSyncClient with data that doesn't correspond to m_timeSyncServer.
+    if (m_timeSyncCounter == 0 || counter != m_timeSyncCounter - 1)
+        return;
+
+    m_timeSyncClient = clientTicks;
+}
+
+void Player::handleInitActiveMoverComplete(uint32_t clientTicks)
+{
+    m_timeSyncClient = clientTicks;
+    m_timeSyncServer = Util::getMSTime();
+}
+
 /////////////////////////////////////////////////////////////////////////////////////////
 // Void Storage
-#if VERSION_STRING > WotLK
 void Player::loadVoidStorage()
 {
-    auto result = CharacterDatabase.Query("SELECT itemid, itemEntry, slot, creatorGuid, randomProperty, suffixFactor FROM character_void_storage WHERE playerGuid = %u", getGuidLow());
+    auto result = CharacterDatabase.query("SELECT itemid, itemEntry, slot, creatorGuid, randomProperty, suffixFactor FROM character_void_storage WHERE playerGuid = %u", getGuidLow());
     if (!result)
         return;
 
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         uint64_t itemId = fields[0].asUint64();
         uint32_t itemEntry = fields[1].asUint32();
@@ -10155,7 +10644,7 @@ void Player::loadVoidStorage()
         }
 
         _voidStorageItems[slot] = std::make_unique<VoidStorageItem>(itemId, itemEntry, creatorGuid, randomProperty, suffixFactor);
-    } while (result->NextRow());
+    } while (result->nextRow());
 }
 
 void Player::saveVoidStorage()
@@ -10167,7 +10656,7 @@ void Player::saveVoidStorage()
         if (!_voidStorageItems[slot]) // unused item
         {
             // DELETE FROM void_storage WHERE slot = ? AND playerGuid = ?
-            CharacterDatabase.Execute("DELETE FROM character_void_storage WHERE playerGuid = %u AND slot = %u ", lowGuid, slot);
+            CharacterDatabase.execute("DELETE FROM character_void_storage WHERE playerGuid = %u AND slot = %u ", lowGuid, slot);
         }
         else
         {
@@ -10181,7 +10670,7 @@ void Player::saveVoidStorage()
             ss << _voidStorageItems[slot]->itemRandomPropertyId << ",";
             ss << _voidStorageItems[slot]->itemSuffixFactor;
             ss << ")";
-            CharacterDatabase.Execute(ss.str().c_str());
+            CharacterDatabase.execute(ss.str().c_str());
         }
     }
 }
@@ -10288,7 +10777,6 @@ VoidStorageItem* Player::getVoidStorageItem(uint64_t id, uint8_t& slot) const
 
     return nullptr;
 }
-#endif
 
 /////////////////////////////////////////////////////////////////////////////////////////
 // Taxi
@@ -10300,7 +10788,7 @@ bool Player::activateTaxiPathTo(std::vector<uint32_t> const& nodes, Creature* np
     // not let cheating with start flight in time of logout process || while in combat || has type state: stunned || has type state: root
     if (getSession()->IsLoggingOut() || isInCombat() || hasUnitStateFlag(UNIT_STATE_STUNNED) || hasUnitStateFlag(UNIT_STATE_ROOTED))
     {
-        getSession()->SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_TaxiPlayerBusy).serialise().get());
+        getSession()->sendActivateTaxiReply(TaxiNodeError::ERR_TaxiPlayerBusy);
         return false;
     }
 
@@ -10313,13 +10801,13 @@ bool Player::activateTaxiPathTo(std::vector<uint32_t> const& nodes, Creature* np
         // not let cheating with start flight mounted
         if (isMounted())
         {
-            getSession()->SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_TaxiPlayerAlreadyMounted).serialise().get());
+            getSession()->sendActivateTaxiReply(TaxiNodeError::ERR_TaxiPlayerAlreadyMounted);
             return false;
         }
 
         if (isInDisallowedMountForm())
         {
-            getSession()->SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_TaxiPlayerShapeshifted).serialise().get());;
+            getSession()->sendActivateTaxiReply(TaxiNodeError::ERR_TaxiPlayerShapeshifted);
             return false;
         }
     }
@@ -10348,14 +10836,13 @@ bool Player::activateTaxiPathTo(std::vector<uint32_t> const& nodes, Creature* np
     WDB::Structures::TaxiNodesEntry const* node = sTaxiNodesStore.lookupEntry(sourcenode);
     if (!node)
     {
-        getSession()->SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_NoDirectPath).serialise().get());
+        getSession()->sendActivateTaxiReply(TaxiNodeError::ERR_NoDirectPath);
         return false;
     }
 
     // Prepare to flight start now
-#if VERSION_STRING > TBC
-    exitVehicle();
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        exitVehicle();
 
     // stop trade (client cancel trade at taxi map open but cheating tools can be used for reopen it)
     cancelTrade(true);
@@ -10405,7 +10892,7 @@ bool Player::activateTaxiPathTo(std::vector<uint32_t> const& nodes, Creature* np
     // in spell case allow 0 model
     if ((mount_display_id == 0 && spellid == 0) || sourcepath == 0)
     {
-        getSession()->SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_UnspecificError).serialise().get());
+        getSession()->sendActivateTaxiReply(TaxiNodeError::ERR_UnspecificError);
         m_taxi->clearTaxiDestinations();
         return false;
     }
@@ -10422,22 +10909,18 @@ bool Player::activateTaxiPathTo(std::vector<uint32_t> const& nodes, Creature* np
 
     if (money < totalcost)
     {
-        getSession()->SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_NotEnoughMoney).serialise().get());
+        getSession()->sendActivateTaxiReply(TaxiNodeError::ERR_NotEnoughMoney);
         m_taxi->clearTaxiDestinations();
         return false;
     }
 
     //Checks and preparations done, DO FLIGHT
-#if VERSION_STRING > TBC
     updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_FLIGHT_PATHS_TAKEN, 1);
-#endif
 
     // prevent stealth flight
     modCoinage(-(int64_t)firstcost);
-#if VERSION_STRING > TBC
     updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GOLD_SPENT_FOR_TRAVELLING, firstcost);
-#endif
-    getSession()->SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_Ok).serialise().get());
+    getSession()->sendActivateTaxiReply(TaxiNodeError::ERR_Ok);
     getSession()->sendDoFlight(mount_display_id, sourcepath);
     return true;
 }
@@ -10474,7 +10957,7 @@ bool Player::activateTaxiPathTo(uint32_t taxi_path_id, Creature* npc)
 
 void Player::cleanupAfterTaxiFlight()
 {
-    m_taxi->clearTaxiDestinations();        // not destinations, clear source node
+    m_taxi->clearTaxiDestinations(); // not destinations, clear source node
     dismount();
     removeUnitFlags(UNIT_FLAG_LOCK_PLAYER | UNIT_FLAG_MOUNTED_TAXI);
 }
@@ -10496,7 +10979,6 @@ void Player::continueTaxiFlight() const
 
     TaxiPathNodeList const& nodeList = sTaxiPathNodesByPath[path];
 
-    float distPrev;
     float distNext = getExactDistSq(nodeList[0]->x, nodeList[0]->y, nodeList[0]->z);
 
     for (uint32_t i = 1; i < nodeList.size(); ++i)
@@ -10505,10 +10987,10 @@ void Player::continueTaxiFlight() const
         WDB::Structures::TaxiPathNodeEntry const* prevNode = nodeList[i - 1];
 
         // skip nodes at another map
-        if (node->mapid != GetMapId())
+        if (node->mapId != GetMapId())
             continue;
 
-        distPrev = distNext;
+        float distPrev = distNext;
 
         distNext = getExactDistSq(node->x, node->y, node->z);
 
@@ -10545,7 +11027,8 @@ void Player::sendTaxiNodeStatusMultiple()
         if (nearestNode == 0)
             continue;
 
-        getSession()->SendPacket(SmsgTaxinodeStatus(creature->getGuid(), m_taxi->isTaximaskNodeKnown(nearestNode)).serialise().get());
+        SmsgTaxinodeStatus managedPacket(creature->getGuid(), m_taxi->isTaximaskNodeKnown(nearestNode));
+        getSession()->sendManagedPacket(managedPacket);
     }
 }
 
@@ -10561,7 +11044,7 @@ bool Player::isOnTaxi() const
 
 void Player::initTaxiNodesForLevel()
 {
-    m_taxi->initTaxiNodesForLevel(getRace(), getClass(), getLevel());
+    m_taxi->initTaxiNodesForLevel(getRace(), getClass(), static_cast<uint8_t>(getLevel()));
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -10582,15 +11065,14 @@ void Player::sendLoot(uint64_t guid, uint8_t loot_type, uint32_t mapId)
 
     if (wowGuid.isUnit())
     {
-        Creature* pCreature = getWorldMap()->getCreature(wowGuid.getGuidLowPart());
+        Creature* pCreature = getWorldMapCreature(guid);
         if (!pCreature)return;
         pLoot = &pCreature->loot;
         m_currentLoot = pCreature->getGuid();
-
     }
     else if (wowGuid.isGameObject())
     {
-        GameObject* go = getWorldMap()->getGameObject(wowGuid.getGuidLowPart());
+        GameObject* go = getWorldMapGameObject(guid);
 
         if (!go)
         {
@@ -10614,12 +11096,6 @@ void Player::sendLoot(uint64_t guid, uint8_t loot_type, uint32_t mapId)
                 SmsgLootReleaseResponse(guid, 1);
                 return;
             }
-
-            if (loot_type == LOOT_CORPSE && go->getRespawnTime() && go->isSpawnedByDefault())
-            {
-                SmsgLootReleaseResponse(guid, 1);
-                return;
-            }
         }
 
         GameObject_Lootable* pLGO = static_cast<GameObject_Lootable*>(go);
@@ -10628,7 +11104,7 @@ void Player::sendLoot(uint64_t guid, uint8_t loot_type, uint32_t mapId)
         // loot was generated and respawntime has passed since then, allow to recreate loot
         // to avoid bugs, this rule covers spawned gameobjects only
         // Don't allow to regenerate chest loot inside instances and raids
-        if (go->isSpawnedByDefault() && go->getLootState() == GO_ACTIVATED && !pLGO->loot.isLooted() && !go->getWorldMap()->getBaseMap()->isInstanceableMap() && pLGO->getLootGenerationTime() + go->getRespawnDelay() < Util::getTimeNow())
+        if (!go->hasNoRespawn() && go->getLootState() == GO_ACTIVATED && !pLGO->loot.isLooted() && !go->getWorldMap()->getBaseMap()->isInstanceableMap() && pLGO->getLootGenerationTime() + go->getRespawnDelay() < Util::getTimeNow())
             go->setLootState(GO_READY);
 
         if (go->getLootState() == GO_READY)
@@ -10664,7 +11140,7 @@ void Player::sendLoot(uint64_t guid, uint8_t loot_type, uint32_t mapId)
     }
     else if (wowGuid.isPlayer())
     {
-        Player* p = getWorldMap()->getPlayer((uint32_t)guid);
+        Player* p = getWorldMapPlayer(guid);
         if (!p)
             return;
 
@@ -10673,7 +11149,7 @@ void Player::sendLoot(uint64_t guid, uint8_t loot_type, uint32_t mapId)
     }
     else if (wowGuid.isCorpse())
     {
-        if (const auto corpse = sObjectMgr.getCorpseByGuid(static_cast<uint32_t>(guid)))
+        if (const auto corpse = (m_WorldMap ? m_WorldMap->getRegistry().getCorpse(wowGuid) : nullptr))
         {
             pLoot = &corpse->loot;
             m_currentLoot = corpse->getGuid();
@@ -10708,7 +11184,7 @@ void Player::sendLoot(uint64_t guid, uint8_t loot_type, uint32_t mapId)
         switch (loot_method)
         {
         case PARTY_LOOT_GROUP:
-            getGroup()->sendGroupLoot(pLoot, getWorldMap()->getObject(m_currentLoot), this, mapId);
+            getGroup()->sendGroupLoot(pLoot, getWorldMapObject(m_currentLoot), this, mapId);
             break;
         case PARTY_LOOT_NEED_BEFORE_GREED:
         case PARTY_LOOT_MASTER_LOOTER:
@@ -10724,18 +11200,7 @@ void Player::sendLoot(uint64_t guid, uint8_t loot_type, uint32_t mapId)
 
     m_lootGuid = guid;
 
-    WorldPacket data;
-    data.SetOpcode(SMSG_LOOT_RESPONSE);
-    data << uint64_t(guid);
-    data << uint8_t(loot_type);     //loot_type;
-
-
-    data << uint32_t(pLoot->gold);  // gold
-    data << uint8_t(0);             //loot size reserve
-#if VERSION_STRING >= Cata
-    data << uint8_t(0);             // currency count reserve
-#endif
-
+    std::vector<LootSlotEntry> lootSlots;
     uint32_t maxItemsCount = 0;
 
     // Non Personal Items
@@ -10790,28 +11255,24 @@ void Player::sendLoot(uint64_t guid, uint8_t loot_type, uint32_t mapId)
             }
         }
 
-        data << uint8_t(nonpersonalItemsCount);
-        data << uint32_t(item->itemproto->ItemId);
-        data << uint32_t(item->count);  //nr of items of this type
-        data << uint32_t(item->itemproto->DisplayInfoID);
+        LootSlotEntry entry;
+        entry.slotIndex = static_cast<uint8_t>(nonpersonalItemsCount);
+        entry.itemId = item->itemproto->ItemId;
+        entry.count = item->count;  //nr of items of this type
+        entry.displayId = item->itemproto->DisplayInfoID;
 
         if (item->iRandomSuffix)
         {
-            data << uint32_t(Item::generateRandomSuffixFactor(item->itemproto));
-            data << uint32_t(-int32_t(item->iRandomSuffix->id));
+            entry.randomField1 = Item::generateRandomSuffixFactor(item->itemproto);
+            entry.randomField2 = uint32_t(-int32_t(item->iRandomSuffix->id));
         }
         else if (item->iRandomProperty)
         {
-            data << uint32_t(0);
-            data << uint32_t(item->iRandomProperty->ID);
-        }
-        else
-        {
-            data << uint32_t(0);
-            data << uint32_t(0);
+            entry.randomField2 = item->iRandomProperty->ID;
         }
 
-        data << slottype;   // "still being rolled for" flag
+        entry.slotType = slottype;   // "still being rolled for" flag
+        lootSlots.push_back(entry);
 
         maxItemsCount++;
     }
@@ -10831,28 +11292,24 @@ void Player::sendLoot(uint64_t guid, uint8_t loot_type, uint32_t mapId)
             LootItem& questItem = pLoot->quest_items[qi->index];
             if (!qi->is_looted && !questItem.is_looted && questItem.isAllowedForPlayer(this))
             {
-                data << uint8_t(pLoot->items.size() + (qi - q_list->cbegin()));
-                data << uint32_t(questItem.itemproto->ItemId);
-                data << uint32_t(questItem.count);  //nr of items of this type
-                data << uint32_t(questItem.itemproto->DisplayInfoID);
+                LootSlotEntry entry;
+                entry.slotIndex = static_cast<uint8_t>(pLoot->items.size() + (qi - q_list->cbegin()));
+                entry.itemId = questItem.itemproto->ItemId;
+                entry.count = questItem.count;  //nr of items of this type
+                entry.displayId = questItem.itemproto->DisplayInfoID;
 
                 if (questItem.iRandomSuffix)
                 {
-                    data << uint32_t(Item::generateRandomSuffixFactor(questItem.itemproto));
-                    data << uint32_t(-int32_t(questItem.iRandomSuffix->id));
+                    entry.randomField1 = Item::generateRandomSuffixFactor(questItem.itemproto);
+                    entry.randomField2 = uint32_t(-int32_t(questItem.iRandomSuffix->id));
                 }
                 else if (questItem.iRandomProperty)
                 {
-                    data << uint32_t(0);
-                    data << uint32_t(questItem.iRandomProperty->ID);
-                }
-                else
-                {
-                    data << uint32_t(0);
-                    data << uint32_t(0);
+                    entry.randomField2 = questItem.iRandomProperty->ID;
                 }
 
-                data << slottype;   // "still being rolled for" flag
+                entry.slotType = slottype;   // "still being rolled for" flag
+                lootSlots.push_back(entry);
             }
             maxItemsCount++;
         }
@@ -10873,44 +11330,56 @@ void Player::sendLoot(uint64_t guid, uint8_t loot_type, uint32_t mapId)
             LootItem& ffaItem = pLoot->items[fi->index];
             if (!fi->is_looted && !ffaItem.is_looted && ffaItem.isAllowedForPlayer(this))
             {
-                data << uint8_t(fi->index);
-                data << uint32_t(ffaItem.itemproto->ItemId);
-                data << uint32_t(ffaItem.count);  //nr of items of this type
-                data << uint32_t(ffaItem.itemproto->DisplayInfoID);
+                LootSlotEntry entry;
+                entry.slotIndex = static_cast<uint8_t>(fi->index);
+                entry.itemId = ffaItem.itemproto->ItemId;
+                entry.count = ffaItem.count;  //nr of items of this type
+                entry.displayId = ffaItem.itemproto->DisplayInfoID;
 
                 if (ffaItem.iRandomSuffix)
                 {
-                    data << uint32_t(Item::generateRandomSuffixFactor(ffaItem.itemproto));
-                    data << uint32_t(-int32_t(ffaItem.iRandomSuffix->id));
+                    entry.randomField1 = Item::generateRandomSuffixFactor(ffaItem.itemproto);
+                    entry.randomField2 = uint32_t(-int32_t(ffaItem.iRandomSuffix->id));
                 }
                 else if (ffaItem.iRandomProperty)
                 {
-                    data << uint32_t(0);
-                    data << uint32_t(ffaItem.iRandomProperty->ID);
-                }
-                else
-                {
-                    data << uint32_t(0);
-                    data << uint32_t(0);
+                    entry.randomField2 = ffaItem.iRandomProperty->ID;
                 }
 
-                data << slottype;   // "still being rolled for" flag
+                entry.slotType = slottype;   // "still being rolled for" flag
+                lootSlots.push_back(entry);
             }
             maxItemsCount++;
         }
     }
 
-    data.wpos(13);
-    data << uint8_t(maxItemsCount);
+    std::vector<LootCurrencyEntry> lootCurrencies;
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        lootCurrencies.reserve(pLoot->currencies.size());
+        for (uint8_t currencySlot = 0; currencySlot < pLoot->currencies.size(); ++currencySlot)
+        {
+            const auto& currency = pLoot->currencies[currencySlot];
+            if (currency.is_looted)
+                continue;
 
-    m_session->SendPacket(&data);
+            LootCurrencyEntry entry;
+            entry.slotIndex = currencySlot;
+            entry.currencyId = currency.currencyId;
+            entry.count = currency.count;
+            lootCurrencies.push_back(entry);
+        }
+    }
+
+    SmsgLootResponse lootResponsePacket(guid, loot_type, pLoot->gold, std::move(lootSlots), std::move(lootCurrencies), maxItemsCount, guid);
+    m_session->sendManagedPacket(lootResponsePacket);
 
     addUnitFlags(UNIT_FLAG_LOOTING);
 }
 
 void Player::sendLootUpdate(Object* object)
 {
-    if (!isVisibleObject(object->getGuid()))
+    if (!seesGuid(object->GetNewGUID()))
         return;
 
     if (object->isCreatureOrPlayer())
@@ -10923,11 +11392,7 @@ void Player::sendLootUpdate(Object* object)
         flags |= U_DYN_FLAG_LOOTABLE;
         flags |= U_DYN_FLAG_TAPPED_BY_PLAYER;
 
-#if VERSION_STRING < Mop
-        object->BuildFieldUpdatePacket(&buffer, getOffsetForStructuredField(WoWUnit, dynamic_flags), flags);
-#else
-        object->BuildFieldUpdatePacket(&buffer, getOffsetForStructuredField(WoWObject, dynamic_field), flags);
-#endif
+        object->BuildFieldUpdatePacket(&buffer, Version::unitDynamicFlagsIndex(), flags);
 
         getUpdateMgr().pushUpdateData(&buffer, 1);
     }
@@ -10935,11 +11400,8 @@ void Player::sendLootUpdate(Object* object)
 
 void Player::sendLooter(Creature* creature)
 {
-    WorldPacket data(SMSG_LOOT_LIST, 8 + 1 + 1);
-    data << uint64_t(creature->getGuid());
-    data << uint8_t(0); // unk1
-    data << uint8_t(0); // no group looter
-    sendMessageToSet(&data, true);
+    SmsgLootList managedPacket(creature->getGuid());
+    PacketBroadcast::sendToSet(*this, managedPacket, true);
 }
 
 Item* Player::storeNewLootItem(uint8_t slot, Loot* _loot)
@@ -10959,7 +11421,8 @@ Item* Player::storeNewLootItem(uint8_t slot, Loot* _loot)
     // questitems use the blocked field for other purposes
     if (!questItem && item->is_blocked)
     {
-        sendPacket(SmsgLootReleaseResponse(getLootGuid(), 1).serialise().get());
+        SmsgLootReleaseResponse managedPacket(getLootGuid(), 1, getGuid());
+        getSession()->sendManagedPacket(managedPacket);
         return nullptr;
     }
 
@@ -10973,9 +11436,14 @@ Item* Player::storeNewLootItem(uint8_t slot, Loot* _loot)
         questItem->is_looted = true;
         //freeforall is 1 if everyone's supposed to get the quest item.
         if (item->is_ffa || _loot->getPlayerQuestItems().size() == 1)
-            getSession()->SendPacket(SmsgLootRemoved(slot).serialise().get());
+        {
+            SmsgLootRemoved managedPacket(slot, getLootGuid(), getGuid());
+            getSession()->sendManagedPacket(managedPacket);
+        }
         else
+        {
             _loot->itemRemoved(questItem->index);
+        }
     }
     else
     {
@@ -10983,7 +11451,8 @@ Item* Player::storeNewLootItem(uint8_t slot, Loot* _loot)
         {
             //freeforall case, notify only one player of the removal
             ffaItem->is_looted = true;
-            getSession()->SendPacket(SmsgLootRemoved(slot).serialise().get());
+            SmsgLootRemoved managedPacket(slot, getLootGuid(), getGuid());
+            getSession()->sendManagedPacket(managedPacket);
         }
         else
         {
@@ -11005,7 +11474,8 @@ Item* Player::storeItem(LootItem const* lootItem)
     auto add = getItemInterface()->FindItemLessMax(lootItem->itemId, lootItem->count, false);
 
     // Can we Store our New item?
-    if (const uint8_t error = getItemInterface()->CanReceiveItem(lootItem->itemproto, lootItem->count) && !add)
+    const uint8_t error = getItemInterface()->CanReceiveItem(lootItem->itemproto, lootItem->count);
+    if (error != INV_ERR_OK && !add)
     {
         getItemInterface()->buildInventoryChangeError(nullptr, nullptr, error, lootItem->itemId);
         return nullptr;
@@ -11046,22 +11516,19 @@ Item* Player::storeItem(LootItem const* lootItem)
         const auto [addResult, _] = getItemInterface()->SafeAddItem(std::move(newItemHolder), slotResult.ContainerSlot, slotResult.Slot);
         if (addResult)
         {
-            sendItemPushResultPacket(false, true, true, slotResult.ContainerSlot, slotResult.Slot, lootItem->count, newItem->getEntry(), newItem->getPropertySeed(), newItem->getRandomPropertiesId(), newItem->getStackCount());
+            sendItemPushResultPacket(false, true, true, slotResult.ContainerSlot, slotResult.Slot, lootItem->count, newItem->getEntry(), newItem->getPropertySeed(), newItem->getRandomPropertiesId(), getItemInterface()->GetItemCount(newItem->getEntry()), newItem->getGuid());
             sQuestMgr.OnPlayerItemPickup(this, newItem);
-#if VERSION_STRING > TBC
             updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LOOT_ITEM, newItem->getEntry(), lootItem->count, 0);
             updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LOOT_TYPE, newItem->getEntry(), lootItem->count, 0);
             updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LOOT_EPIC_ITEM, newItem->getEntry(), lootItem->count);
-#endif
         }
         else
         {
             return nullptr;
         }
 
-#if VERSION_STRING >= WotLK
         // Soulbound Tradeable
-        if (looters.size() > 1 && lootItem->itemproto->MaxCount == 1 && newItem->isSoulbound())
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && looters.size() > 1 && lootItem->itemproto->MaxCount == 1 && newItem->isSoulbound())
         {
             newItem->setSoulboundTradeable(looters);
 
@@ -11069,7 +11536,6 @@ Item* Player::storeItem(LootItem const* lootItem)
             newItem->setCreatePlayedTime(played[1]);
             getItemInterface()->addTradeableItem(newItem);
         }
-#endif
 
         return newItem;
     }
@@ -11079,11 +11545,9 @@ Item* Player::storeItem(LootItem const* lootItem)
         add->m_isDirty = true;
         add->setOwnerGuid(getGuid());
 
-        sendItemPushResultPacket(false, true, true, slotResult.ContainerSlot, slotResult.Slot, lootItem->count, add->getEntry(), add->getPropertySeed(), add->getRandomPropertiesId(), add->getStackCount());
+        sendItemPushResultPacket(false, true, true, slotResult.ContainerSlot, slotResult.Slot, lootItem->count, add->getEntry(), add->getPropertySeed(), add->getRandomPropertiesId(), getItemInterface()->GetItemCount(add->getEntry()), add->getGuid());
         sQuestMgr.OnPlayerItemPickup(this, add);
-#if VERSION_STRING > TBC
         updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LOOT_ITEM, add->getEntry(), 1, 0);
-#endif
         return add;
     }
 }
@@ -11107,7 +11571,7 @@ static constexpr bool hasReputationRankChangedFlat(int32_t Standing, int32_t New
 void Player::setFactionStanding(uint32_t faction, int32_t value)
 {
     const auto factionEntry = sFactionStore.lookupEntry(faction);
-    if (factionEntry == nullptr || factionEntry->RepListId < 0)
+    if (factionEntry == nullptr || factionEntry->reputationIndex < 0)
         return;
 
     if (value < StandingValues::HATED)
@@ -11123,33 +11587,25 @@ void Player::setFactionStanding(uint32_t faction, int32_t value)
 
         reputation = std::as_const(m_reputation).find(faction);
 
-#ifdef FT_ACHIEVEMENTS
         if (reputation->second->standing >= StandingValues::EXALTED)
             updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_EXALTED_REPUTATION, 1, 0, 0);
 
-        updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_REPUTATION, factionEntry->ID, reputation->second->standing, 0);
-#endif
+        updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_REPUTATION, factionEntry->id, reputation->second->standing, 0);
 
-        updateInrangeSetsBasedOnReputation();
         onModStanding(factionEntry, reputation->second.get());
     }
     else
     {
         if (hasReputationRankChangedFlat(reputation->second->standing, value))
         {
-#ifdef FT_ACHIEVEMENTS
             if ((reputation->second->standing - value) >= StandingValues::EXALTED)
                updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_EXALTED_REPUTATION, -1, 0, 0);
             else if (value >= StandingValues::EXALTED)
                 updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_EXALTED_REPUTATION, 1, 0, 0);
-#endif
 
             reputation->second->standing = value;
-            updateInrangeSetsBasedOnReputation();
-
-#ifdef FT_ACHIEVEMENTS
-            updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_REPUTATION, factionEntry->ID, value, 0);
-#endif
+    
+            updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_REPUTATION, factionEntry->id, value, 0);
         }
         else
         {
@@ -11182,11 +11638,11 @@ void Player::modFactionStanding(uint32_t faction, int32_t value)
         return;
 
     const auto factionEntry = sFactionStore.lookupEntry(faction);
-    if (factionEntry == nullptr || factionEntry->RepListId < 0)
+    if (factionEntry == nullptr || factionEntry->reputationIndex < 0)
         return;
 
     if ((getWorldMap()->getBaseMap()->getMapInfo()->minlevel == 80 ||
-        (getWorldMap()->getDifficulty() == InstanceDifficulty::DUNGEON_HEROIC && getWorldMap()->getBaseMap()->getMapInfo()->minlevel_heroic == 80)) &&
+        (InstanceDifficulty::isHeroicDungeonDifficulty(getWorldMap()->getSpawnMode()) && getWorldMap()->getBaseMap()->getMapInfo()->minlevel_heroic == 80)) &&
         m_championingFactionId != 0)
         faction = m_championingFactionId;
 
@@ -11203,14 +11659,11 @@ void Player::modFactionStanding(uint32_t faction, int32_t value)
 
         itr = std::as_const(m_reputation).find(faction);
 
-#ifdef FT_ACHIEVEMENTS
         if (itr->second->standing >= StandingValues::EXALTED)
             updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_EXALTED_REPUTATION, 1, 0, 0);
 
-        updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_REPUTATION, factionEntry->ID, itr->second->standing, 0);
-#endif
+        updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_REPUTATION, factionEntry->id, itr->second->standing, 0);
 
-        updateInrangeSetsBasedOnReputation();
         onModStanding(factionEntry, itr->second.get());
     }
     else
@@ -11228,15 +11681,11 @@ void Player::modFactionStanding(uint32_t faction, int32_t value)
 
         if (hasReputationRankChanged(oldStanding, value))
         {
-            updateInrangeSetsBasedOnReputation();
-
-#ifdef FT_ACHIEVEMENTS
-            updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_REPUTATION, factionEntry->ID, itr->second->standing, 0);
+            updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_REPUTATION, factionEntry->id, itr->second->standing, 0);
             if (itr->second->standing >= StandingValues::EXALTED)
                 updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_EXALTED_REPUTATION, 1, 0, 0);
             else if ((itr->second->standing - value) >= StandingValues::EXALTED)
                 updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GAIN_EXALTED_REPUTATION, -1, 0, 0);
-#endif
         }
 
         onModStanding(factionEntry, itr->second.get());
@@ -11256,21 +11705,26 @@ void Player::applyForcedReaction(uint32_t faction_id, Standing rank, bool apply)
         m_forcedReactions.erase(faction_id);
 }
 
-std::optional<Standing> Player::getForcedReputationRank(WDB::Structures::FactionTemplateEntry const* factionTemplateEntry) const
+std::optional<Standing> Player::getForcedReputationRank(uint32_t factionId) const
 {
-    if (factionTemplateEntry == nullptr)
-        return std::nullopt;
-
-    const auto itr = m_forcedReactions.find(factionTemplateEntry->Faction);
+    const auto itr = m_forcedReactions.find(factionId);
     if (itr != m_forcedReactions.cend())
         return itr->second;
 
     return std::nullopt;
 }
 
+std::optional<Standing> Player::getForcedReputationRank(WDB::Structures::FactionTemplateEntry const* factionTemplateEntry) const
+{
+    if (factionTemplateEntry == nullptr)
+        return std::nullopt;
+
+    return getForcedReputationRank(factionTemplateEntry->faction);
+}
+
 void Player::setFactionAtWar(uint32_t faction, bool set)
 {
-    if (faction >= PLAYER_REPUTATION_COUNT)
+    if (faction >= getPlayerReputationCount())
         return;
 
     auto* const factionReputation = m_reputationByListId[faction];
@@ -11283,8 +11737,10 @@ void Player::setFactionAtWar(uint32_t faction, bool set)
     if (!factionReputation->canToggleAtWar())
         return;
 
-    if (factionReputation->setAtWar(set))
-        updateInrangeSetsBasedOnReputation();
+    factionReputation->setAtWar(set);
+
+    if (IsInWorld() && getWorldMap())
+        getWorldMap()->queueUnitAwareness(this, UnitAwarenessSignal::ReactionChanged);
 }
 
 bool Player::isHostileBasedOnReputation(WDB::Structures::FactionEntry const* factionEntry, bool skipForcedReactions/* = false*/) const
@@ -11292,16 +11748,16 @@ bool Player::isHostileBasedOnReputation(WDB::Structures::FactionEntry const* fac
     if (factionEntry == nullptr)
         return false;
 
-    if (!factionEntry->canHaveReputation() || factionEntry->RepListId >= PLAYER_REPUTATION_COUNT)
+    if (!factionEntry->canHaveReputation() || factionEntry->reputationIndex >= getPlayerReputationCount())
         return false;
 
-    const auto* const factionReputation = m_reputationByListId[factionEntry->RepListId];
+    const auto* const factionReputation = m_reputationByListId[factionEntry->reputationIndex];
     if (factionReputation == nullptr)
         return false;
 
     if (!skipForcedReactions)
     {
-        const auto itr = m_forcedReactions.find(factionEntry->ID);
+        const auto itr = m_forcedReactions.find(factionEntry->id);
         if (itr != m_forcedReactions.cend())
             return itr->second <= Standing::HOSTILE;
     }
@@ -11309,27 +11765,35 @@ bool Player::isHostileBasedOnReputation(WDB::Structures::FactionEntry const* fac
     return factionReputation->isAtWar() || getReputationRankFromStanding(factionReputation->standing) <= Standing::HOSTILE;
 }
 
-void Player::updateInrangeSetsBasedOnReputation()
+void Player::onKillUnitCurrency(Unit* unit, bool innerLoop)
 {
-    for (const auto& object : getInRangeObjectsSet())
+    if (unit == nullptr || !unit->isCreature())
+        return;
+
+    const auto* currencies = sMySQLStore.getCurrencyCreatureOnKill(unit->getEntry());
+    if (currencies == nullptr)
+        return;
+
+    if (auto* m_Group = getGroup())
     {
-        if (!object->isCreatureOrPlayer())
-            continue;
-
-        if (const auto unit = dynamic_cast<Unit*>(object))
+        if (!innerLoop)
         {
-            if (unit->getServersideFactionEntry() == nullptr || !unit->getServersideFactionEntry()->canHaveReputation())
-                continue;
+            m_Group->getLock().lock();
 
-            bool isHostile = isHostileBasedOnReputation(unit->getServersideFactionEntry());
-            bool currentHostileObject = isObjectInInRangeOppositeFactionSet(unit);
+            for (uint32_t i = 0; i < m_Group->GetSubGroupCount(); ++i)
+                for (const auto* groupMember : m_Group->GetSubGroup(i)->getGroupMembers())
+                    if (auto* player = sObjectMgr.getPlayer(groupMember->guid))
+                        if (player->isInRange(this, 100.0f))
+                            player->onKillUnitCurrency(unit, true);
 
-            if (isHostile && !currentHostileObject)
-                addInRangeOppositeFaction(unit);
-            else if (!isHostile && currentHostileObject)
-                removeObjectFromInRangeOppositeFactionSet(unit);
+            m_Group->getLock().unlock();
+
+            return;
         }
     }
+
+    for (const auto& currency : *currencies)
+        modifyCurrency(currency.currency_id, static_cast<int32_t>(currency.currency_count));
 }
 
 void Player::onKillUnitReputation(Unit* unit, bool innerLoop)
@@ -11359,14 +11823,14 @@ void Player::onKillUnitReputation(Unit* unit, bool innerLoop)
     }
 
     const auto team = getTeam();
-    if (const auto modifier = sObjectMgr.getReputationModifier(unit->getEntry(), unit->getServersideFactionEntry()->ID))
+    if (const auto modifier = sObjectMgr.getReputationModifier(unit->getEntry(), unit->getServersideFactionEntry()->id))
     {
         for (auto& mod : modifier->mods)
         {
             if (!mod->faction[team])
                 continue;
 
-            if (!IS_INSTANCE(GetMapId()) || (IS_INSTANCE(GetMapId()) && this->m_dungeonDifficulty != InstanceDifficulty::DUNGEON_HEROIC))
+            if (!isInstance(GetMapId()) || !InstanceDifficulty::isHeroicDungeonDifficulty(m_dungeonDifficulty))
                 if (mod->replimit)
                     if (getFactionStanding(mod->faction[team]) >= static_cast<int32_t>(mod->replimit))
                         continue;
@@ -11376,33 +11840,36 @@ void Player::onKillUnitReputation(Unit* unit, bool innerLoop)
     }
     else
     {
-        if (IS_INSTANCE(GetMapId()) && sObjectMgr.handleInstanceReputationModifiers(this, unit))
+        if (isInstance(GetMapId()) && sObjectMgr.handleInstanceReputationModifiers(this, unit))
             return;
 
-        if (unit->getServersideFactionEntry()->RepListId < 0)
+        if (unit->getServersideFactionEntry()->reputationIndex < 0)
             return;
 
         const auto change = static_cast<int32_t>(-5.0f * worldConfig.getFloatRate(RATE_KILLREPUTATION));
-        modFactionStanding(unit->getServersideFactionEntry()->ID, change);
+        modFactionStanding(unit->getServersideFactionEntry()->id, change);
     }
 }
 
 void Player::onTalkReputation(WDB::Structures::FactionEntry const* factionEntry)
 {
-    if (factionEntry == nullptr || factionEntry->RepListId < 0 || factionEntry->RepListId >= PLAYER_REPUTATION_COUNT)
+    if (factionEntry == nullptr || factionEntry->reputationIndex < 0 || factionEntry->reputationIndex >= getPlayerReputationCount())
         return;
 
-    auto* const factionReputation = m_reputationByListId[factionEntry->RepListId];
+    auto* const factionReputation = m_reputationByListId[factionEntry->reputationIndex];
     if (factionReputation == nullptr)
         return;
 
     if (factionReputation->setVisible(true) && IsInWorld())
-        sendPacket(SmsgSetFactionVisible(factionEntry->RepListId).serialise().get());
+    {
+        SmsgSetFactionVisible managedPacket(factionEntry->reputationIndex);
+        getSession()->sendManagedPacket(managedPacket);
+    }
 }
 
 void Player::setFactionInactive(uint32_t faction, bool set)
 {
-    if (faction >= PLAYER_REPUTATION_COUNT)
+    if (faction >= getPlayerReputationCount())
         return;
 
     auto* const factionReputation = m_reputationByListId[faction];
@@ -11415,21 +11882,20 @@ void Player::setFactionInactive(uint32_t faction, bool set)
 
 bool Player::addNewFaction(WDB::Structures::FactionEntry const* factionEntry, int32_t standing, bool base)
 {
-    if (factionEntry == nullptr || factionEntry->RepListId < 0 || factionEntry->RepListId >= PLAYER_REPUTATION_COUNT)
+    if (factionEntry == nullptr || factionEntry->reputationIndex < 0 || factionEntry->reputationIndex >= getPlayerReputationCount())
         return false;
 
     for (uint8_t i = 0; i < 4; ++i)
     {
-        if ((factionEntry->RaceMask[i] & getRaceMask() || 
-            factionEntry->RaceMask[i] == 0 && factionEntry->ClassMask[i] != 0) && 
-            (factionEntry->ClassMask[i] & getClassMask() || factionEntry->ClassMask[i] == 0))
+        if (((factionEntry->reputationRaceMask[i] & getRaceMask()) != 0 || (factionEntry->reputationRaceMask[i] == 0 && factionEntry->reputationClassMask[i] != 0)) &&
+            ((factionEntry->reputationClassMask[i] & getClassMask()) != 0 || factionEntry->reputationClassMask[i] == 0))
         {
-            const auto flag = static_cast<uint8_t>(factionEntry->repFlags[i]);
-            const auto baseStanding = factionEntry->baseRepValue[i];
-            const auto m_standing = (base) ? factionEntry->baseRepValue[i] : standing;
+            const auto flag = static_cast<uint8_t>(factionEntry->reputationFlags[i]);
+            const auto baseStanding = factionEntry->reputationBase[i];
+            const auto m_standing = (base) ? factionEntry->reputationBase[i] : standing;
 
-            const auto [repItr, _] = m_reputation.insert_or_assign(factionEntry->ID, std::make_unique<FactionReputation>(m_standing, flag, baseStanding));
-            m_reputationByListId[factionEntry->RepListId] = repItr->second.get();
+            const auto [repItr, _] = m_reputation.insert_or_assign(factionEntry->id, std::make_unique<FactionReputation>(m_standing, flag, baseStanding));
+            m_reputationByListId[factionEntry->reputationIndex] = repItr->second.get();
 
             return true;
         }
@@ -11443,12 +11909,21 @@ void Player::onModStanding(WDB::Structures::FactionEntry const* factionEntry, Fa
         return;
 
     if (reputation->setVisible(true) && IsInWorld())
-        sendPacket(SmsgSetFactionVisible(factionEntry->RepListId).serialise().get());
+    {
+        SmsgSetFactionVisible managedPacket(factionEntry->reputationIndex);
+        getSession()->sendManagedPacket(managedPacket);
+    }
 
     reputation->setAtWar(getReputationRankFromStanding(reputation->standing) <= Standing::HOSTILE);
 
     if (reputation->isVisible() && IsInWorld())
-        sendPacket(SmsgSetFactionStanding(factionEntry->RepListId, reputation->calcStanding()).serialise().get());
+    {
+        SmsgSetFactionStanding managedPacket(factionEntry->reputationIndex, reputation->calcStanding());
+        getSession()->sendManagedPacket(managedPacket);
+    }
+
+    if (IsInWorld() && getWorldMap())
+        getWorldMap()->queueUnitAwareness(this, UnitAwarenessSignal::ReactionChanged);
 }
 
 uint32_t Player::getExaltedCount() const
@@ -11459,66 +11934,38 @@ uint32_t Player::getExaltedCount() const
     return static_cast<uint32_t>(exaltedCount);
 }
 
+uint32_t Player::getFactionCountAtLeast(int32_t standing) const
+{
+    return static_cast<uint32_t>(std::ranges::count_if(m_reputation, [standing](const auto& pair) {
+        return pair.second->standing >= standing;
+    }));
+}
+
+uint32_t Player::getVisibleFactionCount() const
+{
+    return static_cast<uint32_t>(std::ranges::count_if(m_reputation, [](const auto& pair) {
+        return (pair.second->flag & FACTION_FLAG_VISIBLE) != 0;
+    }));
+}
+
 void Player::sendSmsgInitialFactions()
 {
-#if VERSION_STRING == Mop
-    uint32_t repListId = 0;
-    ByteBuffer buffer;
-
-    WorldPacket data(SMSG_INITIALIZE_FACTIONS, PLAYER_REPUTATION_COUNT * (1 + 4) + 32);
-    for (const auto* const factionReputation : m_reputationByListId)
-    {
-        if (factionReputation == nullptr)
-        {
-            data << uint8_t(0);
-            data << uint32_t(0);
-        }
-        else
-        {
-            data << uint8_t(factionReputation->flag);
-            data << uint32_t(factionReputation->calcStanding());
-        }
-        buffer.writeBit(0);
-    }
-
-    buffer.flushBits();
-
-    data.append(buffer);
-#else
-    WorldPacket data(SMSG_INITIALIZE_FACTIONS, 764);
-    data << uint32_t(PLAYER_REPUTATION_COUNT);
-
-    for (const auto* const factionReputation : m_reputationByListId)
-    {
-        if (factionReputation == nullptr)
-        {
-            data << uint8_t(0);
-            data << uint32_t(0);
-        }
-        else
-        {
-            data << uint8_t(factionReputation->flag);
-            data << uint32_t(factionReputation->calcStanding());
-        }
-    }
-
-#endif
-    m_session->SendPacket(&data);
+    SmsgInitializeFactions managedPacket(m_reputationByListId);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::initialiseReputation()
 {
-    for (uint32_t i = 0; i < sFactionStore.getNumRows(); ++i)
+    for (auto const& factionEntry : sFactionStore | std::views::values)
     {
-        WDB::Structures::FactionEntry const* factionEntry = sFactionStore.lookupEntry(i);
-        addNewFaction(factionEntry, 0, true);
+        addNewFaction(&factionEntry, 0, true);
     }
 }
 
 uint32_t Player::getInitialFactionId()
 {
     if (const auto raceEntry = sChrRacesStore.lookupEntry(getRace()))
-        return raceEntry->faction_id;
+        return raceEntry->factionId;
 
     return 0;
 }
@@ -11549,7 +11996,8 @@ void Player::setServersideDrunkValue(uint16_t newDrunkenValue, uint32_t itemId)
     else
         modInvisibilityDetection(INVIS_FLAG_DRUNK, -getInvisibilityDetection(INVIS_FLAG_DRUNK));
 
-    updateVisibility();
+    if (IsInWorld())
+        getWorldMap()->refreshVisibilityForObject(this);
 
     sendNewDrunkStatePacket(newDrunkenState, itemId);
 }
@@ -11578,6 +12026,7 @@ void Player::handleSobering()
 /////////////////////////////////////////////////////////////////////////////////////////
 // Duel
 Player* Player::getDuelPlayer() const { return m_duelPlayer; }
+
 void Player::requestDuel(Player* target)
 {
     if (m_duelPlayer != nullptr)
@@ -11593,12 +12042,12 @@ void Player::requestDuel(Player* target)
 
     // flag position
     const float distance = CalcDistance(target) * 0.5f;
-    const float x = (GetPositionX() + target->GetPositionX() * distance) / (1 + distance) + cos(GetOrientation() + (M_PI_FLOAT / 2)) * 2;
-    const float y = (GetPositionY() + target->GetPositionY() * distance) / (1 + distance) + sin(GetOrientation() + (M_PI_FLOAT / 2)) * 2;
+    const float x = (GetPositionX() + target->GetPositionX() * distance) / (1 + distance) + cos(GetOrientation() + (AscEmu::Math::PiF / 2)) * 2;
+    const float y = (GetPositionY() + target->GetPositionY() * distance) / (1 + distance) + sin(GetOrientation() + (AscEmu::Math::PiF / 2)) * 2;
     const float z = (GetPositionZ() + target->GetPositionZ() * distance) / (1 + distance);
 
     // create flag
-    if (GameObject* goFlag = getWorldMap()->createGameObject(21680))
+    if (GameObject* goFlag = getWorldMap()->getSpawnManager().summonGameObject(21680, LocationVector(x, y, z, GetOrientation())))
     {
         goFlag->create(21680, m_WorldMap, GetPhase(), LocationVector(x, y, z, GetOrientation()), QuaternionData(), GO_STATE_CLOSED);
 
@@ -11609,11 +12058,10 @@ void Player::requestDuel(Player* target)
         setDuelArbiter(goFlag->getGuid());
         target->setDuelArbiter(goFlag->getGuid());
 
-        goFlag->PushToWorld(m_WorldMap);
-
         addGameObject(goFlag);
 
-        target->getSession()->SendPacket(SmsgDuelRequested(goFlag->getGuid(), getGuid()).serialise().get());
+        SmsgDuelRequested managedPacket(goFlag->getGuid(), getGuid());
+        target->getSession()->sendManagedPacket(managedPacket);
     }
 }
 
@@ -11625,7 +12073,7 @@ void Player::testDuelBoundary()
     WoWGuid wowGuid;
     wowGuid.init(getDuelArbiter());
 
-    if (GameObject* goFlag = getWorldMap()->getGameObject(wowGuid.getGuidLowPart()))
+    if (GameObject* goFlag = getWorldMapGameObject(getDuelArbiter()))
     {
         if (CalcDistance(goFlag) > 75.0f)
         {
@@ -11639,7 +12087,8 @@ void Player::testDuelBoundary()
             {
                 m_duelCountdownTimer = 10000;
 
-                sendPacket(SmsgDuelOutOfBounds(m_duelCountdownTimer).serialise().get());
+                SmsgDuelOutOfBounds managedPacket(m_duelCountdownTimer);
+                getSession()->sendManagedPacket(managedPacket);
                 m_duelStatus = DUEL_STATUS_OUTOFBOUNDS;
             }
         }
@@ -11647,7 +12096,8 @@ void Player::testDuelBoundary()
         {
             if (m_duelStatus == DUEL_STATUS_OUTOFBOUNDS)
             {
-                sendPacket(SmsgDuelInbounds().serialise().get());
+                SmsgDuelInbounds managedPacket;
+                getSession()->sendManagedPacket(managedPacket);
                 m_duelStatus = DUEL_STATUS_INBOUNDS;
             }
         }
@@ -11665,13 +12115,12 @@ void Player::endDuel(uint8_t condition)
 
     if (m_duelState == DUEL_STATE_FINISHED)
     {
-        if (wowGuid.getGuidLowPart())
+        if (wowGuid.getCounter())
         {
-            GameObject* arbiter = m_WorldMap ? getWorldMap()->getGameObject(wowGuid.getGuidLowPart()) : nullptr;
+            GameObject* arbiter = getWorldMapGameObject(getDuelArbiter());
             if (arbiter)
             {
-                arbiter->RemoveFromWorld(true);
-                delete arbiter;
+                arbiter->destroy();
             }
 
             m_duelPlayer->setDuelArbiter(0);
@@ -11693,13 +12142,12 @@ void Player::endDuel(uint8_t condition)
     sEventMgr.RemoveEvents(this, EVENT_PLAYER_DUEL_COUNTDOWN);
     sEventMgr.RemoveEvents(this, EVENT_PLAYER_DUEL_BOUNDARY_CHECK);
 
-    for (uint16_t x = AuraSlots::NEGATIVE_SLOT_START; x < AuraSlots::NEGATIVE_SLOT_END; ++x)
+    for (const auto& aur : getNegativeAuraRange())
     {
-        auto* const aur = getAuraWithAuraSlot(x);
-        if (aur == nullptr)
+        // Do not remove self casted negative auras
+        if (aur == nullptr || aur->getCasterGuid() == getGuid())
             continue;
-
-        if (aur->WasCastInDuel())
+        if (aur->wasCastedInDuel())
             aur->removeAura();
     }
 
@@ -11711,30 +12159,35 @@ void Player::endDuel(uint8_t condition)
     sEventMgr.RemoveEvents(m_duelPlayer, EVENT_PLAYER_DUEL_BOUNDARY_CHECK);
     sEventMgr.RemoveEvents(m_duelPlayer, EVENT_PLAYER_DUEL_COUNTDOWN);
 
-    for (uint16_t x = AuraSlots::NEGATIVE_SLOT_START; x < AuraSlots::NEGATIVE_SLOT_END; ++x)
+    for (const auto& aur : m_duelPlayer->getNegativeAuraRange())
     {
-        auto* const aur = m_duelPlayer->getAuraWithAuraSlot(x);
-        if (aur == nullptr)
+        // Do not remove self casted negative auras
+        if (aur == nullptr || aur->getCasterGuid() == m_duelPlayer->getGuid())
             continue;
-        if (aur->WasCastInDuel())
+        if (aur->wasCastedInDuel())
             aur->removeAura();
     }
 
     m_duelPlayer->m_duelState = DUEL_STATE_FINISHED;
 
-    sendMessageToSet(SmsgDuelWinner(condition, getName(), m_duelPlayer->getName()).serialise().get(), true);
-    sendMessageToSet(SmsgDuelComplete(1).serialise().get(), true);
+    SmsgDuelWinner winnerPacket(condition, getName(), m_duelPlayer->getName());
+    PacketBroadcast::sendToSet(*this, winnerPacket, true);
+
+    SmsgDuelComplete completedPacket(1);
+    PacketBroadcast::sendToSet(*this, completedPacket, true);
+
+    m_duelPlayer->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_WIN_DUEL, 1, 0, 0, this);
+    updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LOSE_DUEL, 1, 0, 0, m_duelPlayer);
 
     if (condition != 0)
         sHookInterface.OnDuelFinished(m_duelPlayer, this);
     else
         sHookInterface.OnDuelFinished(this, m_duelPlayer);
 
-    GameObject* goFlag = m_WorldMap ? getWorldMap()->getGameObject(wowGuid.getGuidLowPart()) : nullptr;
+    GameObject* goFlag = getWorldMapGameObject(getDuelArbiter());
     if (goFlag)
     {
-        goFlag->RemoveFromWorld(true);
-        delete goFlag;
+        goFlag->destroy();
     }
 
     setDuelArbiter(0);
@@ -11764,8 +12217,9 @@ void Player::endDuel(uint8_t condition)
         duelingWithSummon->getThreatManager().removeMeFromThreatLists();
     }
 
-    m_session->SendPacket(SmsgCancelCombat().serialise().get());
-    m_duelPlayer->m_session->SendPacket(SmsgCancelCombat().serialise().get());
+    SmsgCancelCombat managedPacket;
+    m_session->sendManagedPacket(managedPacket);
+    m_duelPlayer->m_session->sendManagedPacket(managedPacket);
 
     smsg_AttackStop(m_duelPlayer);
     m_duelPlayer->smsg_AttackStop(this);
@@ -11782,9 +12236,9 @@ void Player::cancelDuel()
     WoWGuid wowGuid;
     wowGuid.init(getDuelArbiter());
 
-    const auto goFlag = getWorldMap()->getGameObject(wowGuid.getGuidLowPart());
+    const auto goFlag = getWorldMapGameObject(getDuelArbiter());
     if (goFlag)
-        goFlag->RemoveFromWorld(true);
+        goFlag->destroy();
 
     setDuelArbiter(0);
     m_duelPlayer->setDuelArbiter(0);
@@ -11841,16 +12295,14 @@ void Player::giveXp(uint32_t xp, const uint64_t& guid, bool allowBonus)
     if (xp < 1)
         return;
 
-#if VERSION_STRING >= Cata
     //this is new since 403. As we gain XP we also gain XP with our guild
-    if (m_playerInfo && m_playerInfo->m_guild)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && m_playerInfo && m_playerInfo->m_guild)
     {
         uint32_t guild_share = xp / 100;
 
         if (Guild* guild = sGuildMgr.getGuildById(m_playerInfo->m_guild))
             guild->giveXP(guild_share, this);
     }
-#endif
 
     if (!m_isXpGainAllowed)
         return;
@@ -11901,11 +12353,10 @@ void Player::giveXp(uint32_t xp, const uint64_t& guid, bool allowBonus)
     setXp(newXp);
 }
 
-void Player::sendLogXpGainPacket(uint64_t guid, uint32_t normalXp, uint32_t restedXp, bool type)
+void Player::sendLogXpGainPacket([[maybe_unused]] uint64_t guid, [[maybe_unused]] uint32_t normalXp, [[maybe_unused]] uint32_t restedXp, [[maybe_unused]] bool type)
 {
-#if VERSION_STRING < Mop
-    m_session->SendPacket(SmsgLogXpGain(guid, normalXp, restedXp, type).serialise().get());
-#endif
+    SmsgLogXpGain managedPacket(guid, normalXp, restedXp, type);
+    m_session->sendManagedPacket(managedPacket);
 }
 
 void Player::toggleXpGain() { m_isXpGainAllowed ? m_isXpGainAllowed = false : m_isXpGainAllowed = true; }
@@ -12025,7 +12476,7 @@ void Player::removePetCache(uint8_t petId)
     }
 
     // Pet will be deleted from playerpets table when player is saved
-    CharacterDatabase.Execute("DELETE FROM playerpetspells WHERE ownerguid=%u AND petnumber=%u", getGuidLow(), petId);
+    CharacterDatabase.execute("DELETE FROM playerpetspells WHERE ownerguid=%u AND petnumber=%u", getGuidLow(), petId);
 }
 
 uint8_t Player::getPetCount() const { return static_cast<uint8_t>(m_cachedPets.size()); }
@@ -12091,7 +12542,10 @@ bool Player::tryPutPetToSlot(uint8_t petId, uint8_t newSlot, bool sendErrors/* =
     if (petItr == m_cachedPets.cend())
     {
         if (sendErrors)
-            sendPacket(SmsgStableResult(PetStableResult::Error).serialise().get());
+        {
+            SmsgStableResult managedPacket(PetStableResult::Error);
+            getSession()->sendManagedPacket(managedPacket);
+        }
 
         return false;
     }
@@ -12100,7 +12554,10 @@ bool Player::tryPutPetToSlot(uint8_t petId, uint8_t newSlot, bool sendErrors/* =
     if (petItr->second->slot == newSlot)
     {
         if (sendErrors)
-            sendPacket(SmsgStableResult(PetStableResult::Error).serialise().get());
+        {
+            SmsgStableResult managedPacket(PetStableResult::Error);
+            getSession()->sendManagedPacket(managedPacket);
+        }
 
         return false;
     }
@@ -12120,37 +12577,44 @@ bool Player::tryPutPetToSlot(uint8_t petId, uint8_t newSlot, bool sendErrors/* =
     const auto isOldSlotActiveSlot = oldSlotPet->slot < PET_SLOT_MAX_ACTIVE_SLOT;
     const auto isNewSlotActiveSlot = newSlot < PET_SLOT_MAX_ACTIVE_SLOT;
 
-#if VERSION_STRING >= WotLK
-    if (isNewSlotActiveSlot)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        // Check if player can have exotic pets when taking pet from stables
-        if (const auto creatureProperties = sMySQLStore.getCreatureProperties(oldSlotPet->entry))
+        if (isNewSlotActiveSlot)
         {
-            if (creatureProperties->isExotic() && !hasAuraWithAuraEffect(SPELL_AURA_ALLOW_TAME_PET_TYPE))
+            // Check if player can have exotic pets when taking pet from stables
+            if (const auto creatureProperties = sMySQLStore.getCreatureProperties(oldSlotPet->entry))
             {
-                if (sendErrors)
-                    sendPacket(SmsgStableResult(PetStableResult::ExoticNotAvailable).serialise().get());
+                if (creatureProperties->isExotic() && !hasAuraWithAuraEffect(SPELL_AURA_ALLOW_TAME_PET_TYPE))
+                {
+                    if (sendErrors)
+                    {
+                        SmsgStableResult managedPacket(PetStableResult::ExoticNotAvailable);
+                        getSession()->sendManagedPacket(managedPacket);
+                    }
 
-                return false;
+                    return false;
+                }
+            }
+        }
+
+        if (isOldSlotActiveSlot && !isNewSlotActiveSlot && newSlotPet != nullptr)
+        {
+            // Check also if pet in new slot is exotic if player is swapping pet slots
+            if (const auto creatureProperties = sMySQLStore.getCreatureProperties(newSlotPet->entry))
+            {
+                if (creatureProperties->isExotic() && !hasAuraWithAuraEffect(SPELL_AURA_ALLOW_TAME_PET_TYPE))
+                {
+                    if (sendErrors)
+                    {
+                        SmsgStableResult managedPacket(PetStableResult::ExoticNotAvailable);
+                        getSession()->sendManagedPacket(managedPacket);
+                    }
+
+                    return false;
+                }
             }
         }
     }
-
-    if (isOldSlotActiveSlot && !isNewSlotActiveSlot && newSlotPet != nullptr)
-    {
-        // Check also if pet in new slot is exotic if player is swapping pet slots
-        if (const auto creatureProperties = sMySQLStore.getCreatureProperties(newSlotPet->entry))
-        {
-            if (creatureProperties->isExotic() && !hasAuraWithAuraEffect(SPELL_AURA_ALLOW_TAME_PET_TYPE))
-            {
-                if (sendErrors)
-                    sendPacket(SmsgStableResult(PetStableResult::ExoticNotAvailable).serialise().get());
-
-                return false;
-            }
-        }
-    }
-#endif
 
     if (!isNewSlotActiveSlot)
     {
@@ -12158,7 +12622,10 @@ bool Player::tryPutPetToSlot(uint8_t petId, uint8_t newSlot, bool sendErrors/* =
         if (oldSlotPet->type != PET_TYPE_HUNTER)
         {
             if (sendErrors)
-                sendPacket(SmsgStableResult(PetStableResult::Error).serialise().get());
+            {
+                SmsgStableResult managedPacket(PetStableResult::Error);
+                getSession()->sendManagedPacket(managedPacket);
+            }
 
             return false;
         }
@@ -12231,11 +12698,11 @@ bool Player::tryPutPetToSlot(uint8_t petId, uint8_t newSlot, bool sendErrors/* =
     if (requiresPetSave)
     {
         // Save only slot and active fields
-        CharacterDatabase.Execute("UPDATE playerpets SET slot = %u, active = %u WHERE ownerguid = %u AND petnumber = %u",
+        CharacterDatabase.execute("UPDATE playerpets SET slot = %u, active = %u WHERE ownerguid = %u AND petnumber = %u",
             oldSlotPet->slot, oldSlotPet->active, getGuidLow(), oldSlotPet->number);
         if (newSlotPet != nullptr)
         {
-            CharacterDatabase.Execute("UPDATE playerpets SET slot = %u, active = %u WHERE ownerguid = %u AND petnumber = %u",
+            CharacterDatabase.execute("UPDATE playerpets SET slot = %u, active = %u WHERE ownerguid = %u AND petnumber = %u",
                 newSlotPet->slot, newSlotPet->active, getGuidLow(), newSlotPet->number);
         }
     }
@@ -12308,12 +12775,7 @@ bool Player::isPetRequiringTemporaryUnsummon() const
 
     // In classic pets were not despawned when mounted
     // In tbc and wotlk they despawned, but this was again changed around patch 4.1
-#if VERSION_STRING == TBC || VERSION_STRING == WotLK
-#ifdef FT_VEHICLES
-    if (isMounted() || isOnVehicle())
-#else
-    if (isMounted())
-#endif
+    if (WoW::isServerExpansionBetween(WoW::Expansion::_TBC, WoW::Expansion::_WotLK) && (isMounted() || isOnVehicle()))
     {
         if (const auto* const pet = getPet())
         {
@@ -12333,7 +12795,6 @@ bool Player::isPetRequiringTemporaryUnsummon() const
 
         return true;
     }
-#endif
 
     return false;
 }
@@ -12378,17 +12839,9 @@ void Player::eventSummonPet(Pet* summonPet)
         {
             if (const auto spellInfo = sSpellMgr.getSpellInfo(spellId))
             {
-                if (spellInfo->custom_c_is_flags & SPELL_FLAG_IS_CASTED_ON_PET_SUMMON_PET_OWNER)
-                {
-                    this->removeAllAurasByIdForGuid(spellId, this->getGuid());
-                    SpellCastTargets targets(this->getGuid());
-                    Spell* spell = sSpellMgr.newSpell(this, spellInfo, true, nullptr);
-                    spell->prepare(&targets);
-                }
-
                 if (spellInfo->custom_c_is_flags & SPELL_FLAG_IS_CASTED_ON_PET_SUMMON_ON_PET)
                 {
-                    this->removeAllAurasByIdForGuid(spellId, this->getGuid());
+                    this->removeAllAurasById(spellId, this->getGuid());
                     SpellCastTargets targets(summonPet->getGuid());
                     Spell* spell = sSpellMgr.newSpell(this, spellInfo, true, nullptr);
                     spell->prepare(&targets);
@@ -12396,17 +12849,26 @@ void Player::eventSummonPet(Pet* summonPet)
             }
         }
 
-        for (const auto& aura : getAuraList())
-            if (aura && aura->getSpellInfo()->custom_c_is_flags & SPELL_FLAG_IS_EXPIREING_ON_PET)
-                aura->removeAura();
-    }
-}
+        // A pet can be summoned after its owner has already boarded a transporter.
+        // In that case there is no player movement packet that would attach the pet,
+        // so bind it to the owner's transporter here.
+        if (auto* transport = GetTransport())
+        {
+            if (summonPet->GetTransport() != transport)
+            {
+                if (summonPet->GetTransport())
+                    summonPet->GetTransport()->RemovePassenger(summonPet);
 
-void Player::eventDismissPet()
-{
-    for (const auto& aura : getAuraList())
-        if (aura && aura->getSpellInfo()->custom_c_is_flags & SPELL_FLAG_IS_EXPIREING_WITH_PET)
-            aura->removeAura();
+                float x = summonPet->GetPositionX();
+                float y = summonPet->GetPositionY();
+                float z = summonPet->GetPositionZ();
+                float o = summonPet->GetOrientation();
+
+                transport->calculatePassengerOffset(x, y, z, &o);
+                transport->AddPassenger(summonPet, LocationVector(x, y, z, o));
+            }
+        }
+    }
 }
 
 Object* Player::getSummonedObject() const { return m_summonedObject; }
@@ -12417,18 +12879,8 @@ void Player::_spawnPet(PetCache const* petCache)
     const auto pet = sObjectMgr.createPet(petCache->entry, nullptr);
     if (!pet->loadFromDB(this, petCache))
     {
-        pet->DeleteMe();
+        pet->destroy();
         return;
-    }
-
-    // TODO: find a better way to handle these -Appled
-    if (petCache->spellid)
-    {
-        removeAllAurasById(18789);
-        removeAllAurasById(18790);
-        removeAllAurasById(18791);
-        removeAllAurasById(18792);
-        removeAllAurasById(35701);
     }
 }
 
@@ -12436,18 +12888,18 @@ void Player::_spawnPet(PetCache const* petCache)
 // Misc
 void Player::loadBoundInstances()
 {
-    for (uint8_t i = 0; i < InstanceDifficulty::MAX_DIFFICULTY; ++i)
+    for (uint8_t i = 0; i < InstanceDifficulty::MAX_BIND_DIFFICULTY; ++i)
         m_boundInstances[i].clear();
 
     auto group = getGroup();
 
     //                                             0          1    2           3            4          5
-    auto result = CharacterDatabase.Query("SELECT id, permanent, map, difficulty, extendState, resettime FROM character_instance LEFT JOIN instance ON instance = id WHERE guid =  %u", getGuidLow());
+    auto result = CharacterDatabase.query("SELECT id, permanent, map, difficulty, extendState, resettime FROM character_instance LEFT JOIN instance ON instance = id WHERE guid =  %u", getGuidLow());
     if (result)
     {
         do
         {
-            Field* fields = result->Fetch();
+            Field* fields = result->fetch();
 
             bool perm = fields[1].asBool();
             uint32_t mapId = fields[2].asUint16();
@@ -12459,11 +12911,7 @@ void Player::loadBoundInstances()
             bool deleteInstance = false;
 
             WDB::Structures::MapEntry const* mapEntry = sMapStore.lookupEntry(mapId);
-#if VERSION_STRING > WotLK
-            std::string mapname = mapEntry ? mapEntry->map_name[0] : "Unknown";
-#else
-            std::string mapname = mapEntry ? mapEntry->map_name[sWorld.getDbcLocaleLanguageId()] : "Unknown";
-#endif
+            std::string mapname = mapEntry ? mapEntry->mapName : "Unknown";
 
             if (!mapEntry || !mapEntry->isInstanceMap())
             {
@@ -12471,7 +12919,7 @@ void Player::loadBoundInstances()
                     getName(), getGuid(), mapId, mapname);
                 deleteInstance = true;
             }
-            else if (difficulty >= InstanceDifficulty::MAX_DIFFICULTY)
+            else if (!InstanceDifficulty::isBindDifficulty(difficulty))
             {
                 sLogger.failure("entities.player", "Player::loadBoundInstances: player '{}' ({}) has bind to not existed difficulty {} instance for map {} ({})",
                     getName(), getGuid(), difficulty, mapId, mapname);
@@ -12496,26 +12944,26 @@ void Player::loadBoundInstances()
 
             if (deleteInstance)
             {
-                CharacterDatabase.Execute("DELETE FROM character_instance WHERE guid = %u AND instance = %u", getGuidLow(), instanceId);
+                CharacterDatabase.execute("DELETE FROM character_instance WHERE guid = %u AND instance = %u", getGuidLow(), instanceId);
                 continue;
             }
 
             // since non permanent binds are always solo bind, they can always be reset
             if (InstanceSaved* save = sInstanceMgr.addInstanceSave(mapId, instanceId, InstanceDifficulty::Difficulties(difficulty), resetTime, !perm, true))
                 bindToInstance(save, perm, extendState, true);
-
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 }
 
 InstancePlayerBind* Player::getBoundInstance(uint32_t mapId, InstanceDifficulty::Difficulties difficulty, bool withExpired)
 {
-#if VERSION_STRING > TBC
     // some instances only have one difficulty
-    auto const* mapDiff = getDownscaledMapDifficultyData(mapId, difficulty);
-    if (!mapDiff)
-        return nullptr;
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        auto const* mapDiff = getDownscaledMapDifficultyData(mapId, difficulty);
+        if (!mapDiff)
+            return nullptr;
+    }
 
     BoundInstancesMap::iterator itr = m_boundInstances[difficulty].find(mapId);
     if (itr != m_boundInstances[difficulty].end())
@@ -12548,13 +12996,11 @@ void Player::unbindInstance(BoundInstancesMap::iterator& itr, InstanceDifficulty
     {
         if (!unload)
         {
-            CharacterDatabase.Execute("DELETE FROM character_instance WHERE guid = %u AND instance = %u", getGuidLow(), itr->second.save->getInstanceId());
+            CharacterDatabase.execute("DELETE FROM character_instance WHERE guid = %u AND instance = %u", getGuidLow(), itr->second.save->getInstanceId());
         }
 
-#if VERSION_STRING > TBC
         if (itr->second.perm)
             getSession()->sendCalendarRaidLockout(itr->second.save, false);
-#endif
         itr->second.save->removePlayer(this);               // save can become invalid
         m_boundInstances[difficulty].erase(itr++);
     }
@@ -12579,12 +13025,12 @@ InstancePlayerBind* Player::bindToInstance(InstanceSaved* save, bool permanent, 
                 // update the save when the group kills a boss
                 if (permanent != bind.perm || save != bind.save || extendState != bind.extendState)
                 {
-                    CharacterDatabase.Execute("UPDATE character_instance SET instance = %u, permanent = %u, extendState = %u WHERE guid = %u AND instance = %u", save->getInstanceId(), permanent, extendState, getGuidLow(), bind.save->getInstanceId());
+                    CharacterDatabase.execute("UPDATE character_instance SET instance = %u, permanent = %u, extendState = %u WHERE guid = %u AND instance = %u", save->getInstanceId(), permanent, extendState, getGuidLow(), bind.save->getInstanceId());
                 }
             }
             else
             {
-                CharacterDatabase.Execute("INSERT INTO character_instance (guid, instance, permanent, extendState) VALUES (%u, %u, %u, %u)", getGuidLow(), save->getInstanceId(), permanent, extendState);
+                CharacterDatabase.execute("INSERT INTO character_instance (guid, instance, permanent, extendState) VALUES (%u, %u, %u, %u)", getGuidLow(), save->getInstanceId(), permanent, extendState);
             }
         }
 
@@ -12614,15 +13060,12 @@ void Player::bindToInstance()
     if (!mapSave)
         return;
 
-    WorldPacket data(SMSG_INSTANCE_SAVE_CREATED, 4);
-    data << uint32_t(0);
-    sendPacket(&data);
+    SmsgInstanceSaveCreated managedPacket;
+    getSession()->sendManagedPacket(managedPacket);
     if (!isGMFlagSet())
     {
         bindToInstance(mapSave, true, EXTEND_STATE_KEEP);
-#if VERSION_STRING > TBC
         getSession()->sendCalendarRaidLockout(mapSave, true);
-#endif
     }
 }
 
@@ -12634,60 +13077,27 @@ void Player::setPendingBind(uint32_t instanceId, uint32_t bindTimer)
 
 void Player::sendRaidInfo()
 {
-    uint32_t counter = 0;
+    std::vector<SmsgRaidInstanceInfo::PermanentBind> permanentBinds;
 
-    WorldPacket data(SMSG_RAID_INSTANCE_INFO, 4);
-
-    size_t p_counter = data.wpos();
-    data << uint32_t(counter);
-
-    const auto now = Util::getTimeNow();
-
-    for (uint8_t i = 0; i < InstanceDifficulty::MAX_DIFFICULTY; ++i)
+    for (uint8_t i = 0; i < InstanceDifficulty::MAX_BIND_DIFFICULTY; ++i)
     {
         for (BoundInstancesMap::iterator itr = m_boundInstances[i].begin(); itr != m_boundInstances[i].end(); ++itr)
         {
             InstancePlayerBind const& bind = itr->second;
             if (bind.perm)
-            {
-                InstanceSaved* save = bind.save;
-                data << uint32_t(save->getMapId());
-#if VERSION_STRING > TBC
-                data << uint32_t(save->getDifficulty());
-                data << uint64_t(save->getInstanceId());
-                data << uint8_t(bind.extendState != EXTEND_STATE_EXPIRED);
-                data << uint8_t(bind.extendState == EXTEND_STATE_EXTENDED);
-
-                time_t nextReset = save->getResetTime();
-                if (bind.extendState == EXTEND_STATE_EXTENDED)
-                    nextReset = sInstanceMgr.getSubsequentResetTime(save->getMapId(), save->getDifficulty(), save->getResetTime());
-
-                data << uint32_t(nextReset - now);
-#else
-                time_t nextReset = save->getResetTime();
-                if (bind.extendState == EXTEND_STATE_EXTENDED)
-                    nextReset = sInstanceMgr.getSubsequentResetTime(save->getMapId(), save->getDifficulty(), save->getResetTime());
-
-                data << uint32_t(nextReset - now);
-
-                data << uint32_t(save->getInstanceId());
-                data << uint32_t(counter);
-#endif
-
-                ++counter;
-            }
+                permanentBinds.push_back({ bind.save, static_cast<uint8_t>(bind.extendState) });
         }
     }
-    data.put<uint32_t>(p_counter, counter);
-    sendPacket(&data);
+
+    SmsgRaidInstanceInfo managedPacket(std::move(permanentBinds));
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 void Player::sendSavedInstances()
 {
     bool hasBeenSaved = false;
-    WorldPacket data;
 
-    for (uint8_t i = 0; i < InstanceDifficulty::MAX_DIFFICULTY; ++i)
+    for (uint8_t i = 0; i < InstanceDifficulty::MAX_BIND_DIFFICULTY; ++i)
     {
         for (BoundInstancesMap::iterator itr = m_boundInstances[i].begin(); itr != m_boundInstances[i].end(); ++itr)
         {
@@ -12700,22 +13110,20 @@ void Player::sendSavedInstances()
     }
 
     // true or false means, whether you have current raid/heroic instances
-    data.Initialize(SMSG_UPDATE_INSTANCE_OWNERSHIP);
-    data << uint32_t(hasBeenSaved);
-    sendPacket(&data);
+    SmsgUpdateInstanceOwnership ownershipPacket(hasBeenSaved);
+    getSession()->sendManagedPacket(ownershipPacket);
 
     if (!hasBeenSaved)
         return;
 
-    for (uint8_t i = 0; i < InstanceDifficulty::MAX_DIFFICULTY; ++i)
+    for (uint8_t i = 0; i < InstanceDifficulty::MAX_BIND_DIFFICULTY; ++i)
     {
         for (BoundInstancesMap::iterator itr = m_boundInstances[i].begin(); itr != m_boundInstances[i].end(); ++itr)
         {
             if (itr->second.perm)
             {
-                data.Initialize(SMSG_UPDATE_LAST_INSTANCE);
-                data << uint32_t(itr->second.save->getMapId());
-                sendPacket(&data);
+                SmsgUpdateLastInstance lastInstancePacket(itr->second.save->getMapId());
+                getSession()->sendManagedPacket(lastInstancePacket);
             }
         }
     }
@@ -12736,30 +13144,8 @@ void Player::sendInstanceResetWarning(uint32_t mapid, InstanceDifficulty::Diffic
     else
         type = RAID_INSTANCE_WARNING_MIN_SOON;
 
-#if VERSION_STRING <= Cata
-    WorldPacket data(SMSG_RAID_INSTANCE_MESSAGE, 4 + 4 + 4 + 4);
-    data << uint32_t(type);
-    data << uint32_t(mapid);
-    data << uint32_t(difficulty);
-    data << uint32_t(time);
-
-    if (type == RAID_INSTANCE_WELCOME)
-    {
-        data << uint8_t(0); // is locked
-        data << uint8_t(0); // is extended, ignored if prev field is 0
-    }
-#else // Mop
-    WorldPacket data(SMSG_RAID_INSTANCE_MESSAGE, 4 + 4 + 4 + 4);
-    data.writeBit(0); // is locked
-    data.writeBit(0); // is extended, ignored if prev field is 0
-    data.flushBits();
-    data << uint32_t(mapid);
-    data << uint8_t(type);
-    data << uint32_t(time);
-    data << uint32_t(difficulty);
-#endif
-
-    sendPacket(&data);
+    SmsgRaidInstanceMessage messagePacket(type, mapid, difficulty, time);
+    getSession()->sendManagedPacket(messagePacket);
 }
 
 void Player::resetInstances(uint8_t method, bool isRaid)
@@ -12782,7 +13168,7 @@ void Player::resetInstances(uint8_t method, bool isRaid)
         if (method == INSTANCE_RESET_ALL)
         {
             // the "reset all instances" method can only reset normal maps
-            if (entry->map_type == MAP_RAID || diff == InstanceDifficulty::Difficulties::DUNGEON_HEROIC)
+            if (entry->mapType == WDB::Structures::MAP_RAID || InstanceDifficulty::isHeroicDungeonDifficulty(diff))
             {
                 ++itr;
                 continue;
@@ -12800,7 +13186,10 @@ void Player::resetInstances(uint8_t method, bool isRaid)
 
         // since this is a solo instance there should not be any players inside
         if (method == INSTANCE_RESET_ALL || method == INSTANCE_RESET_CHANGE_DIFFICULTY)
-            sendPacket(SmsgInstanceReset(p->getMapId()).serialise().get());
+        {
+            SmsgInstanceReset managedPacket(p->getMapId());
+            getSession()->sendManagedPacket(managedPacket);
+        }
 
         p->deleteFromDB();
         m_boundInstances[diff].erase(itr++);
@@ -12816,23 +13205,22 @@ void Player::sendResetInstanceFailed(uint32_t reason, uint32_t MapId)
     // 0: There are players inside the instance.
     // 1: There are players offline in your party.
     // 2: There are players in your party attempting to zone into an instance.
-    WorldPacket data(SMSG_INSTANCE_RESET_FAILED, 4);
-    data << uint32_t(reason);
-    data << uint32_t(MapId);
-    sendPacket(&data);
+
+    SmsgInstanceResetFailed failedPacket(reason, MapId);
+    getSession()->sendManagedPacket(failedPacket);
 }
 
 void Player::loadInstanceTimeRestrictions()
 {
-    auto result = CharacterDatabase.Query("SELECT instanceId, releaseTime FROM account_instance_times WHERE accountId = %u", getSession()->GetAccountId());
+    auto result = CharacterDatabase.query("SELECT instanceId, releaseTime FROM account_instance_times WHERE accountId = %u", getSession()->GetAccountId());
     if (!result)
         return;
 
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         m_instanceResetTimes.insert(InstanceTimeMap::value_type(fields[0].asUint32(), fields[1].asUint64()));
-    } while (result->NextRow());
+    } while (result->nextRow());
 }
 
 bool Player::checkInstanceCount(uint32_t instanceId) const
@@ -12855,11 +13243,11 @@ void Player::saveInstanceTimeRestrictions()
     if (m_instanceResetTimes.empty())
         return;
 
-    CharacterDatabase.Execute("DELETE FROM account_instance_times WHERE accountId = %u", getSession()->GetAccountId());
+    CharacterDatabase.execute("DELETE FROM account_instance_times WHERE accountId = %u", getSession()->GetAccountId());
 
     for (InstanceTimeMap::const_iterator itr = m_instanceResetTimes.begin(); itr != m_instanceResetTimes.end(); ++itr)
     {
-        CharacterDatabase.Execute("INSERT INTO account_instance_times (accountId, instanceId, releaseTime) VALUES (%u, %u, %u)", getSession()->GetAccountId(), itr->first, itr->second);
+        CharacterDatabase.execute("INSERT INTO account_instance_times (accountId, instanceId, releaseTime) VALUES (%u, %u, %u)", getSession()->GetAccountId(), itr->first, itr->second);
     }
 }
 
@@ -12890,7 +13278,7 @@ uint32_t Player::getMaxPersonalRating()
 }
 
 // Fills fields from firstField to firstField+fieldsNum-1 with integers from the string
-void Player::loadFieldsFromString(const char* string, uint16_t /*firstField*/, uint32_t fieldsNum)
+void Player::loadFieldsFromString(const char* string, uint32_t /*firstField*/, uint32_t fieldsNum)
 {
     if (string == nullptr)
         return;
@@ -12910,47 +13298,51 @@ void Player::loadFieldsFromString(const char* string, uint16_t /*firstField*/, u
 
 void Player::calcExpertise()
 {
-    int32_t modifier = 0;
-
-#if VERSION_STRING != Classic
-    setExpertise(0);
-    setOffHandExpertise(0);
-
-    for (const auto& aurEff : getAuraEffectList(SPELL_AURA_EXPERTISE))
+    if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
     {
-        SpellInfo const* spellInfo = aurEff->getAura()->getSpellInfo();
-        int32_t val = aurEff->getEffectDamage();
+        int32_t modifier = 0;
 
-        if (spellInfo->getEquippedItemSubClass() != 0)
+        setExpertise(0);
+        setOffHandExpertise(0);
+
+        for (const auto& aurEff : getAuraEffectList(SPELL_AURA_EXPERTISE))
         {
-            auto item_mainhand = getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
-            auto item_offhand = getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_OFFHAND);
+            SpellInfo const* spellInfo = aurEff->getAura()->getSpellInfo();
+            int32_t val = aurEff->getEffectDamage();
 
-            uint32_t reqskillMH = 0;
-            uint32_t reqskillOH = 0;
+            if (spellInfo->getEquippedItemSubClass() != 0)
+            {
+                auto item_mainhand = getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
+                auto item_offhand = getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_OFFHAND);
 
-            if (item_mainhand)
-                reqskillMH = spellInfo->getEquippedItemSubClass() & (((uint32_t)1) << item_mainhand->getItemProperties()->SubClass);
+                uint32_t reqskillMH = 0;
+                uint32_t reqskillOH = 0;
 
-            if (item_offhand)
-                reqskillOH = spellInfo->getEquippedItemSubClass() & (((uint32_t)1) << item_offhand->getItemProperties()->SubClass);
+                if (item_mainhand)
+                    reqskillMH = spellInfo->getEquippedItemSubClass() & (((uint32_t)1) << item_mainhand->getItemProperties()->SubClass);
 
-            if (reqskillMH != 0 || reqskillOH != 0)
-                modifier = +val;
+                if (item_offhand)
+                    reqskillOH = spellInfo->getEquippedItemSubClass() & (((uint32_t)1) << item_offhand->getItemProperties()->SubClass);
+
+                if (reqskillMH != 0 || reqskillOH != 0)
+                    modifier = +val;
+            }
+            else
+                modifier += val;
         }
-        else
-            modifier += val;
-    }
 
-    modExpertise((int32_t)calcRating(CR_EXPERTISE) + modifier);
-    modOffHandExpertise((int32_t)calcRating(CR_EXPERTISE) + modifier);
-#endif
+        modExpertise((int32_t)calcRating(CR_EXPERTISE) + modifier);
+        modOffHandExpertise((int32_t)calcRating(CR_EXPERTISE) + modifier);
+    }
     updateStats();
 }
 
 void Player::updateKnownCurrencies(uint32_t itemId, bool apply)
 {
-#if VERSION_STRING == WotLK
+    // only 3.x has the known currencies field
+    if (!WoW::isServerExpansion(WoW::Expansion::_WotLK))
+        return;
+
     if (auto const* currency_type_entry = sCurrencyTypesStore.lookupEntry(itemId))
     {
         if (apply)
@@ -12966,9 +13358,6 @@ void Player::updateKnownCurrencies(uint32_t itemId, bool apply)
             setKnownCurrencies(newval);
         }
     }
-#else
-    if (itemId == 0 || apply) { return; }
-#endif
 }
 
 void Player::handleSpellLoot(uint32_t itemId)
@@ -12998,6 +13387,7 @@ void Player::displayTimerList()
         if (instance->getScript())
             instance->getScript()->displayTimerList(this);
 }
+
 void Player::displayCreatureSetForEntry(uint32_t _creatureEntry)
 {
     if (InstanceMap* instance = sMapMgr.findInstanceMap(GetInstanceID()))
@@ -13007,15 +13397,14 @@ void Player::displayCreatureSetForEntry(uint32_t _creatureEntry)
 
 uint32_t Player::checkDamageLimits(uint32_t damage, uint32_t spellId)
 {
-    std::stringstream dmglog;
+    std::string message;
 
     if ((spellId != 0) && (worldConfig.limit.maxSpellDamageCap > 0))
     {
         if (damage > worldConfig.limit.maxSpellDamageCap)
         {
-            dmglog << "Dealt " << damage << " with spell " << spellId;
-
-            sCheatLog.writefromsession(m_session, dmglog.str().c_str());
+            message = fmt::format("Dealt {} with spell {}.", damage, spellId);
+            sCheatLog.writefromsession(m_session, "{}", message);
 
             if (worldConfig.limit.disconnectPlayerForExceedingLimits != 0)
                 m_session->Disconnect();
@@ -13025,8 +13414,8 @@ uint32_t Player::checkDamageLimits(uint32_t damage, uint32_t spellId)
     }
     else if ((worldConfig.limit.maxAutoAttackDamageCap > 0) && (damage > worldConfig.limit.maxAutoAttackDamageCap))
     {
-        dmglog << "Dealt " << damage << " with auto attack";
-        sCheatLog.writefromsession(m_session, dmglog.str().c_str());
+        message = fmt::format("Dealt {} with auto attack.", damage);
+        sCheatLog.writefromsession(m_session, "{}", message);
 
         if (worldConfig.limit.disconnectPlayerForExceedingLimits != 0)
             m_session->Disconnect();
@@ -13034,8 +13423,8 @@ uint32_t Player::checkDamageLimits(uint32_t damage, uint32_t spellId)
         damage = worldConfig.limit.maxAutoAttackDamageCap;
     }
 
-    if (worldConfig.limit.broadcastMessageToGmOnExceeding != 0)
-        sendReportToGmMessage(getName(), dmglog.str());
+    if (worldConfig.limit.broadcastMessageToGmOnExceeding != 0 && !message.empty())
+        sendReportToGmMessage(getName(), message);
 
     return damage;
 }
@@ -13085,9 +13474,9 @@ bool Player::saveReputations(bool newCharacter, QueryBuffer* buf)
     ds << "';";
 
     if (!newCharacter)
-        buf->AddQueryStr(ds.str());
+        buf->addQueryStr(ds.str());
     else
-        CharacterDatabase.ExecuteNA(ds.str().c_str());
+        CharacterDatabase.executeNA(ds.str().c_str());
 
     for (ReputationMap::iterator itr = m_reputation.begin(); itr != m_reputation.end(); ++itr)
     {
@@ -13101,12 +13490,200 @@ bool Player::saveReputations(bool newCharacter, QueryBuffer* buf)
         ss << itr->second->standing << "');";
 
         if (!newCharacter)
-            buf->AddQueryStr(ss.str());
+            buf->addQueryStr(ss.str());
         else
-            CharacterDatabase.ExecuteNA(ss.str().c_str());
+            CharacterDatabase.executeNA(ss.str().c_str());
     }
 
     return true;
+}
+
+bool Player::saveCurrencies(bool newCharacter, QueryBuffer* buf)
+{
+    if (!newCharacter && (buf == nullptr))
+        return false;
+
+    std::stringstream ds;
+    uint32_t guid = getGuidLow();
+
+    ds << "DELETE FROM character_currency WHERE guid = '";
+    ds << guid;
+    ds << "';";
+
+    if (!newCharacter)
+        buf->addQueryStr(ds.str());
+    else
+        CharacterDatabase.executeNA(ds.str().c_str());
+
+    for (CurrencyMap::iterator itr = m_currencies.begin(); itr != m_currencies.end(); ++itr)
+    {
+        std::stringstream ss;
+
+        ss << "REPLACE INTO character_currency VALUES('";
+        ss << guid << "','";
+        ss << itr->first << "','";
+        ss << itr->second.quantity << "','";
+        ss << itr->second.weeklyQuantity << "','";
+        ss << itr->second.trackedQuantity << "','";
+        ss << uint32_t(itr->second.flags) << "');";
+
+        if (!newCharacter)
+            buf->addQueryStr(ss.str());
+        else
+            CharacterDatabase.executeNA(ss.str().c_str());
+    }
+
+    return true;
+}
+
+void Player::setCurrency(uint32_t id, uint32_t count)
+{
+    // No-op if the currency already has an entry - init-only seeding.
+    if (m_currencies.find(id) != m_currencies.end())
+        return;
+
+    PlayerCurrency currency;
+    currency.state = PlayerCurrency::State::New;
+    currency.quantity = count;
+
+    m_currencies.insert_or_assign(id, currency);
+}
+
+void Player::modifyCurrency(uint32_t id, int32_t count, bool printLog/* = true*/, bool ignoreMultipliers/* = false*/)
+{
+    if (count == 0)
+        return;
+
+    const auto* const currency = sCurrencyTypesStore.lookupEntry(id);
+    if (currency == nullptr)
+    {
+        sLogger.debug("Player::modifyCurrency: {} attempted to modify unknown currency id {}.", getName(), id);
+        return;
+    }
+
+    [[maybe_unused]] const bool isNewEntry = m_currencies.find(id) == m_currencies.end();
+    auto& playerCurrency = m_currencies[id];
+
+    const uint32_t weekCap = currency->WeekCap;
+    if (!ignoreMultipliers && weekCap > 0 && count > 0 && (playerCurrency.weeklyQuantity + static_cast<uint32_t>(count)) > weekCap)
+        count = static_cast<int32_t>(weekCap - playerCurrency.weeklyQuantity);
+
+    uint32_t totalCap = currency->TotalCap;
+    if (id == CURRENCY_TYPE_HONOR_POINTS && worldConfig.player.maxHonorPointsCurrency > 0)
+        totalCap = worldConfig.player.maxHonorPointsCurrency * CURRENCY_PRECISION;
+    else if (id == CURRENCY_TYPE_JUSTICE_POINTS && worldConfig.player.maxJusticePointsCurrency > 0)
+        totalCap = worldConfig.player.maxJusticePointsCurrency * CURRENCY_PRECISION;
+
+    if (totalCap > 0 && count > 0 && (playerCurrency.quantity + static_cast<uint32_t>(count)) > totalCap)
+    {
+        if (id == CURRENCY_TYPE_JUSTICE_POINTS)
+        {
+            const int32_t surplus = count - static_cast<int32_t>(totalCap - playerCurrency.quantity);
+            if (surplus > 0)
+                modCoinage(static_cast<int64_t>(surplus) * JUSTICE_POINTS_CONVERSION_MONEY / CURRENCY_PRECISION);
+        }
+
+        count = static_cast<int32_t>(totalCap - playerCurrency.quantity);
+    }
+
+    if (count < 0 && static_cast<uint32_t>(-count) > playerCurrency.quantity)
+        count = -static_cast<int32_t>(playerCurrency.quantity);
+
+    if (count == 0)
+        return;
+
+    if (playerCurrency.state != PlayerCurrency::State::New)
+        playerCurrency.state = PlayerCurrency::State::Changed;
+
+    playerCurrency.quantity += count;
+
+    if (!ignoreMultipliers)
+    {
+        if (weekCap > 0)
+            playerCurrency.weeklyQuantity += count;
+
+        if (currency->Flags & CURRENCY_FLAG_TRACK_QUANTITY)
+            playerCurrency.trackedQuantity += count;
+    }
+
+    if (m_session == nullptr)
+        return;
+
+    const uint32_t precision = (currency->Flags & CURRENCY_FLAG_USES_PRECISION) ? CURRENCY_PRECISION : 1;
+
+    // Mop sends SETUP for a new currency, plus UPDATE if printLog. Cata always just sends UPDATE.
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop) && isNewEntry)
+    {
+        AscEmu::Packets::CurrencyRecord record;
+        record.id = id;
+        record.quantity = playerCurrency.quantity / precision;
+        record.weeklyQuantity = playerCurrency.weeklyQuantity / precision;
+        record.weekCap = weekCap / precision;
+        record.trackedQuantity = playerCurrency.trackedQuantity / precision;
+        record.flags = playerCurrency.flags;
+
+        AscEmu::Packets::SmsgSetupCurrency setupPacket({ record });
+        m_session->sendManagedPacket(setupPacket);
+
+        if (!printLog)
+            return;
+    }
+
+    AscEmu::Packets::SmsgUpdateCurrency updatePacket(
+        id,
+        static_cast<int32_t>(playerCurrency.quantity / precision),
+        playerCurrency.weeklyQuantity / precision,
+        playerCurrency.trackedQuantity / precision,
+        playerCurrency.flags,
+        !printLog);
+    m_session->sendManagedPacket(updatePacket);
+}
+
+void Player::resetCurrencyWeekCap()
+{
+    for (auto& entry : m_currencies)
+    {
+        entry.second.weeklyQuantity = 0;
+        if (entry.second.state != PlayerCurrency::State::New)
+            entry.second.state = PlayerCurrency::State::Changed;
+    }
+
+    if (m_session == nullptr)
+        return;
+
+    AscEmu::Packets::SmsgWeeklyResetCurrency resetPacket;
+    m_session->sendManagedPacket(resetPacket);
+}
+
+void Player::sendSmsgSetupCurrency()
+{
+    if (m_session == nullptr)
+        return;
+
+    std::vector<AscEmu::Packets::CurrencyRecord> records;
+    records.reserve(m_currencies.size());
+
+    for (auto const& [id, currency] : m_currencies)
+    {
+        const auto* const currencyEntry = sCurrencyTypesStore.lookupEntry(id);
+        if (currencyEntry == nullptr)
+            continue;
+
+        const uint32_t precision = (currencyEntry->Flags & CURRENCY_FLAG_USES_PRECISION) ? CURRENCY_PRECISION : 1;
+
+        AscEmu::Packets::CurrencyRecord record;
+        record.id = id;
+        record.quantity = currency.quantity / precision;
+        record.weeklyQuantity = currency.weeklyQuantity / precision;
+        record.weekCap = currencyEntry->WeekCap / precision;
+        record.trackedQuantity = currency.trackedQuantity / precision;
+        record.flags = currency.flags;
+
+        records.push_back(record);
+    }
+
+    AscEmu::Packets::SmsgSetupCurrency setupPacket(std::move(records));
+    m_session->sendManagedPacket(setupPacket);
 }
 
 bool Player::saveSpells(bool newCharacter, QueryBuffer* buf)
@@ -13122,9 +13699,9 @@ bool Player::saveSpells(bool newCharacter, QueryBuffer* buf)
     ds << "';";
 
     if (!newCharacter)
-        buf->AddQueryStr(ds.str());
+        buf->addQueryStr(ds.str());
     else
-        CharacterDatabase.ExecuteNA(ds.str().c_str());
+        CharacterDatabase.executeNA(ds.str().c_str());
 
     for (const auto& spellid : m_spellSet)
     {
@@ -13135,9 +13712,9 @@ bool Player::saveSpells(bool newCharacter, QueryBuffer* buf)
         ss << spellid << "');";
 
         if (!newCharacter)
-            buf->AddQueryStr(ss.str());
+            buf->addQueryStr(ss.str());
         else
-            CharacterDatabase.ExecuteNA(ss.str().c_str());
+            CharacterDatabase.executeNA(ss.str().c_str());
     }
 
     return true;
@@ -13150,7 +13727,7 @@ bool Player::loadDeletedSpells(QueryResult* result)
 
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t spellid = fields[0].asUint32();
 
         const auto* const spellInfo = sSpellMgr.getSpellInfo(spellid);
@@ -13161,7 +13738,41 @@ bool Player::loadDeletedSpells(QueryResult* result)
             continue;
 
         m_deletedSpellSet.emplace(spellid);
-    } while (result->NextRow());
+    } while (result->nextRow());
+
+    return true;
+}
+
+// the look bytes as the customization list, the stored form of every version
+void Player::refreshCustomizationsFromLook()
+{
+    CharacterCustomizations::LegacyLook look;
+    look.skin = getSkinColor();
+    look.face = getFace();
+    look.hairStyle = getHairStyle();
+    look.hairColor = getHairColor();
+    look.facialStyle = getFacialFeatures();
+    m_customizations = CharacterCustomizations::convertLegacyLook(static_cast<uint8_t>(getRace()), static_cast<uint8_t>(getClass()), getPlayerGender(), look);
+}
+
+bool Player::saveCustomizations(bool newCharacter, QueryBuffer* buf)
+{
+    if (!newCharacter && buf == nullptr)
+        return false;
+
+    const auto run = [&](std::string const& query)
+    {
+        if (!newCharacter)
+            buf->addQueryStr(query);
+        else
+            CharacterDatabase.executeNA(query.c_str());
+    };
+
+    // a new character has no rows, and the queued statements of a new character do not keep their order
+    if (!newCharacter)
+        run("DELETE FROM character_customizations WHERE guid = '" + std::to_string(getGuidLow()) + "';");
+    for (const auto& choice : m_customizations)
+        run("INSERT INTO character_customizations VALUES('" + std::to_string(getGuidLow()) + "','" + std::to_string(choice.optionId) + "','" + std::to_string(choice.choiceId) + "');");
 
     return true;
 }
@@ -13179,9 +13790,9 @@ bool Player::saveDeletedSpells(bool newCharacter, QueryBuffer* buf)
     ds << "';";
 
     if (!newCharacter)
-        buf->AddQueryStr(ds.str());
+        buf->addQueryStr(ds.str());
     else
-        CharacterDatabase.ExecuteNA(ds.str().c_str());
+        CharacterDatabase.executeNA(ds.str().c_str());
 
     for (const auto& spellid : m_deletedSpellSet)
     {
@@ -13192,9 +13803,9 @@ bool Player::saveDeletedSpells(bool newCharacter, QueryBuffer* buf)
         ss << spellid << "');";
 
         if (!newCharacter)
-            buf->AddQueryStr(ss.str());
+            buf->addQueryStr(ss.str());
         else
-            CharacterDatabase.ExecuteNA(ss.str().c_str());
+            CharacterDatabase.executeNA(ss.str().c_str());
     }
 
     return true;
@@ -13213,9 +13824,9 @@ bool Player::saveSkills(bool newCharacter, QueryBuffer* buf)
     ds << "';";
 
     if (!newCharacter)
-        buf->AddQueryStr(ds.str());
+        buf->addQueryStr(ds.str());
     else
-        CharacterDatabase.ExecuteNA(ds.str().c_str());
+        CharacterDatabase.executeNA(ds.str().c_str());
 
     for (SkillMap::iterator itr = m_skills.begin(); itr != m_skills.end(); ++itr)
     {
@@ -13236,9 +13847,9 @@ bool Player::saveSkills(bool newCharacter, QueryBuffer* buf)
         ss << maxval << "');";
 
         if (!newCharacter)
-            buf->AddQueryStr(ss.str());
+            buf->addQueryStr(ss.str());
         else
-            CharacterDatabase.ExecuteNA(ss.str().c_str());
+            CharacterDatabase.executeNA(ss.str().c_str());
     }
 
     return true;
@@ -13249,10 +13860,7 @@ void Player::_castSpellArea()
     if (!IsInWorld())
         return;
 
-    if (m_position.x > Map::Terrain::_maxX || m_position.x < Map::Terrain::_minX || m_position.y > Map::Terrain::_maxY || m_position.y < Map::Terrain::_minY)
-        return;
-
-    if (getWorldMap()->getCellByCoords(GetPositionX(), GetPositionY()) == nullptr)
+    if (m_position.x > visibility::Terrain::MaxX || m_position.x < visibility::Terrain::MinX || m_position.y > visibility::Terrain::MaxY || m_position.y < visibility::Terrain::MinY)
         return;
 
     uint32_t AreaId = 0;
@@ -13280,9 +13888,9 @@ void Player::_castSpellArea()
 
 
     // Remove of Spells
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
+    for (const auto& aur : getAuraList())
     {
-        if (auto* const aur = getAuraWithAuraSlot(i))
+        if (aur != nullptr)
         {
             if (sSpellMgr.checkLocation(aur->getSpellInfo(), ZoneId, AreaId, this) == false)
             {
@@ -13318,9 +13926,8 @@ void Player::eventTalentHearthOfWildChange(bool apply)
         calcStat(STAT_STAMINA);
         updateStats();
 
-#if VERSION_STRING >= TBC
-        updateChances();
-#endif
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+            updateChances();
     }
     else if (shapeShiftForm == FORM_CAT)
     {
@@ -13329,7 +13936,6 @@ void Player::eventTalentHearthOfWildChange(bool apply)
         updateStats();
     }
 }
-
 
 void Player::_eventAttack(bool offhand)
 {
@@ -13344,7 +13950,7 @@ void Player::_eventAttack(bool offhand)
 
     Unit* pVictim = nullptr;
     if (getTargetGuid())
-        pVictim = getWorldMap()->getUnit(getTargetGuid());
+        pVictim = getWorldMapUnit(getTargetGuid());
 
     if (!pVictim)
     {
@@ -13365,9 +13971,9 @@ void Player::_eventAttack(bool offhand)
     {
         if (m_AttackMsgTimer != 1)
         {
-#if VERSION_STRING < Mop
-            sendPacket(SmsgAttackSwingNotInRange().serialise().get());
-#endif
+            SmsgAttackSwingNotInRange managedPacket;
+            getSession()->sendManagedPacket(managedPacket);
+
             m_AttackMsgTimer = 1;
         }
         setAttackTimer(offhand == true ? OFFHAND : MELEE, 300);
@@ -13377,9 +13983,9 @@ void Player::_eventAttack(bool offhand)
         // We still have to do this one.
         if (m_AttackMsgTimer != 2)
         {
-#if VERSION_STRING < Mop
-            sendPacket(SmsgAttackSwingBadFacing().serialise().get());
-#endif
+            SmsgAttackSwingBadFacing managedPacket;
+            getSession()->sendManagedPacket(managedPacket);
+
             m_AttackMsgTimer = 2;
         }
         setAttackTimer(offhand == true ? OFFHAND : MELEE, 300);
@@ -13433,7 +14039,7 @@ void Player::eventCharmAttack()
         return;
     }
 
-    Unit* pVictim = getWorldMap()->getUnit(getTargetGuid());
+    Unit* pVictim = getWorldMapUnit(getTargetGuid());
     if (!pVictim)
     {
         sLogger.failure("WORLD: {} doesn't exist.", std::to_string(getTargetGuid()));
@@ -13445,7 +14051,7 @@ void Player::eventCharmAttack()
     }
     else
     {
-        Unit* currentCharm = getWorldMap()->getUnit(getCharmGuid());
+        Unit* currentCharm = getWorldMapUnit(getCharmGuid());
         if (!currentCharm)
             return;
 
@@ -13460,9 +14066,9 @@ void Player::eventCharmAttack()
         {
             if (m_AttackMsgTimer == 0)
             {
-#if VERSION_STRING < Mop
-                sendPacket(SmsgAttackSwingBadFacing().serialise().get());
-#endif
+                SmsgAttackSwingBadFacing managedPacket;
+                getSession()->sendManagedPacket(managedPacket);
+
                 m_AttackMsgTimer = 2000; // 2 sec till next msg.
             }
 
@@ -13502,7 +14108,7 @@ void Player::eventAttackStop()
 
 void Player::eventDeath()
 {
-    if (!IS_INSTANCE(GetMapId()) && !sEventMgr.HasEvent(this, EVENT_PLAYER_FORCED_RESURRECT)) //Should never be true
+    if (!isInstance(GetMapId()) && !sEventMgr.HasEvent(this, EVENT_PLAYER_FORCED_RESURRECT)) //Should never be true
         sEventMgr.AddEvent(this, &Player::repopRequest, EVENT_PLAYER_FORCED_RESURRECT, forcedResurrectInterval, 1, 0); //in case he forgets to release spirit (afk or something)
 
     removeAllNegativeAuras();
@@ -13514,9 +14120,9 @@ void Player::_savePet(QueryBuffer* buf, bool updateCurrentPetCache/* = false*/, 
 {
     // Remove any existing m_playerCreateInfo
     if (buf == nullptr)
-        CharacterDatabase.Execute("DELETE FROM playerpets WHERE ownerguid = %u", getGuidLow());
+        CharacterDatabase.execute("DELETE FROM playerpets WHERE ownerguid = %u", getGuidLow());
     else
-        buf->AddQuery("DELETE FROM playerpets WHERE ownerguid = %u", getGuidLow());
+        buf->addQuery("DELETE FROM playerpets WHERE ownerguid = %u", getGuidLow());
 
     const auto* summon = currentPet != nullptr ? currentPet : getPet();
     if (summon && summon->IsInWorld())    // update PlayerPets array with current pet's m_playerCreateInfo
@@ -13535,16 +14141,16 @@ void Player::_savePet(QueryBuffer* buf, bool updateCurrentPetCache/* = false*/, 
             // save pet spellz
             auto pn = summon->getPetId();
             if (buf == nullptr)
-                CharacterDatabase.Execute("DELETE FROM playerpetspells WHERE ownerguid=%u AND petnumber=%u", getGuidLow(), pn);
+                CharacterDatabase.execute("DELETE FROM playerpetspells WHERE ownerguid=%u AND petnumber=%u", getGuidLow(), pn);
             else
-                buf->AddQuery("DELETE FROM playerpetspells WHERE ownerguid=%u AND petnumber=%u", getGuidLow(), pn);
+                buf->addQuery("DELETE FROM playerpetspells WHERE ownerguid=%u AND petnumber=%u", getGuidLow(), pn);
 
             for (const auto& [spell, state] : summon->getSpellMap())
             {
                 if (buf == nullptr)
-                    CharacterDatabase.Execute("INSERT INTO playerpetspells VALUES(%u, %u, %u, %u)", getGuidLow(), pn, spell, state);
+                    CharacterDatabase.execute("INSERT INTO playerpetspells VALUES(%u, %u, %u, %u)", getGuidLow(), pn, spell, state);
                 else
-                    buf->AddQuery("INSERT INTO playerpetspells VALUES(%u, %u, %u, %u)", getGuidLow(), pn, spell, state);
+                    buf->addQuery("INSERT INTO playerpetspells VALUES(%u, %u, %u, %u)", getGuidLow(), pn, spell, state);
             }
         }
     }
@@ -13634,9 +14240,9 @@ void Player::_savePet(QueryBuffer* buf, bool updateCurrentPetCache/* = false*/, 
             << petCache->renamable << "')";
 
         if (buf == nullptr)
-            CharacterDatabase.ExecuteNA(ss.str().c_str());
+            CharacterDatabase.executeNA(ss.str().c_str());
         else
-            buf->AddQueryStr(ss.str());
+            buf->addQueryStr(ss.str());
 
         savedPetIds.push_back(petCache->number);
         ++itr;
@@ -13659,18 +14265,18 @@ void Player::_savePet(QueryBuffer* buf, bool updateCurrentPetCache/* = false*/, 
     }
 
     if (buf == nullptr)
-        CharacterDatabase.ExecuteNA(ss.str().c_str());
+        CharacterDatabase.executeNA(ss.str().c_str());
     else
-        buf->AddQueryStr(ss.str());
+        buf->addQueryStr(ss.str());
 }
 
 void Player::_savePetSpells(QueryBuffer* buf)
 {
     // Remove any existing
     if (buf == nullptr)
-        CharacterDatabase.Execute("DELETE FROM playersummonspells WHERE ownerguid=%u", getGuidLow());
+        CharacterDatabase.execute("DELETE FROM playersummonspells WHERE ownerguid=%u", getGuidLow());
     else
-        buf->AddQuery("DELETE FROM playersummonspells WHERE ownerguid=%u", getGuidLow());
+        buf->addQuery("DELETE FROM playersummonspells WHERE ownerguid=%u", getGuidLow());
 
     // Save summon spells
     for (std::map<uint32_t, std::set<uint32_t> >::iterator itr = m_summonSpells.begin(); itr != m_summonSpells.end(); ++itr)
@@ -13678,9 +14284,9 @@ void Player::_savePetSpells(QueryBuffer* buf)
         for (std::set<uint32_t>::iterator it = itr->second.begin(); it != itr->second.end(); ++it)
         {
             if (buf == nullptr)
-                CharacterDatabase.Execute("INSERT INTO playersummonspells VALUES(%u, %u, %u)", getGuidLow(), itr->first, (*it));
+                CharacterDatabase.execute("INSERT INTO playersummonspells VALUES(%u, %u, %u)", getGuidLow(), itr->first, (*it));
             else
-                buf->AddQuery("INSERT INTO playersummonspells VALUES(%u, %u, %u)", getGuidLow(), itr->first, (*it));
+                buf->addQuery("INSERT INTO playersummonspells VALUES(%u, %u, %u)", getGuidLow(), itr->first, (*it));
         }
     }
 }
@@ -13741,7 +14347,7 @@ void Player::_loadPet(QueryResult* result)
 
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         auto pet = std::make_unique<PetCache>();
         pet->number = fields[1].asUint8();
@@ -13775,10 +14381,7 @@ void Player::_loadPet(QueryResult* result)
         // Also check for invalid pet slot in classic - wotlk
         // Could happen when server changes from cata to wotlk
         if (m_cachedPetSlots.contains(pet->slot)
-#if VERSION_STRING < Cata
-            || (pet->slot >= PET_SLOT_MAX_ACTIVE_SLOT && pet->slot < PET_SLOT_FIRST_STABLE_SLOT)
-#endif
-            )
+            || (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && pet->slot >= PET_SLOT_MAX_ACTIVE_SLOT && pet->slot < PET_SLOT_FIRST_STABLE_SLOT))
         {
             if (pet->type != PET_TYPE_HUNTER)
             {
@@ -13787,9 +14390,8 @@ void Player::_loadPet(QueryResult* result)
                 continue;
             }
 
-#if VERSION_STRING >= Cata
             auto foundNewSlot = false;
-            if (pet->slot < PET_SLOT_FIRST_STABLE_SLOT)
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && pet->slot < PET_SLOT_FIRST_STABLE_SLOT)
             {
                 // Pet is in active slot, try find another active slot
                 const auto freeActiveSlot = findFreeActivePetSlot();
@@ -13801,7 +14403,6 @@ void Player::_loadPet(QueryResult* result)
             }
 
             if (!foundNewSlot)
-#endif
             {
                 // Next try find free stable slot
                 const auto freeStableSlot = findFreeStablePetSlot();
@@ -13831,7 +14432,7 @@ void Player::_loadPet(QueryResult* result)
             m_maxPetNumber = pet->number;
 
         addPetCache(std::move(pet), pet->number);
-    } while (result->NextRow());
+    } while (result->nextRow());
 }
 
 void Player::_loadPetSpells(QueryResult* result)
@@ -13840,11 +14441,11 @@ void Player::_loadPetSpells(QueryResult* result)
     {
         do
         {
-            Field* fields = result->Fetch();
+            Field* fields = result->fetch();
             uint32_t entry = fields[1].asUint32();
             uint32_t spell = fields[2].asUint32();
             addSummonSpell(entry, spell);
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 }
 
@@ -13898,44 +14499,29 @@ void Player::saveToDB(bool newCharacter /* =false */)
 
     // exploration data
     ss << "'";
-    for (uint8_t i = 0; i < WOWPLAYER_EXPLORED_ZONES_COUNT; ++i)
+    for (uint32_t i = 0; i < Version::fieldCount(PlayerField::ExploredZones); ++i)
         ss << getExploredZone(i) << ",";
     ss << "', ";
 
     saveSkills(newCharacter, buf);
+    saveCustomizations(newCharacter, buf);
 
+    // 1.x has no title fields, 2.x one known titles field
+    const bool moreTitleFields = WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK);
     ss << getWatchedFaction() << ", "
-#if VERSION_STRING > Classic
         << getChosenTitle() << ", "
-#else
-        << uint32_t(0) << ", "
-#endif
-
-#if VERSION_STRING > Classic
         << getKnownTitles(0) << ", "
-#else
-        << uint32_t(0) << ", "
-#endif
-
-#if VERSION_STRING < WotLK
-        << uint32_t(0) << ", " << uint32_t(0) << ", "
-#else
-        << getKnownTitles(1) << ", " << getKnownTitles(2) << ", "
-#endif
+        << (moreTitleFields ? getKnownTitles(1) : uint64_t(0)) << ", " << (moreTitleFields ? getKnownTitles(2) : uint64_t(0)) << ", "
         << getCoinage() << ", ";
 
     if (getClass() == MAGE || getClass() == PRIEST || (getClass() == WARLOCK))
         ss << uint32_t(0) << ", "; // make sure ammo slot is 0 for these classes, otherwise it can mess up wand shoot
     else
-#if VERSION_STRING < Cata
         ss << getAmmoId() << ", ";
-#else
-        ss << uint32_t(0) << ", ";
-#endif
 
     ss << getFreePrimaryProfessionPoints() << ", ";
 
-    ss << m_loadHealth << ", " << m_loadMana << ", " << uint32_t(getPvpRank()) << ", " << getPlayerBytes() << ", " << getPlayerBytes2() << ", ";
+    ss << m_loadHealth << ", " << m_loadMana << ", " << uint32_t(getPvpRank()) << ", " << getPlayerBytes() << ", " << getStoredPlayerBytes2() << ", ";
 
     // Remove un-needed and problematic player flags from being saved :p
     if (hasPlayerFlags(PLAYER_FLAG_PARTY_LEADER))
@@ -13953,20 +14539,14 @@ void Player::saveToDB(bool newCharacter /* =false */)
     if (hasPlayerFlags(PLAYER_FLAG_PVP_TOGGLE))
         removePlayerFlags(PLAYER_FLAG_PVP_TOGGLE);
 
-#if VERSION_STRING < WotLK
-    if (hasPlayerFlags(PLAYER_FLAG_FREE_FOR_ALL_PVP))
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && hasPlayerFlags(PLAYER_FLAG_FREE_FOR_ALL_PVP))
         removePlayerFlags(PLAYER_FLAG_FREE_FOR_ALL_PVP);
-#endif
 
-#if VERSION_STRING >= WotLK
-    if (hasPlayerFlags(PLAYER_FLAG_DEVELOPER))
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && hasPlayerFlags(PLAYER_FLAG_DEVELOPER))
         removePlayerFlags(PLAYER_FLAG_DEVELOPER);
-#endif
 
-#if VERSION_STRING == TBC
-    if (hasPlayerFlags(PLAYER_FLAG_SANCTUARY))
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC) && hasPlayerFlags(PLAYER_FLAG_SANCTUARY))
         removePlayerFlags(PLAYER_FLAG_SANCTUARY);
-#endif
 
     ss << getPlayerFlags() << ", " << std::to_string(getEnabledActionBars()) << ", ";
 
@@ -13985,7 +14565,7 @@ void Player::saveToDB(bool newCharacter /* =false */)
 
     ss << "', ";
 
-    ss << m_banned << ", '" << CharacterDatabase.EscapeString(m_banreason) << "', " << uint32_t(UNIXTIME) << ", ";
+    ss << m_banned << ", '" << CharacterDatabase.escapeString(m_banreason) << "', " << uint32_t(UNIXTIME) << ", ";
 
     //online state
     if (getSession()->_loggingOut || newCharacter)
@@ -14032,29 +14612,29 @@ void Player::saveToDB(bool newCharacter /* =false */)
 
     saveReputations(newCharacter, buf);
 
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        saveCurrencies(newCharacter, buf);
+
     // Add player action bars
-#ifdef FT_DUAL_SPEC
-    for (uint8_t s = 0; s < MAX_SPEC_COUNT; ++s)
+    const bool hasDualSpec = WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK);
+    const bool isMopOrLater = WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop);
+    const uint8_t specCount = hasDualSpec ? MAX_SPEC_COUNT : 1;
+
+    for (uint8_t s = 0; s < specCount; ++s)
     {
         ss << "'";
         for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
         {
-            ss << uint32_t(m_specs[s].getActionButton(i).Action) << ","
-                << uint32_t(m_specs[s].getActionButton(i).Type) << ","
-                << uint32_t(m_specs[s].getActionButton(i).Misc) << ",";
+            const auto& button = m_specs[s].getActionButton(i);
+            ss << uint32_t(button.Action) << ","
+                << uint32_t(button.Type) << ","
+                << uint32_t(isMopOrLater ? 0 : button.Misc) << ",";
         }
-        ss << "'" << ", ";
+        ss << "', ";
     }
-#else
-    ss << "'";
-    for (uint8_t i = 0; i < PLAYER_ACTION_BUTTON_COUNT; ++i)
-    {
-        ss << uint32_t(m_spec.getActionButton(i).Action) << ","
-            << uint32_t(m_spec.getActionButton(i).Type) << ","
-            << uint32_t(m_spec.getActionButton(i).Misc) << ",";
-    }
-    ss << "'" << ", " << "''" << ", ";
-#endif
+
+    if (!hasDualSpec)
+        ss << "'', ";
 
     if (!newCharacter)
     {
@@ -14083,42 +14663,36 @@ void Player::saveToDB(bool newCharacter /* =false */)
     ss << uint32_t(getDrunkValue()) << ", ";
 
     // TODO Remove
-#ifdef FT_DUAL_SPEC
-    for (uint8_t s = 0; s < MAX_SPEC_COUNT; ++s)
+    for (uint8_t s = 0; s < specCount; ++s)
     {
         ss << "'";
-        for (uint8_t i = 0; i < GLYPHS_COUNT; ++i)
+        for (uint8_t i = 0; i < getGlyphsCount(); ++i)
             ss << uint32_t(m_specs[s].getGlyph(i)) << ",";
 
         ss << "', '";
         for (const auto& [talentId, rank] : m_specs[s].getTalents())
             ss << uint32_t(talentId) << "," << uint32_t(rank) << ",";
 
-        ss << "'" << ", ";
+        ss << "', ";
     }
-#else
-    ss << "'', '";
-    for (const auto& [talentId, rank] : m_spec.getTalents())
-        ss << talentId << "," << rank << ",";
 
-    ss << "', '', '', ";
-#endif
+    if (!hasDualSpec)
+    {
+        ss << "'";
+        for (uint8_t i = 0; i < getGlyphsCount(); ++i)
+            ss << uint32_t(0) << ",";
+
+        ss << "', '', ";
+    }
 
     ss << uint32_t(m_talentSpecsCount) << ", " << uint32_t(m_talentActiveSpec) << ", ";
 
     ss << "'";
-#ifdef FT_DUAL_SPEC
-    ss << uint32_t(m_specs[SPEC_PRIMARY].getTalentPoints()) << " " << uint32_t(m_specs[SPEC_SECONDARY].getTalentPoints());
-#else
-    ss << uint32_t(m_spec.getTalentPoints()) << " 0";
-#endif
+    ss << uint32_t(m_specs[SPEC_PRIMARY].getTalentPoints()) << " "
+        << uint32_t(hasDualSpec ? m_specs[SPEC_SECONDARY].getTalentPoints() : 0);
     ss << "'" << ", ";
 
-#if VERSION_STRING < Cata
-    ss << "'" << uint32_t(0) << "', ";
-#else
     ss << "'" << uint32_t(m_FirstTalentTreeLock) << "', ";
-#endif
 
     ss << "'" << m_phase << "', ";
 
@@ -14133,7 +14707,7 @@ void Player::saveToDB(bool newCharacter /* =false */)
     if (saveData)
     {
         ss << "'";
-        for (uint32_t offset = getSizeOfStructure(WoWObject); offset < getSizeOfStructure(WoWPlayer); offset++)
+        for (uint32_t offset = Version::layouts().object.valueCount(); offset < Version::layouts().player.valueCount(); offset++)
             ss << uint32_t(m_uint32Values[offset]) << ";";
         ss << "'" << ", ";
     }
@@ -14149,20 +14723,33 @@ void Player::saveToDB(bool newCharacter /* =false */)
 
     ss << ", ";
 
-    ss << uint32_t(this->hasWonRbgToday()) << ", " << uint32_t(m_dungeonDifficulty) << ", " << uint32_t(m_raidDifficulty);
+    ss << uint32_t(this->hasWonRbgToday()) << ", " << uint32_t(m_dungeonDifficulty) << ", " << uint32_t(m_raidDifficulty) << ", ";
+
+    ss << "'";
+    ss << uint32_t(m_specs[SPEC_PRIMARY].getSpecializationId()) << " "
+        << uint32_t(hasDualSpec ? m_specs[SPEC_SECONDARY].getSpecializationId() : 0);
+    ss << "'";
+
+    // the build of the client the character is played with, the CharacterBuildUpdater takes it at the start
+    ss << ", " << uint32_t(getSession()->GetClientBuild());
+    ss << ", '" << CharacterDatabase.escapeString(m_surname) << "'";
+
     ss << ")";
 
     if (newCharacter)
-        CharacterDatabase.WaitExecuteNA(ss.str().c_str());
+        CharacterDatabase.waitExecuteNA(ss.str().c_str());
     else
-        buf->AddQueryNA(ss.str().c_str());
+        buf->addQueryNA(ss.str().c_str());
 
     // Save Other related player stuff
 
     // Inventory
     getItemInterface()->mSaveItemsToDatabase(newCharacter, buf);
 
-    getItemInterface()->m_EquipmentSets.SavetoDB(buf);
+    getItemInterface()->m_EquipmentSets.saveToDB(buf);
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        m_cufProfiles->saveToDB(buf);
 
     // save quest progress
     _saveQuestLogEntry(buf);
@@ -14189,12 +14776,12 @@ void Player::saveToDB(bool newCharacter /* =false */)
         _savePetSpells(buf);
     }
     m_nextSave = Util::getMSTime() + worldConfig.getIntRate(INTRATE_SAVE);
-#if VERSION_STRING > TBC
-    m_achievementMgr->saveToDb(buf);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        m_achievementMgr->saveToDb(buf);
+    m_traits->saveToDB(buf);
 
     if (buf)
-        CharacterDatabase.AddQueryBuffer(std::move(bufPtr));
+        CharacterDatabase.addQueryBuffer(std::move(bufPtr));
 }
 
 void Player::_saveQuestLogEntry(QueryBuffer* buf)
@@ -14202,9 +14789,9 @@ void Player::_saveQuestLogEntry(QueryBuffer* buf)
     for (uint32_t removeableQuestId : m_removequests)
     {
         if (buf == nullptr)
-            CharacterDatabase.Execute("DELETE FROM questlog WHERE player_guid=%u AND quest_id=%u", getGuidLow(), removeableQuestId);
+            CharacterDatabase.execute("DELETE FROM questlog WHERE player_guid=%u AND quest_id=%u", getGuidLow(), removeableQuestId);
         else
-            buf->AddQuery("DELETE FROM questlog WHERE player_guid=%u AND quest_id=%u", getGuidLow(), removeableQuestId);
+            buf->addQuery("DELETE FROM questlog WHERE player_guid=%u AND quest_id=%u", getGuidLow(), removeableQuestId);
     }
 
     m_removequests.clear();
@@ -14237,7 +14824,12 @@ namespace PlayerQuery
         DeletedSpells = 14,
         Skills = 15,
         Achievements = 16,
-        AchievementProgress = 17
+        AchievementProgress = 17,
+        CufProfiles = 18,
+        Currencies = 19,
+        Customizations = 20,
+        TraitConfigs = 21,
+        TraitRanks = 22
     };
 }
 
@@ -14245,34 +14837,43 @@ bool Player::loadFromDB(uint32_t guid)
 {
     auto q = std::make_unique<AsyncQuery>(std::make_unique<SQLClassCallbackP0<Player>>(this, &Player::loadFromDBProc));
 
-    q->AddQuery("SELECT * FROM characters WHERE guid = %u AND login_flags = %u", guid, (uint32_t)LOGIN_NO_FLAG); // 0
-    q->AddQuery("SELECT * FROM tutorials WHERE playerId = %u", guid); // 1
-    q->AddQuery("SELECT cooldown_type, cooldown_misc, cooldown_expire_time, cooldown_spellid, cooldown_itemid FROM playercooldowns WHERE player_guid = %u", guid); // 2
-    q->AddQuery("SELECT * FROM questlog WHERE player_guid = %u", guid); // 3
-    q->AddQuery("SELECT * FROM playeritems WHERE ownerguid = %u ORDER BY containerslot ASC", guid); // 4
-    q->AddQuery("SELECT * FROM playerpets WHERE ownerguid = %u ORDER BY petnumber", guid); // 5
-    q->AddQuery("SELECT * FROM playersummonspells where ownerguid = %u ORDER BY entryid", guid); // 6
-    q->AddQuery("SELECT * FROM mailbox WHERE player_guid = %u", guid); // 7
+    q->addQuery("SELECT * FROM characters WHERE guid = %u AND login_flags = %u", guid, (uint32_t)LOGIN_NO_FLAG); // 0
+    q->addQuery("SELECT * FROM tutorials WHERE playerId = %u", guid); // 1
+    q->addQuery("SELECT cooldown_type, cooldown_misc, cooldown_expire_time, cooldown_spellid, cooldown_itemid FROM playercooldowns WHERE player_guid = %u", guid); // 2
+    q->addQuery("SELECT * FROM questlog WHERE player_guid = %u", guid); // 3
+    q->addQuery("SELECT * FROM playeritems WHERE ownerguid = %u ORDER BY containerslot ASC", guid); // 4
+    q->addQuery("SELECT * FROM playerpets WHERE ownerguid = %u ORDER BY petnumber", guid); // 5
+    q->addQuery("SELECT * FROM playersummonspells where ownerguid = %u ORDER BY entryid", guid); // 6
+    q->addQuery("SELECT * FROM mailbox WHERE player_guid = %u", guid); // 7
 
     // social
-    q->AddQuery("SELECT friend_guid, note FROM social_friends WHERE character_guid = %u", guid); // 8
-    q->AddQuery("SELECT character_guid FROM social_friends WHERE friend_guid = %u", guid); // 9
-    q->AddQuery("SELECT ignore_guid FROM social_ignores WHERE character_guid = %u", guid); // 10
+    q->addQuery("SELECT friend_guid, note FROM social_friends WHERE character_guid = %u", guid); // 8
+    q->addQuery("SELECT character_guid FROM social_friends WHERE friend_guid = %u", guid); // 9
+    q->addQuery("SELECT ignore_guid FROM social_ignores WHERE character_guid = %u", guid); // 10
 
 
-    q->AddQuery("SELECT * FROM equipmentsets WHERE ownerguid = %u", guid);  // 11
-    q->AddQuery("SELECT faction, flag, basestanding, standing FROM playerreputations WHERE guid = %u", guid); //12
-    q->AddQuery("SELECT SpellID FROM playerspells WHERE GUID = %u", guid);  // 13
-    q->AddQuery("SELECT SpellID FROM playerdeletedspells WHERE GUID = %u", guid);  // 14
-    q->AddQuery("SELECT SkillID, CurrentValue, MaximumValue FROM playerskills WHERE GUID = %u", guid);  // 15
+    q->addQuery("SELECT * FROM equipmentsets WHERE ownerguid = %u", guid); // 11
+    q->addQuery("SELECT faction, flag, basestanding, standing FROM playerreputations WHERE guid = %u", guid); //12
+    q->addQuery("SELECT SpellID FROM playerspells WHERE GUID = %u", guid); // 13
+    q->addQuery("SELECT SpellID FROM playerdeletedspells WHERE GUID = %u", guid); // 14
+    q->addQuery("SELECT SkillID, CurrentValue, MaximumValue FROM playerskills WHERE GUID = %u", guid); // 15
 
     //Achievements
-    q->AddQuery("SELECT achievement, date FROM character_achievement WHERE guid = '%u'", guid); // 16
-    q->AddQuery("SELECT criteria, counter, date FROM character_achievement_progress WHERE guid = '%u'", guid); // 17
+    q->addQuery("SELECT achievement, date FROM character_achievement WHERE guid = '%u'", guid); // 16
+    q->addQuery("SELECT criteria, counter, date FROM character_achievement_progress WHERE guid = '%u'", guid); // 17
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        q->addQuery("SELECT id, name, frameHeight, frameWidth, sortBy, healthText, boolOptions, topPoint, bottomPoint, leftPoint, topOffset, bottomOffset, leftOffset FROM character_cuf_profiles WHERE ownerguid = %u", guid); // 18
+        q->addQuery("SELECT currency, quantity, weekly_quantity, tracked_quantity, flags FROM character_currency WHERE guid = %u", guid); // 19
+        q->addQuery("SELECT option_id, choice_id FROM character_customizations WHERE guid = %u ORDER BY option_id", guid); // 20
+        q->addQuery("SELECT config_id, kind, subject_id, flags, slot, name FROM character_traits WHERE guid = %u", guid); // 21
+        q->addQuery("SELECT config_id, node_id, choice_id, ranks FROM character_trait_ranks WHERE guid = %u", guid); // 22
+    }
 
     // queue it!
     setGuidLow(guid);
-    CharacterDatabase.QueueAsyncQuery(std::move(q));
+    CharacterDatabase.queueAsyncQuery(std::move(q));
     return true;
 }
 
@@ -14280,158 +14881,305 @@ void Player::loadFromDBProc(QueryResultVector& results)
 {
     auto startTime = Util::TimeNow();
 
-    if (getSession() == nullptr || results.size() < 8)        // should have 8 queryresults for aplayer load.
-    {
-        removePendingPlayer();
+    Field* field = validateLoginQuery(results);
+    if (!field || !initBaseCharacterData(field))
         return;
+
+    // Load achievements before anything else so skills do not duplicate existing DB entries.
+    if (WoW::isServerContentAtLeast(WoW::Expansion::_WotLK))
+    {
+        m_achievementMgr->loadFromDb(
+            getQueryResult(results, PlayerQuery::Achievements),
+            getQueryResult(results, PlayerQuery::AchievementProgress));
     }
 
-    QueryResult* result = results[PlayerQuery::LoginFlags].result.get();
+    setInitialPlayerData();
+    setXp(field[8].asUint32());
+    loadCheatFlags(field[9].asUint32());
+
+    loadFieldsFromString(
+        field[10].asCString(),
+        Version::layouts().player.index(PlayerField::ExploredZones),
+        Version::fieldCount(PlayerField::ExploredZones));
+
+    loadSkills(getQueryResult(results, PlayerQuery::Skills));
+    loadCustomizations(getQueryResult(results, PlayerQuery::Customizations));
+
+    // Builds before 4.x run no trait query.
+    if (results.size() > PlayerQuery::TraitRanks)
+    {
+        m_traits->loadFromDB(
+            getQueryResult(results, PlayerQuery::TraitConfigs),
+            getQueryResult(results, PlayerQuery::TraitRanks));
+    }
+
+    // Default race/class skills of this build; missing ones are added on every login.
+    learnInitialSkills();
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        setInitialPlayerProfessions();
+
+    loadAppearanceAndPosition(field);
+    loadWorldAndLoginState(field);
+    reconcileDeathState(static_cast<DeathState>(field[47].asUint32()));
+
+    std::string taxiNodes(field[60].asStringView());
+    const uint32_t taxiCurrentNode = static_cast<uint32_t>(field[61].asInt32());
+    loadTransportData(field);
+
+    loadDeletedSpells(getQueryResult(results, PlayerQuery::DeletedSpells));
+    loadSpells(getQueryResult(results, PlayerQuery::Spells));
+    loadReputations(getQueryResult(results, PlayerQuery::Reputation));
+
+    if (WoW::isServerContentAtLeast(WoW::Expansion::_Cata))
+        loadCurrencies(getQueryResult(results, PlayerQuery::Currencies));
+
+    const uint8_t specCount = WoW::isServerContentAtLeast(WoW::Expansion::_WotLK) ? MAX_SPEC_COUNT : 1;
+
+    loadActionBars(field, specCount);
+    loadLoginAuras(field[69].asStringView());
+    loadFinishedQuests(field[70].asStringView(), field[71].asStringView());
+    loadHonorAndDrunkState(field);
+    loadSpecsAndTalents(field, specCount);
+    loadMiscFlagsAndSpecs(field);
+
+    HonorHandler::RecalculateHonorFields(this);
+
+    updateGlyphs();
+    for (uint8_t i = 0; i < getGlyphsCount(); ++i)
+        setGlyph(i, m_specs[m_talentActiveSpec].getGlyph(i));
+
+    switch (getClass())
+    {
+        case DEATHKNIGHT:
+        case MAGE:
+            // Their pets are loaded since 3.x.
+            if (!WoW::isServerContentAtLeast(WoW::Expansion::_WotLK))
+                break;
+            [[fallthrough]];
+        case WARLOCK:
+        case HUNTER:
+            _loadPet(getQueryResult(results, PlayerQuery::Pets));
+            _loadPetSpells(getQueryResult(results, PlayerQuery::SummonSpells));
+            break;
+    }
+
+    if (getGuildId())
+        setGuildTimestamp(static_cast<uint32_t>(UNIXTIME));
+
+    loadTutorials();
+    _loadPlayerCooldowns(getQueryResult(results, PlayerQuery::Cooldowns));
+    _loadQuestLogEntry(getQueryResult(results, PlayerQuery::Questlog));
+    getItemInterface()->mLoadItemsFromDatabase(getQueryResult(results, PlayerQuery::Items));
+    getItemInterface()->m_EquipmentSets.loadFromDB(getQueryResult(results, PlayerQuery::EquipmentSets));
+
+    if (WoW::isServerContentAtLeast(WoW::Expansion::_Cata) ||
+        WoW::getServerExpansion() == WoW::Expansion::_WoWForever)
+    {
+        m_cufProfiles->loadFromDB(getQueryResult(results, PlayerQuery::CufProfiles));
+    }
+
+    if (WoW::isServerContentAtLeast(WoW::Expansion::_Cata))
+        loadVoidStorage();
+
+    m_mailBox->Load(getQueryResult(results, PlayerQuery::Mailbox));
+
+    // Group membership is required before instance bindings and login destination are resolved.
+    setPlayerInfoIfNeeded();
+
+    loadBoundInstances();
+    loadInstanceTimeRestrictions();
+    resolveLoginDestination();
+
+    loadFriendList();
+    loadFriendedByOthersList();
+    loadIgnoreList();
+
+    if (hasSkillLine(SKILL_DUAL_WIELD) && !hasSpell(674))
+        removeSkillLine(SKILL_DUAL_WIELD);
+
+    // Must run before fullLogin() adds the player to the world to avoid race conditions.
+    if (WoW::isServerContentAtLeast(WoW::Expansion::_WotLK))
+        m_achievementMgr->updateAllAchievementCriteria();
+
+    auto completeLogin = [this, taxiNodes = std::move(taxiNodes), taxiCurrentNode]() {
+        if (m_session == nullptr)
+            return;
+
+        m_session->fullLogin(this);
+        m_session->m_loggingInPlayer = nullptr;
+
+        if (!isAlive())
+        {
+            if (const auto corpse = (m_WorldMap ? m_WorldMap->getRegistry().getCorpseByOwner(getGuidLow()) : nullptr))
+                setCorpseData(corpse->GetPosition(), corpse->GetMapId());
+            else
+                loadCorpseDataFromDB();
+        }
+
+        if (WoW::isServerContentAtLeast(WoW::Expansion::_TBC))
+            deduplicateUniqueGems();
+
+        restoreTaxiPath(taxiNodes, taxiCurrentNode);
+    };
+
+    if (WorldMap* targetMap = sMapMgr.findWorldMap(GetMapId(), GetInstanceID()))
+        targetMap->queueMapTask(std::move(completeLogin));
+    else
+        completeLogin();
+
+    const auto timeToNow = Util::GetTimeDifferenceToNow(startTime);
+    sLogger.info("Time for playerloading: {} ms", static_cast<uint32_t>(timeToNow));
+}
+
+Field* Player::validateLoginQuery(QueryResultVector& results)
+{
+    if (getSession() == nullptr || results.size() < 8)
+    {
+        removePendingPlayer();
+        return nullptr;
+    }
+
+    QueryResult* result = getQueryResult(results, PlayerQuery::LoginFlags);
     if (!result)
     {
         sLogger.failure("Player login query failed! guid = {}", getGuidLow());
         removePendingPlayer();
-        return;
+        return nullptr;
     }
 
-    const uint32_t fieldcount = 95;
-    if (result->GetFieldCount() != fieldcount)
+    constexpr uint32_t expectedFieldCount = 98;
+    if (result->getFieldCount() != expectedFieldCount)
     {
-        sLogger.failure("Expected {} fields from the database, but received {}!  You may need to update your character database.", fieldcount, uint32_t(result->GetFieldCount()));
+        sLogger.failure("Expected {} fields from the database, but received {}! You may need to update your character database.",
+                        expectedFieldCount, uint32_t(result->getFieldCount()));
         removePendingPlayer();
-        return;
+        return nullptr;
     }
 
-    Field* field = result->Fetch();
+    Field* field = result->fetch();
+    if (!field)
+    {
+        removePendingPlayer();
+        return nullptr;
+    }
+
     if (field[1].asUint32() != m_session->GetAccountId())
     {
-        sCheatLog.writefromsession(m_session, "player tried to load character not belonging to them (guid %u, on account %u)",
-            field[0].asUint32(), field[1].asUint32());
+        sCheatLog.writefromsession(m_session, "Attempted to load character not owned by account. Character GUID: {}, Account: {}.",
+                                   field[0].asUint32(), field[1].asUint32());
         removePendingPlayer();
-        return;
+        return nullptr;
     }
 
-    uint32_t banned = field[34].asUint32();
-    if (banned && (banned < 100 || banned >(uint32_t)UNIXTIME))
+    // field[33] holds the ban expiration timestamp (field[34] is banreason).
+    const uint32_t banned = field[33].asUint32();
+    if (banned && (banned < 100 || banned > static_cast<uint32_t>(UNIXTIME)))
     {
         removePendingPlayer();
-        return;
+        return nullptr;
     }
 
-    m_name = field[2].asCString();
+    return field;
+}
 
-    // Load race/class from fields
+bool Player::initBaseCharacterData(Field* field)
+{
+    m_name = field[2].asCString();
+    m_surname = field[97].asCString();
+
     setRace(field[3].asUint8());
     setClass(field[4].asUint8());
     setGender(field[5].asUint8());
-    uint32_t cfaction = field[6].asUint32();
 
-    // set race dbc
     m_dbcRace = sChrRacesStore.lookupEntry(getRace());
     m_dbcClass = sChrClassesStore.lookupEntry(getClass());
     if (!m_dbcClass || !m_dbcRace)
     {
-        // bad character
-        sLogger.failure("guid {} failed to login, no race or class dbc found. (race {} class {})", getGuidLow(), (unsigned int)getRace(), (unsigned int)getClass());
+        sLogger.failure("guid {} failed to login, no race or class dbc found. (race {} class {})",
+                        getGuidLow(), static_cast<unsigned int>(getRace()), static_cast<unsigned int>(getClass()));
         removePendingPlayer();
-        return;
+        return false;
     }
 
-    if (m_dbcRace->team_id == 7)
-        m_bgTeam = m_team = 0;
-    else
-        m_bgTeam = m_team = 1;
+    m_bgTeam = m_team = (m_dbcRace->teamId == 7) ? 0 : 1;
 
     initialiseNoseLevel();
+    setPowerType(static_cast<uint8_t>(m_dbcClass->powerType));
 
-    // set power type
-    setPowerType(static_cast<uint8_t>(m_dbcClass->power_type));
-
-    // obtain player create m_playerCreateInfo
     m_playerCreateInfo = sMySQLStore.getPlayerCreateInfo(getRace(), getClass());
     if (m_playerCreateInfo == nullptr)
     {
         sLogger.failure("player guid {} has no playerCreateInfo!", getGuidLow());
         removePendingPlayer();
-        return;
+        return false;
     }
 
-    // set level
+    // Level was already adjusted by CharacterBuildUpdater if a level squish lies between.
     setLevel(field[7].asUint32());
 
-    // obtain level/stats information
     m_levelInfo = sObjectMgr.getLevelInfo(getRace(), getClass(), getLevel());
-
     if (!m_levelInfo)
     {
-        sLogger.failure("guid {} level {} class {} race {} levelinfo not found!", getGuidLow(), getLevel(), (unsigned int)getClass(), (unsigned int)getRace());
+        sLogger.failure("guid {} level {} class {} race {} levelinfo not found!",
+                        getGuidLow(), getLevel(), static_cast<unsigned int>(getClass()), static_cast<unsigned int>(getRace()));
         removePendingPlayer();
-        return;
+        return false;
     }
 
-#if VERSION_STRING > TBC
-    // load achievements before anything else otherwise skills would complete achievements already in the DB, leading to duplicate achievements and criterias(like achievement=126).
-    m_achievementMgr->loadFromDb(results[PlayerQuery::Achievements].result.get(), results[PlayerQuery::AchievementProgress].result.get());
-#endif
+    return true;
+}
 
-    setInitialPlayerData();
-
-    // set xp
-    setXp(field[8].asUint32());
-
-    // Load active cheats
-    uint32_t active_cheats = field[9].asUint32();
-    if (active_cheats & PLAYER_CHEAT_COOLDOWN)
+void Player::loadCheatFlags(uint32_t activeCheats)
+{
+    if (activeCheats & PLAYER_CHEAT_COOLDOWN)
         m_cheats.hasCooldownCheat = true;
-    if (active_cheats & PLAYER_CHEAT_CAST_TIME)
+    if (activeCheats & PLAYER_CHEAT_CAST_TIME)
         m_cheats.hasCastTimeCheat = true;
-    if (active_cheats & PLAYER_CHEAT_GOD_MODE)
+    if (activeCheats & PLAYER_CHEAT_GOD_MODE)
         m_cheats.hasGodModeCheat = true;
-    if (active_cheats & PLAYER_CHEAT_POWER)
+    if (activeCheats & PLAYER_CHEAT_POWER)
         m_cheats.hasPowerCheat = true;
-    if (active_cheats & PLAYER_CHEAT_FLY)
+    if (activeCheats & PLAYER_CHEAT_FLY)
         m_cheats.hasFlyCheat = true;
-    if (active_cheats & PLAYER_CHEAT_AURA_STACK)
+    if (activeCheats & PLAYER_CHEAT_AURA_STACK)
         m_cheats.hasAuraStackCheat = true;
-    if (active_cheats & PLAYER_CHEAT_ITEM_STACK)
+    if (activeCheats & PLAYER_CHEAT_ITEM_STACK)
         m_cheats.hasItemStackCheat = true;
-    if (active_cheats & PLAYER_CHEAT_TRIGGERPASS)
+    if (activeCheats & PLAYER_CHEAT_TRIGGERPASS)
         m_cheats.hasTriggerpassCheat = true;
-    if (active_cheats & PLAYER_CHEAT_TAXI)
+    if (activeCheats & PLAYER_CHEAT_TAXI)
         m_cheats.hasTaxiCheat = true;
+}
 
-    // Process exploration data.
-    loadFieldsFromString(field[10].asCString(), getOffsetForStructuredField(WoWPlayer, explored_zones), WOWPLAYER_EXPLORED_ZONES_COUNT); //10
+void Player::loadCustomizations(QueryResult* result)
+{
+    m_customizations.clear();
+    if (!result)
+        return;
 
-    loadSkills(results[PlayerQuery::Skills].result.get());
-
-    if (m_firstLogin || m_skills.empty())
+    do
     {
-        // no skills - reset to defaults
-        learnInitialSkills();
-    }
+        Field* customizationFields = result->fetch();
+        m_customizations.push_back({customizationFields[0].asUint32(), customizationFields[1].asUint32()});
+    } while (result->nextRow());
+}
 
-#if VERSION_STRING >= Cata
-    setInitialPlayerProfessions();
-#endif
+void Player::loadAppearanceAndPosition(Field* field)
+{
+    const uint32_t customFaction = field[6].asUint32();
 
-    // set the rest of the stuff
     setWatchedFaction(field[11].asUint32());
-#if VERSION_STRING > Classic
     setChosenTitle(field[12].asUint32());
     setKnownTitles(0, field[13].asUint64());
-#if VERSION_STRING > TBC
-    setKnownTitles(1, field[14].asUint64());
-    setKnownTitles(2, field[15].asUint64());
-#endif
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        setKnownTitles(1, field[14].asUint64());
+        setKnownTitles(2, field[15].asUint64());
+    }
 
     setCoinage(field[16].asUint32());
-
-#if VERSION_STRING < Cata
     setAmmoId(field[17].asUint32());
-#endif
-
     setFreePrimaryProfessionPoints(field[18].asUint32());
 
     m_loadHealth = field[19].asUint32();
@@ -14441,11 +15189,26 @@ void Player::loadFromDBProc(QueryResultVector& results)
     sLogger.debug("Player level {}, health {}, mana {} loaded from db!", getLevel(), m_loadHealth, m_loadMana);
 
     setPvpRank(field[21].asUint8());
-
     setPlayerBytes(field[22].asUint32());
-    setPlayerBytes2(field[23].asUint32());
+
+    if (WoW::isServerExpansion(WoW::Expansion::_Legion))
+    {
+        // Stored bytes keep the MoP order (facial features, -, bank slots, rest state); 7.x uses separate fields.
+        const uint32_t storedBytes2 = field[23].asUint32();
+        setFacialFeatures(static_cast<uint8_t>(storedBytes2 & 0xFF));
+        setBankSlots(static_cast<uint8_t>((storedBytes2 >> 16) & 0xFF));
+        setRestState(static_cast<uint8_t>((storedBytes2 >> 24) & 0xFF));
+    }
+    else
+    {
+        setPlayerBytes2(field[23].asUint32());
+    }
 
     setPlayerGender(getGender());
+
+    // Characters without stored customization rows derive them from legacy look bytes.
+    if (m_customizations.empty())
+        refreshCustomizationsFromLook();
 
     setPlayerFlags(field[24].asUint32());
     setEnabledActionBars(field[25].asUint8());
@@ -14459,55 +15222,47 @@ void Player::loadFromDBProc(QueryResultVector& results)
     m_zoneId = field[31].asUint32();
     setZoneId(m_zoneId);
 
-    // Initialize 'normal' fields
     setScale(1.0f);
-#if VERSION_STRING > TBC
     setHoverHeight(1.0f);
-#endif
-
     setBoundingRadius(0.388999998569489f);
     setCombatReach(1.5f);
 
     setInitialDisplayIds(getGender(), getRace());
-
     eventModelChange();
 
-    if (const auto raceEntry = sChrRacesStore.lookupEntry(getRace()))
-        setFaction(raceEntry->faction_id);
-    else
-        setFaction(0);
+    setFaction(m_dbcRace->factionId);
 
-    if (cfaction)
+    if (customFaction)
     {
-        setFaction(cfaction);
-        // re-calculate team
-        switch (cfaction)
+        setFaction(customFaction);
+        switch (customFaction)
         {
-        case 1:     // human
-        case 3:     // dwarf
-        case 4:     // ne
-        case 8:     // gnome
-        case 927:   // draenei
-            m_team = m_bgTeam = 0;
-            break;
-        case 2:     // orc
-        case 5:     // undead
-        case 6:     // tauren
-        case 9:     // troll
-        case 914:   // bloodelf
-            m_team = m_bgTeam = 1;
-            break;
+            case 1: // human
+            case 3: // dwarf
+            case 4: // night elf
+            case 8: // gnome
+            case 927: // draenei
+                m_team = m_bgTeam = 0;
+                break;
+            case 2: // orc
+            case 5: // undead
+            case 6: // tauren
+            case 9: // troll
+            case 914: // blood elf
+                m_team = m_bgTeam = 1;
+                break;
         }
     }
+}
 
-    // Load Taxis From Database
+void Player::loadWorldAndLoginState(Field* field)
+{
     m_taxi->loadTaxiMask(field[32].asCString());
     initTaxiNodesForLevel();
 
-    m_banned = field[33].asUint32();      //Character ban
+    m_banned = field[33].asUint32();
     m_banreason = field[34].asCString();
     m_timeLogoff = field[35].asUint32();
-    //field[36].GetUInt32();    online
 
     setBindPoint(field[37].asFloat(), field[38].asFloat(), field[39].asFloat(), field[40].asFloat(), field[41].asUint32(), field[42].asUint32());
 
@@ -14515,189 +15270,215 @@ void Player::loadFromDBProc(QueryResultVector& results)
     m_restState = field[44].asUint8();
     m_restAmount = field[45].asUint32();
 
+    uint32_t playedTime[2] = {0, 0};
+    (void)parseSpaceSeparatedPair(field[46].asCString(), playedTime, false);
+    m_playedTime[0] = playedTime[0];
+    m_playedTime[1] = playedTime[1];
 
-    std::string tmpStr = field[46].asCString();
-    m_playedTime[0] = (uint32_t)atoi(strtok((char*)tmpStr.c_str(), " "));
-    m_playedTime[1] = (uint32_t)atoi(strtok(nullptr, " "));
-
-    m_deathState = (DeathState)field[47].asUint32();
     m_talentResetsCount = field[48].asUint32();
     m_firstLogin = field[49].asBool();
     m_loginFlag = field[50].asUint32();
-    m_arenaPoints = field[51].asUint32();
-    if (m_arenaPoints > worldConfig.limit.maxArenaPoints)
-    {
-        std::stringstream dmgLog;
-        dmgLog << "has over " << worldConfig.limit.maxArenaPoints << " arena points " << m_arenaPoints;
-        sCheatLog.writefromsession(m_session, dmgLog.str().c_str());
-
-        if (worldConfig.limit.broadcastMessageToGmOnExceeding)          // report to online GMs
-            sendReportToGmMessage(getName(), dmgLog.str());
-
-        if (worldConfig.limit.disconnectPlayerForExceedingLimits)
-        {
-            m_session->Disconnect();
-        }
-        m_arenaPoints = worldConfig.limit.maxArenaPoints;
-    }
+    m_arenaPoints = clampPointLimit(field[51].asUint32(), worldConfig.limit.maxArenaPoints, "arena");
 
     initialiseCharters();
-
     initialiseArenaTeam();
 
     m_stableSlotCount = static_cast<uint8_t>(field[52].asUint32());
     m_instanceId = field[53].asUint32();
 
     setBGEntryPoint(field[55].asFloat(), field[56].asFloat(), field[57].asFloat(), field[58].asFloat(), field[54].asUint32(), field[59].asUint32());
+}
 
-    std::string taxi_nodes = field[60].asCString();
-    uint32_t taxi_currentNode = field[61].asInt32();
+void Player::reconcileDeathState(DeathState persistedState)
+{
+    m_deathState = persistedState;
 
-    uint32_t transportGuid = field[62].asUint32();
-    float transportX = field[63].asFloat();
-    float transportY = field[64].asFloat();
-    float transportZ = field[65].asFloat();
-    float transportO = field[66].asFloat();
+    // Corpse persistence is authoritative after releasing spirit; PLAYER_FLAG_DEATH_WORLD_ENABLE
+    // is only the visual/runtime flag and may be stale if saving was skipped.
+    clearCorpseData();
+    const bool hasPersistentCorpse = loadCorpseDataFromDB();
+    bool persistDeathStateRepair = false;
 
-    if (transportGuid != 0)
-        obj_movement_info.setTransportData(transportGuid, transportX, transportY, transportZ, transportO, 0, 0);
-    else
-        obj_movement_info.clearTransportData();
-
-    loadDeletedSpells(results[PlayerQuery::DeletedSpells].result.get());
-
-    loadSpells(results[PlayerQuery::Spells].result.get());
-
-    loadReputations(results[PlayerQuery::Reputation].result.get());
-
-    // Load saved actionbars
-    uint32_t Counter = 0;
-    char* start = nullptr;
-    char* end = nullptr;
-#if VERSION_STRING > TBC
-    for (uint8_t s = 0; s < MAX_SPEC_COUNT; ++s)
+    if (hasPersistentCorpse)
     {
-        start = (char*)field[67 + s].asCString();
-        Counter = 0;
-        while (Counter < PLAYER_ACTION_BUTTON_COUNT)
+        if (m_deathState != CORPSE)
         {
-            if (start == nullptr)
-                break;
+            m_deathState = CORPSE;
+            persistDeathStateRepair = true;
+        }
 
-            end = strchr(start, ',');
-            if (!end)
-                break;
-            *end = 0;
-            m_specs[0 + s].getActionButton(Counter).Action = std::stoul(start);
-            start = end + 1;
-            end = strchr(start, ',');
-            if (!end)
-                break;
-            *end = 0;
-            m_specs[0 + s].getActionButton(Counter).Type = static_cast<uint8_t>(std::stoul(start));
-            start = end + 1;
-            end = strchr(start, ',');
-            if (!end)
-                break;
-            *end = 0;
-            m_specs[0 + s].getActionButton(Counter).Misc = static_cast<uint8_t>(std::stoul(start));
-            start = end + 1;
-
-            Counter++;
+        if (!hasPlayerFlags(PLAYER_FLAG_DEATH_WORLD_ENABLE))
+        {
+            addPlayerFlags(PLAYER_FLAG_DEATH_WORLD_ENABLE);
+            persistDeathStateRepair = true;
         }
     }
-#else
+    else if (m_deathState != JUST_DIED)
     {
-        auto& spec = m_spec;
-
-        start = (char*)field[67].asCString();
-        Counter = 0;
-        while (Counter < PLAYER_ACTION_BUTTON_COUNT)
+        // JUST_DIED legitimately has no corpse until the player releases spirit.
+        if (m_deathState != ALIVE)
         {
-            if (start == nullptr)
-                break;
+            m_deathState = ALIVE;
+            persistDeathStateRepair = true;
+        }
 
-            end = strchr(start, ',');
-            if (!end)
-                break;
-            *end = 0;
-            spec.getActionButton(Counter).Action = (uint32_t)std::stoul(start);
-            start = end + 1;
-            end = strchr(start, ',');
-            if (!end)
-                break;
-            *end = 0;
-            spec.getActionButton(Counter).Type = (uint8_t)std::stoul(start);
-            start = end + 1;
-            end = strchr(start, ',');
-            if (!end)
-                break;
-            *end = 0;
-            spec.getActionButton(Counter).Misc = (uint8_t)std::stoul(start);
-            start = end + 1;
-
-            Counter++;
+        if (hasPlayerFlags(PLAYER_FLAG_DEATH_WORLD_ENABLE))
+        {
+            removePlayerFlags(PLAYER_FLAG_DEATH_WORLD_ENABLE);
+            persistDeathStateRepair = true;
         }
     }
-#endif
+
+    if (persistDeathStateRepair)
+    {
+        CharacterDatabase.execute(
+            "UPDATE characters SET deathstate = %u, player_flags = %u WHERE guid = %u",
+            static_cast<uint32_t>(m_deathState), getPlayerFlags(), getGuidLow());
+    }
+}
+
+uint32_t Player::clampPointLimit(uint32_t value, uint32_t maxLimit, std::string_view pointName)
+{
+    if (value <= maxLimit)
+        return value;
+
+    const auto message = fmt::format("Has over {} {} points {}.", maxLimit, pointName, value);
+    sCheatLog.writefromsession(m_session, "{}", message);
+
+    if (worldConfig.limit.broadcastMessageToGmOnExceeding)
+        sendReportToGmMessage(getName(), message);
+
+    if (worldConfig.limit.disconnectPlayerForExceedingLimits)
+        m_session->Disconnect();
+
+    return maxLimit;
+}
+
+void Player::loadTransportData(Field* field)
+{
+    const uint32_t transportEntry = field[62].asUint32();
+    const float transportX = field[63].asFloat();
+    const float transportY = field[64].asFloat();
+    const float transportZ = field[65].asFloat();
+    const float transportO = field[66].asFloat();
+
+    if (transportEntry != 0)
+    {
+        if (const auto transporter = sTransportHandler.getTransporterByEntry(transportEntry))
+        {
+            obj_movement_info.setTransportData(transporter->GetNewGUID(), transportX, transportY, transportZ, transportO, 0, 0);
+            return;
+        }
+    }
+
+    obj_movement_info.clearTransportData();
+}
+
+void Player::loadActionBars(Field* field, uint8_t specCount)
+{
+    const bool isMopOrLater = WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop);
+
+    for (uint8_t s = 0; s < specCount; ++s)
+    {
+        std::string_view remaining = field[67 + s].asCString();
+        uint8_t counter = 0;
+
+        while (counter < PLAYER_ACTION_BUTTON_COUNT)
+        {
+            std::string_view actionToken, typeToken, miscToken;
+            if (!nextTerminatedToken(remaining, ',', actionToken) ||
+                !nextTerminatedToken(remaining, ',', typeToken) ||
+                !nextTerminatedToken(remaining, ',', miscToken))
+            {
+                break;
+            }
+
+            uint32_t action = 0;
+            uint32_t type = 0;
+            uint32_t misc = 0;
+            if (!parseUint32(actionToken, action) || !parseUint32(typeToken, type))
+                break;
+            if (!isMopOrLater && !parseUint32(miscToken, misc))
+                break;
+
+            auto& button = m_specs[s].getActionButton(counter);
+            button.Action = action;
+            button.Type = isMopOrLater ? type : static_cast<uint8_t>(type);
+            if (!isMopOrLater)
+                button.Misc = static_cast<uint8_t>(misc);
+
+            ++counter;
+        }
+    }
 
     if (m_firstLogin)
     {
-        for (const auto itr : m_playerCreateInfo->actionbars)
+        for (const auto& itr : m_playerCreateInfo->actionbars)
             setActionButton(itr.button, itr.action, itr.type, itr.misc);
     }
+}
 
-    //////////////////////////////////////////////////////////////////////////////////////////
-    // Parse saved buffs
-    std::istringstream savedPlayerBuffsStream(field[69].asCString());
-    std::string auraId, auraDuration, auraPositivValue, auraCharges;
-
-    while (std::getline(savedPlayerBuffsStream, auraId, ','))
+void Player::loadLoginAuras(std::string_view raw)
+{
+    while (!raw.empty())
     {
-        LoginAura la;
-        la.id = std::stoul(auraId.c_str());
+        std::string_view idToken, durToken, positiveToken, chargesToken;
+        if (!nextTokenAllowLast(raw, ',', idToken) ||
+            !nextTokenAllowLast(raw, ',', durToken) ||
+            !nextTokenAllowLast(raw, ',', positiveToken) ||
+            !nextTokenAllowLast(raw, ',', chargesToken))
+        {
+            break;
+        }
 
-        std::getline(savedPlayerBuffsStream, auraDuration, ',');
-        la.dur = std::stoul(auraDuration.c_str());
+        uint32_t id = 0;
+        uint32_t dur = 0;
+        uint32_t charges = 0;
+        if (!parseUint32(idToken, id) || !parseUint32(durToken, dur) || !parseUint32(chargesToken, charges))
+            break;
 
-        std::getline(savedPlayerBuffsStream, auraPositivValue, ',');
-        la.positive = auraPositivValue.empty() ? false : true;
-
-        std::getline(savedPlayerBuffsStream, auraCharges, ',');
-        la.charges = std::stoul(auraCharges.c_str());
+        LoginAura la{};
+        la.id = id;
+        la.dur = dur;
+        // Preserves legacy behavior; confirm whether saveToDB writes "" or "0" for negative auras.
+        la.positive = !positiveToken.empty();
+        la.charges = charges;
 
         m_loginAuras.push_back(la);
     }
+}
 
-    // Load saved finished quests
+void Player::loadFinishedQuests(std::string_view finishedRaw, std::string_view dailiesRaw)
+{
+    std::string_view token;
 
-    start = (char*)field[70].asCString();
-    while (true)
+    while (nextTerminatedToken(finishedRaw, ',', token))
     {
-        end = strchr(start, ',');
-        if (!end)break;
-        *end = 0;
-        const uint32_t questEntry = std::stoul(start);
+        uint32_t questEntry = 0;
+        if (!parseUint32(token, questEntry))
+            continue;
+
         m_finishedQuests.insert(questEntry);
 
-        // Load talent points from finished quests
-        auto questProperties = sMySQLStore.getQuestProperties(questEntry);
-        if (questProperties != nullptr && questProperties->rewardtalents > 0)
+        if (const auto* questProperties = sMySQLStore.getQuestProperties(questEntry);
+            questProperties != nullptr && questProperties->rewardtalents > 0)
+        {
             m_talentPointsFromQuests += questProperties->rewardtalents;
-
-        start = end + 1;
+        }
     }
 
-    start = (char*)field[71].asCString();
-    while (true)
+    while (nextTerminatedToken(dailiesRaw, ',', token))
     {
-        end = strchr(start, ',');
-        if (!end) break;
-        *end = 0;
-        m_finishedDailies.insert(std::stoul(start));
-        start = end + 1;
-    }
+        uint32_t questEntry = 0;
+        if (!parseUint32(token, questEntry))
+            continue;
 
+        m_finishedDailies.insert(questEntry);
+    }
+}
+
+void Player::loadHonorAndDrunkState(Field* field)
+{
     m_honorRolloverTime = field[72].asUint32();
     m_killsToday = field[73].asUint32();
     m_killsYesterday = field[74].asUint32();
@@ -14705,312 +15486,246 @@ void Player::loadFromDBProc(QueryResultVector& results)
 
     m_honorToday = field[76].asUint32();
     m_honorYesterday = field[77].asUint32();
-    m_honorPoints = field[78].asUint32();
-    if (m_honorPoints > worldConfig.limit.maxHonorPoints)
-    {
-        std::stringstream dmgLog;
-        dmgLog << "has over " << worldConfig.limit.maxHonorPoints << " honor points " << m_honorPoints;
-
-        sCheatLog.writefromsession(m_session, dmgLog.str().c_str());
-
-        if (worldConfig.limit.broadcastMessageToGmOnExceeding)
-            sendReportToGmMessage(getName(), dmgLog.str());
-
-        if (worldConfig.limit.disconnectPlayerForExceedingLimits)
-            m_session->Disconnect();
-
-        m_honorPoints = worldConfig.limit.maxHonorPoints;
-    }
+    m_honorPoints = clampPointLimit(field[78].asUint32(), worldConfig.limit.maxHonorPoints, "honor");
 
     rolloverHonor();
 
-    // Load drunk value and calculate sobering. after 15 minutes logged out, the player will be sober again
-    uint32_t timediff = (uint32_t)UNIXTIME - m_timeLogoff;
-    uint32_t soberFactor;
-    if (timediff > 900)
-        soberFactor = 0;
-    else
-        soberFactor = 1 - timediff / 900;
+    // After 15 minutes logged out, the player is completely sober again.
+    constexpr uint64_t soberTimeSeconds = 900;
+    const uint64_t now = static_cast<uint64_t>(UNIXTIME);
+    const uint64_t timeDiff = now > m_timeLogoff ? now - m_timeLogoff : 0;
+    const double soberFactor = timeDiff >= soberTimeSeconds
+                                   ? 0.0
+                                   : 1.0 - (static_cast<double>(timeDiff) / static_cast<double>(soberTimeSeconds));
 
-    setServersideDrunkValue(uint16_t(soberFactor * field[79].asUint32()));
+    const double drunkValue = std::min<double>(
+        soberFactor * static_cast<double>(field[79].asUint32()),
+        static_cast<double>(std::numeric_limits<uint16_t>::max()));
+    setServersideDrunkValue(static_cast<uint16_t>(drunkValue));
+}
 
-#if VERSION_STRING > TBC
-    for (uint8_t s = 0; s < MAX_SPEC_COUNT; ++s)
+void Player::loadSpecsAndTalents(Field* field, uint8_t specCount)
+{
+    for (uint8_t s = 0; s < specCount; ++s)
     {
-        start = (char*)field[80 + 2 * s].asCString();
-        uint8_t glyphid = 0;
-        while (glyphid < GLYPHS_COUNT)
+        std::string_view glyphsRemaining = field[80 + 2 * s].asCString();
+        uint8_t glyphId = 0;
+        std::string_view glyphToken;
+        while (glyphId < getGlyphsCount() && nextTerminatedToken(glyphsRemaining, ',', glyphToken))
         {
-            end = strchr(start, ',');
-            if (!end)break;
-            *end = 0;
-            m_specs[s].setGlyph(static_cast<uint16_t>(std::stoul(start)), glyphid);
-            ++glyphid;
-            start = end + 1;
+            uint32_t glyph = 0;
+            if (!parseUint32(glyphToken, glyph))
+                break;
+
+            m_specs[s].setGlyph(static_cast<uint16_t>(glyph), glyphId);
+            ++glyphId;
         }
 
-        //Load talents for spec
-        start = (char*)field[81 + 2 * s].asCString();
-        while (end != nullptr)
+        std::string_view talentsRemaining = field[81 + 2 * s].asCString();
+        std::string_view talentIdToken, rankToken;
+        while (nextTerminatedToken(talentsRemaining, ',', talentIdToken) &&
+            nextTerminatedToken(talentsRemaining, ',', rankToken))
         {
-            end = strchr(start, ',');
-            if (!end)
+            uint32_t talentId = 0;
+            uint32_t rank = 0;
+            if (!parseUint32(talentIdToken, talentId) || !parseUint32(rankToken, rank))
                 break;
-            *end = 0;
-            uint32_t talentid = std::stoul(start);
-            start = end + 1;
 
-            end = strchr(start, ',');
-            if (!end)
-                break;
-            *end = 0;
-            uint8_t rank = static_cast<uint8_t>(std::stoul(start));
-            start = end + 1;
-
-            m_specs[s].addTalent(talentid, rank);
+            m_specs[s].addTalent(talentId, static_cast<uint8_t>(rank));
         }
     }
-#else
-    {
-        auto& spec = m_spec;
-
-        //Load talents for spec	
-        start = (char*)field[81].asCString();  // talents1
-        while (end != nullptr)
-        {
-            end = strchr(start, ',');
-            if (!end)
-                break;
-            *end = 0;
-            uint32_t talentid = std::stoul(start);
-            start = end + 1;
-
-            end = strchr(start, ',');
-            if (!end)
-                break;
-            *end = 0;
-            uint8_t rank = static_cast<uint8_t>(std::stoul(start));
-            start = end + 1;
-
-            spec.addTalent(talentid, rank);
-        }
-    }
-#endif
 
     m_talentSpecsCount = field[84].asUint8();
     m_talentActiveSpec = field[85].asUint8();
-
-#if VERSION_STRING > TBC
+    if (m_talentActiveSpec >= specCount)
     {
-        if (auto talentPoints = field[86].asCString())
+        sLogger.failure("Player guid {} has invalid active spec {} (specCount {}); clamping to 0.",
+                        getGuidLow(), m_talentActiveSpec, specCount);
+        m_talentActiveSpec = 0;
+    }
+
+    if (const char* talentPointsRaw = field[86].asCString())
+    {
+        uint32_t tps[2] = {0, 0};
+        (void)parseSpaceSeparatedPair(talentPointsRaw, tps, true);
+
+        if (WoW::isServerContentBefore(WoW::Expansion::_WotLK))
         {
-            uint32_t tps[2] = { 0,0 };
-
-            auto talentPointsVector = AscEmu::Util::Strings::split(talentPoints, " ");
-            for (uint8_t i = 0; i < 2; ++i)
-                tps[i] = std::stoi(talentPointsVector[i]);
-
+            getActiveSpec().setTalentPoints(tps[0]);
+        }
+        else if (WoW::isServerContentAtLeast(WoW::Expansion::_WotLK))
+        {
             m_specs[SPEC_PRIMARY].setTalentPoints(tps[0]);
             m_specs[SPEC_SECONDARY].setTalentPoints(tps[1]);
         }
-#if VERSION_STRING < Cata
-        setFreeTalentPoints(getActiveSpec().getTalentPoints());
-#endif
     }
-#else
-    {
-        if (auto talentPoints = field[86].asCString())
-        {
-            uint32_t tps[2] = { 0,0 };
 
-            auto talentPointsVector = AscEmu::Util::Strings::split(talentPoints, " ");
-            for (uint8_t i = 0; i < 2; ++i)
-                tps[i] = std::stoi(talentPointsVector[i]);
-
-            m_spec.setTalentPoints(tps[0]);
-        }
-
+    if (WoW::isServerContentBefore(WoW::Expansion::_Cata))
         setFreeTalentPoints(getActiveSpec().getTalentPoints());
-    }
-#endif
+    else if (WoW::isServerContentAtLeast(WoW::Expansion::_Cata))
+        m_FirstTalentTreeLock = field[87].asUint32();
+}
 
-#if VERSION_STRING >= Cata
-    m_FirstTalentTreeLock = field[87].asUint32(); // Load First Set Talent Tree
-#endif
-
-    m_phase = field[88].asUint32(); //Load the player's last phase
-
-    uint32_t xpfield = field[89].asUint32();
-
-    if (xpfield == 0)
-        m_isXpGainAllowed = false;
-    else
-        m_isXpGainAllowed = true;
-
-    //field[90].GetString();    //skipping data
-
-    if (field[91].asUint32() == 1)
-        m_resetTalents = true;
-    else
-        m_resetTalents = false;
-
-    // Load player's RGB daily data
-    if (field[92].asUint32() == 1)
-        m_hasWonRbgToday = true;
-    else
-        m_hasWonRbgToday = false;
+void Player::loadMiscFlagsAndSpecs(Field* field)
+{
+    m_phase = field[88].asUint32();
+    m_isXpGainAllowed = (field[89].asUint32() != 0);
+    // field[90] is intentionally skipped.
+    m_resetTalents = (field[91].asUint32() == 1);
+    m_hasWonRbgToday = (field[92].asUint32() == 1);
 
     m_dungeonDifficulty = field[93].asUint8();
     m_raidDifficulty = field[94].asUint8();
+    // Saves from another expansion can carry difficulties unknown to this build.
+    if (!InstanceDifficulty::isSelectableDungeonDifficulty(m_dungeonDifficulty))
+        m_dungeonDifficulty = InstanceDifficulty::defaultDungeonDifficulty();
+    if (!InstanceDifficulty::isSelectableRaidDifficulty(m_raidDifficulty))
+        m_raidDifficulty = InstanceDifficulty::defaultRaidDifficulty();
 
-    HonorHandler::RecalculateHonorFields(this);
-
-#if VERSION_STRING > TBC
-    updateGlyphs();
-
-    for (uint8_t i = 0; i < GLYPHS_COUNT; ++i)
-        setGlyph(i, m_specs[m_talentActiveSpec].getGlyph(i));
-#endif
-
-    //class fixes
-    switch (getClass())
+    if (const char* talentSpecRaw = field[95].asCString())
     {
-        case WARLOCK:
-        case HUNTER:
-#if VERSION_STRING >= WotLK
-        case DEATHKNIGHT:
-        case MAGE:
-#endif
-            _loadPet(results[PlayerQuery::Pets].result.get());
-            _loadPetSpells(results[PlayerQuery::SummonSpells].result.get());
-            break;
-    }
-
-    if (getGuildId())
-        setGuildTimestamp(static_cast<uint32_t>(UNIXTIME));
-
-    // load properties
-    loadTutorials();
-    _loadPlayerCooldowns(results[PlayerQuery::Cooldowns].result.get());
-    _loadQuestLogEntry(results[PlayerQuery::Questlog].result.get());
-    getItemInterface()->mLoadItemsFromDatabase(results[PlayerQuery::Items].result.get());
-    getItemInterface()->m_EquipmentSets.LoadfromDB(results[PlayerQuery::EquipmentSets].result.get());
-
-#if VERSION_STRING > WotLK
-    loadVoidStorage();
-#endif
-
-    m_mailBox->Load(results[PlayerQuery::Mailbox].result.get());
-
-    // Saved Instances
-    loadBoundInstances();
-    loadInstanceTimeRestrictions();
-
-    // Create Instance when needed
-    if (sMapMgr.findBaseMap(GetMapId()) && sMapMgr.findBaseMap(GetMapId())->isInstanceableMap())
-    {
-        // No Instance Found Lets Create it
-        if (!sMapMgr.findWorldMap(GetMapId(), GetInstanceID()))
-            sMapMgr.createInstanceForPlayer(GetMapId(), this, GetInstanceID());
-    }
-
-    // SOCIAL
-    loadFriendList();
-    loadFriendedByOthersList();
-    loadIgnoreList();
-    // END SOCIAL
-
-    // Check skills that player shouldn't have
-    if (hasSkillLine(SKILL_DUAL_WIELD) && !hasSpell(674))
-        removeSkillLine(SKILL_DUAL_WIELD);
-
-#if VERSION_STRING > TBC
-    // update achievements before adding player to World, otherwise we'll get a nice race condition.
-    //move CheckAllAchievementCriteria() after FullLogin(this) and i'll cut your b***s.
-    m_achievementMgr->updateAllAchievementCriteria();
-#endif
-
-    m_session->fullLogin(this);
-    m_session->m_loggingInPlayer = nullptr;
-
-    if (!isAlive())
-    {
-        if (const auto corpse = sObjectMgr.getCorpseByOwner(getGuidLow()))
-            setCorpseData(corpse->GetPosition(), corpse->GetInstanceID());
-    }
-
-#if VERSION_STRING > Classic
-    uint32_t uniques[64];
-    int nuniques = 0;
-
-    for (uint8_t x = EQUIPMENT_SLOT_START; x < EQUIPMENT_SLOT_END; ++x)
-    {
-        ItemInterface* itemi = getItemInterface();
-        Item* it = itemi->GetInventoryItem(x);
-
-        if (it != nullptr)
+        uint32_t specs[2] = {0, 0};
+        if (parseSpaceSeparatedPair(talentSpecRaw, specs, false) >= 2)
         {
-            for (uint8_t count = 0; count < it->getSocketSlotCount(); count++)
+            if (WoW::isServerContentBefore(WoW::Expansion::_WotLK))
             {
-                const auto enchantmentSlot = static_cast<EnchantmentSlot>(SOCK_ENCHANTMENT_SLOT1 + count);
-                EnchantmentInstance* ei = it->getEnchantment(enchantmentSlot);
-
-                if (ei && ei->Enchantment)
-                {
-                    ItemProperties const* ip = sMySQLStore.getItemProperties(ei->Enchantment->GemEntry);
-
-                    if (ip && ip->Flags & ITEM_FLAG_UNIQUE_EQUIP &&
-                        itemi->IsEquipped(ip->ItemId))
-                    {
-                        int i;
-
-                        for (i = 0; i < nuniques; i++)
-                        {
-                            if (uniques[i] == ip->ItemId)
-                            {
-                                // found a duplicate unique-equipped gem, remove it
-                                it->removeEnchantment(enchantmentSlot);
-                                break;
-                            }
-                        }
-
-                        if (i == nuniques)  // not found
-                            uniques[nuniques++] = ip->ItemId;
-                    }
-                }
+                getActiveSpec().setSpecializationId(specs[0]);
+            }
+            else if (WoW::isServerContentAtLeast(WoW::Expansion::_WotLK))
+            {
+                m_specs[SPEC_PRIMARY].setSpecializationId(specs[0]);
+                m_specs[SPEC_SECONDARY].setSpecializationId(specs[1]);
             }
         }
     }
-#endif
+}
 
-    // Continue Our Taxi Path
-    if (!taxi_nodes.empty())
+void Player::resolveLoginDestination()
+{
+    // Resolve before fullLogin() sends LOGIN_VERIFY_WORLD so rejected instances never trigger a loading screen.
+    BaseMap* baseMap = sMapMgr.findBaseMap(GetMapId());
+    if (!baseMap || !baseMap->isInstanceableMap() || baseMap->isBattlegroundOrArena())
+        return;
+
+    const uint32_t storedMapId = GetMapId();
+    const uint32_t storedInstanceId = GetInstanceID();
+
+    WorldMap* loginMap = nullptr;
+    EnterState denyReason = sMapMgr.canPlayerEnter(storedMapId, 0, this, true, storedInstanceId);
+
+    if (denyReason == CAN_ENTER)
+        loginMap = sMapMgr.createInstanceForPlayer(storedMapId, this, storedInstanceId);
+
+    if (loginMap && loginMap->getBaseMap()->isInstanceMap())
     {
-        // Not finish taxi flight path
-        if (!m_taxi->loadTaxiDestinationsFromString(taxi_nodes, GetTeam()))
+        if (const EnterState mapDenyReason = loginMap->cannotEnter(this))
         {
-            // problems with taxi path loading
-            WDB::Structures::TaxiNodesEntry const* nodeEntry = nullptr;
-            if (uint32_t node_id = m_taxi->getTaxiSource())
-                nodeEntry = sTaxiNodesStore.lookupEntry(node_id);
-
-            if (!nodeEntry) // don't know taxi start node, teleport to homebind
+            if (mapDenyReason != CANNOT_ENTER_ALREADY_IN_MAP)
             {
-                safeTeleport(getBindMapId(), 0, getBindPosition());
+                denyReason = mapDenyReason;
+                loginMap = nullptr;
             }
-            else // has start node, teleport to it
-            {
-                safeTeleport(nodeEntry->mapid, 0, LocationVector(nodeEntry->x, nodeEntry->y, nodeEntry->z, 0.0f));
-            }
-            m_taxi->clearTaxiDestinations();
         }
-        
-        m_taxi->setNodeAfterTeleport(taxi_currentNode);
-        // flight will started later
     }
 
-    auto timeToNow = Util::GetTimeDifferenceToNow(startTime);
-    sLogger.info("Time for playerloading: {} ms", static_cast<uint32_t>(timeToNow));
+    if (!loginMap)
+    {
+        uint32_t fallbackMapId = 0;
+        uint32_t fallbackInstanceId = 0;
+        LocationVector fallbackPosition;
+
+        if (hasValidBGEntryPoint() && !isInstance(getBGEntryMapId()))
+        {
+            fallbackMapId = getBGEntryMapId();
+            fallbackInstanceId = getBGEntryInstanceId();
+            fallbackPosition = getBGEntryPosition();
+        }
+        else if (const auto* goBack = sMySQLStore.getMapGoBackTrigger(storedMapId))
+        {
+            fallbackMapId = goBack->mapId;
+            fallbackPosition = LocationVector(goBack->x, goBack->y, goBack->z, goBack->o);
+        }
+        else
+        {
+            fallbackMapId = getBindMapId();
+            fallbackPosition = getBindPosition();
+        }
+
+        SetMapId(fallbackMapId);
+        SetInstanceID(fallbackInstanceId);
+        SetPosition(fallbackPosition);
+        obj_movement_info.clearTransportData();
+
+        sMapMgr.createMap(fallbackMapId, this, fallbackInstanceId);
+
+        sLogger.info(
+            "Player '{}' ({}) cannot restore stored instance {}:{} (reason {}); login destination changed to map {}:{} before world verification.",
+            getName(), getGuid(), storedMapId, storedInstanceId, static_cast<uint32_t>(denyReason),
+            fallbackMapId, fallbackInstanceId);
+    }
+    else
+    {
+        SetInstanceID(loginMap->getInstanceId());
+
+        if (storedInstanceId && loginMap->getInstanceId() != storedInstanceId)
+        {
+            if (const auto* entrance = sMySQLStore.getMapEntranceTrigger(storedMapId))
+                SetPosition(entrance->x, entrance->y, entrance->z, entrance->o);
+        }
+    }
+}
+
+void Player::deduplicateUniqueGems()
+{
+    ItemInterface* itemInterface = getItemInterface();
+    std::vector<uint32_t> uniqueGems;
+    uniqueGems.reserve(16);
+
+    for (uint8_t slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+    {
+        Item* item = itemInterface->GetInventoryItem(slot);
+        if (!item)
+            continue;
+
+        for (uint8_t count = 0; count < item->getSocketSlotCount(); ++count)
+        {
+            const auto enchantmentSlot = static_cast<EnchantmentSlot>(SOCK_ENCHANTMENT_SLOT1 + count);
+            EnchantmentInstance* ei = item->getEnchantment(enchantmentSlot);
+            if (!ei || !ei->Enchantment)
+                continue;
+
+            const ItemProperties* ip = sMySQLStore.getItemProperties(ei->Enchantment->gemEntry);
+            if (!ip || !(ip->Flags & ITEM_FLAG_UNIQUE_EQUIP) || !itemInterface->IsEquipped(ip->ItemId))
+                continue;
+
+            if (std::find(uniqueGems.begin(), uniqueGems.end(), ip->ItemId) != uniqueGems.end())
+                item->removeEnchantment(enchantmentSlot);
+            else
+                uniqueGems.push_back(ip->ItemId);
+        }
+    }
+}
+
+void Player::restoreTaxiPath(std::string_view taxiNodes, uint32_t currentNode)
+{
+    if (taxiNodes.empty())
+        return;
+
+    if (!m_taxi->loadTaxiDestinationsFromString(std::string(taxiNodes), GetTeam()))
+    {
+        WDB::Structures::TaxiNodesEntry const* nodeEntry = nullptr;
+        if (const uint32_t nodeId = m_taxi->getTaxiSource())
+            nodeEntry = sTaxiNodesStore.lookupEntry(nodeId);
+
+        if (!nodeEntry)
+            safeTeleport(getBindMapId(), 0, getBindPosition());
+        else
+            safeTeleport(nodeEntry->mapId, 0, LocationVector(nodeEntry->x, nodeEntry->y, nodeEntry->z, 0.0f));
+
+        m_taxi->clearTaxiDestinations();
+    }
+
+    m_taxi->setNodeAfterTeleport(currentNode);
 }
 
 void Player::_loadQuestLogEntry(QueryResult* result)
@@ -15027,7 +15742,7 @@ void Player::_loadQuestLogEntry(QueryResult* result)
     {
         do
         {
-            Field* fields = result->Fetch();
+            Field* fields = result->fetch();
             uint32_t questid = fields[1].asUint32();
             uint8_t slot = fields[2].asUint8();
 
@@ -15044,17 +15759,28 @@ void Player::_loadQuestLogEntry(QueryResult* result)
             auto* questLogEntry = createQuestLogInSlot(questProperties, slot);
             questLogEntry->loadFromDB(fields);
             questLogEntry->updatePlayerFields();
-
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 }
 
-#if VERSION_STRING >= TBC
 float Player::getDefenseChance(uint32_t opLevel)
 {
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        // Defense skill was removed from the client entirely in patch 4.0.1; there is no separate
+        // "defense contribution" layered on top of dodge/parry/block anymore in real Cata/Mop - those
+        // are purely rating- and agility-based (see Player::getDodgeChance/getBlockChance/getParryChance
+        // above). Before this fix, getSkillLineCurrent(SKILL_DEFENSE) collapsed to 0 for every Cata/Mop
+        // character (the skill line no longer exists), which made this function return a large negative
+        // percentage that then got added into every cached dodge/block/parry percentage in
+        // updateChances() below - part of the same "removed in 4.0.1 stat" bug documented in full in
+        // Unit::strike().
+        return 0.0f;
+    }
+
     float chance = getSkillLineCurrent(SKILL_DEFENSE, true) - (opLevel * 5.0f);
     chance += calcRating(CR_DEFENSE_SKILL);
-    chance = floorf(chance) * 0.04f;   // defense skill is treated as an integer on retail
+    chance = floorf(chance) * 0.04f; // defense skill is treated as an integer on retail
 
     return chance;
 }
@@ -15063,18 +15789,20 @@ float Player::getDodgeChance()
 {
     const float crit_to_dodge[MAX_PLAYER_CLASSES] =
     {
-        0.0f,      // empty
-        1.1f,      // Warrior
-        1.0f,      // Paladin
-        1.6f,      // Hunter
-        2.0f,      // Rogue
-        1.0f,      // Priest
-        1.0f,      // DK?
-        1.0f,      // Shaman
-        1.0f,      // Mage
-        1.0f,      // Warlock
-        0.0f,      // empty
-        1.7f       // Druid
+        0.0f, // empty
+        1.1f, // Warrior
+        1.0f, // Paladin
+        1.6f, // Hunter
+        2.0f, // Rogue
+        1.0f, // Priest
+        1.0f, // Death Knight ?
+        1.0f, // Shaman
+        1.0f, // Mage
+        1.0f, // Warlock
+        1.0f, // Monk
+        1.7f, // Druid
+        1.5f, // Demon Hunter
+        1.0f // Evoker
     };
 
     uint32_t playerClass = getClass();
@@ -15084,12 +15812,34 @@ float Player::getDodgeChance()
     if (level > worldConfig.player.playerGeneratedInformationByLevelCap)
         level = worldConfig.player.playerGeneratedInformationByLevelCap;
 
-    // Base dodge + dodge from agility
-    auto baseCrit = sGtChanceToMeleeCritBaseStore.lookupEntry(playerClass - 1);
-    auto critPerAgi = sGtChanceToMeleeCritStore.lookupEntry(level - 1 + (playerClass - 1) * 100);
     uint32_t agi = getStat(STAT_AGILITY);
 
-    float tmp = 100.0f * (baseCrit->val + agi * critPerAgi->val);
+    // 5.x+: the base table has a row per level and the agility value is a divisor, before a row per class and a multiplier
+    const bool critTablesPerLevel = WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop);
+
+    auto baseCrit = sGtChanceToMeleeCritBaseStore.lookupEntry(critTablesPerLevel ? level - 1 + (playerClass - 1) * 100 : playerClass - 1);
+    if (critTablesPerLevel && baseCrit == nullptr)
+        baseCrit = sGtChanceToMeleeCritBaseStore.lookupEntry(WoW::getExpansionMaxLevel(WoW::getServerExpansion()) - 1 + (playerClass - 1) * 100);
+
+    auto critPerAgi = sGtChanceToMeleeCritStore.lookupEntry(level - 1 + (playerClass - 1) * 100);
+    if (critPerAgi == nullptr)
+        critPerAgi = sGtChanceToMeleeCritStore.lookupEntry(WoW::getExpansionMaxLevel(WoW::getServerExpansion()) - 1 + (playerClass - 1) * 100);
+
+    const float baseCritVal = baseCrit ? baseCrit->val : 0.0f;
+    const float critPerAgiVal = critPerAgi ? critPerAgi->val : 0.0f;
+
+    // Base dodge + dodge from agility
+    float tmp = 0.0f;
+    if (critTablesPerLevel)
+    {
+        tmp = 100.0f * baseCritVal;
+        if (critPerAgiVal != 0.0f)
+            tmp += agi / critPerAgiVal;
+    }
+    else
+    {
+        tmp = 100.0f * (baseCritVal + agi * critPerAgiVal);
+    }
     tmp *= crit_to_dodge[playerClass];
     chance += tmp;
 
@@ -15105,7 +15855,7 @@ float Player::getBlockChance()
     chance += calcRating(CR_BLOCK);
     chance += getBlockFromSpell();
 
-    return std::max(chance, 0.0f);   // Make sure we don't have a negative chance
+    return std::max(chance, 0.0f); // Make sure we don't have a negative chance
 }
 
 float Player::getParryChance()
@@ -15114,13 +15864,13 @@ float Player::getParryChance()
     chance += calcRating(CR_PARRY);
     chance += getParryFromSpell();
 
-    return std::max(chance, 0.0f);   // Make sure we don't have a negative chance
+    return std::max(chance, 0.0f); // Make sure we don't have a negative chance
 }
 
 void Player::updateChances()
 {
     uint32_t playerClass = getClass();
-    uint32_t playerLevel = (getLevel() > DBC_PLAYER_LEVEL_CAP) ? DBC_PLAYER_LEVEL_CAP : getLevel();
+    uint32_t playerLevel = (getLevel() > WoW::getExpansionMaxLevel(WoW::getServerExpansion())) ? WoW::getExpansionMaxLevel(WoW::getServerExpansion()) : getLevel();
 
     float tmp = 0;
     float defence_contribution = 0;
@@ -15165,13 +15915,27 @@ void Player::updateChances()
     setParryPercentage(tmp);
 
     // Critical
-    auto baseCrit = sGtChanceToMeleeCritBaseStore.lookupEntry(playerClass - 1);
+    // 5.x+: the base tables have a row per level and the stat value is a divisor, before a row per class and a multiplier
+    const bool critTablesPerLevel = WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop);
+
+    auto baseCrit = sGtChanceToMeleeCritBaseStore.lookupEntry(critTablesPerLevel ? playerLevel - 1 + (playerClass - 1) * 100 : playerClass - 1);
+    if (critTablesPerLevel && baseCrit == nullptr)
+        baseCrit = sGtChanceToMeleeCritBaseStore.lookupEntry(WoW::getExpansionMaxLevel(WoW::getServerExpansion()) - 1 + (playerClass - 1) * 100);
 
     auto CritPerAgi = sGtChanceToMeleeCritStore.lookupEntry(playerLevel - 1 + (playerClass - 1) * 100);
     if (CritPerAgi == nullptr)
-        CritPerAgi = sGtChanceToMeleeCritStore.lookupEntry(DBC_PLAYER_LEVEL_CAP - 1 + (playerClass - 1) * 100);
+        CritPerAgi = sGtChanceToMeleeCritStore.lookupEntry(WoW::getExpansionMaxLevel(WoW::getServerExpansion()) - 1 + (playerClass - 1) * 100);
 
-    tmp = 100 * (baseCrit->val + getStat(STAT_AGILITY) * CritPerAgi->val);
+    if (critTablesPerLevel)
+    {
+        tmp = 100 * (baseCrit ? baseCrit->val : 0.0f);
+        if (CritPerAgi != nullptr && CritPerAgi->val != 0.0f)
+            tmp += getStat(STAT_AGILITY) / CritPerAgi->val;
+    }
+    else
+    {
+        tmp = 100 * ((baseCrit ? baseCrit->val : 0.0f) + getStat(STAT_AGILITY) * (CritPerAgi ? CritPerAgi->val : 0.0f));
+    }
 
     float melee_bonus = 0;
     float ranged_bonus = 0;
@@ -15198,26 +15962,45 @@ void Player::updateChances()
     float rcr = tmp + calcRating(CR_CRIT_RANGED) + ranged_bonus;
     setRangedCritPercentage(std::min(rcr, 95.0f));
 
-    auto SpellCritBase = sGtChanceToSpellCritBaseStore.lookupEntry(playerClass - 1);
+    auto SpellCritBase = sGtChanceToSpellCritBaseStore.lookupEntry(critTablesPerLevel ? playerLevel - 1 + (playerClass - 1) * 100 : playerClass - 1);
+    if (critTablesPerLevel && SpellCritBase == nullptr)
+        SpellCritBase = sGtChanceToSpellCritBaseStore.lookupEntry(WoW::getExpansionMaxLevel(WoW::getServerExpansion()) - 1 + (playerClass - 1) * 100);
 
     auto SpellCritPerInt = sGtChanceToSpellCritStore.lookupEntry(playerLevel - 1 + (playerClass - 1) * 100);
     if (SpellCritPerInt == nullptr)
-        SpellCritPerInt = sGtChanceToSpellCritStore.lookupEntry(DBC_PLAYER_LEVEL_CAP - 1 + (playerClass - 1) * 100);
+        SpellCritPerInt = sGtChanceToSpellCritStore.lookupEntry(WoW::getExpansionMaxLevel(WoW::getServerExpansion()) - 1 + (playerClass - 1) * 100);
 
-    m_spellCritPercentage = 100 * (SpellCritBase->val + getStat(STAT_INTELLECT) * SpellCritPerInt->val) +
+    float spellCritFromStats = 0.0f;
+    if (critTablesPerLevel)
+    {
+        spellCritFromStats = 100 * (SpellCritBase ? SpellCritBase->val : 0.0f);
+        if (SpellCritPerInt != nullptr && SpellCritPerInt->val != 0.0f)
+            spellCritFromStats += getStat(STAT_INTELLECT) / SpellCritPerInt->val;
+    }
+    else
+    {
+        spellCritFromStats = 100 * ((SpellCritBase ? SpellCritBase->val : 0.0f) + getStat(STAT_INTELLECT) * (SpellCritPerInt ? SpellCritPerInt->val : 0.0f));
+    }
+
+    m_spellCritPercentage = spellCritFromStats +
         this->getSpellCritFromSpell() +
         this->calcRating(CR_CRIT_SPELL);
 
     updateChanceFields();
 }
-#endif
 
 void Player::updateChanceFields()
 {
-#if VERSION_STRING != Classic
-    for (uint8_t school = 0; school < 7; ++school)
-        setSpellCritPercentage(school, m_spellCritChanceSchool[school] + m_spellCritPercentage);
-#endif
+    // Field does not exist in classic
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        return;
+
+    for (uint8_t school = SCHOOL_NORMAL; school < TOTAL_SPELL_SCHOOLS; ++school)
+    {
+        const uint8_t schoolMask = 1 << school;
+        const auto spellCritSchool = getTotalFloatDamageForAuraEffectByMiscValueSchoolMask(SPELL_AURA_MOD_SPELL_CRIT_CHANCE_SCHOOL, schoolMask);
+        setSpellCritPercentage(school, m_spellCritPercentage + spellCritSchool);
+    }
 }
 
 void Player::updateAttackSpeed()
@@ -15255,8 +16038,6 @@ void Player::updateStats()
     // Formulas from wowwiki
     int32_t attackPower = 0;
     int32_t rangedAttackPower = 0;
-    int32_t hpdelta = 128;
-    int32_t manadelta = 128;
 
     uint32_t str = getStat(STAT_STRENGTH);
     uint32_t agi = getStat(STAT_AGILITY);
@@ -15322,15 +16103,17 @@ void Player::updateStats()
             break;
 
         case WARRIOR:
-#if VERSION_STRING >= WotLK
         case DEATHKNIGHT:
-            //(Strength x 2) + (Character Level x 3) - 20
-            attackPower = (str * 2) + (lev * 3) - 20;
-            //Character Level + Agility - 10
-            rangedAttackPower = lev + agi - 10;
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            {
+                //(Strength x 2) + (Character Level x 3) - 20
+                attackPower = (str * 2) + (lev * 3) - 20;
+                //Character Level + Agility - 10
+                rangedAttackPower = lev + agi - 10;
 
-            break;
-#endif
+                break;
+            }
+            [[fallthrough]];
         default:    //mage,priest,warlock
             attackPower = agi - 10;
     }
@@ -15347,46 +16130,47 @@ void Player::updateStats()
     setAttackPower(attackPower);
     setRangedAttackPower(rangedAttackPower);
 
-    const auto* levelInfo = sObjectMgr.getLevelInfo(this->getRace(), this->getClass(), lev);
-    if (levelInfo != nullptr)
-    {
-        hpdelta = levelInfo->Stat[2] * 10;
-        manadelta = levelInfo->Stat[3] * 15;
-    }
-
-    levelInfo = sObjectMgr.getLevelInfo(this->getRace(), this->getClass(), 1);
-    if (levelInfo != nullptr)
-    {
-        hpdelta -= levelInfo->Stat[2] * 10;
-        manadelta -= levelInfo->Stat[3] * 15;
-    }
-
     uint32_t hp = getBaseHealth();
-
-#if VERSION_STRING != Classic
-    int32_t stat_bonus = getPosStat(STAT_STAMINA) - getNegStat(STAT_STAMINA);
-#else
-    int32_t stat_bonus = 0;
-#endif
-    if (stat_bonus < 0)
-        stat_bonus = 0; // Avoid of having negative health
-    int32_t bonus = stat_bonus * 10 + m_healthFromSpell + m_healthFromItems;
-
-    uint32_t res = hp + bonus + hpdelta;
     uint32_t oldmaxhp = getMaxHealth();
 
-    if (res < hp)
-        res = hp;
+    uint32_t res = hp;
+    // The formula follows the player_classlevelstats rows the server loads, not the client engine: a Forever server loads
+    // the Vanilla rows (base health and mana without stamina and intellect) but runs on the 12.x engine
+    const bool statsWithoutBase = WoW::getConfigLastInheritedExpansion() >= static_cast<uint32_t>(WoW::Expansion::_Legion);
+    if (statsWithoutBase)
+    {
+        const auto* levelInfo = sObjectMgr.getLevelInfo(this->getRace(), this->getClass(), lev);
+        int32_t stat_bonus = getPosStat(STAT_STAMINA) - getNegStat(STAT_STAMINA);
+        if (stat_bonus < 0)
+            stat_bonus = 0; // Avoid of having negative health
+
+        // The clients since 7.x have no base health of their own: the health is the stamina times the health per stamina
+        // point of the level (a game table of the client). The class rows carry the class stamina times that value as base
+        // health, so the stamina from items and spells (stat_bonus, the base stamina is not part of it) adds health in
+        // that ratio; the mana is the class base alone, intellect gives none.
+        const uint32_t baseStamina = levelInfo != nullptr ? levelInfo->Stat[2] : 0;
+        if (baseStamina > 0)
+            res += static_cast<uint32_t>(static_cast<uint64_t>(hp) * stat_bonus / baseStamina);
+        res += m_healthFromSpell + m_healthFromItems;
+    }
+    else
+    {
+        // the class base health has no stamina: the first 20 points give one health each, every further point ten
+        const int32_t stamina = static_cast<int32_t>(getStat(STAT_STAMINA));
+        const int32_t baseStamina = std::min(stamina, 20);
+        res = hp + baseStamina + (stamina - baseStamina) * 10 + m_healthFromSpell + m_healthFromItems;
+
+        if (res < hp)
+            res = hp;
+    }
 
     if (worldConfig.limit.isLimitSystemEnabled && (worldConfig.limit.maxHealthCap > 0) && (res > worldConfig.limit.maxHealthCap) && !getSession()->hasPermissions())   //hacker?
     {
-        std::stringstream dmgLog;
-        dmgLog << "has over " << worldConfig.limit.maxArenaPoints << " health " << res;
-
-        sCheatLog.writefromsession(getSession(), dmgLog.str().c_str());
+        const auto message = fmt::format("Has over {} health {}.",worldConfig.limit.maxHealthCap, res);
+        sCheatLog.writefromsession(getSession(), "{}", message);
 
         if (worldConfig.limit.broadcastMessageToGmOnExceeding)
-            sendReportToGmMessage(getName(), dmgLog.str());
+            sendReportToGmMessage(getName(), message);
 
         if (worldConfig.limit.disconnectPlayerForExceedingLimits)
             getSession()->Disconnect();
@@ -15405,33 +16189,31 @@ void Player::updateStats()
         setHealth(res);
     }
 
-    if (playerClass != WARRIOR && playerClass != ROGUE
-#if VERSION_STRING > TBC
-        && playerClass != DEATHKNIGHT
-#endif
-        )
+    if (playerClass != WARRIOR && playerClass != ROGUE && playerClass != DEATHKNIGHT)
     {
         // MP
         uint32_t mana = getBaseMana();
-#if VERSION_STRING != Classic
-        stat_bonus = getPosStat(STAT_INTELLECT) - getNegStat(STAT_INTELLECT);
-#endif
-        if (stat_bonus < 0)
-            stat_bonus = 0; // Avoid of having negative mana
-        bonus = stat_bonus * 15 + m_manaFromSpell + m_manaFromItems;
-
-        res = mana + bonus + manadelta;
+        if (statsWithoutBase)
+        {
+            res = mana + m_manaFromSpell + m_manaFromItems;
+        }
+        else
+        {
+            // the class base mana has no intellect: the first 20 points give one mana each, every further point fifteen
+            const int32_t intellect = static_cast<int32_t>(getStat(STAT_INTELLECT));
+            const int32_t baseIntellect = std::min(intellect, 20);
+            res = mana + baseIntellect + (intellect - baseIntellect) * 15 + m_manaFromSpell + m_manaFromItems;
+        }
         if (res < mana)
             res = mana;
 
         if (worldConfig.limit.isLimitSystemEnabled && (worldConfig.limit.maxManaCap > 0) && (res > worldConfig.limit.maxManaCap) && !getSession()->hasPermissions())   //hacker?
         {
-            char logmsg[256];
-            snprintf(logmsg, 256, "has over %u mana (%i)", worldConfig.limit.maxManaCap, res);
-            sCheatLog.writefromsession(getSession(), logmsg);
+            const auto message = fmt::format("Has over {} mana ({}).", worldConfig.limit.maxManaCap, res);
+            sCheatLog.writefromsession(getSession(), "{}", message);
 
-            if (worldConfig.limit.broadcastMessageToGmOnExceeding) // send m_playerCreateInfo to online GM
-                sendReportToGmMessage(getName(), logmsg);
+            if (worldConfig.limit.broadcastMessageToGmOnExceeding)
+                sendReportToGmMessage(getName(), message);
 
             if (worldConfig.limit.disconnectPlayerForExceedingLimits)
                 getSession()->Disconnect();
@@ -15453,7 +16235,7 @@ void Player::updateStats()
         float value = getModCastSpeed() * m_spellHasteRatingBonus / haste; // remove previous mod and apply current
 
         setModCastSpeed(value);
-        m_spellHasteRatingBonus = haste;    // keep value for next run
+        m_spellHasteRatingBonus = haste; // keep value for next run
     }
 
     // Shield Block
@@ -15461,39 +16243,31 @@ void Player::updateStats()
     if (itemShield != nullptr && itemShield->getItemProperties()->InventoryType == INVTYPE_SHIELD)
     {
         float block_multiplier = (100.0f + m_modBlockAbsorbValue) / 100.0f;
-        if (block_multiplier < 1.0f)
-            block_multiplier = 1.0f;
+        block_multiplier = std::max(block_multiplier, 1.0f);
 
         int32_t blockable_damage = Util::float2int32((itemShield->getItemProperties()->Block + m_modBlockValueFromSpells + getCombatRating(CR_BLOCK) + (str / 2.0f) - 1.0f) * block_multiplier);
-#if VERSION_STRING != Classic
         setShieldBlock(blockable_damage);
-#endif
     }
     else
     {
-#if VERSION_STRING != Classic
         setShieldBlock(0);
-#endif
     }
 
     // Dynamic aura application, auras 212, 268
-#if VERSION_STRING >= WotLK
-    for (const auto& aurEff : getAuraEffectList(SPELL_AURA_MOD_ATTACK_POWER_BY_STAT_PCT))
-        aurEff->getAura()->updateModifiers();
-#endif
-#if VERSION_STRING >= TBC
-    for (const auto& aurEff : getAuraEffectList(SPELL_AURA_MOD_RANGED_ATTACK_POWER_BY_STAT_PCT))
-        aurEff->getAura()->updateModifiers();
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        for (const auto& aurEff : getAuraEffectList(SPELL_AURA_MOD_ATTACK_POWER_BY_STAT_PCT))
+            aurEff->getAura()->updateModifiers();
+    }
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+    {
+        for (const auto& aurEff : getAuraEffectList(SPELL_AURA_MOD_RANGED_ATTACK_POWER_BY_STAT_PCT))
+            aurEff->getAura()->updateModifiers();
 
-    updateChances();
-#endif
+        updateChances();
+    }
 
     calculateDamage();
-}
-
-void Player::addToInRangeObjects(Object* object)
-{
-    Unit::addToInRangeObjects(object);
 }
 
 void Player::onRemoveInRangeObject(Object* object)
@@ -15501,17 +16275,14 @@ void Player::onRemoveInRangeObject(Object* object)
     if (object == nullptr)
         return;
 
-    if (isVisibleObject(object->getGuid()))
-    {
-        getUpdateMgr().pushOutOfRangeGuid(object->GetNewGUID());
-    }
-
-    m_visibleObjects.erase(object->getGuid());
+    // Visibility cache / out-of-range packet handling is now owned by
+    // WorldMap::applyQueuedVisibilityHidden(). This hook keeps the old non-container
+    // side effects only.
     Unit::onRemoveInRangeObject(object);
 
     if (object->getGuid() == getCharmGuid())
     {
-        Unit* unit = getWorldMap()->getUnit(getCharmGuid());
+        Unit* unit = getWorldMapUnit(getCharmGuid());
         if (!unit)
             return;
 
@@ -15522,12 +16293,6 @@ void Player::onRemoveInRangeObject(Object* object)
 
         setCharmGuid(0);
     }
-}
-
-void Player::clearInRangeSets()
-{
-    m_visibleObjects.clear();
-    Unit::clearInRangeSets();
 }
 
 void Player::eventCannibalize(uint32_t amount)
@@ -15579,35 +16344,38 @@ void Player::calcResistance(uint8_t type)
         if (type == 0)
             res += getStat(STAT_AGILITY) * 2; //fix armor from agi
 
-#if VERSION_STRING >= WotLK
         // Dynamic aura 285 application, removing bonus
-        for (const auto& aurEff : getAuraEffectList(SPELL_AURA_MOD_ATTACK_POWER_OF_ARMOR))
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
         {
-            auto modifiableAurEff = aurEff->getAura()->getModifiableAuraEffect(aurEff->getEffectIndex());
-            aurEff->getAura()->SpellAuraModAttackPowerOfArmor(modifiableAurEff, false);
+            for (const auto& aurEff : getAuraEffectList(SPELL_AURA_MOD_ATTACK_POWER_OF_ARMOR))
+            {
+                auto modifiableAurEff = aurEff->getAura()->getModifiableAuraEffect(aurEff->getEffectIndex());
+                aurEff->getAura()->SpellAuraModAttackPowerOfArmor(modifiableAurEff, false);
+            }
         }
-#endif
 
         if (res < 0)
             res = 1;
 
-#if VERSION_STRING > Classic
-        setResistanceBuffModPositive(type, pos);
-        setResistanceBuffModNegative(type, -neg);
-#endif
+        if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        {
+            setResistanceBuffModPositive(type, pos);
+            setResistanceBuffModNegative(type, -neg);
+        }
         setResistance(type, res > 0 ? res : 0);
 
         if (auto* const pet = getPet())
             pet->CalcResistance(type);  //Re-calculate pet's too.
 
-#if VERSION_STRING >= WotLK
         // Dynamic aura 285 application, adding bonus
-        for (const auto& aurEff : getAuraEffectList(SPELL_AURA_MOD_ATTACK_POWER_OF_ARMOR))
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
         {
-            auto modifiableAurEff = aurEff->getAura()->getModifiableAuraEffect(aurEff->getEffectIndex());
-            aurEff->getAura()->SpellAuraModAttackPowerOfArmor(modifiableAurEff, true);
+            for (const auto& aurEff : getAuraEffectList(SPELL_AURA_MOD_ATTACK_POWER_OF_ARMOR))
+            {
+                auto modifiableAurEff = aurEff->getAura()->getModifiableAuraEffect(aurEff->getEffectIndex());
+                aurEff->getAura()->SpellAuraModAttackPowerOfArmor(modifiableAurEff, true);
+            }
         }
-#endif
     }
 }
 
@@ -15627,14 +16395,12 @@ void Player::calcStat(uint8_t type)
         if (res <= 0)
             res = 1;
 
-#if VERSION_STRING != Classic
         setPosStat(type, pos);
 
         if (neg < 0)
             setNegStat(type, -neg);
         else
             setNegStat(type, neg);
-#endif
 
         setStat(type, res);
         if (type == STAT_AGILITY)
@@ -15670,146 +16436,84 @@ void Player::regenerateHealth(bool inCombat)
     modHealth(static_cast<int32_t>(std::ceil(amt)));
 }
 
+void Player::leaveCurrentWorldMapForTransfer()
+{
+    if (!IsInWorld())
+        return;
+
+    WorldMap* oldMap = getWorldMap();
+    if (!oldMap)
+        return;
+
+    // WorldMap::onPlayerLeave is the one map-side detach path. The Player
+    // object itself remains alive and is reused when WORLDPORT_ACK attaches it
+    // to the destination map.
+    oldMap->onPlayerLeave(this);
+
+    // Between maps the session belongs to the global updater so it can process
+    // WORLDPORT_ACK. The update guard in WorldSession prevents overlap with the
+    // currently unwinding map-owned Update() call.
+    if (m_session)
+    {
+        m_session->SetGlobalUpdateOwner();
+        sWorld.addGlobalSession(m_session);
+    }
+}
+
 void Player::_Relocate(uint32_t mapid, const LocationVector& v, bool sendpending, bool force_new_world, uint32_t instance_id)
 {
-    // this func must only be called when switching between maps!
-    if (sendpending && mapid != m_mapId && force_new_world)
-        m_session->SendPacket(SmsgTransferPending(mapid).serialise().get());
+    const bool sameWorld =
+        mapid == m_mapId &&
+        (!instance_id || instance_id == static_cast<uint32_t>(m_instanceId));
 
-    bool sendpacket = (mapid == m_mapId);
-    // Dismount before teleport and before being removed from world,
-    // otherwise we may spawn the active pet while not being in world.
+    if (sameWorld && !force_new_world)
+    {
+        // Same-map teleports have no worldport ACK, so clear the transfer state here.
+        sendTeleportAckPacket(v);
+        m_sentTeleportPosition = v;
+        SetPosition(v);
+        sendTeleportPacket(v);
+        m_zAxisPosition = 0.0f;
+        setTransferStatus(TRANSFER_NONE);
+        return;
+    }
+
     dismount(false);
 
-    MySQLStructure::AreaTrigger const* areaTrigger = nullptr;
-    bool check = false;
-
-    if (!sendpacket || force_new_world)
+    if (sendpending)
     {
-        WorldMap* map = sMapMgr.createMap(mapid, this, instance_id);
-        if (!map)
-        {
-            m_session->SendPacket(SmsgTransferAborted(mapid, INSTANCE_ABORT_NOT_FOUND).serialise().get());
-            return;
-        }
-        else if (map->getBaseMap()->isInstanceMap())
-        {
-            if (auto state = map->cannotEnter(this))
-            {
-                switch (state)
-                {
-                    case CANNOT_ENTER_DIFFICULTY_UNAVAILABLE:
-                        m_session->SendPacket(SmsgTransferAborted(mapid, INSTANCE_ABORT_HEROIC_MODE_NOT_AVAILABLE).serialise().get());
-                        break;
-                    case CANNOT_ENTER_INSTANCE_BIND_MISMATCH:
-                        m_session->systemMessage("Another group is already inside this instance of the dungeon.");
-                        break;
-                    case CANNOT_ENTER_TOO_MANY_INSTANCES:
-                        m_session->SendPacket(SmsgTransferAborted(mapid, INSTANCE_ABORT_TOO_MANY).serialise().get());
-                        break;
-                    case CANNOT_ENTER_MAX_PLAYERS:
-                        m_session->SendPacket(SmsgTransferAborted(mapid, INSTANCE_ABORT_FULL).serialise().get());
-                        break;
-                    case CANNOT_ENTER_ENCOUNTER:
-                        m_session->SendPacket(SmsgTransferAborted(mapid, INSTANCE_ABORT_ENCOUNTER).serialise().get());
-                        break;
-                    default:
-                        break;
-                }
-                areaTrigger = sMySQLStore.getMapGoBackTrigger(mapid);
-                check = true;
-            }
-            else if (instance_id && !sInstanceMgr.getInstanceSave(instance_id)) // ... and instance is reseted then look for entrance.
-            {
-                areaTrigger = sMySQLStore.getMapEntranceTrigger(mapid);
-                check = true;
-            }
-        }
-
-        // Special Cases
-        if (check)
-        {
-            if (areaTrigger)
-            {
-                // our Instance got reset, port us to the entrance
-                sendTeleportAckPacket(LocationVector(areaTrigger->x, areaTrigger->y, areaTrigger->z, areaTrigger->o));
-                if (mapid != areaTrigger->mapId)
-                {
-                    mapid = areaTrigger->mapId;
-                    map = sMapMgr.createMap(mapid, this);
-                }
-            }
-            else
-            {
-                return;
-            }
-        }
-
-        if (IsInWorld())
-            removeFromWorld();
-
-        m_session->SendPacket(SmsgNewWorld(mapid, v).serialise().get());
-
-        SetMapId(mapid);
-        SetInstanceID(map->getInstanceId());
+        SmsgTransferPending managedPacket(mapid);
+        getSession()->sendManagedPacket(managedPacket);
     }
-    else
-    {
-        sendTeleportAckPacket(v);
-    }
+
+    leaveCurrentWorldMapForTransfer();
+
+    resetMovementStateForTeleport();
+
+    SetMapId(mapid);
+    SetInstanceID(instance_id);
+
+    SmsgNewWorld managedPacket(mapid, v);
+    getSession()->sendManagedPacket(managedPacket);
 
     setTransferStatus(TRANSFER_PENDING);
     m_sentTeleportPosition = v;
     SetPosition(v);
-
-    if (sendpacket)
-        sendTeleportPacket(v);
-
-    speedCheatReset();
-
     m_zAxisPosition = 0.0f;
-
-    setTransferStatus(TRANSFER_NONE);
 }
 
-#ifdef AE_TBC
 void Player::addItemsToWorld()
 {
-    for (uint8_t slotIndex = 0; slotIndex < INVENTORY_KEYRING_END; ++slotIndex)
-    {
-        if (const auto inventoryItem = getItemInterface()->GetInventoryItem(slotIndex))
-        {
-            inventoryItem->PushToWorld(m_WorldMap);
+    if (m_WorldMap == nullptr)
+        return;
 
-            if (slotIndex < INVENTORY_SLOT_BAG_END)      // only equipment slots get mods.
-                applyItemMods(inventoryItem, slotIndex, true, false, true);
-
-            if (slotIndex >= CURRENCYTOKEN_SLOT_START && slotIndex < CURRENCYTOKEN_SLOT_END)
-                updateKnownCurrencies(inventoryItem->getEntry(), true);
-
-            if (inventoryItem->isContainer() && getItemInterface()->IsBagSlot(slotIndex))
-            {
-                for (uint32_t containerSlot = 0; containerSlot < inventoryItem->getItemProperties()->ContainerSlots; ++containerSlot)
-                {
-                    if (Item* item = (static_cast<Container*>(inventoryItem))->getItem(static_cast<int16_t>(containerSlot)))
-                        item->PushToWorld(m_WorldMap);
-                }
-            }
-        }
-    }
-
-    updateStats();
-}
-#else
-void Player::addItemsToWorld()
-{
     for (uint8_t slotIndex = 0; slotIndex < CURRENCYTOKEN_SLOT_END; ++slotIndex)
     {
-        if (Item* inventoryItem = getItemInterface()->GetInventoryItem(slotIndex))
+        if (auto* const inventoryItem = getItemInterface()->GetInventoryItem(slotIndex))
         {
-            inventoryItem->PushToWorld(m_WorldMap);
+            inventoryItem->registerToWorld(*m_WorldMap);
 
-            if (slotIndex < INVENTORY_SLOT_BAG_END)
+            if (slotIndex < INVENTORY_SLOT_BAG_END) // Only equipment slots get mods
                 applyItemMods(inventoryItem, slotIndex, true, false, true);
 
             if (slotIndex >= CURRENCYTOKEN_SLOT_START)
@@ -15817,10 +16521,11 @@ void Player::addItemsToWorld()
 
             if (inventoryItem->isContainer() && getItemInterface()->IsBagSlot(slotIndex))
             {
-                for (uint32_t containerSlot = 0; containerSlot < inventoryItem->getItemProperties()->ContainerSlots; ++containerSlot)
+                const auto containerSlots = inventoryItem->getItemProperties()->ContainerSlots;
+                for (uint32_t containerSlot = 0; containerSlot < containerSlots; ++containerSlot)
                 {
-                    if (Item* item = (static_cast<Container*>(inventoryItem))->getItem(static_cast<int16_t>(containerSlot)))
-                        item->PushToWorld(m_WorldMap);
+                    if (auto* const item = static_cast<Container*>(inventoryItem)->getItem(static_cast<int16_t>(containerSlot)))
+                        item->registerToWorld(*m_WorldMap);
                 }
             }
         }
@@ -15828,7 +16533,6 @@ void Player::addItemsToWorld()
 
     updateStats();
 }
-#endif
 
 void Player::removeItemsFromWorld()
 {
@@ -15875,7 +16579,7 @@ void Player::clearCooldownsOnLine(uint32_t skillLine, uint32_t calledFrom)
     }
 }
 
-void Player::sendMirrorTimer(MirrorTimerTypes mirrorType, uint32_t max, uint32_t current, int32_t regen)
+void Player::sendMirrorTimer(MirrorTimerTypes mirrorType, uint32_t current, uint32_t max, int32_t regen)
 {
     if (static_cast<int>(max) == -1)
     {
@@ -15885,7 +16589,8 @@ void Player::sendMirrorTimer(MirrorTimerTypes mirrorType, uint32_t max, uint32_t
         return;
     }
 
-    getSession()->SendPacket(SmsgStartMirrorTimer(mirrorType, current, max, regen).serialise().get());
+    SmsgStartMirrorTimer managedPacket(mirrorType, current, max, regen);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 float Player::calcRating(PlayerCombatRating index)
@@ -15897,7 +16602,7 @@ float Player::calcRating(PlayerCombatRating index)
     uint32_t rating = getCombatRating(index);
 
     WDB::Structures::GtCombatRatingsEntry const* combatRatingsEntry = sGtCombatRatingsStore.lookupEntry(index * 100 + level - 1);
-    if (combatRatingsEntry == nullptr)
+    if (combatRatingsEntry == nullptr || combatRatingsEntry->val == 0.0f)
         return float(rating);
 
     return (rating / combatRatingsEntry->val);
@@ -15931,19 +16636,8 @@ void Player::completeLoading()
     {
         const auto spellInfo = sSpellMgr.getSpellInfo(spellId);
 
-        if (spellInfo != nullptr
-            && (spellInfo->isPassive())
-            && !(spellInfo->custom_c_is_flags & SPELL_FLAG_IS_EXPIREING_WITH_PET))
+        if (spellInfo != nullptr && spellInfo->isPassive())
         {
-            if (spellInfo->getRequiredShapeShift())
-            {
-                if (!(getShapeShiftMask() & spellInfo->getRequiredShapeShift()))
-                    continue;
-            }
-
-            if (spellInfo->getCasterAuraState() != 0 && !hasAuraState(static_cast<AuraState>(spellInfo->getCasterAuraState()), spellInfo, this))
-                continue;
-
             Spell* newSpell = sSpellMgr.newSpell(this, spellInfo, true, nullptr);
             newSpell->prepare(&targets);
         }
@@ -15953,9 +16647,6 @@ void Player::completeLoading()
     {
         if (SpellInfo const* sp = sSpellMgr.getSpellInfo(loginaura.id))
         {
-            if (sp->custom_c_is_flags & SPELL_FLAG_IS_EXPIREING_WITH_PET)
-                continue; //do not load auras that only exist while pet exist. We should recast these when pet is created anyway
-
             auto aura = sSpellMgr.newAura(sp, loginaura.dur, this, this, false);
             for (uint8_t x = 0; x < 3; x++)
             {
@@ -15978,34 +16669,54 @@ void Player::completeLoading()
     }
     else if (hasPlayerFlags(PLAYER_FLAG_DEATH_WORLD_ENABLE))
     {
-        if (const auto corpse = sObjectMgr.getCorpseByOwner(getGuidLow()))
+        // A persistent corpse can live in another (or currently unloaded) instance.
+        // Do not use the current WorldMap registry to decide whether this ghost
+        // already released spirit; otherwise login would send an existing ghost
+        // back to the graveyard and overwrite its saved ghost position.
+        if (hasCorpseData())
+            setDeathState(CORPSE);
+        else if (const auto corpse = (m_WorldMap ? m_WorldMap->getRegistry().getCorpseByOwner(getGuidLow()) : nullptr))
             setDeathState(CORPSE);
         else
             sEventMgr.AddEvent(this, &Player::repopAtGraveyard, GetPositionX(), GetPositionY(), GetPositionZ(), GetMapId(), EVENT_PLAYER_CHECKFORCHEATS, 1000, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
     }
 
-    if (isDead())
+    // A normal character login does not run onWorldPortAck(). If a released
+    // ghost was saved inside the instance that contains its corpse, complete
+    // the same automatic resurrection here that a portal worldport would do.
+    // CorpseData is map-based on purpose; the concrete instance is resolved by
+    // the normal player/group InstanceSave logic.
+    if (isDead() && hasCorpseData() && m_WorldMap &&
+        m_WorldMap->getBaseMap()->isInstanceableMap() &&
+        getCorpseMapId() == m_WorldMap->getBaseMap()->getMapId())
     {
-        if (getCorpseInstanceId() != 0)
-        {
-            if (const auto corpse = sObjectMgr.getCorpseByOwner(getGuidLow()))
-                corpse->resetDeathClock();
-
-            getSession()->SendPacket(SmsgCorpseReclaimDelay(CORPSE_RECLAIM_TIME_MS).serialise().get());
-        }
+        resurrect();
     }
 
-#if VERSION_STRING > TBC
+    if (isDead() && hasCorpseData())
+    {
+        if (const auto corpse = (m_WorldMap ? m_WorldMap->getRegistry().getCorpseByOwner(getGuidLow()) : nullptr))
+            corpse->resetDeathClock();
+
+        SmsgCorpseReclaimDelay managedPacket(CORPSE_RECLAIM_TIME_MS);
+        getSession()->sendManagedPacket(managedPacket);
+    }
+
     // useless logon spell
-    Spell* logonspell = sSpellMgr.newSpell(this, sSpellMgr.getSpellInfo(836), false, nullptr);
-    logonspell->prepare(&targets);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        if (const auto logonSpellInfo = sSpellMgr.getSpellInfo(836))
+        {
+            if (auto logonspell = sSpellMgr.newSpell(this, logonSpellInfo, false, nullptr))
+                logonspell->prepare(&targets);
+        }
+    }
 
     if (isBanned())
     {
         kickFromServer(10000);
-        broadcastMessage(getSession()->LocalizedWorldSrv(ServerString::SS_NOT_ALLOWED_TO_PLAY));
-        broadcastMessage(getSession()->LocalizedWorldSrv(ServerString::SS_BANNED_FOR_TIME), getBanReason().c_str());
+        broadcastMessage(getSession()->localizedWorldSrv(ServerString::SS_NOT_ALLOWED_TO_PLAY));
+        broadcastMessage(fmt::runtime(getSession()->localizedWorldSrv(ServerString::SS_BANNED_FOR_TIME)), getBanReason());
     }
 
     if (m_playerInfo->m_Group)
@@ -16019,20 +16730,21 @@ void Player::completeLoading()
         m_sendOnlyRaidgroup = false;
     }
 
-#if VERSION_STRING > TBC
     // add glyphs
-    for (uint8_t j = 0; j < GLYPHS_COUNT; ++j)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        auto glyph_properties = sGlyphPropertiesStore.lookupEntry(m_specs[m_talentActiveSpec].getGlyph(j));
-        if (glyph_properties == nullptr)
-            continue;
+        for (uint8_t j = 0; j < getGlyphsCount(); ++j)
+        {
+            auto glyph_properties = sGlyphPropertiesStore.lookupEntry(m_specs[m_talentActiveSpec].getGlyph(j));
+            if (glyph_properties == nullptr)
+                continue;
 
-        castSpell(this, glyph_properties->SpellID, true);
+            castSpell(this, glyph_properties->SpellID, true);
+        }
+
+        //sEventMgr.AddEvent(this,&Player::SendAllAchievementData,EVENT_SEND_ACHIEVEMNTS_TO_PLAYER,ACHIEVEMENT_SEND_DELAY,1,0);
+        sEventMgr.AddEvent(static_cast<Unit*>(this), &Unit::sendPowerUpdate, true, EVENT_SEND_PACKET_TO_PLAYER_AFTER_LOGIN, LOGIN_CIENT_SEND_DELAY, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
     }
-
-    //sEventMgr.AddEvent(this,&Player::SendAllAchievementData,EVENT_SEND_ACHIEVEMNTS_TO_PLAYER,ACHIEVEMENT_SEND_DELAY,1,0);
-    sEventMgr.AddEvent(static_cast<Unit*>(this), &Unit::sendPowerUpdate, true, EVENT_SEND_PACKET_TO_PLAYER_AFTER_LOGIN, LOGIN_CIENT_SEND_DELAY, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
-#endif
 }
 
 void Player::modifyBonuses(uint32_t type, int32_t val, bool apply)
@@ -16145,15 +16857,12 @@ void Player::modifyBonuses(uint32_t type, int32_t val, bool apply)
         break;
         case ITEM_MOD_MELEE_CRITICAL_AVOIDANCE_RATING:
         {
-
         } break;
         case ITEM_MOD_RANGED_CRITICAL_AVOIDANCE_RATING:
         {
-
         } break;
         case ITEM_MOD_SPELL_CRITICAL_AVOIDANCE_RATING:
         {
-
         } break;
         case ITEM_MOD_MELEE_HASTE_RATING:
         {
@@ -16193,7 +16902,6 @@ void Player::modifyBonuses(uint32_t type, int32_t val, bool apply)
         break;
         case ITEM_MOD_CRITICAL_AVOIDANCE_RATING:
         {
-
         } break;
         case ITEM_MOD_EXPERTISE_RATING:
         {
@@ -16202,13 +16910,9 @@ void Player::modifyBonuses(uint32_t type, int32_t val, bool apply)
         break;
         case ITEM_MOD_RESILIENCE_RATING:
         {
-#if VERSION_STRING >= Cata
-            modCombatRating(CR_RESILIENCE_CRIT_TAKEN, val); // melee
-            modCombatRating(CR_RESILIENCE_PLAYER_DAMAGE_TAKEN, val); // ranged
-#else
+            // 4.x+ knows the first two as resilience ratings, same indexes
             modCombatRating(CR_CRIT_TAKEN_MELEE, val); // melee
             modCombatRating(CR_CRIT_TAKEN_RANGED, val); // ranged
-#endif
             modCombatRating(CR_CRIT_TAKEN_SPELL, val); // spell
         }
         break;
@@ -16235,9 +16939,12 @@ void Player::modifyBonuses(uint32_t type, int32_t val, bool apply)
             modAttackPowerMods(val);
         }
         break;
-#if VERSION_STRING > Classic
         case ITEM_MOD_SPELL_HEALING_DONE:
         {
+            // no item mod of 1.x
+            if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+                break;
+
             for (uint8_t school = 1; school < TOTAL_SPELL_SCHOOLS; ++school)
             {
                 m_healDoneMod[school] += val;
@@ -16245,7 +16952,6 @@ void Player::modifyBonuses(uint32_t type, int32_t val, bool apply)
             modModHealingDone(val);
         }
         break;
-#endif
         case ITEM_MOD_SPELL_DAMAGE_DONE:
         {
             for (uint8_t school = 1; school < TOTAL_SPELL_SCHOOLS; ++school)
@@ -16259,13 +16965,13 @@ void Player::modifyBonuses(uint32_t type, int32_t val, bool apply)
             m_manaFromItems += val;
         }
         break;
-#if VERSION_STRING >= WotLK
         case ITEM_MOD_ARMOR_PENETRATION_RATING:
         {
-            modCombatRating(CR_ARMOR_PENETRATION, val);
+            // the rating came with 3.x
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                modCombatRating(CR_ARMOR_PENETRATION, val);
         }
         break;
-#endif
         case ITEM_MOD_SPELL_POWER:
         {
             for (uint8_t school = 1; school < 7; ++school)
@@ -16273,9 +16979,7 @@ void Player::modifyBonuses(uint32_t type, int32_t val, bool apply)
                 modModDamageDonePositive(school, val);
                 m_healDoneMod[school] += val;
             }
-#if VERSION_STRING > Classic
             modModHealingDone(val);
-#endif
         }
         break;
     }
@@ -16288,23 +16992,21 @@ void Player::saveAuras(std::stringstream& ss)
     uint16_t prevX = 0;
 
     // save all auras why only just positive?
-    for (uint16_t x = AuraSlots::REMOVABLE_SLOT_START; x < AuraSlots::REMOVABLE_SLOT_END; x++)
+    //for (const auto& aur : getRemovableAuraRange())
+    for (uint16_t x = AuraSlots::getRemovableSlotStart(); x < AuraSlots::getRemovableSlotEnd(); x++)
     {
         auto* const aur = getAuraWithAuraSlot(x);
-        if (aur != nullptr && aur->getTimeLeft() > 3000)
+        if (aur != nullptr && !aur->isTemporaryAura() && aur->getTimeLeft() > 3000)
         {
             for (uint8_t i = 0; i < 3; ++i)
                 if (aur->getSpellInfo()->getEffect(i) == SPELL_EFFECT_APPLY_GROUP_AREA_AURA || aur->getSpellInfo()->getEffect(i) == SPELL_EFFECT_APPLY_RAID_AREA_AURA || aur->getSpellInfo()->getEffect(i) == SPELL_EFFECT_ADD_FARSIGHT)
                     continue;
 
-            if (aur->pSpellId)
+            if (aur->getTriggeredBySpellId())
                 continue; // these auras were gained due to some proc. We do not save these either to avoid exploits of not removing them
 
-            if (aur->getSpellInfo()->custom_c_is_flags & SPELL_FLAG_IS_EXPIREING_WITH_PET)
-                continue;
-
             // we are going to cast passive spells anyway on login so no need to save auras for them
-            if (aur->IsPassive() && !(aur->getSpellInfo()->getAttributesEx() & ATTRIBUTESEX_NO_INITIAL_AGGRO))
+            if (aur->isPassive() && !(aur->getSpellInfo()->getAttributesEx() & ATTRIBUTESEX_NO_INITIAL_AGGRO))
                 continue;
 
             auto* const prevAura = getAuraWithAuraSlot(prevX);
@@ -16333,7 +17035,7 @@ void Player::saveAuras(std::stringstream& ss)
 void Player::calculateDamage()
 {
     float rangeDamage;
-    
+
     // Mainhand
     float attackPowerBonus = getCalculatedAttackPower() / 14000.0f;
     float deltaDone = (float)getModDamageDonePositive(SCHOOL_NORMAL) - (float)getModDamageDoneNegative(SCHOOL_NORMAL);
@@ -16343,7 +17045,7 @@ void Player::calculateDamage()
         float damageMod = 1;
         for (std::map<uint32_t, WeaponModifier>::iterator i = m_damageDone.begin(); i != m_damageDone.end(); ++i)
         {
-            if (i->second.wclass == (uint32_t)-1)  // applying only "any weapon" modifiers
+            if (i->second.wclass == (uint32_t)-1) // applying only "any weapon" modifiers
                 damageMod += i->second.value;
         }
 
@@ -16448,9 +17150,8 @@ void Player::calculateDamage()
         }
     }
     //\todo investigate
-#if VERSION_STRING != Classic
-    setCombatRating(CR_WEAPON_SKILL_MAINHAND, cr);
-#endif
+    if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        setCombatRating(CR_WEAPON_SKILL_MAINHAND, cr);
     // Mainhand END
 
     // Offhand START
@@ -16490,9 +17191,8 @@ void Player::calculateDamage()
         }
     }
     //\todo investigate
-#if VERSION_STRING != Classic
-    setCombatRating(CR_WEAPON_SKILL_OFFHAND, cr);
-#endif
+    if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        setCombatRating(CR_WEAPON_SKILL_OFFHAND, cr);
     // Offhand END
     // Ranged
     cr = 0;
@@ -16509,8 +17209,7 @@ void Player::calculateDamage()
             }
         }
 
-#if VERSION_STRING < Cata
-        if (item->getItemProperties()->SubClass != 19)//wands do not have bonuses from RAP & ammo
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && item->getItemProperties()->SubClass != 19)//wands do not have bonuses from RAP & ammo
         {
             //                ap_bonus = (getRangedAttackPower()+(int32_t)getRangedAttackPowerMods())/14000.0;
             attackPowerBonus = getCalculatedRangedAttackPower() / 14000.0f;
@@ -16526,7 +17225,6 @@ void Player::calculateDamage()
             }
         }
         else
-#endif
             bonus = 0;
 
         rangeDamage = m_baseRangedDamage[0] + deltaDone + bonus;
@@ -16543,12 +17241,10 @@ void Player::calculateDamage()
             if (itr != m_wratings.end())
                 cr = itr->second;
         }
-
     }
     //\todo investigate
-#if VERSION_STRING != Classic
-    setCombatRating(CR_WEAPON_SKILL_RANGED, cr);
-#endif
+    if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        setCombatRating(CR_WEAPON_SKILL_RANGED, cr);
     // Ranged END
     if (auto* const pet = getPet())
         pet->calculateDamage();//Re-calculate pet's too
@@ -16584,10 +17280,23 @@ uint32_t Player::getMainMeleeDamage(uint32_t attackPowerOverride)
     return Util::float2int32(result);
 }
 
-#if VERSION_STRING > TBC
+void Player::startAchievementCriteria(uint8_t startEvent, uint32_t asset)
+{
+    m_achievementMgr->startCriteria(startEvent, asset);
+}
+
+void Player::failAchievementCriteria(uint8_t failEvent, uint32_t asset)
+{
+    m_achievementMgr->failCriteria(failEvent, asset);
+}
+
 void Player::updateAchievementCriteria(AchievementCriteriaTypes type, int32_t miscValue1 /*= 0*/, int32_t miscValue2 /*= 0*/, uint32_t miscValue3 /*= 0*/, Unit* unit /*= nullptr*/)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) || m_achievementMgr == nullptr)
+        return;
+
     m_achievementMgr->updateAchievementCriteria(type, miscValue1, miscValue2, miscValue3, unit);
+
     Guild* guild = sGuildMgr.getGuildById(getGuildId());
     if (!guild)
         return;
@@ -16597,10 +17306,10 @@ void Player::updateAchievementCriteria(AchievementCriteriaTypes type, int32_t mi
     if (m_achievementMgr->isGroupCriteriaType(type))
         return;
 
-    // ToDo Cata Has Guild Achievements
+    //\todo Cata Has Guild Achievements
+    // if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     //guild->updateAchievementCriteria(type, miscValue1, miscValue2, miscValue3, unit, this);
 }
-#endif
 
 Creature* Player::getCreatureWhenICanInteract(WoWGuid const& guid, uint32_t npcflagmask)
 {
@@ -16643,4 +17352,17 @@ Creature* Player::getCreatureWhenICanInteract(WoWGuid const& guid, uint32_t npcf
         return nullptr;
 
     return creature;
+}
+
+void Player::resetMovementStateForTeleport()
+{
+    obj_movement_info.setMovementFlags(MovementFlags(0));
+    obj_movement_info.setMovementFlags2(MovementFlags2(0));
+    obj_movement_info.fall_time = 0;
+    obj_movement_info.pitch_rate = 0.0f;
+    obj_movement_info.update_time = 0;
+    obj_movement_info.spline_elevation = 0.0f;
+    obj_movement_info.jump_info = {};
+    obj_movement_info.getMovementStatusInfo() = {};
+    m_zAxisPosition = 0.0f;
 }

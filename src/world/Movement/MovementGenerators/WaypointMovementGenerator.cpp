@@ -1,11 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "WaypointMovementGenerator.h"
 #include "Objects/Units/Creatures/Creature.h"
-#include "Debugging/Errors.h"
+#include "Debugging/Errors.hpp"
 #include "Logging/Logger.hpp"
 #include "Map/Management/MapMgr.hpp"
 #include "Movement/MovementDefines.h"
@@ -149,13 +149,9 @@ bool WaypointMovementGenerator<Creature>::doUpdate(Creature* owner, uint32_t dif
     if (!owner->movespline->Finalized())
     {
         // set home position at place (every MotionMaster::UpdateMotion)
-#if VERSION_STRING <= WotLK
-        if (!owner->hasUnitMovementFlag(MOVEFLAG_TRANSPORT) || owner->getTransGuid())
+        // before 4.x a unit without the transport flag takes its position as home as well
+        if (owner->getTransGuid() || (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && !owner->hasUnitMovementFlag(MOVEFLAG_TRANSPORT)))
             owner->SetSpawnLocation(owner->GetPosition());
-#else
-        if (owner->getTransGuid())
-            owner->SetSpawnLocation(owner->GetPosition());
-#endif
 
         // relaunch movement if its speed has changed
         if (hasFlag(MOVEMENTGENERATOR_FLAG_SPEED_UPDATE_PENDING))
@@ -233,7 +229,7 @@ void WaypointMovementGenerator<Creature>::onArrived(Creature* owner)
 
     if (waypoint.eventId && Util::getRandomUInt(0, 99) < waypoint.eventChance)
     {
-        sLogger.debug("Creature movement start script {} at point {} for {}.", waypoint.eventId, _currentNode, owner->getGuid());
+        sLogger.debugScript("Creature movement start script {} at point {} for {}.", waypoint.eventId, _currentNode, owner->getGuid());
         owner->removeUnitStateFlag(UNIT_STATE_ROAMING_MOVE);
         // add waypoint scripts
     }
@@ -260,11 +256,10 @@ void WaypointMovementGenerator<Creature>::startMove(Creature* owner, bool relaun
         return;
     }
 
-#if VERSION_STRING <= WotLK
-    bool const transportPath = owner->hasUnitMovementFlag(MOVEFLAG_TRANSPORT) && owner->getTransGuid();
-#else
-    bool const transportPath = owner->GetTransport() != nullptr;
-#endif
+    // before 4.x the transport flag and guid decide, later the transport itself
+    bool const transportPath = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata)
+        ? owner->GetTransport() != nullptr
+        : owner->hasUnitMovementFlag(MOVEFLAG_TRANSPORT) && owner->getTransGuid();
 
     if (hasFlag(MOVEMENTGENERATOR_FLAG_INFORM_ENABLED) && hasFlag(MOVEMENTGENERATOR_FLAG_INITIALIZED))
     {
@@ -338,14 +333,12 @@ void WaypointMovementGenerator<Creature>::startMove(Creature* owner, bool relaun
 
     switch (waypoint.moveType)
     {
-#if VERSION_STRING >= WotLK
         case WAYPOINT_MOVE_TYPE_LAND:
             init.SetAnimation(ANIMATION_FLAG_GROUND);
             break;
         case WAYPOINT_MOVE_TYPE_TAKEOFF:
             init.SetAnimation(ANIMATION_FLAG_HOVER);
             break;
-#endif
         case WAYPOINT_MOVE_TYPE_RUN:
             init.SetWalk(false);
             break;

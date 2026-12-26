@@ -1,6 +1,6 @@
 ################################################################################
 # AscEmu World Configuration File
-# Last edited: 09/05/2024
+# Last edited: 10/21/2026
 ################################################################################
 
 ################################################################################
@@ -100,13 +100,24 @@
 #        Locks the realm (0 = open, 1 = locked)
 #        Default: 0
 #
+#    ClientVersion:
+#        The expansion this world server serves. Decides which version bound
+#        data is loaded from the database at startup. Changing the value
+#        requires a restart.
+#        Default: 3 (WotLK)
+#        1 = 5875 (Vanilla)     2 = 8606 (TBC)      3 = 12340 (WotLK)
+#        4 = 15595 (Cata)       5 = 18414 (Mop)     6 = 21742 (WoD)
+#        7 = 26972 (Legion)     8 = 35662 (BfA)     9 = 45745 (Shadowlands)
+#        10 = 55664 (Dragonflight)   11 = 65299 (TWW)    12 = 70783 (Midnight)
+#        100 = 71542 (Forever)
 
-<Realm1 Id         = "1"
-        Name       = "AscEmu"
-        Address    = "127.0.0.1:8129"
-        Icon       = "Normal"
-        TimeZone   = "1"
-        Lock       = "0">
+<Realm1 Id            = "1"
+        Name          = "AscEmu"
+        Address       = "127.0.0.1:8129"
+        Icon          = "Normal"
+        TimeZone      = "1"
+        Lock          = "0"
+        ClientVersion = "3">
 
 ################################################################################
 # Listen Config
@@ -135,20 +146,71 @@
 #        0 = Trace; 1 = Debug; 2 = Minor; 3= Major;
 #        Default: 2 (Minor)
 #
-#    DebugFlags
-#        This directive controls which debug messages the server
-#        will write to console or log files. This requires to set
-#        MinimumMessageType to 1.
-#         0 = None                       128 = Spell (Effect)
-#         1 = Opcodes                    256 = Aura (Effect)
-#         2 = Map Objects                512 = ScriptMgr
-#         4 = MapCell (activity)        1024 = Database
-#         8 = VMap
-#        16 = MMap
-#        32 = Spell
-#        64 = Aura
-#        You can combine these flags: Map + Spell + Database = 1058.
-#        Default: 0 (none)
+#    EnableOpcodeLog
+#        If this directive is turned on, debug messages related to opcodes
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
+#
+#    EnableDbTablesLog
+#        If this directive is turned on, debug messages related to database tables
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
+#
+#    EnableMapLog
+#        If this directive is turned on, debug messages related to maps
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
+#
+#    EnableMapCellLog
+#        If this directive is turned on, debug messages related to map cells
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
+#
+#    EnableMoveLog
+#        If this directive is turned on, debug messages related to movement
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
+#
+#    EnableSpellLog
+#        If this directive is turned on, debug messages related to spells
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
+#
+#    EnableSpellEffectLog
+#        If this directive is turned on, debug messages related to spell effects
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
+#
+#    EnableAuraLog
+#        If this directive is turned on, debug messages related to auras
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
+#
+#    EnableAuraEffectLog
+#        If this directive is turned on, debug messages related to aura effects
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
+#
+#    EnableScriptLog
+#        If this directive is turned on, debug messages related to scripts
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
+#
+#    EnableCreatureAiLog
+#        If this directive is turned on, debug messages related to creature AI
+#        will be written to the console or log files.
+#        Set the parameter value to 1 (enabled) or 0 (disabled).
+#        Default: 0 (disabled)
 #
 #    EnableWorldPacketLog
 #        If this directive is turned on, a file called `world.log`
@@ -187,7 +249,17 @@
 #
 
 <Logger MinimumMessageType   = "2"
-        DebugFlags           = "0"
+        EnableOpcodeLog      = "0"
+        EnableDbTablesLog    = "0"
+        EnableMapLog         = "0"
+        EnableMapCellLog     = "0"
+        EnableMoveLog        = "0"
+        EnableSpellLog       = "0"
+        EnableSpellEffectLog = "0"
+        EnableAuraLog        = "0"
+        EnableAuraEffectLog  = "0"
+        EnableScriptLog      = "0"
+        EnableCreatureAiLog  = "0"
         EnableWorldPacketLog = "0"
         ExtendedLogDir       = "logs"
         EnableCheaterLog     = "0"
@@ -300,20 +372,22 @@
 #
 #    Starting Level
 #        This controls at which level characters are created. Range is from
-#        1-@ASC_VERSION_MAX_LEVEL@.
+#        1 to the level cap.
 #        Default: 1
 #
 #    Level Cap
 #        This variable controls the level that stats will be generated up to
 #        internally. Beyond this level players can still see a higher level
 #        visually but their stats won't increase beyond this point.
-#        Default: @ASC_VERSION_MAX_LEVEL@
+#        0 uses the level cap of the realm's expansion.
+#        Default: 0
 #
 #    Generated Level Level Cap
 #        This variable controls the level at which stats will generate up to.
-#        Generally the formulas go crazy after level @ASC_VERSION_MAX_LEVEL@ so
+#        Generally the formulas go crazy after the level cap of the expansion so
 #        this way you can keep the high visual but stats at a reasonable value.
-#        Default: @ASC_VERSION_MAX_LEVEL@
+#        0 uses the level cap of the realm's expansion.
+#        Default: 0
 #
 #    DKPreReq
 #        Enable/Disable requirement to have a level 55 character on your
@@ -433,10 +507,18 @@
 #        The PvPToken for PvP Token System. This is the item id.
 #        Default: 0
 #
+#    MaxHonorPointsCurrency
+#        Cata+ Honor Points currency cap. 0 uses the CurrencyTypes.dbc default.
+#        Default: 4000
+#
+#    MaxJusticePointsCurrency
+#        Cata+ Justice Points currency cap. 0 uses the CurrencyTypes.dbc default.
+#        Default: 4000
+#
 
 <Player StartingLevel       = "1"
-        LevelCap            = "@ASC_VERSION_MAX_LEVEL@"
-        GenLevelCap         = "@ASC_VERSION_MAX_LEVEL@"
+        LevelCap            = "0"
+        GenLevelCap         = "0"
         DKStartingTalents   = "0"
         DKPreReq            = "1"
         DKLimit             = "1"
@@ -460,7 +542,9 @@
         MaximumGold         = "214748"
         AntiMasterLootNinja = "0"
         EnablePvPToken      = "0"
-        PvPTokenID          = "0">
+        PvPTokenID          = "0"
+        MaxHonorPointsCurrency   = "4000"
+        MaxJusticePointsCurrency = "4000">
 
 ################################################################################
 # Guild Settings
@@ -997,55 +1081,86 @@
 
 ################################################################################
 # BattleGround settings
-# Set Rules for Min / Max players ---- PS. Min and Max per each side.
+# Note: Set the minimum and maximum number of players on each team. (default value).
 #
-#  Defaults:
 #    Alterac Valley
-#        AV_MIN = 10
-#        AV_MAX = 40
+#        Standard number of players required for each team.
+#        Default: 10 (AV_MIN) to 40 (AV_MAX).
 #
 #    Arathi Basin
-#        AB_MIN = 5
-#        AB_MAX = 15
+#        Standard number of players required for each team.
+#        Default: 5 (AB_MIN) to 15 (AB_MAX).
 #
 #    Warsong Gulch
-#        WSG_MIN = 5
-#        WSG_MAX = 15
+#        Standard number of players required for each team.
+#        Default: 5 (WSG_MIN) to 15 (WSG_MAX).
 #
 #    Eye Of The Storm.
-#        EOTS_MIN = 5
-#        EOTS_MAX = 15
+#        Standard number of players required for each team.
+#        Default: 5 (EOTS_MIN) to 15 (EOTS_MAX).
 #
 #    Strand Of The Ancients
-#        SOTA_MIN = 5
-#        SOTA_MAX = 15
+#        Standard number of players required for each team.
+#        Default: 5 (SOTA_MIN) to 15 (SOTA_MAX).
 #
 #    Isle Of Conquest
-#        IOC_MIN = 10
-#        IOC_MAX = 40
+#        Standard number of players required for each team.
+#        Default: 10 (IOC_MIN) to 40 (IOC_MAX).
 #
-#    Random battleground system
+#    Twin Peaks
+#        Standard number of players required for each team.
+#        Default: 5 (TP_MIN) to 10 (TP_MAX).
+#
+#    Battle For Gilneas
+#        Standard number of players required for each team.
+#        Default: 8 (BFG_MIN) to 15 (BFG_MAX).
+#
+#    Silvershard Mines
+#        Standard number of players required for each team.
+#        Default: 5 (SM_MIN) to 10 (SM_MAX).
+#
+#    Temple Of Kotmogu
+#        Standard number of players required for each team.
+#        Default: 5 (TOK_MIN) to 10 (TOK_MAX).
+#
+#
+# Random Battleground system.
+#
 #    RBG_FIRST_WIN_HONOR
-#        How many honoroable kills worth of additional honor received for
-#        winning RBG first time in a day?
+#        Additional honor received for winning a random battleground
+#        for the first time in a day, expressed as honorable kills.
 #        Default 30 (Blizzlike)
+#
 #    RBG_FIRST_WIN_ARENA
-#        Amount of arena points received for winning RBG first time in a day.
+#        Amount of arena points received for winning a random battleground
+#        for the first time in a day.
 #        Default 25
+#
 #    RBG_WIN_HONOR
-#        How many honoroable kills worth of additional honor received for
-#        winning RBG?
+#        Additional honor received for winning a random battleground,
+#        expressed as honorable kills.
 #        Default 15
+#
 #    RBG_WIN_ARENA
-#        Amount of arena points received for winning RBG.
+#        Amount of arena points received for winning a random battleground.
 #        Default 0
+#
 #    RBG_LOSE_HONOR
-#        How many honoroable kills worth of additional honor received for
-#        losing RBG?
+#        Additional honor received for losing a random battleground,
+#        expressed as honorable kills.
 #        Default 5
+#
 #    RBG_LOSE_ARENA
-#        Amount of arena points received for losing RBG.
+#        Amount of arena points received for losing a random battleground.
 #        Default 0
+#
+#    XP_PER_OBJECTIVE_KILL
+#        Experience for completing battleground objectives and for finishing a
+#        battleground (not for honorable kills). The value is the experience for
+#        one honorable kill worth of objective honor at level 80 and is scaled
+#        with the level of the player (a flag capture is worth 2 honorable kills,
+#        a resource tick 1, winning 3, losing 1). 0 disables battleground experience.
+#        Default 100
 #
 
 <Battleground AV_MIN               = "10"
@@ -1060,12 +1175,22 @@
               SOTA_MAX             = "15"
               IOC_MIN              = "10"
               IOC_MAX              = "40"
+              TP_MIN               = "5"
+              TP_MAX               = "10"
+              BFG_MIN              = "8"
+              BFG_MAX              = "15"
+              SM_MIN               = "5"
+              SM_MAX               = "10"
+              TOK_MIN              = "5"
+              TOK_MAX              = "10"
+
               RBG_FIRST_WIN_HONOR  = "30"
               RBG_FIRST_WIN_ARENA  = "25"
               RBG_WIN_HONOR        = "15"
               RBG_WIN_ARENA        = "0"
               RBG_LOSE_HONOR       = "5"
-              RBG_LOSE_ARENA       = "0">
+              RBG_LOSE_ARENA       = "0"
+              XP_PER_OBJECTIVE_KILL = "100">
 
 ################################################################################
 # Arena Settings

@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -21,20 +21,27 @@
 #include <set>
 #include <map>
 #include <zlib.h>
+#include <mutex>
 
 #include "Utilities/Util.hpp"
 #include "LogonCommClient.h"
 #include "LogonCommHandler.h"
-#include "WorldPacket.h"
-#include "Database/Database.h"
+#include "Network/WorldPacket.hpp"
+#include "Database/Database.hpp"
 #include "Server/World.h"
-#include "Cryptography/LogonCommDefines.h"
+#include "LogonCommDefines.hpp"
 #include "Logging/Logger.hpp"
 #include "Server/ConfigMgr.hpp"
 #include "Server/DatabaseDefinition.hpp"
+#include "LogonCommBattlePets.hpp"
+#include "Management/BattlePets/BattlePetCollection.hpp"
+#include "Management/Achievements/AccountAchievements.hpp"
+#include "Management/Achievements/AchievementConverter.hpp"
+#include "LogonCommAchievements.hpp"
+#include "Server/ClientProtocol.hpp"
 #include "Server/WorldSession.h"
 #include "Server/WorldSessionLog.hpp"
-#include "Server/WorldSocket.h"
+#include "Server/WorldSocket.hpp"
 
 LogonCommClientSocket::LogonCommClientSocket(SOCKET fd) : Socket(fd, 724288, 262444)
 {
@@ -47,10 +54,10 @@ LogonCommClientSocket::LogonCommClientSocket(SOCKET fd) : Socket(fd, 724288, 262
     authenticated = 0;
     pingtime = 0;
 
-    sLogger.debug("Create new LogonCommClientSocket {}", m_fd);
+    sLogger.debug("Create new LogonCommClientSocket {}", m_socket);
 }
 
-void LogonCommClientSocket::OnRead()
+void LogonCommClientSocket::onRead()
 {
     while (true)
     {
@@ -110,8 +117,8 @@ void LogonCommClientSocket::HandlePacket(WorldPacket& recvData)
         &LogonCommClientSocket::HandleSessionInfo,              // LRSMSG_ACC_SESSION_RESULT
         NULL,                                                   // LRCMSG_LOGON_PING_STATUS
         &LogonCommClientSocket::HandlePong,                     // LRSMSG_LOGON_PING_RESULT
-        NULL,                                                   // LRCMSG_FREE_01
-        NULL,                                                   // LRSMSG_FREE_02
+        NULL,                                                   // LRCMSG_BUILD_REQUEST
+        &LogonCommClientSocket::HandleBuildResult,              // LRSMSG_BUILD_RESULT
         NULL,                                                   // LRCMSG_AUTH_REQUEST
         &LogonCommClientSocket::HandleAuthResponse,             // LRSMSG_AUTH_RESPONSE
         &LogonCommClientSocket::HandleRequestAccountMapping,    // LRSMSG_ACC_CHAR_MAPPING_REQUEST
@@ -128,15 +135,25 @@ void LogonCommClientSocket::HandlePacket(WorldPacket& recvData)
         &LogonCommClientSocket::HandleResultCheckAccount,       // LRSMSG_ACCOUNT_RESULT
         NULL,                                                   // LRCMSG_ALL_ACCOUNT_REQUEST
         &LogonCommClientSocket::HandleResultAllAccount,         // LRSMSG_ALL_ACCOUNT_RESULT
+        &LogonCommClientSocket::HandlePendingWorldSession,      // LRSMSG_PENDING_WORLD_SESSION
+        NULL,                                                   // LRCMSG_BATTLE_PET_REQUEST
+        &LogonCommClientSocket::HandleBattlePetResult,          // LRSMSG_BATTLE_PET_RESULT
+        NULL,                                                   // LRCMSG_BATTLE_PET_SAVE
+        NULL,                                                   // LRCMSG_BATTLE_PET_ADD
+        &LogonCommClientSocket::HandleBattlePetAddResult,       // LRSMSG_BATTLE_PET_ADD_RESULT
+        NULL,                                                   // LRCMSG_ACHIEVEMENT_REQUEST
+        &LogonCommClientSocket::HandleAchievementResult,        // LRSMSG_ACHIEVEMENT_RESULT
+        NULL,                                                   // LRCMSG_ACHIEVEMENT_SAVE
+        NULL,                                                   // LRCMSG_ACHIEVEMENT_RESET
     };
 
-    if (recvData.GetOpcode() >= LRMSG_MAX_OPCODES || Handlers[recvData.GetOpcode()] == 0)
+    if (recvData.getOpcode() >= LRMSG_MAX_OPCODES || Handlers[recvData.getOpcode()] == 0)
     {
-        sLogger.failure("Got unknown packet from logoncomm: {}", recvData.GetOpcode());
+        sLogger.failure("Got unknown packet from logoncomm: {}", recvData.getOpcode());
         return;
     }
 
-    (this->*(Handlers[recvData.GetOpcode()]))(recvData);
+    (this->*(Handlers[recvData.getOpcode()]))(recvData);
 }
 
 void LogonCommClientSocket::HandleRegister(WorldPacket& recvData)
@@ -164,6 +181,10 @@ void LogonCommClientSocket::HandleRegister(WorldPacket& recvData)
     sLogger.info("Realm `{}` registered as realm {}.", realmname, realmlid);
 
     sLogonCommHandler.addRealmToRealmlistResult(_id, realmlid);
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        Achievements::sendPendingConversions();
+
     realm_ids.insert(realmlid);
 }
 
@@ -172,22 +193,44 @@ void LogonCommClientSocket::HandleSessionInfo(WorldPacket& recvData)
     uint32_t request_id;
     recvData >> request_id;
 
-    Mutex & m = sLogonCommHandler.getPendingLock();
-    m.acquire();
+    std::unique_lock lock{sLogonCommHandler.getPendingLock()};
 
     // find the socket with this request
     WorldSocket* sock = sLogonCommHandler.getWorldSocketForClientRequestId(request_id);
-    if (sock == nullptr || sock->Authed || !sock->IsConnected())       // Expired/Client disconnected
+    if (sock == nullptr || sock->isAuthenticated || !sock->isConnected())       // Expired/Client disconnected
     {
-        m.release();
         return;
     }
 
     // extract sessionkey / account information (done by WS)
-    sock->Authed = true;
+    sock->isAuthenticated = true;
     sLogonCommHandler.removeUnauthedClientSocket(request_id);
-    sock->InformationRetreiveCallback(recvData, request_id);
-    m.release();
+    sock->informationRetreiveCallback(recvData, request_id);
+}
+
+void LogonCommClientSocket::HandleBuildResult(WorldPacket& recvData)
+{
+    uint32_t request_id;
+    uint32_t build;
+
+    recvData >> request_id;
+    recvData >> build; 
+
+    sLogger.info("Received build {} for request_id {}", build, request_id);
+
+    std::unique_lock lock{sLogonCommHandler.getPendingLock()};
+
+    // find the socket with this request
+    WorldSocket* sock = sLogonCommHandler.getWorldSocketForClientRequestId(request_id);
+    if (sock == nullptr || sock->isAuthenticated || !sock->isConnected())       // Expired/Client disconnected
+    {
+        return;
+    }
+
+    // extract sessionkey / account information (done by WS)
+    sock->setClientProtocolByBuild(build);
+    sLogonCommHandler.removeUnauthedClientSocket(request_id);
+    sock->sendClientConnectionPacket();
 }
 
 void LogonCommClientSocket::HandlePong(WorldPacket& /*recvData*/)
@@ -209,39 +252,44 @@ void LogonCommClientSocket::SendPing()
 void LogonCommClientSocket::SendPacket(WorldPacket* data, bool no_crypto)
 {
     LogonWorldPacket header;
-    if (!IsConnected() || IsDeleted())
+    if (!isConnected() || isDeleted())
         return;
 
-    BurstBegin();
+    burstBegin();
 
-    header.opcode = data->GetOpcode();
-    //header.size   = ntohl((u_long)data->size());
-    header.size = (uint32_t)data->size();
+    header.opcode = static_cast<uint16_t>(data->getOpcode());
 
-    byteSwapUInt32(&header.size);
+    uint32_t sizeVal = static_cast<uint32_t>(data->size());
+    byteSwapUInt32(&sizeVal);
+    header.size = sizeVal;
 
     if (use_crypto && !no_crypto)
-        _sendCrypto.process((unsigned char*)&header, (unsigned char*)&header, 6);
+    {
+        auto* headerPtr = reinterpret_cast<unsigned char*>(&header);
+        _sendCrypto.process(headerPtr, headerPtr, 6);
+    }
 
-    bool rv = BurstSend((const uint8_t*)&header, 6);
+    bool rv = burstSend(reinterpret_cast<const uint8_t*>(&header), 6);
 
     if (data->size() > 0 && rv)
     {
         if (use_crypto && !no_crypto)
-            _sendCrypto.process(data->contents(), data->contents(), (unsigned int)data->size());
+            _sendCrypto.process(data->contents(), data->contents(), static_cast<unsigned int>(data->size()));
 
-        rv = BurstSend(data->contents(), (uint32_t)data->size());
+        rv = burstSend(data->contents(), static_cast<uint32_t>(data->size()));
     }
 
-    if (rv) BurstPush();
-    BurstEnd();
+    if (rv)
+        burstPush();
+
+    burstEnd();
 }
 
-void LogonCommClientSocket::OnDisconnect()
+void LogonCommClientSocket::onDisconnect()
 {
     if (_id != 0)
     {
-        sLogger.info("Calling ConnectionDropped() due to OnDisconnect().");
+        sLogger.info("Calling ConnectionDropped() due to onDisconnect().");
         sLogonCommHandler.dropLogonServerConnection(_id);
     }
 }
@@ -306,20 +354,20 @@ void LogonCommClientSocket::HandleRequestAccountMapping(WorldPacket& recvData)
     recvData >> realm_id;
 
     // fetch the character mapping
-    auto result = CharacterDatabase.Query("SELECT acct FROM characters");
+    auto result = CharacterDatabase.query("SELECT acct FROM characters");
 
     if (result)
     {
         do
         {
-            account_id = result->Fetch()[0].asUint32();
+            account_id = result->fetch()[0].asUint32();
             itr = mapping_to_send.find(account_id);
             if (itr != mapping_to_send.end())
                 itr->second++;
             else
                 mapping_to_send.insert(std::make_pair(account_id, static_cast<uint8_t>(1)));
         }
-        while (result->NextRow());
+        while (result->nextRow());
     }
 
     if (!mapping_to_send.size())
@@ -472,15 +520,19 @@ void LogonCommClientSocket::HandleModifyDatabaseResult(WorldPacket& recvData)
 
             if (result_id == Result_Account_PW_wrong)
             {
-                pSession->SystemMessage("Your entered old password did not match database password!");
+                pSession->systemMessage("Your entered old password did not match database password!");
             }
             else if (result_id == Result_Account_SQL_error)
             {
-                pSession->SystemMessage("Something went wrong by updating mysql data!");
+                pSession->systemMessage("Something went wrong by updating mysql data!");
             }
             else if (result_id == Result_Account_Finished)
             {
-                pSession->SystemMessage("Your password is now updated");
+                pSession->systemMessage("Your password is now updated");
+            }
+            else if (result_id == Result_Account_Not_Allowed)
+            {
+                pSession->systemMessage("This realm is not allowed to change accounts on the logonserver!");
             }
             else
             {
@@ -510,11 +562,15 @@ void LogonCommClientSocket::HandleModifyDatabaseResult(WorldPacket& recvData)
 
                 if (result_id == Result_Account_Exists)
                 {
-                    pSession->SystemMessage("Account name: '%s' already in use!", created_string);
+                    pSession->systemMessage("Account name: '{}' already in use!", created_string);
                 }
                 else if (result_id == Result_Account_Finished)
                 {
-                    pSession->SystemMessage("Account: '%s' created", created_string);
+                    pSession->systemMessage("Account: '{}' created", created_string);
+                }
+                else if (result_id == Result_Account_Not_Allowed)
+                {
+                    pSession->systemMessage("This realm is not allowed to create accounts on the logonserver!");
                 }
                 else
                 {
@@ -532,11 +588,11 @@ void LogonCommClientSocket::HandleResultCheckAccount(WorldPacket& recvData)
     std::string account_name;
     std::string request_name;
 
-    recvData >> result_id;      //Get the result id for further processing
+    recvData >> result_id; // Get the result id for further processing
     recvData >> account_name;
     recvData >> request_name;
 
-    //transform std::string to const char
+    // transform std::string to const char
     const char* request_string = request_name.c_str();
     const char* account_string = account_name.c_str();
 
@@ -552,17 +608,17 @@ void LogonCommClientSocket::HandleResultCheckAccount(WorldPacket& recvData)
 
     switch (result_id)
     {
-        case 1:     // Account not available
+        case 1: // Account not available
         {
             if (request_name.compare("none") != 0)
-                session_name->SystemMessage("Account: %s not found in database!", account_string);
+                session_name->systemMessage("Account: {} not found in database!", account_string);
         } break;
-        case 2:     // No additional data set
+        case 2: // No additional data set
         {
             if (request_name.compare("none") != 0)
-                session_name->SystemMessage("No gmlevel set for account: %s !", account_string);
+                session_name->systemMessage("No gmlevel set for account: {} !", account_string);
         } break;
-        case 3:     // Everything is okay
+        case 3: // Everything is okay
         {
             std::string gmlevel;
             recvData >> gmlevel;
@@ -572,40 +628,40 @@ void LogonCommClientSocket::HandleResultCheckAccount(WorldPacket& recvData)
 
             if (gmlevel.compare("0") != 0)
             {
-                //Update account_permissions
-                CharacterDatabase.Execute("REPLACE INTO account_permissions (`id`, `permissions`, `name`) VALUES (%u, '%s', '%s')", accountId, gmlevel.c_str(), account_string);
+                // Update account_permissions
+                CharacterDatabase.execute("REPLACE INTO account_permissions (`id`, `permissions`, `name`) VALUES (%u, '%s', '%s')", accountId, gmlevel.c_str(), account_string);
                 if (request_name.compare("none") != 0)
-                    session_name->SystemMessage("Account permissions has been updated to '%s' for account '%s' (%u). The change will be effective immediately.", gmlevel.c_str(), account_string, accountId);
+                    session_name->systemMessage("Account permissions have been updated to '{}' for account '{}' ({}). The change will be effective immediately.", gmlevel, account_string, accountId);
 
-                //Update forcedpermission map
+                // Update forcedpermission map
                 sLogonCommHandler.setAccountPermission(accountId, gmlevel);
 
-                //Write info to gmlog
+                // Write info to gmlog
                 if (request_name.compare("none") != 0)
-                    sGMLog.writefromsession(session_name, "set account %s (%u) permissions to %s", account_string, accountId, gmlevel.c_str());
+                    sGMLog.writefromsession(session_name, "Set account permissions for {} ({}): {}.", account_string, accountId, gmlevel);
 
-                //Send information to updated account
+                // Send information to updated account
                 WorldSession* updated_account_session = sWorld.getSessionByAccountName(account_string);
                 if (updated_account_session != nullptr)
                 {
-                    updated_account_session->SystemMessage("Your permissions has been updated! Please reconnect your account.");
+                    updated_account_session->systemMessage("Your permissions has been updated! Please reconnect your account.");
                 }
             }
             else
             {
-                //Update account_permissions
-                CharacterDatabase.Execute("DELETE FROM account_permissions WHERE id = %u", accountId);
+                // Update account_permissions
+                CharacterDatabase.execute("DELETE FROM account_permissions WHERE id = %u", accountId);
                 if (request_name.compare("none") != 0)
-                    session_name->SystemMessage("Account permissions removed for account '%s' (%u). The change will be effective immediately.", account_string, accountId);
+                    session_name->systemMessage("Account permissions removed for account '{}' ({}). The change will be effective immediately.", account_string, accountId);
 
-                //Update forcedpermission map
+                // Update forcedpermission map
                 sLogonCommHandler.removeAccountPermission(accountId);
 
-                //Write info to gmlog
+                // Write info to gmlog
                 if (request_name.compare("none") != 0)
-                    sGMLog.writefromsession(session_name, "removed permissions for account %s (%u)", account_string, accountId);
+                    sGMLog.writefromsession(session_name, "Removed account permissions for {} ({}).", account_string, accountId);
 
-                //Send information to updated account
+                // Send information to updated account
                 WorldSession* updated_account_session = sWorld.getSessionByAccountName(account_string);
                 if (updated_account_session != nullptr)
                 {
@@ -614,13 +670,13 @@ void LogonCommClientSocket::HandleResultCheckAccount(WorldPacket& recvData)
             }
 
         } break;
-        case 4:     // Account ID
+        case 4: // Account ID
         {
             uint32_t account_id;
             recvData >> account_id;
 
             if (request_name.compare("none") != 0)
-                session_name->SystemMessage("Account '%s' has account ID %u.", account_string, account_id);
+                session_name->systemMessage("Account '{}' has account ID {}.", account_string, account_id);
         }
     }
 }
@@ -631,4 +687,98 @@ void LogonCommClientSocket::HandleResultAllAccount(WorldPacket& recvData)
     recvData >> accountResult;
 
     sLogonCommHandler.accountResult = accountResult;
+}
+
+void LogonCommClientSocket::HandlePendingWorldSession(WorldPacket& recvData)
+{
+    PendingWorldSession session;
+    recvData >> session.accountId;
+    recvData >> session.gameAccountId;
+    recvData >> session.realmId;
+    recvData >> session.clientBuild;
+    recvData >> session.region;
+    recvData >> session.expiresAt;
+    recvData >> session.gameAccountName;
+    recvData >> session.realmJoinTicket;
+    recvData.read(session.worldAuthKeyData.data(), session.worldAuthKeyData.size());
+    recvData.read(session.joinSecret.data(), session.joinSecret.size());
+    recvData >> session.gmFlags;
+    recvData >> session.accountFlags;
+    recvData >> session.forcedLanguage;
+    recvData >> session.muted;
+
+    if (recvData.hadReadFailure() || session.realmJoinTicket.empty())
+    {
+        sLogger.failure("LogonCommClient: malformed pending world session for game account {}", session.gameAccountId);
+        return;
+    }
+
+    sLogger.debug("LogonCommClient: pending world session of game account {} ('{}'), build {}, expires at {}", session.gameAccountId, session.gameAccountName, session.clientBuild, session.expiresAt);
+    sLogonCommHandler.storePendingSession(std::move(session));
+}
+
+void LogonCommClientSocket::HandleBattlePetResult(WorldPacket& recvData)
+{
+    uint32_t accountId = 0;
+    uint32_t petCount = 0;
+    recvData >> accountId >> petCount;
+
+    std::vector<LogonComm::BattlePetRecord> pets;
+    pets.reserve(petCount);
+    for (uint32_t i = 0; i < petCount; ++i)
+        pets.push_back(LogonComm::readBattlePet(recvData));
+
+    auto slots = LogonComm::readBattlePetSlots(recvData);
+    if (recvData.hadReadFailure())
+    {
+        sLogger.failure("LogonCommClient: malformed battle pet journal for account {}", accountId);
+        return;
+    }
+
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        return;
+
+    if (WorldSession* session = sWorld.getSessionByAccountId(accountId))
+        session->getBattlePets().onLoaded(std::move(pets), std::move(slots));
+}
+
+void LogonCommClientSocket::HandleBattlePetAddResult(WorldPacket& recvData)
+{
+    uint32_t accountId = 0;
+    uint8_t result = 0;
+    recvData >> accountId >> result;
+    auto pet = LogonComm::readBattlePet(recvData);
+
+    if (recvData.hadReadFailure())
+    {
+        sLogger.failure("LogonCommClient: malformed battle pet add result for account {}", accountId);
+        return;
+    }
+
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        return;
+
+    if (WorldSession* session = sWorld.getSessionByAccountId(accountId))
+        session->getBattlePets().onAddResult(result, std::move(pet));
+}
+
+void LogonCommClientSocket::HandleAchievementResult(WorldPacket& recvData)
+{
+    uint32_t accountId = 0;
+    recvData >> accountId;
+
+    std::vector<LogonComm::AccountAchievementRecord> achievements;
+    std::vector<LogonComm::AccountCriteriaRecord> criteria;
+    LogonComm::readAccountAchievements(recvData, achievements, criteria);
+    if (recvData.hadReadFailure())
+    {
+        sLogger.failure("LogonCommClient: malformed account achievements for account {}", accountId);
+        return;
+    }
+
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        return;
+
+    if (WorldSession* session = sWorld.getSessionByAccountId(accountId))
+        session->getAccountAchievements().onLoaded(std::move(achievements), std::move(criteria));
 }

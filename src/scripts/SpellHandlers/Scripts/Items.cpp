@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -10,7 +10,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/SpellInfo.hpp"
 #include "Spell/SpellScript.hpp"
 #include "Storage/MySQLDataStore.hpp"
-#include "CommonTime.hpp"
+#include "Utilities/CommonTime.hpp"
 #include "Utilities/Random.hpp"
 #include "Utilities/Util.hpp"
 
@@ -67,56 +67,64 @@ class DeathbringersWill : public ItemInternalCooldown
 public:
     uint32_t normalProcs[MAX_PLAYER_CLASSES][3] =
     {
-        { },
+        {},
         // Warrior
-        { SPELL_DEATHBRINGERS_WILL_NORMAL_STRENGTH, SPELL_DEATHBRINGERS_WILL_NORMAL_CRIT, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE },
+        {SPELL_DEATHBRINGERS_WILL_NORMAL_STRENGTH, SPELL_DEATHBRINGERS_WILL_NORMAL_CRIT, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE},
         // Paladin
-        { SPELL_DEATHBRINGERS_WILL_NORMAL_STRENGTH, SPELL_DEATHBRINGERS_WILL_NORMAL_CRIT, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE },
+        {SPELL_DEATHBRINGERS_WILL_NORMAL_STRENGTH, SPELL_DEATHBRINGERS_WILL_NORMAL_CRIT, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE},
         // Hunter
-        { SPELL_DEATHBRINGERS_WILL_NORMAL_AGILITY, SPELL_DEATHBRINGERS_WILL_NORMAL_CRIT, SPELL_DEATHBRINGERS_WILL_NORMAL_ATTACKPOW },
+        {SPELL_DEATHBRINGERS_WILL_NORMAL_AGILITY, SPELL_DEATHBRINGERS_WILL_NORMAL_CRIT, SPELL_DEATHBRINGERS_WILL_NORMAL_ATTACKPOW},
         // Rogue
-        { SPELL_DEATHBRINGERS_WILL_NORMAL_AGILITY, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE, SPELL_DEATHBRINGERS_WILL_NORMAL_ATTACKPOW },
+        {SPELL_DEATHBRINGERS_WILL_NORMAL_AGILITY, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE, SPELL_DEATHBRINGERS_WILL_NORMAL_ATTACKPOW},
         // Priest
-        { },
+        {},
         // Death Knight
-        { SPELL_DEATHBRINGERS_WILL_NORMAL_STRENGTH, SPELL_DEATHBRINGERS_WILL_NORMAL_CRIT, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE },
+        {SPELL_DEATHBRINGERS_WILL_NORMAL_STRENGTH, SPELL_DEATHBRINGERS_WILL_NORMAL_CRIT, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE},
         // Shaman
-        { SPELL_DEATHBRINGERS_WILL_NORMAL_AGILITY, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE, SPELL_DEATHBRINGERS_WILL_NORMAL_ATTACKPOW },
+        {SPELL_DEATHBRINGERS_WILL_NORMAL_AGILITY, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE, SPELL_DEATHBRINGERS_WILL_NORMAL_ATTACKPOW},
         // Mage
-        { },
+        {},
         // Warlock
-        { },
+        {},
         // Monk
-        { },
+        {},
         // Druid
-        { SPELL_DEATHBRINGERS_WILL_NORMAL_STRENGTH, SPELL_DEATHBRINGERS_WILL_NORMAL_AGILITY, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE }
+        {SPELL_DEATHBRINGERS_WILL_NORMAL_STRENGTH, SPELL_DEATHBRINGERS_WILL_NORMAL_AGILITY, SPELL_DEATHBRINGERS_WILL_NORMAL_HASTE},
+        // 12: Demon Hunter
+        {},
+        // 13: Evoker
+        {}
     };
 
     uint32_t heroicProcs[MAX_PLAYER_CLASSES][3] =
     {
-        { },
+        {},
         // Warrior
-        { SPELL_DEATHBRINGERS_WILL_HEROIC_STRENGTH, SPELL_DEATHBRINGERS_WILL_HEROIC_CRIT, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE },
+        {SPELL_DEATHBRINGERS_WILL_HEROIC_STRENGTH, SPELL_DEATHBRINGERS_WILL_HEROIC_CRIT, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE},
         // Paladin
-        { SPELL_DEATHBRINGERS_WILL_HEROIC_STRENGTH, SPELL_DEATHBRINGERS_WILL_HEROIC_CRIT, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE },
+        {SPELL_DEATHBRINGERS_WILL_HEROIC_STRENGTH, SPELL_DEATHBRINGERS_WILL_HEROIC_CRIT, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE},
         // Hunter
-        { SPELL_DEATHBRINGERS_WILL_HEROIC_AGILITY, SPELL_DEATHBRINGERS_WILL_HEROIC_CRIT, SPELL_DEATHBRINGERS_WILL_HEROIC_ATTACKPOW },
+        {SPELL_DEATHBRINGERS_WILL_HEROIC_AGILITY, SPELL_DEATHBRINGERS_WILL_HEROIC_CRIT, SPELL_DEATHBRINGERS_WILL_HEROIC_ATTACKPOW},
         // Rogue
-        { SPELL_DEATHBRINGERS_WILL_HEROIC_AGILITY, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE, SPELL_DEATHBRINGERS_WILL_HEROIC_ATTACKPOW },
+        {SPELL_DEATHBRINGERS_WILL_HEROIC_AGILITY, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE, SPELL_DEATHBRINGERS_WILL_HEROIC_ATTACKPOW},
         // Priest
-        { },
+        {},
         // Death Knight
-        { SPELL_DEATHBRINGERS_WILL_HEROIC_STRENGTH, SPELL_DEATHBRINGERS_WILL_HEROIC_CRIT, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE },
+        {SPELL_DEATHBRINGERS_WILL_HEROIC_STRENGTH, SPELL_DEATHBRINGERS_WILL_HEROIC_CRIT, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE},
         // Shaman
-        { SPELL_DEATHBRINGERS_WILL_HEROIC_AGILITY, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE, SPELL_DEATHBRINGERS_WILL_HEROIC_ATTACKPOW },
+        {SPELL_DEATHBRINGERS_WILL_HEROIC_AGILITY, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE, SPELL_DEATHBRINGERS_WILL_HEROIC_ATTACKPOW},
         // Mage
-        { },
+        {},
         // Warlock
-        { },
+        {},
         // Monk
-        { },
+        {},
         // Druid
-        { SPELL_DEATHBRINGERS_WILL_HEROIC_STRENGTH, SPELL_DEATHBRINGERS_WILL_HEROIC_AGILITY, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE },
+        {SPELL_DEATHBRINGERS_WILL_HEROIC_STRENGTH, SPELL_DEATHBRINGERS_WILL_HEROIC_AGILITY, SPELL_DEATHBRINGERS_WILL_HEROIC_HASTE},
+        // 12: Demon Hunter
+        {},
+        // 13: Evoker
+        {}
     };
 
     DeathbringersWill(uint32_t internalCooldown) : ItemInternalCooldown(internalCooldown) {}
@@ -231,19 +239,17 @@ public:
             case RACE_NIGHTELF:
                 displayId = aur->getOwner()->getGender() == GENDER_MALE ? 10143 : 10144;
                 break;
-#if VERSION_STRING >= TBC
             case RACE_BLOODELF:
                 displayId = aur->getOwner()->getGender() == GENDER_MALE ? 17829 : 17830;
                 break;
             case RACE_DRAENEI:
                 displayId = aur->getOwner()->getGender() == GENDER_MALE ? 17827 : 17828;
                 break;
-#endif
             default:
                 return SpellScriptExecuteState::EXECUTE_PREVENT;
         }
 
-        aurEff->setEffectFixedDamage(displayId);
+        aurEff->setEffectExtraField(displayId);
 
         // Let restoreDisplayId check if form can be applied
         aur->getOwner()->restoreDisplayId();
@@ -335,20 +341,28 @@ public:
 
 void setupItemSpells(ScriptMgr* mgr)
 {
+    const bool isAtLeastTbc = WoW::isServerContentAtLeast(WoW::Expansion::_TBC);
+    const bool isAtLeastWotlk = WoW::isServerContentAtLeast(WoW::Expansion::_WotLK);
+
     // Call legacy script setup
     SetupLegacyItemSpells_1(mgr);
 
-    uint32_t deathbringerWillIds[] =
-    {
-        SPELL_DEATHBRINGERS_WILL_NORMAL_DUMMY,
-        SPELL_DEATHBRINGERS_WILL_HEROIC_DUMMY,
-        0
-    };
-    mgr->register_spell_script(deathbringerWillIds, new DeathbringersWill(105 * TimeVarsMs::Second));
-
-    mgr->register_spell_script(SPELL_MURLOC_COSTUME, new MurlocCostume);
     mgr->register_spell_script(SPELL_ORB_OF_DECEPTION, new OrbOfDeception);
 
-    mgr->register_spell_script(SPELL_SHADOWMOURNE_DUMMY, new Shadowmourne);
-    mgr->register_spell_script(SPELL_SOUL_FRAGMENT, new SoulFragment);
+    if (isAtLeastTbc)
+        mgr->register_spell_script(SPELL_MURLOC_COSTUME, new MurlocCostume);
+
+    if (isAtLeastWotlk)
+    {
+        uint32_t deathbringerWillIds[] =
+        {
+            SPELL_DEATHBRINGERS_WILL_NORMAL_DUMMY,
+            SPELL_DEATHBRINGERS_WILL_HEROIC_DUMMY,
+            0
+        };
+        mgr->register_spell_script(deathbringerWillIds, new DeathbringersWill(105 * TimeVarsMs::Second));
+
+        mgr->register_spell_script(SPELL_SHADOWMOURNE_DUMMY, new Shadowmourne);
+        mgr->register_spell_script(SPELL_SOUL_FRAGMENT, new SoulFragment);
+    }
 }

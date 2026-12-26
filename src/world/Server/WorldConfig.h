@@ -1,13 +1,14 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
+#include "Platform/SymbolVisibility.hpp"
+
 #include <string>
 #include <cstdint>
-#include "CommonTypes.hpp"
 
 enum WorldConfigRates : uint8_t
 {
@@ -58,6 +59,7 @@ public:
     ~WorldConfig();
 
     void loadWorldConfigValues(bool reload = false);
+    void applyExpansionLevelCap();
 
     // world.conf - Mysql Database Section
     struct WorldDatabaseSettings
@@ -93,6 +95,13 @@ public:
         std::string remotePassword;
     } logonServer;
 
+    // world.conf - Realm1, the realm this world server registers at the logonserver
+    struct RealmSettings
+    {
+        uint32_t id;
+        std::string name;
+    } realm;
+
     // world.conf - Listen Config
     struct ListenSettings
     {
@@ -104,7 +113,17 @@ public:
     struct LoggerSettings
     {
         uint8_t minimumMessageType;
-        uint32_t debugFlags;
+        bool enableOpcodeLog;
+        bool enableDbTablesLog;
+        bool enableMapLog;
+        bool enableMapCellLog;
+        bool enableMoveLog;
+        bool enableSpellLog;
+        bool enableSpellEffectLog;
+        bool enableAuraLog;
+        bool enableAuraEffectLog;
+        bool enableScriptLog;
+        bool enableCreatureAiLog;
         bool enableWorldPacketLog;
         std::string extendedLogsDir;
         bool enableCheaterLog;
@@ -133,7 +152,11 @@ public:
         bool requireGmForCommands;
         bool saveExtendedCharData;
         std::string dataDir;
+        uint32_t clientVersion; // Realm1.ClientVersion, expansion id (1 = Vanilla ... 12 = Midnight, 100 = Forever)
     } server;
+
+    // realm id inside the guids of the clients
+    uint32_t getGuidRealmId() const;
 
     uint32_t getPlayerLimit() const;
 
@@ -172,6 +195,8 @@ public:
         bool deactivateMasterLootNinja;
         bool enablePvPToken;
         uint32_t pvpTokenId;
+        uint32_t maxHonorPointsCurrency;
+        uint32_t maxJusticePointsCurrency;
     } player;
 
     // world.conf - Guild Settings
@@ -334,12 +359,21 @@ public:
         uint32_t maxPlayerCountStrandOfTheAncients;
         uint32_t minPlayerCountIsleOfConquest;
         uint32_t maxPlayerCountIsleOfConquest;
+        uint32_t minPlayerCountTwinPeaks;
+        uint32_t maxPlayerCountTwinPeaks;
+        uint32_t minPlayerCountBattleForGilneas;
+        uint32_t maxPlayerCountBattleForGilneas;
+        uint32_t minPlayerCountSilvershardMines;
+        uint32_t maxPlayerCountSilvershardMines;
+        uint32_t minPlayerCountTempleOfKotmogu;
+        uint32_t maxPlayerCountTempleOfKotmogu;
         uint32_t firstRbgHonorValueToday;
         uint32_t firstRbgArenaHonorValueToday;
         uint32_t honorableKillsRbg;
         uint32_t honorableArenaWinRbg;
         uint32_t honorByLosingRbg;
         uint32_t honorByLosingArenaRbg;
+        uint32_t xpPerObjectiveKill;
     } bg;
 
     // world.conf - Arena Settings

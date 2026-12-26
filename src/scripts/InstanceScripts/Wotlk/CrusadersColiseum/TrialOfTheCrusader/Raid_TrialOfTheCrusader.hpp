@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -214,7 +214,7 @@ enum Creatures
     NPC_ANUBARAK                        = 34564
 };
 
-static uint32_t NPC_BARRET[] =
+inline constexpr uint32_t NPC_BARRET[] =
 {
     NPC_BARRETT_BEASTS,
     NPC_BARRETT_BEASTS_HC,
@@ -519,14 +519,14 @@ public:
 
     void DoAction(int32_t action) override;
 
-    void getStalkersGuidVector(std::vector<uint32_t>& vVector) const { vVector = stalkerGUIDS; }
+    void getStalkersGuidVector(std::vector<WoWGuid>& vVector) const { vVector = stalkerGUIDS; }
 
 protected:
     uint32_t NorthrendBeasts;
     uint32_t TrialCounter;
 
-    std::vector<uint32_t> snoboldGUIDS;
-    std::vector<uint32_t> stalkerGUIDS;
+    std::vector<WoWGuid> snoboldGUIDS;
+    std::vector<WoWGuid> stalkerGUIDS;
 
     // Achievement stuff
     uint32_t NotOneButTwoJormungarsTimer;

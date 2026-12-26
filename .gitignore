@@ -8,9 +8,7 @@
 .cache
 .vscode
 src/logonserver/logon_conf.h
-src/shared/git_version.h
-src/shared/git_version.hpp
-src/shared/Common.hpp
+src/shared/BuildInfo.hpp
 src/shared/AEVersion.hpp
 src/world/world_conf.h
 src/logonserver/LogonConf.h
@@ -37,3 +35,22 @@ bin/lib/*.a
 bin/*.so
 bin/*
 
+# Visual Studio cache & metadata
+.vs/
+# Visual Studio CMake build output
+out/
+
+# Generic & local CMake config
+CMakePresets.json
+CMakeUserPresets.json
+
+# Local editor and analyzer overrides
+.editorconfig
+
+# Local ReSharper user settings
+*.DotSettings.user
+
+# Launcher output
+/dep/launcher/build
+/dep/launcher/out
+/dep/launcher/src/AscEmu.Launcher/obj/

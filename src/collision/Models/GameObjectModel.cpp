@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2005-2010 MaNGOS <http://getmangos.com/>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -91,6 +91,12 @@ void LoadGameObjectModelList(std::string const& dataPath)
 
     fclose(model_list_file);
     sLogger.info("LoadGameObjectModelList : Loaded {} GameObject models in {} ms", uint32_t(model_list.size()), static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
+}
+
+bool GameObjectModel::isMapObjectDisplay(uint32_t displayId)
+{
+    const auto itr = model_list.find(displayId);
+    return itr != model_list.end() && itr->second.isWmo;
 }
 
 GameObjectModel::~GameObjectModel()
@@ -261,6 +267,10 @@ bool GameObjectModel::UpdatePosition()
     }
 
     iPos = owner->GetPosition();
+    iScale = owner->GetScale();
+    if (iScale <= 0.0f)
+        return false;
+    iInvScale = 1.0f / iScale;
 
     G3D::Matrix3 iRotation = G3D::Matrix3::fromEulerAnglesZYX(owner->GetOrientation(), 0, 0);
     iInvRot = iRotation.inverse();

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -39,13 +39,13 @@ bool ChatCommandHandler::HandleAdminCastAllCommand(const char* args, WorldSessio
     {
         if (spell_entry->getEffect(i) == SPELL_EFFECT_LEARN_SPELL)
         {
-            sGMLog.writefromsession(m_session, "used learn spell stopped %u", spell_id);
-            redSystemMessage(m_session, "Learn spell specified.");
+            sGMLog.writefromsession(m_session, "Stopped learning spell {}.", spell_id);
+            redSystemMessage(m_session, "Stopped learning spell {}.", spell_id);
             return true;
         }
     }
 
-    sGMLog.writefromsession(m_session, "used castall command, spellid %u", spell_id);
+    sGMLog.writefromsession(m_session, "Cast spell {} on all players.", spell_id);
 
     std::lock_guard guard(sObjectMgr.m_playerLock);
     for (const auto playerPair : sObjectMgr.getPlayerStorage())
@@ -77,7 +77,7 @@ bool ChatCommandHandler::HandleAdminDispelAllCommand(const char* args, WorldSess
     if (*args)
         pos = atoi(args);
 
-    sGMLog.writefromsession(m_session, "used dispelall command, pos %u", pos);
+    sGMLog.writefromsession(m_session, "Dispelled all effects (position: {}).", pos);
 
     std::lock_guard guard(sObjectMgr.m_playerLock);
     for (const auto playerPair : sObjectMgr.getPlayerStorage())
@@ -85,25 +85,15 @@ bool ChatCommandHandler::HandleAdminDispelAllCommand(const char* args, WorldSess
         Player* player = playerPair.second;
         if (player->getSession() && player->IsInWorld())
         {
-            if (player->getWorldMap() != m_session->GetPlayer()->getWorldMap())
-            {
-                if (pos)
-                    sEventMgr.AddEvent(static_cast<Unit*>(player), &Unit::removeAllPositiveAuras, EVENT_PLAYER_CHECKFORCHEATS, 100, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
-                else
-                    sEventMgr.AddEvent(static_cast<Unit*>(player), &Unit::removeAllNegativeAuras, EVENT_PLAYER_CHECKFORCHEATS, 100, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
-            }
+            if (pos)
+                player->removeAllPositiveAuras();
             else
-            {
-                if (pos)
-                    player->removeAllPositiveAuras();
-                else
-                    player->removeAllNegativeAuras();
-            }
+                player->removeAllNegativeAuras();
         }
     }
-    sGMLog.writefromsession(m_session, "used mass dispel");
+    sGMLog.writefromsession(m_session, "Mass dispel performed.");
+    blueSystemMessage(m_session, "Mass dispel performed.");
 
-    blueSystemMessage(m_session, "Dispel action done.");
     return true;
 }
 
@@ -121,7 +111,6 @@ bool ChatCommandHandler::HandleAdminMassSummonCommand(const char* args, WorldSes
     {
         faction = 0;
         snprintf(Buffer, 170, "%s%s Has requested a mass summon of all Alliance players. Do not feel obliged to accept the summon, as it is most likely for an event or a test of sorts", MSG_COLOR_GOLD, m_session->GetPlayer()->getName().c_str());
-
     }
     else if (*args == 'h')
     {
@@ -135,26 +124,20 @@ bool ChatCommandHandler::HandleAdminMassSummonCommand(const char* args, WorldSes
 
     uint32_t summon_count = 0;
     std::lock_guard guard(sObjectMgr.m_playerLock);
-    for (const auto playerPair : sObjectMgr.getPlayerStorage())
+    for (const auto& playerPair : sObjectMgr.getPlayerStorage())
     {
         Player* player = playerPair.second;
         if (player->getSession() && player->IsInWorld())
         {
-            if (faction > -1 && player->getTeam() == static_cast<uint32_t>(faction))
+            if (faction == -1 || player->getTeam() == static_cast<uint32_t>(faction))
             {
                 player->sendSummonRequest(summon_player->getGuidLow(), summon_player->getZoneId(), summon_player->GetMapId(), summon_player->GetInstanceID(), summon_player->GetPosition());
                 ++summon_count;
             }
-            else if (faction == -1)
-            {
-                player->sendSummonRequest(summon_player->getGuidLow(), summon_player->getZoneId(), summon_player->GetMapId(), summon_player->GetInstanceID(), summon_player->GetPosition());
-                ++summon_count;
-            }
-
         }
     }
 
-    sGMLog.writefromsession(m_session, "requested a mass summon of %u players.", summon_count);
+    sGMLog.writefromsession(m_session, "Requested a mass summon for {} players.", summon_count);
 
     return true;
 }
@@ -165,15 +148,16 @@ bool ChatCommandHandler::HandleAdminPlayGlobalSoundCommand(const char* args, Wor
     if (!*args)
         return false;
 
-    uint32_t sound_id = atoi(args);
-    if (sound_id == 0)
+    char* endPtr = nullptr;
+    uint32_t soundId = static_cast<uint32_t>(std::strtoul(args, &endPtr, 10));
+
+    if (endPtr == args || soundId == 0)
         return false;
 
-    sWorld.playSoundToAllPlayers(sound_id);
+    sWorld.playSoundToAllPlayers(soundId);
 
-    blueSystemMessage(m_session, "Broadcasted sound {} to server.", sound_id);
-
-    sGMLog.writefromsession(m_session, "used play all command soundid %u", sound_id);
+    blueSystemMessage(m_session, "Broadcasted sound {} to all players.", soundId);
+    sGMLog.writefromsession(m_session, "Broadcasted sound {} to all players.", soundId);
 
     return true;
 }

@@ -1,18 +1,16 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
 
 namespace AscEmu::Packets
 {
     class CmsgLfgSetBootVote : public ManagedPacket
     {
-#if VERSION_STRING > TBC
     public:
         bool voteFor;
 
@@ -27,16 +25,19 @@ namespace AscEmu::Packets
         }
 
     protected:
-        bool internalSerialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
-
         bool internalDeserialise(WorldPacket& packet) override
         {
+            if (m_protocol.expansion < WoW::Expansion::_WotLK)
+                return false;
+
+            if (m_protocol.expansion >= WoW::Expansion::_WoD)
+            {
+                voteFor = packet.readBit();
+                return true;
+            }
+
             packet >> voteFor;
             return true;
         }
-#endif
     };
 }

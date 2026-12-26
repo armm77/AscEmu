@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -16,6 +16,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Script/InstanceScript.hpp"
 #include "Spell/SpellAura.hpp"
 #include "Utilities/Random.hpp"
+#include "Utilities/MathConstants.hpp"
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Illidan Encounter Event Options
@@ -2793,7 +2794,7 @@ public:
                 break;
             case 19:
                 //_unit->m_auracount[SPELL_AURA_MOD_INVISIBILITY] = true;                        // Arc's
-                getCreature()->updateVisibility();
+                getCreature()->getWorldMap()->refreshVisibilityForObject(getCreature());
                 break;
             case 20:
                 RegisterAIUpdateEvent(1000);
@@ -3118,7 +3119,7 @@ public:
                         {
                             AkamaAI* pAkamaAI = static_cast< AkamaAI* >(pAkama->GetScript());
                             //pAkama->m_auracount[SPELL_AURA_MOD_INVISIBILITY] = true;                        // Arc's
-                            pAkama->updateVisibility();
+                            pAkama->getWorldMap()->refreshVisibilityForObject(pAkama);
                             if (pAkamaAI->isRooted())
                             {
                                 pAkamaAI->setRooted(false);
@@ -3129,7 +3130,7 @@ public:
                             float IllidanZ = mIllidanAI->getCreature()->GetPositionZ();
                             float IllidanO = mIllidanAI->getCreature()->GetOrientation();
 
-                            float Angle = getCreature()->calcAngle(pAkama->GetPositionX(), pAkama->GetPositionY(), IllidanX, IllidanY) * M_PI_FLOAT / 180.0f;
+                            float Angle = getCreature()->calcAngle(pAkama->GetPositionX(), pAkama->GetPositionY(), IllidanX, IllidanY) * AscEmu::Math::PiF / 180.0f;
                             float X = 12.0f * cosf(Angle);
                             float Y = 12.0f * sinf(Angle);
 

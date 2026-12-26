@@ -1,24 +1,32 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "Server/LogonCommClient/LogonCommHandler.h"
+#include "Server/ClientProtocol.hpp"
 
 #include <sstream>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 
-#include "WorldPacket.h"
+#include "Network/WorldPacket.hpp"
 #include "Server/Master.h"
-#include "Config/Config.h"
-#include "Cryptography/LogonCommDefines.h"
+#include "Config/Config.hpp"
+#include "LogonCommDefines.hpp"
 #include "Cryptography/Sha1.hpp"
 #include "Logging/Logger.hpp"
 #include "Server/ConfigMgr.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/World.h"
-#include "Threading/LegacyThreadPool.h"
+#include "Server/WorldSocket.hpp"
+#include "Threading/Thread.hpp"
+#include "Threading/ThreadPool.hpp"
+
 #include "Utilities/Strings.hpp"
-#include "Threading/LegacyThreading.h"
+#include "Utilities/Util.hpp"
 
 LogonCommHandler& LogonCommHandler::getInstance()
 {
@@ -56,64 +64,89 @@ void LogonCommHandler::finalize()
     realms.clear();
 }
 
-class LogonCommWatcherThread : public ThreadBase
+class LogonCommWatcherThread
 {
-    bool running;
-
-    Arcemu::Threading::ConditionVariable cond;
-
 public:
-    LogonCommWatcherThread()
-    {
-        running = true;
-    }
+    LogonCommWatcherThread() = default;
+    ~LogonCommWatcherThread() = default;
 
-    ~LogonCommWatcherThread()
-    {}
-
-    void onShutdown()
-    {
-        running = false;
-        cond.Signal();
-    }
-
-    bool runThread()
+    void run(AscEmu::Threading::AEThread& thread)
     {
         sLogonCommHandler.connectToLogonServer();
-        while (running)
+
+        for (;;)
         {
+            {
+                std::lock_guard lock(m_mutex);
+
+                if (!m_running || thread.isKilled())
+                    break;
+            }
+
             sLogonCommHandler.updateLogonServerConnection();
-            cond.Wait(5000);
+
+            std::unique_lock lock(m_mutex);
+
+            m_condition.wait_for(
+                lock,
+                std::chrono::milliseconds(5000),
+                [this, &thread]
+                {
+                    return !m_running || thread.isKilled();
+                }
+            );
+
+            if (!m_running || thread.isKilled())
+                break;
         }
-        return true;
     }
+
+    void stop()
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            m_running = false;
+        }
+
+        m_condition.notify_one();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_condition;
+    bool m_running = true;
 };
 
-void LogonCommHandler::startLogonCommHandler()
+void LogonCommHandler::startLogonCommHandler(AscEmu::Threading::AEThreadPool& threadPool)
 {
     loadRealmsConfiguration();
     loadAccountPermissions();
 
-    ThreadPool.ExecuteTask(new LogonCommWatcherThread());
+    threadPool.addDedicatedThread(
+        "LogonCommWatcher",
+        [](AscEmu::Threading::AEThread& thread)
+        {
+            LogonCommWatcherThread watcher;
+            watcher.run(thread);
+        }
+    );
 }
 
 void LogonCommHandler::loadAccountPermissions()
 {
     sLogger.info("LogonCommClient : Loading account permissions...");
 
-    auto result = CharacterDatabase.Query("SELECT id, permissions FROM account_permissions");
+    auto result = CharacterDatabase.query("SELECT id, permissions FROM account_permissions");
     if (result != nullptr)
     {
         do
         {
-            uint32_t id = result->Fetch()[0].asUint32();
-            std::string dbPermission = result->Fetch()[1].asCString();
-            if (AscEmu::Util::Strings::isEqual(dbPermission, "az"))
-                dbPermission = "12stulfbvrjiqdmwcogenaz";
+            uint32_t id = result->fetch()[0].asUint32();
+            std::string dbPermission = result->fetch()[1].asCString();
 
-            accountPermissionsStore.insert(make_pair(id, dbPermission));
+            setAccountPermission(id, dbPermission);
 
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 }
 
@@ -128,7 +161,7 @@ void LogonCommHandler::connectToLogonServer()
 
 void LogonCommHandler::tryLogonServerConnection(LogonServerStructure* server)
 {
-    if (sMaster.m_ShutdownEvent == true && sMaster.m_ShutdownTimer <= 120000)
+    if (sMaster().isShutdownActive() && sMaster().getShutdownTimer() <= 120000)
     {
         return;
     }
@@ -154,19 +187,19 @@ void LogonCommHandler::tryLogonServerConnection(LogonServerStructure* server)
         if ((uint32_t)UNIXTIME >= nextRetryTime1)
         {
             sLogger.failure("Authentication timed out.");
-            logonCommSocket->Disconnect();
+            logonCommSocket->disconnect();
             logons[server] = nullptr;
             return;
         }
 
-        Arcemu::Sleep(50);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
     if (logonCommSocket->authenticated != 1)
     {
         sLogger.failure("Authentication failed.");
         logons[server] = nullptr;
-        logonCommSocket->Disconnect();
+        logonCommSocket->disconnect();
         return;
     }
 
@@ -191,10 +224,10 @@ void LogonCommHandler::tryLogonServerConnection(LogonServerStructure* server)
         {
             sLogger.failure("Realm registration timed out.");
             logons[server] = nullptr;
-            logonCommSocket->Disconnect();
+            logonCommSocket->disconnect();
             break;
         }
-        Arcemu::Sleep(50);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
     if (!server->isRegistered)
@@ -203,7 +236,7 @@ void LogonCommHandler::tryLogonServerConnection(LogonServerStructure* server)
     }
 
     // Wait for all realms to register
-    Arcemu::Sleep(200);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     sLogger.info("LogonCommClient : Logonserver latency is {}ms.", logonCommSocket->latency);
 }
@@ -235,6 +268,12 @@ void LogonCommHandler::addRealmToRealmlist(LogonCommClientSocket* Socket)
 
 void LogonCommHandler::setAccountPermission(uint32_t acct, std::string perm)
 {
+    // "az" is shorthand for "every permission letter" - expand it here so both the startup bulk
+    // load (loadAccountPermissions) and a live permission change (e.g. via .account setgmlevel,
+    // which calls this directly) grant full access consistently, instead of only the former.
+    if (AscEmu::Util::Strings::isEqual(perm, "az"))
+        perm = "12stulfbvrjiqdmwcogenaz";
+
     AccountPermissionMap::iterator itr = accountPermissionsStore.find(acct);
     if (itr != accountPermissionsStore.end())
         accountPermissionsStore.erase(acct);
@@ -281,6 +320,33 @@ void LogonCommHandler::setRealmType(uint32_t type)
     _realmType = type;
 }
 
+uint32_t LogonCommHandler::getRealmId()
+{
+    if (realms.empty())
+        return 0;
+
+    return (*realms.begin())->id;
+}
+
+std::string LogonCommHandler::getRealmName(uint32_t id)
+{
+    for (auto& realm : realms)
+    {
+        if (realm->id == id)
+            return realm->name;
+    }
+
+    return "";
+}
+
+std::string LogonCommHandler::getRealmAddress()
+{
+    if (realms.empty())
+        return "";
+
+    return (*realms.begin())->address;
+}
+
 float LogonCommHandler::getRealmPopulation()
 {
     return server_population;
@@ -288,7 +354,7 @@ float LogonCommHandler::getRealmPopulation()
 
 void LogonCommHandler::updateLogonServerConnection()
 {
-    mapLock.acquire();
+    std::lock_guard lock{mapLock};
 
     uint32_t time = (uint32_t)UNIXTIME;
 
@@ -302,7 +368,7 @@ void LogonCommHandler::updateLogonServerConnection()
                 continue;
             }
 
-            if (logonCommSocket->IsDeleted() || !logonCommSocket->IsConnected())
+            if (logonCommSocket->isDeleted() || !logonCommSocket->isConnected())
             {
                 logonCommSocket->_id = 0;
                 itr.second = nullptr;
@@ -314,7 +380,7 @@ void LogonCommHandler::updateLogonServerConnection()
                 // no pong for 60 seconds -> remove the socket
                 sLogger.info("Logonserver {} connection dropped due to pong timeout!", itr.first->id);
                 logonCommSocket->_id = 0;
-                logonCommSocket->Disconnect();
+                logonCommSocket->disconnect();
                 itr.second = nullptr;
                 continue;
             }
@@ -334,13 +400,11 @@ void LogonCommHandler::updateLogonServerConnection()
             }
         }
     }
-
-    mapLock.release();
 }
 
 void LogonCommHandler::dropLogonServerConnection(uint32_t ID)
 {
-    mapLock.acquire();
+    std::lock_guard lock{mapLock};
 
     for (auto &itr : logons)
     {
@@ -351,15 +415,13 @@ void LogonCommHandler::dropLogonServerConnection(uint32_t ID)
             break;
         }
     }
-
-    mapLock.release();
 }
 
 uint32_t LogonCommHandler::clientConnectionId(std::string AccountName, WorldSocket* Socket)
 {
     uint32_t request_id = next_request++;
 
-    sLogger.debug(" Send Request for Account: `{}` (request ID: {}).", AccountName, request_id);
+    sLogger.debug("Send Request for Account: `{}` (request ID: {}).", AccountName, request_id);
 
     // Send request packet to server.
     if (logons.empty())
@@ -374,39 +436,63 @@ uint32_t LogonCommHandler::clientConnectionId(std::string AccountName, WorldSock
         return (uint32_t)-1;
     }
 
-    pendingLock.acquire();
-
-    WorldPacket data(LRCMSG_ACC_SESSION_REQUEST, 100);
-    data << request_id;
-
-    // strip the shitty hash from it
-    const char* acct = AccountName.c_str();
-
-    size_t i = 0;
-    for (; acct[i] != '#' && acct[i] != '\0'; ++i)
+    // lock here for writing
     {
-        data.append(&acct[i], 1);
+        std::lock_guard lock{pendingLock};
+
+        WorldPacket data(LRCMSG_ACC_SESSION_REQUEST, 100);
+        data << request_id;
+
+        // strip the shitty hash from it
+        const char* acct = AccountName.c_str();
+
+        size_t i = 0;
+        for (; acct[i] != '#' && acct[i] != '\0'; ++i)
+        {
+            data.append(&acct[i], 1);
+        }
+
+        data.append("\0", 1);
+        logonCommSocket->SendPacket(&data, false);
+
+        pending_logons[request_id] = Socket;
     }
-
-    data.append("\0", 1);
-    logonCommSocket->SendPacket(&data, false);
-
-    pending_logons[request_id] = Socket;
-    pendingLock.release();
 
     updateRealmPopulation();
     return request_id;
 }
 
+void LogonCommHandler::sendBuildRequest(std::string ip, WorldSocket* Socket)
+{
+    uint32_t request_id = next_request++;
+
+    sLogger.debug("Send Request for Account: `{}` (request ID: {}).", ip, request_id);
+
+    LogonCommClientSocket* logonCommSocket = getLogonServerSocket();
+    if (logonCommSocket)
+    {
+        // lock here for writing
+        {
+            std::lock_guard lock{ pendingLock };
+            WorldPacket data(LRCMSG_BUILD_REQUEST, 50);
+            data << request_id;
+            data << ip;
+            logonCommSocket->SendPacket(&data, false);
+
+            pending_logons[request_id] = Socket;
+        }
+    }
+}
+
 void LogonCommHandler::removeUnauthedClientSocketClose(uint32_t id)
 {
-    pendingLock.acquire();
+    std::lock_guard lock{pendingLock};
     pending_logons.erase(id);
-    pendingLock.release();
 }
 
 void LogonCommHandler::removeUnauthedClientSocket(uint32_t id)
 {
+    std::lock_guard lock{pendingLock};
     pending_logons.erase(id);
 }
 
@@ -441,7 +527,8 @@ void LogonCommHandler::loadRealmsConfiguration()
 
             realmStructure->population = 0.0f;
             realmStructure->flags = 0;
-            realmStructure->gameBuild = VERSION_STRING;
+            // the build the realm serves; the logonserver lists a realm only to the clients of its build
+            realmStructure->gameBuild = WoW::getBuildForExpansion(WoW::getServerExpansion());
 
             std::string realmType = "Normal";
             Config.MainConfig.tryGetString(realmString.str(), "Icon", &realmType);
@@ -667,8 +754,42 @@ LogonCommClientSocket* LogonCommHandler::getLogonServerSocket()
 
 WorldSocket* LogonCommHandler::getWorldSocketForClientRequestId(uint32_t id)
 {
+    std::lock_guard lock{pendingLock};
+
     WorldSocket* sock;
     std::map<uint32_t, WorldSocket*>::iterator itr = pending_logons.find(id);
     sock = (itr == pending_logons.end()) ? nullptr : itr->second;
     return sock;
+}
+
+void LogonCommHandler::storePendingSession(PendingWorldSession session)
+{
+    std::lock_guard lock(pendingSessionLock);
+
+    // announcements no client followed up on
+    const uint64_t now = static_cast<uint64_t>(UNIXTIME);
+    std::erase_if(pendingSessions, [now](const auto& entry) { return entry.second.expiresAt < now; });
+
+    const std::string ticket = session.realmJoinTicket;
+    pendingSessions[ticket] = std::move(session);
+}
+
+bool LogonCommHandler::getPendingSession(const std::string& realmJoinTicket, PendingWorldSession& session, bool consume)
+{
+    std::lock_guard lock(pendingSessionLock);
+    const auto itr = pendingSessions.find(realmJoinTicket);
+    if (itr == pendingSessions.end())
+        return false;
+
+    if (itr->second.expiresAt < static_cast<uint64_t>(UNIXTIME))
+    {
+        pendingSessions.erase(itr);
+        return false;
+    }
+
+    session = itr->second;
+    if (consume)
+        pendingSessions.erase(itr);
+
+    return true;
 }

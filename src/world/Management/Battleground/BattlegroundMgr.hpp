@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -43,14 +43,13 @@ public:
     void registerArenaFactory(uint32_t map, ArenaFactoryMethod method);
     void registerMapForBgType(uint32_t type, uint32_t map);
 
-#if VERSION_STRING <= WotLK
-    void handleBattlegroundListPacket(WorldSession* session, uint32_t battlegroundType, uint8_t from = 0);
-#else
-    void handleBattlegroundListPacket(WoWGuid& wowGuid, WorldSession* session, uint32_t battlegroundType);
-#endif
+    void handleBattlegroundListPacket(WoWGuid& wowGuid, WorldSession* session, uint32_t battlegroundType, uint8_t from = 0);
     void handleArenaJoin(WorldSession* session, uint32_t battlegroundType, uint8_t asGroup, uint8_t ratedMatch);
     void handleGetBattlegroundQueueCommand(WorldSession* session);
-    void handleBattlegroundJoin(WorldSession* session, WorldPacket& packet);
+    void handleBattlegroundJoin(WorldSession* session, uint32_t bgType, uint32_t instanceId, bool asGroup);
+    void handleBattlegroundGroupJoin(WorldSession* session, uint32_t bgType, uint32_t instanceId);
+    void sendGroupJoinedBattleground(Player* player, int32_t status, uint32_t bgType = 0, Player* causer = nullptr);
+    static uint32_t getJoinResultForGroupJoinStatus(int32_t status);
 
     void sendBattlefieldStatus(Player* player, BattlegroundDef::Status status, uint32_t type, uint32_t instanceId, uint32_t time, uint32_t mapId, uint8_t ratedMatch);
 
@@ -66,9 +65,9 @@ public:
 
     void deleteBattleground(Battleground* battleground);
 
-    uint32_t getArenaGroupQInfo(Group* group, uint8_t type, uint32_t* averageRating);
+    uint32_t getArenaGroupQInfo(Group* group, uint32_t type, uint32_t* averageRating);
 
-    int createArenaType(uint8_t type, Group* group1, Group* group2);
+    int createArenaType(uint32_t type, Group* group1, Group* group2);
 
     void addPlayerToBgTeam(Battleground* battleground, std::deque<uint32_t>* playerVec, uint32_t type, uint32_t levelGroup, uint32_t team);
 
@@ -80,15 +79,20 @@ public:
 
     uint32_t getMaximumPlayers(uint32_t dbcIndex);
 
+    [[nodiscard]] bool isValidBattlegroundType(uint32_t bgType) const noexcept
+    {
+        return bgType != 0 && (m_bgMaps.contains(bgType) || bgType == BattlegroundDef::TYPE_RANDOM);
+    }
+
 private:
-    std::map<uint32_t, Battleground*> m_instances[BATTLEGROUND_NUM_TYPES];
+    std::unordered_map<uint32_t, std::map<uint32_t, Battleground*>> m_instances;
     std::mutex m_instanceLock;
 
-    uint32_t m_maxBattlegroundId[BATTLEGROUND_NUM_TYPES] = {0};
+    std::unordered_map<uint32_t, uint32_t> m_maxBattlegroundId;
 
-    std::list<uint32_t> m_queuedPlayers[BATTLEGROUND_NUM_TYPES][BattlegroundDef::MAX_LEVEL_GROUP];
+    std::unordered_map<uint32_t, std::array<std::list<uint32_t>, BattlegroundDef::MAX_LEVEL_GROUP>> m_queuedPlayers;
 
-    std::list<uint32_t> m_queuedGroups[BATTLEGROUND_NUM_TYPES];
+    std::unordered_map<uint32_t, std::list<uint32_t>> m_queuedGroups;
 
     std::mutex m_queueLock;
 
@@ -103,7 +107,7 @@ private:
     // All battlegrounds that are available for random BG queue
     std::vector<uint32_t> m_avalibleInRandom = { BattlegroundDef::TYPE_ALTERAC_VALLEY, BattlegroundDef::TYPE_WARSONG_GULCH,
         BattlegroundDef::TYPE_ARATHI_BASIN, BattlegroundDef::TYPE_EYE_OF_THE_STORM, BattlegroundDef::TYPE_STRAND_OF_THE_ANCIENT,
-        BattlegroundDef::TYPE_ISLE_OF_CONQUEST };
+        BattlegroundDef::TYPE_ISLE_OF_CONQUEST, BattlegroundDef::TYPE_TWIN_PEAKS, BattlegroundDef::TYPE_BATTLE_FOR_GILNEAS_CITY };
 };
 
 #define sBattlegroundManager BattlegroundManager::getInstance()

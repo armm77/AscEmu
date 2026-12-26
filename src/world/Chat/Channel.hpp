@@ -1,11 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 
 #include <map>
 #include <mutex>
@@ -16,6 +16,11 @@ This file is released under the MIT license. See README-MIT for more information
 class CachedCharacterInfo;
 class Player;
 class WorldPacket;
+
+namespace AscEmu::Packets
+{
+    class PacketBroadcast;
+}
 
 typedef std::map<Player*, uint8_t> MemberMap;
 
@@ -63,11 +68,13 @@ public:
 
     void listMembers(Player* plr, bool chatQuery);
 
-    // Packets
+    // Packets LUA
     void sendToAll(WorldPacket* data);
     void sendToAll(WorldPacket* data, Player* skipPlayer);
 
 private:
+    friend class AscEmu::Packets::PacketBroadcast;
+
     std::string m_channelName = std::string();
     std::string m_channelPassword = std::string();
 

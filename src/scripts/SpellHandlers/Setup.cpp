@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -21,15 +21,11 @@ extern "C" SCRIPT_DECL uint32_t _exp_get_script_type()
 
 extern "C" SCRIPT_DECL void _exp_script_register(ScriptMgr* mgr)
 {
-#if VERSION_STRING >= WotLK
     setupDeathKnightSpells(mgr);
-#endif
     setupDruidSpells(mgr);
     setupHunterSpells(mgr);
     setupMageSpells(mgr);
-#if VERSION_STRING >= Mop
     setupMonkSpells(mgr);
-#endif
     setupPaladinSpells(mgr);
     setupPriestSpells(mgr);
     setupRogueSpells(mgr);
@@ -43,8 +39,10 @@ extern "C" SCRIPT_DECL void _exp_script_register(ScriptMgr* mgr)
     setupQuestSpells(mgr);
 }
 
-#ifdef WIN32
-BOOL APIENTRY DllMain(HANDLE /*hModule*/, DWORD  /*ul_reason_for_call*/, LPVOID /*lpReserved*/)
+#ifdef _WIN32
+#include <Windows.h>
+
+BOOL APIENTRY DllMain(HANDLE /*hModule*/, DWORD /*ul_reason_for_call*/, LPVOID /*lpReserved*/)
 {
     return TRUE;
 }

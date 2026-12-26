@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -28,7 +28,7 @@ struct ItemProperties
     uint32_t BuyPrice;
     uint32_t SellPrice;
     uint32_t InventoryType;
-    int32_t AllowableClass;
+    int64_t AllowableClass;
     int32_t AllowableRace;
     uint32_t ItemLevel;
     uint32_t RequiredLevel;
@@ -90,7 +90,6 @@ struct ItemProperties
     int32_t ForcedPetId;
 
     bool HasFlag(uint32_t flag) const;
-    
     bool HasFlag2(uint32_t flag) const;
 
     bool isPotion() const;

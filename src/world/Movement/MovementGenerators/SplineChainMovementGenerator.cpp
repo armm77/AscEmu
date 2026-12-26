@@ -1,12 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "SplineChainMovementGenerator.h"
 #include "Objects/Units/Creatures/Creature.h"
 #include "Objects/Units/Creatures/AIInterface.h"
-#include "Debugging/Errors.h"
+#include "Debugging/Errors.hpp"
 #include "Movement/MovementManager.h"
 #include "Movement/MovementDefines.h"
 #include "Movement/Spline/MoveSpline.h"

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -11,7 +11,6 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Management/Loot/LootItem.hpp"
 #include "Macros/CorpseMacros.hpp"
 #include "Management/Battleground/Battleground.hpp"
-#include "Server/WorldSocket.h"
 #include "Storage/MySQLDataStore.hpp"
 #include "zlib.h"
 #include "Chat/ChatDefines.hpp"
@@ -20,14 +19,25 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Management/ObjectMgr.hpp"
 #include "Management/QuestMgr.h"
 #include "Map/Maps/InstanceDefines.hpp"
+#include "Map/Maps/WorldMap.hpp"
 #include "Map/Management/MapMgr.hpp"
+#include "Objects/DynamicObject.hpp"
+#include "Server/Packets/CmsgFarSight.h"
+#include "Server/Packets/SmsgSplashScreenShowLatest.h"
+#include "Server/Packets/SmsgGetGarrisonInfoResult.h"
+#include "Server/Packets/SmsgAdventureJournalDataResponse.h"
+#include "Server/Packets/CmsgRequestAccountData.h"
 #include "Spell/SpellMgr.hpp"
 #include "Server/Packets/SmsgLogoutResponse.h"
 #include "Server/Packets/CmsgStandStateChange.h"
 #include "Server/Packets/CmsgWho.h"
+#include "Server/Packets/SmsgWho.h"
+#include "Server/Packets/SmsgUpdateAccountData.h"
 #include "Server/Packets/CmsgSetSelection.h"
 #include "Server/Packets/CmsgTutorialFlag.h"
+#include "Server/Packets/CmsgQueryCountdownTimer.h"
 #include "Server/Packets/CmsgSetSheathed.h"
+#include "Server/Packets/SmsgStartTimer.h"
 #include "Server/Packets/CmsgRequestPlayedTime.h"
 #include "Server/Packets/SmsgPlayedTime.h"
 #include "Server/Packets/CmsgSetActionButton.h"
@@ -35,6 +45,8 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/MsgRandomRoll.h"
 #include "Server/Packets/CmsgRealmSplit.h"
 #include "Server/Packets/SmsgRealmSplit.h"
+#include "Server/Packets/SmsgBattlePayGetPurchaseListResponse.h"
+#include "Server/Packets/SmsgUndeleteCooldownStatusResponse.h"
 #include "Server/Packets/CmsgSetTaxiBenchmarkMode.h"
 #include "Server/Packets/SmsgWorldStateUiTimerUpdate.h"
 #include "Server/Packets/CmsgGameobjReportUse.h"
@@ -64,6 +76,29 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgAccountDataTimes.h"
 #include "Server/Packets/SmsgLogoutCancelAck.h"
 #include "Server/Packets/SmsgMotd.h"
+#include "Server/Packets/SmsgRequestCemeteryListResponse.h"
+#include "Server/Packets/CmsgObjectUpdateFailed.h"
+#include "Server/Packets/SmsgUiTime.h"
+#include "Server/Packets/SmsgWhois.h"
+#include "Server/Packets/SmsgInspectTalent.h"
+#include "Server/Packets/SmsgInspectResultsUpdate.h"
+#include "Server/Packets/SmsgAddonInfo.h"
+#include "Server/Packets/SmsgReportResult.h"
+#include "Server/Packets/SmsgMirrorimageData.h"
+#include "Server/Packets/SmsgMirrorimageComponentedData.h"
+#include "Server/Packets/SmsgMirrorimageCreatureData.h"
+#include "Server/Packets/CmsgGetMirrorimageData.h"
+#include "Server/Packets/SmsgClientcacheVersion.h"
+#include "Server/Packets/SmsgSetForceReactions.h"
+#include "Server/Packets/SmsgConquestFormulaConstants.h"
+#include "Server/Packets/SmsgServerTimeOffset.h"
+#include "Server/Packets/SmsgSocialContractRequestResponse.h"
+#include "Server/Packets/SmsgLastCatalogFetchResponse.h"
+#include "Server/BattlenetRpc.hpp"
+#include "ForeverRealmEntry.hpp"
+#include "Server/Packets/CmsgBattlenetRequest.h"
+#include "Server/Packets/SmsgBattlenetResponse.h"
+#include "Server/Packets/CmsgSaveCufProfiles.h"
 #include "Server/Script/ScriptMgr.hpp"
 #include "Objects/Transporter.hpp"
 #include "Objects/Units/Creatures/Corpse.hpp"
@@ -82,12 +117,15 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Utilities/Strings.hpp"
 #include <Server/Packets/SmsgClearTarget.h>
 
+#include <algorithm>
+#include "Server/PacketBroadcast.hpp"
+
 using namespace AscEmu::Packets;
 
 void WorldSession::handleStandStateChangeOpcode(WorldPacket& recvPacket)
 {
     CmsgStandStateChange srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     _player->setStandState(srlPacket.state);
@@ -96,7 +134,7 @@ void WorldSession::handleStandStateChangeOpcode(WorldPacket& recvPacket)
 void WorldSession::handleWhoOpcode(WorldPacket& recvPacket)
 {
     CmsgWho srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
     {
         return;
     }
@@ -104,16 +142,12 @@ void WorldSession::handleWhoOpcode(WorldPacket& recvPacket)
     bool const hasCharName = !srlPacket.player_name.empty();
     bool const hasGuildName = !srlPacket.guild_name.empty();
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_WHO with {} zones and {} names", srlPacket.zone_count, srlPacket.name_count);
+    sLogger.debugOpcode("Received CMSG_WHO with {} zones and {} names.", srlPacket.zone_count, srlPacket.name_count);
 
     PlayerTeam const team = _player->getTeam();
 
-    uint32_t sent_count = 0;
-    uint32_t total_count = 0;
-
-    WorldPacket data;
-    data.SetOpcode(SMSG_WHO);
-    data << uint64_t(0);
+    [[maybe_unused]] uint32_t total_count = 0;
+    std::vector<WhoPlayerEntry> result;
 
     sObjectMgr.m_playerLock.lock();
 
@@ -130,7 +164,7 @@ void WorldSession::handleWhoOpcode(WorldPacket& recvPacket)
             continue;
         }
 
-        // Team check
+        // team check
         if (!HasGMPermissions() && player->getTeam() != team && !player->getSession()->HasGMPermissions() && !worldConfig.player.isInterfactionMiscEnabled)
         {
             continue;
@@ -138,26 +172,27 @@ void WorldSession::handleWhoOpcode(WorldPacket& recvPacket)
 
         ++total_count;
 
-        // Chat name
+        // chat name
         if (hasCharName && srlPacket.player_name.compare(player->getName()) != 0)
         {
             continue;
         }
 
-        // Guild name
+        // guild name
         if (hasGuildName && (!player->getGuild() || srlPacket.guild_name.compare(player->getGuild()->getName()) != 0))
         {
             continue;
         }
 
-        // Level check
+        // level check
         // skip players outside of level range
-        if (srlPacket.min_level > 0 && srlPacket.max_level > 0 && player->getLevel() < srlPacket.min_level || player->getLevel() > srlPacket.max_level)
+        if ((srlPacket.min_level > 0 && player->getLevel() < srlPacket.min_level) ||
+            (srlPacket.max_level && player->getLevel() > srlPacket.max_level))
         {
             continue;
         }
 
-        // Zone id compare
+        // zone id compare
         if (srlPacket.zone_count > 0)
         {
             // people that fail the zone check don't get added
@@ -202,45 +237,36 @@ void WorldSession::handleWhoOpcode(WorldPacket& recvPacket)
         }
 
         // if we're here, it means we've passed all tests
-        data << player->getName().c_str();
+        WhoPlayerEntry entry;
+        entry.guid = player->getGuid();
+        entry.name = player->getName();
+        entry.guildName = player->getGuild() ? player->getGuild()->getName() : "";
+        entry.level = player->getLevel();
+        entry.classId = static_cast<uint32_t>(player->getClass());
+        entry.raceId = static_cast<uint32_t>(player->getRace());
+        entry.gender = player->getGender();
+        entry.zoneId = player->getZoneId();
+        result.push_back(entry);
 
-        if (player->m_playerInfo->m_guild > 0)
-        {
-            data << sGuildMgr.getGuildById(player->m_playerInfo->m_guild)->getName().c_str();
-        }
-        else
-        {
-            data << uint8_t(0);
-        }
-
-        data << player->getLevel();
-        data << uint32_t(player->getClass());
-        data << uint32_t(player->getRace());
-        data << player->getGender();
-        data << uint32_t(player->getZoneId());
-
-        ++sent_count;
-        if (sent_count >= 49)
+        if (result.size() >= 49)
         {
             break;
         }
     }
 
     sObjectMgr.m_playerLock.unlock();
-    data.wpos(0);
-    data << sent_count;
-    data << sent_count;
 
-    SendPacket(&data);
+    SmsgWho whoPacket(std::move(result));
+    sendManagedPacket(whoPacket);
 }
 
 void WorldSession::handleSetSelectionOpcode(WorldPacket& recvPacket)
 {
     CmsgSetSelection srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    _player->setTargetGuid(srlPacket.guid);
+    _player->setTargetGuid(srlPacket.guid.getRawGuid());
 
     if (_player->m_comboPoints)
         _player->updateComboPoints();
@@ -254,23 +280,23 @@ void WorldSession::handleTogglePVPOpcode(WorldPacket& /*recvPacket*/)
 void WorldSession::handleTutorialFlag(WorldPacket& recvPacket)
 {
     CmsgTutorialFlag srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    const uint32_t packet_index = (srlPacket.flag / 32);
-    const uint32_t tutorial_status = (srlPacket.flag % 32);
+    const uint32_t packetIndex = (srlPacket.flag / 32);
+    const uint32_t tutorialStatus = (srlPacket.flag % 32);
 
-    if (packet_index >= 7)
+    if (packetIndex >= 8)
     {
         Disconnect();
         return;
     }
 
-    const auto tutorial_index = static_cast<uint8_t>(packet_index);
+    const auto tutorialIndex = static_cast<uint8_t>(packetIndex);
 
-    uint32_t tutorial_flag = _player->getTutorialValueById(tutorial_index);
-    tutorial_flag |= (1 << tutorial_status);
-    _player->setTutorialValueForId(tutorial_index, tutorial_flag);
+    uint32_t tutorialFlag = _player->getTutorialValueById(tutorialIndex);
+    tutorialFlag |= (1 << tutorialStatus);
+    _player->setTutorialValueForId(tutorialIndex, tutorialFlag);
 
     sLogger.debug("Received Tutorial flag: ({}).", srlPacket.flag);
 }
@@ -289,64 +315,97 @@ void WorldSession::handleTutorialReset(WorldPacket& /*recvPacket*/)
 
 void WorldSession::handleLogoutRequestOpcode(WorldPacket& /*recvPacket*/)
 {
-    if (!sHookInterface.OnLogoutRequest(_player))
+    if (getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Mop))
     {
-        SendPacket(SmsgLogoutResponse(true).serialise().get());
-        return;
-    }
+        sLogger.debug("handleLogoutRequestOpcode called (MoP)");
+        bool instantLogout = _player->m_isResting || _player->isOnTaxi() ||
+            (hasPermissions() && worldConfig.player.enableInstantLogoutForAccessType > 0);
 
-    if (!hasPermissions())
-    {
-        if (_player->getCombatHandler().isInCombat() || _player->m_duelPlayer != nullptr)
+        uint32_t reason = 0;
+        if (_player->getCombatHandler().isInCombat() && !_player->m_isResting)
+            reason = 1; // combat
+        else if (_player->IsFalling())
+            reason = 3; // falling
+        else if (_player->m_duelPlayer != nullptr)
+            reason = 2; // duel
+
+        if (!sHookInterface.OnLogoutRequest(_player))
+            reason = 1;
+
+        SmsgLogoutResponse managedPacket(reason, instantLogout);
+        sendManagedPacket(managedPacket);
+
+        if (reason)
+            return;
+
+        if (instantLogout)
         {
-            SendPacket(SmsgLogoutResponse(true).serialise().get());
+            LogoutPlayer(true);
+            return;
+        }
+    }
+    else
+    {
+        if (!sHookInterface.OnLogoutRequest(_player))
+        {
+            SmsgLogoutResponse managedPacket(true);
+            sendManagedPacket(managedPacket);
             return;
         }
 
-        if (_player->m_isResting || _player->isOnTaxi() || worldConfig.player.enableInstantLogoutForAccessType == 2)
+        if (!hasPermissions())
         {
-            SetLogoutTimer(1);
-            return;
-        }
-    }
+            if (_player->getCombatHandler().isInCombat() || _player->m_duelPlayer != nullptr)
+            {
+                SmsgLogoutResponse managedPacket(true);
+                sendManagedPacket(managedPacket);
+                return;
+            }
 
-    if (hasPermissions())
-    {
-        if (_player->m_isResting || _player->isOnTaxi() || worldConfig.player.enableInstantLogoutForAccessType > 0)
+            if (_player->m_isResting || _player->isOnTaxi() || worldConfig.player.enableInstantLogoutForAccessType == 2)
+            {
+                SetLogoutTimer(1);
+                return;
+            }
+        }
+
+        if (hasPermissions())
         {
-            SetLogoutTimer(1);
-            return;
+            if (_player->m_isResting || _player->isOnTaxi() || worldConfig.player.enableInstantLogoutForAccessType > 0)
+            {
+                SetLogoutTimer(1);
+                return;
+            }
         }
-    }
 
-    SendPacket(SmsgLogoutResponse(false).serialise().get());
+        SmsgLogoutResponse managedPacket(false);
+        sendManagedPacket(managedPacket);
+    }
 
     _player->setMoveRoot(true);
     LoggingOut = true;
-
     _player->addUnitFlags(UNIT_FLAG_LOCK_PLAYER);
-
     _player->setStandState(STANDSTATE_SIT);
-
     SetLogoutTimer(PLAYER_LOGOUT_DELAY);
 }
 
 void WorldSession::handleSetSheathedOpcode(WorldPacket& recvPacket)
 {
     CmsgSetSheathed srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    _player->setSheathType(static_cast<uint8_t>(srlPacket.type));
+    if (srlPacket.type < 3)
+        _player->setSheathType(static_cast<uint8_t>(srlPacket.type));
 }
 
 void WorldSession::handlePlayedTimeOpcode(WorldPacket& recvPacket)
 {
     CmsgRequestPlayedTime srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REQUEST_PLAYED_TIME: displayInChatFrame: {}", srlPacket.displayInChatFrame);
+    sLogger.debugOpcode("Received CMSG_REQUEST_PLAYED_TIME: displayInChatFrame: {}.", srlPacket.displayInChatFrame);
 
     const uint32_t playedTime = static_cast<uint32_t>(UNIXTIME) - _player->m_playedTime[2];
     if (playedTime > 0)
@@ -356,7 +415,8 @@ void WorldSession::handlePlayedTimeOpcode(WorldPacket& recvPacket)
         _player->m_playedTime[2] += playedTime;
     }
 
-    SendPacket(SmsgPlayedTime(_player->m_playedTime[1], _player->m_playedTime[0], srlPacket.displayInChatFrame).serialise().get());
+    SmsgPlayedTime managedPacket(_player->m_playedTime[1], _player->m_playedTime[0], srlPacket.displayInChatFrame);
+    sendManagedPacket(managedPacket);
 
     sLogger.debug("Sent SMSG_PLAYED_TIME total: {} level: {}", _player->m_playedTime[1], _player->m_playedTime[0]);
 }
@@ -364,7 +424,7 @@ void WorldSession::handlePlayedTimeOpcode(WorldPacket& recvPacket)
 void WorldSession::handleSetActionButtonOpcode(WorldPacket& recvPacket)
 {
     CmsgSetActionButton srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     sLogger.debug("BUTTON: {} ACTION: {} TYPE: {} MISC: {}", srlPacket.button, srlPacket.action, srlPacket.type, srlPacket.misc);
@@ -373,34 +433,65 @@ void WorldSession::handleSetActionButtonOpcode(WorldPacket& recvPacket)
     {
         sLogger.debug("MISC: Remove action from button {}", srlPacket.button);
         _player->setActionButton(srlPacket.button, 0, 0, 0);
+        return;
     }
-    else
-    {
-        if (srlPacket.button >= PLAYER_ACTION_BUTTON_COUNT)
-            return;
 
-        if (srlPacket.type == 64 || srlPacket.type == 65)
-        {
-            sLogger.debug("MISC: Added Macro {} into button {}", srlPacket.action, srlPacket.button);
-            _player->setActionButton(srlPacket.button, srlPacket.action, srlPacket.type, srlPacket.misc);
-        }
-        else if (srlPacket.type == 128)
-        {
-            sLogger.debug("MISC: Added Item {} into button {}", srlPacket.action, srlPacket.button);
-            _player->setActionButton(srlPacket.button, srlPacket.action, srlPacket.type, srlPacket.misc);
-        }
-        else if (srlPacket.type == 0)
-        {
+    if (srlPacket.button >= PLAYER_ACTION_BUTTON_COUNT)
+        return;
+
+    switch (srlPacket.type)
+    {
+        case 0:
             sLogger.debug("MISC: Added Spell {} into button {}", srlPacket.action, srlPacket.button);
-            _player->setActionButton(srlPacket.button, srlPacket.action, srlPacket.type, srlPacket.misc);
-        }
+            break;
+        case 64:
+        case 65:
+            sLogger.debug("MISC: Added Macro {} into button {}", srlPacket.action, srlPacket.button);
+            break;
+        case 128:
+            sLogger.debug("MISC: Added Item {} into button {}", srlPacket.action, srlPacket.button);
+            break;
+        case 0x20: // Equipment set
+        case 0x30: // Dropdown
+        case 0x50: // Companion
+        case 0x60: // Mount
+        case 0x90: // Outfit
+            sLogger.debug("MISC: Added type {} action {} into button {}", srlPacket.type, srlPacket.action, srlPacket.button);
+            break;
+        default:
+            sLogger.debug("MISC: Added unknown type {} action {} into button {}", srlPacket.type, srlPacket.action, srlPacket.button);
+            break;
     }
+
+    _player->setActionButton(srlPacket.button, srlPacket.action, srlPacket.type, static_cast<uint8_t>(srlPacket.misc));
+}
+
+void WorldSession::handleRequestForcedReactions(WorldPacket& /*recvPacket*/)
+{
+    SmsgSetForceReactions forceReactionsPacket(_player->m_forcedReactions);
+    sendManagedPacket(forceReactionsPacket);
+}
+
+void WorldSession::handleRequestConquestFormulaConstants(WorldPacket& /*recvPacket*/)
+{
+    SmsgConquestFormulaConstants conquestFormulaConstantsPacket;
+    sendManagedPacket(conquestFormulaConstantsPacket);
+}
+
+void WorldSession::handleSaveCufProfiles(WorldPacket& recvPacket)
+{
+    CmsgSaveCufProfiles srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    for (uint8_t i = 0; i < MAX_CUF_PROFILES; ++i)
+        _player->m_cufProfiles->setCUFProfile(i, i < srlPacket.profileCount ? std::move(srlPacket.profiles[i]) : nullptr);
 }
 
 void WorldSession::handleSetWatchedFactionIndexOpcode(WorldPacket& recvPacket)
 {
     CmsgSetWatchedFaction srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     _player->setWatchedFaction(srlPacket.factionId);
@@ -409,10 +500,10 @@ void WorldSession::handleSetWatchedFactionIndexOpcode(WorldPacket& recvPacket)
 void WorldSession::handleRandomRollOpcode(WorldPacket& recvPacket)
 {
     MsgRandomRoll srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_RANDOM_ROLL: {} (min), {} (max)", srlPacket.min, srlPacket.max);
+    sLogger.debugOpcode("Received CMSG_RANDOM_ROLL: {} (min), {} (max).", srlPacket.min, srlPacket.max);
 
     uint32_t maxValue = srlPacket.max;
     uint32_t minValue = srlPacket.min;
@@ -420,77 +511,103 @@ void WorldSession::handleRandomRollOpcode(WorldPacket& recvPacket)
     if (maxValue > RAND_MAX)
         maxValue = RAND_MAX;
 
-    if (minValue > maxValue)
-        minValue = maxValue;
+    minValue = std::min(minValue, maxValue);
 
     uint32_t randomRoll = Util::getRandomUInt(maxValue - minValue) + minValue;
 
     if (_player->isInGroup())
-        _player->getGroup()->SendPacketToAll(MsgRandomRoll(minValue, maxValue, randomRoll, _player->getGuid()).serialise().get());
+    {
+        MsgRandomRoll managedPacket(minValue, maxValue, randomRoll, _player->getGuid());
+        PacketBroadcast::sendFromGroup(*_player->getGroup(), managedPacket);
+    }
     else
-        SendPacket(MsgRandomRoll(minValue, maxValue, randomRoll, _player->getGuid()).serialise().get());
+    {
+        MsgRandomRoll managedPacket(minValue, maxValue, randomRoll, _player->getGuid());
+        sendManagedPacket(managedPacket);
+    }
 }
 
 void WorldSession::handleRealmSplitOpcode(WorldPacket& recvPacket)
 {
+    // 6.x and 7.x clients ask for the purchases of the in game shop with this id
+    const auto protocol = getClientProtocol();
+    if (protocol.isWoD())
+    {
+        return;
+    }
+
+    if (protocol.isLegion())
+    {
+        SmsgBattlePayGetPurchaseListResponse managedPacket;
+        sendManagedPacket(managedPacket);
+        return;
+    }
+
     CmsgRealmSplit srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REALM_SPLIT: {} (unk)", srlPacket.unknown);
+    sLogger.debugOpcode("Received CMSG_REALM_SPLIT: {} (unk).", srlPacket.unknown);
 
     const std::string dateFormat = "01/01/01";
 
-    SendPacket(SmsgRealmSplit(srlPacket.unknown, 0, dateFormat).serialise().get());
+    SmsgRealmSplit managedPacket(srlPacket.unknown, 0, dateFormat);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleSetTaxiBenchmarkOpcode(WorldPacket& recvPacket)
 {
     CmsgSetTaxiBenchmarkMode srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_SET_TAXI_BENCHMARK_MODE: {} (mode)", srlPacket.mode);
+    sLogger.debugOpcode("Received CMSG_SET_TAXI_BENCHMARK_MODE: {} (mode).", srlPacket.mode);
 }
 
 void WorldSession::handleWorldStateUITimerUpdate(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING > TBC
-    SendPacket(SmsgWorldStateUiTimerUpdate(static_cast<uint32_t>(UNIXTIME)).serialise().get());
-#endif
+    if (!getClientProtocol().isMainlineAtLeast(WoW::Expansion::_WotLK))
+        return;
+
+    SmsgWorldStateUiTimerUpdate managedPacket(static_cast<uint32_t>(UNIXTIME));
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleGameobjReportUseOpCode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING > TBC
+    if (!getClientProtocol().isMainlineAtLeast(WoW::Expansion::_WotLK))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
     CmsgGameobjReportUse srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_GAMEOBJ_REPORT_USE: {} (guid.low)", srlPacket.guid.getGuidLow());
+    sLogger.debugOpcode("Received CMSG_GAMEOBJ_REPORT_USE: {} (guid.low).", srlPacket.guid.getLowGuid());
 
-    const auto gameobject = _player->getWorldMap()->getGameObject(srlPacket.guid.getGuidLow());
+    const auto gameobject = _player->getWorldMapGameObject(srlPacket.guid.getRawGuid());
     if (gameobject == nullptr)
         return;
 
     sQuestMgr.OnGameObjectActivate(_player, gameobject);
-    _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_USE_GAMEOBJECT, gameobject->getEntry(), 0, 0);
-
-#endif
+    _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_USE_GAMEOBJECT, static_cast<int32_t>(gameobject->getEntry()), 0, 0);
 }
 
 void WorldSession::handleDungeonDifficultyOpcode(WorldPacket& recvPacket)
 {
     MsgSetDungeonDifficulty srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    if (srlPacket.difficulty >= InstanceDifficulty::MAX_DUNGEON_DIFFICULTY)
+    if (!InstanceDifficulty::isSelectableDungeonDifficulty(srlPacket.difficulty))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_SET_DUNGEON_DIFFICULTY: {} (difficulty)", srlPacket.difficulty);
+    sLogger.debugOpcode("Received CMSG_SET_DUNGEON_DIFFICULTY: {} (difficulty).", srlPacket.difficulty);
 
-    if (InstanceDifficulty::Difficulties(srlPacket.difficulty) == _player->getDungeonDifficulty())
+    const auto newDifficulty = static_cast<InstanceDifficulty::Difficulties>(srlPacket.difficulty);
+    if (newDifficulty == _player->getDungeonDifficulty())
         return;
 
     // cannot reset while in an instance
@@ -503,34 +620,41 @@ void WorldSession::handleDungeonDifficultyOpcode(WorldPacket& recvPacket)
         if (_player->isGroupLeader())
         {
             group->resetInstances(INSTANCE_RESET_CHANGE_DIFFICULTY, false, _player);
-            group->SetDungeonDifficulty(InstanceDifficulty::Difficulties(srlPacket.difficulty));
+            group->SetDungeonDifficulty(newDifficulty);
         }
     }
     else
     {
         _player->resetInstances(INSTANCE_RESET_CHANGE_DIFFICULTY, false);
-        _player->setDungeonDifficulty(InstanceDifficulty::Difficulties(srlPacket.difficulty));
+        _player->setDungeonDifficulty(newDifficulty);
     }
 }
 
 void WorldSession::handleRaidDifficultyOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING > TBC
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) ||
+        !getClientProtocol().isMainlineAtLeast(WoW::Expansion::_WotLK))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
     MsgSetRaidDifficulty srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    if (srlPacket.difficulty >= InstanceDifficulty::MAX_RAID_DIFFICULTY)
+    if (!InstanceDifficulty::isSelectableRaidDifficulty(srlPacket.difficulty))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_SET_RAID_DIFFICULTY: {} (difficulty)", srlPacket.difficulty);
+    sLogger.debugOpcode("Received CMSG_SET_RAID_DIFFICULTY: {} (difficulty).", srlPacket.difficulty);
 
     // cannot reset while in an instance
     WorldMap* map = _player->getWorldMap();
     if (map && map->getBaseMap()->isInstanceMap())
         return;
 
-    if (InstanceDifficulty::Difficulties(srlPacket.difficulty) == _player->getRaidDifficulty())
+    const auto newDifficulty = static_cast<InstanceDifficulty::Difficulties>(srlPacket.difficulty);
+    if (newDifficulty == _player->getRaidDifficulty())
         return;
 
     if (const auto group = _player->getGroup())
@@ -538,35 +662,34 @@ void WorldSession::handleRaidDifficultyOpcode(WorldPacket& recvPacket)
         if (_player->isGroupLeader())
         {
             group->resetInstances(INSTANCE_RESET_CHANGE_DIFFICULTY, true, _player);
-            group->SetRaidDifficulty(InstanceDifficulty::Difficulties(srlPacket.difficulty));
+            group->SetRaidDifficulty(newDifficulty);
         }
     }
     else
     {
         _player->resetInstances(INSTANCE_RESET_CHANGE_DIFFICULTY, true);
-        _player->setRaidDifficulty(InstanceDifficulty::Difficulties(srlPacket.difficulty));
+        _player->setRaidDifficulty(newDifficulty);
     }
-#endif
 }
 
 void WorldSession::handleSetAutoLootPassOpcode(WorldPacket& recvPacket)
 {
     CmsgOptOutOfLoot srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_OPT_OUT_OF_LOOT: {} (turnedOn)", srlPacket.turnedOn);
+    sLogger.debugOpcode("Received CMSG_OPT_OUT_OF_LOOT: {} (turnedOn).", srlPacket.turnedOn);
 
-    _player->m_passOnLoot = srlPacket.turnedOn > 0 ? true : false;
+    _player->m_passOnLoot = srlPacket.turnedOn > 0;
 }
 
 void WorldSession::handleSetActionBarTogglesOpcode(WorldPacket& recvPacket)
 {
     CmsgSetActionbarToggles srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_SET_ACTIONBAR_TOGGLES: {} (actionbarId)", srlPacket.actionbarId);
+    sLogger.debugOpcode("Received CMSG_SET_ACTIONBAR_TOGGLES: {} (actionbarId).", srlPacket.actionbarId);
 
     _player->setEnabledActionBars(srlPacket.actionbarId);
 }
@@ -574,63 +697,57 @@ void WorldSession::handleSetActionBarTogglesOpcode(WorldPacket& recvPacket)
 void WorldSession::handleLootRollOpcode(WorldPacket& recvPacket)
 {
     CmsgLootRoll srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_LOOT_ROLL: {} (objectGuid) {} (slot) {} (choice)", srlPacket.objectGuid.getGuidLow(), srlPacket.slot, srlPacket.choice);
+    sLogger.debugOpcode("Received CMSG_LOOT_ROLL: {} (objectGuid) {} (slot) {} (choice).", srlPacket.objectGuid.getLowGuid(), srlPacket.slot, srlPacket.choice);
 
-    LootItem* lootItem = nullptr;
+    Loot* loot;
 
-    const HighGuid guidType = srlPacket.objectGuid.getHigh();
-
-    switch (guidType)
+    if (const auto highType = srlPacket.objectGuid.getHighType(); highType == HighGuid::GameObject)
     {
-        case HighGuid::GameObject:
-        {
-            auto gameObject = _player->getWorldMap()->getGameObject(srlPacket.objectGuid.getGuidLowPart());
-            if (gameObject == nullptr)
-                return;
-
-            if (!gameObject->IsLootable())
-                return;
-
-            auto gameObjectLootable = static_cast<GameObject_Lootable*>(gameObject);
-            if (srlPacket.slot >= gameObjectLootable->loot.items.size() || gameObjectLootable->loot.items.empty())
-                return;
-
-            if (gameObject->getGoType() == GAMEOBJECT_TYPE_CHEST)
-                lootItem = &gameObjectLootable->loot.items[srlPacket.slot];
-        } break;
-        case HighGuid::Unit:
-        {
-            auto creature = _player->getWorldMap()->getCreature(srlPacket.objectGuid.getGuidLowPart());
-            if (creature == nullptr)
-                return;
-
-            if (srlPacket.slot >= creature->loot.items.size() || creature->loot.items.empty())
-                return;
-
-            lootItem = &creature->loot.items[srlPacket.slot];
-        } break;
-        default:
+        auto* gameObject = _player->getWorldMapGameObject(srlPacket.objectGuid.getRawGuid());
+        if (gameObject == nullptr || !gameObject->IsLootable() || gameObject->getGoType() != GAMEOBJECT_TYPE_CHEST)
             return;
+
+        auto* gameObjectLootable = dynamic_cast<GameObject_Lootable*>(gameObject);
+        if (gameObjectLootable == nullptr)
+            return;
+
+        loot = &gameObjectLootable->loot;
+    }
+    else if (highType == HighGuid::Unit || highType == HighGuid::Vehicle)
+    {
+        auto* creature = _player->getWorldMapCreature(srlPacket.objectGuid.getRawGuid());
+        if (creature == nullptr)
+            return;
+
+        loot = &creature->loot;
+    }
+    else
+    {
+        return;
     }
 
-    if (lootItem == nullptr)
+    if (srlPacket.slot >= loot->items.size())
         return;
 
-    lootItem->playerRolled(_player, srlPacket.choice);
+    loot->items[srlPacket.slot].playerRolled(_player, srlPacket.choice);
 }
 
 void WorldSession::handleOpenItemOpcode(WorldPacket& recvPacket)
 {
     CmsgOpenItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_OPEN_ITEM: {} (containerSlot), {} (slot)", srlPacket.containerSlot, srlPacket.slot);
+    sLogger.debugOpcode("Received CMSG_OPEN_ITEM: {} (containerSlot), {} (slot).", srlPacket.containerSlot, srlPacket.slot);
 
-    auto item = _player->getItemInterface()->GetInventoryItem(srlPacket.containerSlot, srlPacket.slot);
+    // 255 is the backpack, the inventory counts it as -1
+    const auto containerSlot = static_cast<int8_t>(srlPacket.containerSlot);
+    const auto slot = static_cast<int8_t>(srlPacket.slot);
+
+    auto item = _player->getItemInterface()->GetInventoryItem(containerSlot, slot);
     if (item == nullptr)
         return;
 
@@ -657,14 +774,13 @@ void WorldSession::handleOpenItemOpcode(WorldPacket& recvPacket)
         }
 
         item->m_isDirty = true;
-        item->saveToDB(srlPacket.containerSlot, srlPacket.slot, false, nullptr);
+        item->saveToDB(containerSlot, slot, false, nullptr);
         return;
     }
 
-    uint32_t removeLockItems[LOCK_NUM_CASES] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    const auto lockEntry = sLockStore.lookupEntry(item->getItemProperties()->LockId);
-    if (lockEntry)
+    if (const auto lockEntry = sLockStore.lookupEntry(item->getItemProperties()->LockId))
     {
+        std::array<uint32_t, LOCK_NUM_CASES> removeLockItems{};
         for (uint8_t lockCase = 0; lockCase < LOCK_NUM_CASES; ++lockCase)
         {
             if (lockEntry->locktype[lockCase] == 1 && lockEntry->lockmisc[lockCase] > 0)
@@ -687,10 +803,10 @@ void WorldSession::handleOpenItemOpcode(WorldPacket& recvPacket)
             }
         }
 
-        for (uint8_t lockCase = 0; lockCase < LOCK_NUM_CASES; ++lockCase)
+        for (const uint32_t itemId : removeLockItems)
         {
-            if (removeLockItems[lockCase])
-                _player->getItemInterface()->RemoveItemAmt(removeLockItems[lockCase], 1);
+            if (itemId != 0)
+                _player->getItemInterface()->RemoveItemAmt(itemId, 1);
         }
     }
 
@@ -742,11 +858,17 @@ void WorldSession::handleResetInstanceOpcode(WorldPacket& /*recvPacket*/)
 
 void WorldSession::handleSetTitle(WorldPacket& recvPacket)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) ||
+        !getClientProtocol().isContentAtLeast(WoW::Expansion::_TBC))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
     CmsgSetTitle srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-#if VERSION_STRING > Classic
     if (srlPacket.titleId == 0xFFFFFFFF)
     {
         _player->setChosenTitle(0);
@@ -755,13 +877,12 @@ void WorldSession::handleSetTitle(WorldPacket& recvPacket)
 
     if (_player->hasPvPTitle(static_cast<RankTitles>(srlPacket.titleId)))
         _player->setChosenTitle(srlPacket.titleId);
-#endif
 }
 
 void WorldSession::handleZoneupdate(WorldPacket& recvPacket)
 {
     CmsgZoneupdate srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (_player->getZoneId() == srlPacket.zoneId)
@@ -775,15 +896,15 @@ void WorldSession::handleZoneupdate(WorldPacket& recvPacket)
 void WorldSession::handleResurrectResponse(WorldPacket& recvPacket)
 {
     CmsgResurrectResponse srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (!_player->isAlive())
         return;
 
-    auto player = _player->getWorldMap()->getPlayer(srlPacket.guid.getGuidLow());
+    auto player = _player->getWorldMapPlayer(srlPacket.guid.getRawGuid());
     if (player == nullptr)
-        player = sObjectMgr.getPlayer(srlPacket.guid.getGuidLow());
+        player = sObjectMgr.getPlayer(srlPacket.guid.getLowGuid());
 
     if (player == nullptr)
         return;
@@ -819,13 +940,35 @@ void WorldSession::handleUpdateAccountData(WorldPacket& recvPacket)
         return;
 
     CmsgUpdateAccountData srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
+
+    const uint64_t playerGuid = _player != nullptr ? _player->getGuid() : 0;
+    const auto playerName = _player != nullptr ? _player->getName() : "-";
+    const auto& protocol = getClientProtocol();
+
+    const auto sendComplete = [&]()
+    {
+        // Introduced in WotLK (3.x); Modern Classic clients (1.14+, 2.5+, 3.4+) also use the modern wire protocol
+        if (protocol.isMainlineAtLeast(WoW::Expansion::_WotLK) ||
+            (protocol.isValid() && protocol.expansion >= WoW::Expansion::_Classic_Era))
+        {
+            SmsgUpdateAccountDataComplete managedPacket(srlPacket.uiId, 0, playerGuid);
+            sendManagedPacket(managedPacket);
+        }
+    };
 
     if (srlPacket.uiId > 8)
     {
+        // 6.x and later know more account data types than the server stores
+        if (getClientProtocol().expansion >= WoW::Expansion::_WoD)
+        {
+            sendComplete();
+            return;
+        }
+
         sLogger.failure("WARNING: Accountdata > 8 ({}) was requested to be updated by {} of account {}!",
-            srlPacket.uiId, _player->getName(), this->GetAccountId());
+                        srlPacket.uiId, playerName, this->GetAccountId());
         return;
     }
 
@@ -833,56 +976,53 @@ void WorldSession::handleUpdateAccountData(WorldPacket& recvPacket)
 
     if (srlPacket.uiDecompressedSize == 0)
     {
-        SetAccountData(srlPacket.uiId, NULL, false, 0);
-#if VERSION_STRING > TBC
-        SendPacket(SmsgUpdateAccountDataComplete(srlPacket.uiId, 0).serialise().get());
-#endif
+        SetAccountData(srlPacket.uiId, nullptr, false, 0);
+        sendComplete();
         return;
     }
 
-    size_t receivedPackedSize = recvPacket.size() - 8;
+    const size_t dataOffset = srlPacket.dataOffset;
+    size_t receivedPackedSize = recvPacket.size() - dataOffset;
     auto data = std::make_unique<char[]>(srlPacket.uiDecompressedSize + 1);
     memset(data.get(), 0, srlPacket.uiDecompressedSize + 1);
 
     if (srlPacket.uiDecompressedSize > receivedPackedSize)
     {
-        const int32_t ZlibResult = uncompress(reinterpret_cast<uint8_t*>(data.get()), &uid, recvPacket.contents() + 8,
-            static_cast<uLong>(receivedPackedSize));
+        const int32_t zlibResult = uncompress(reinterpret_cast<uint8_t*>(data.get()), &uid, recvPacket.contents() + dataOffset,
+                                              static_cast<uLong>(receivedPackedSize));
 
-        switch (ZlibResult)
+        switch (zlibResult)
         {
-            case Z_OK:                  //0 no error decompression is OK
-            {
-                SetAccountData(srlPacket.uiId, std::move(data), false, srlPacket.uiDecompressedSize);
-                sLogger.debug("Successfully decompressed account data {} for {}, and updated storage array.",
-                    srlPacket.uiId, _player->getName());
-            } break;
-            case Z_ERRNO:               //-1
-            case Z_STREAM_ERROR:        //-2
-            case Z_DATA_ERROR:          //-3
-            case Z_MEM_ERROR:           //-4
-            case Z_BUF_ERROR:           //-5
-            case Z_VERSION_ERROR:       //-6
-            {
-                sLogger.failure("Decompression of account data {} for {} FAILED.", srlPacket.uiId, _player->getName());
-            } break;
+            case Z_OK: // 0 no error decompression is OK
+                {
+                    SetAccountData(srlPacket.uiId, std::move(data), false, srlPacket.uiDecompressedSize);
+                    sLogger.debug("Successfully decompressed account data {} for {}, and updated storage array.",
+                                  srlPacket.uiId, playerName);
+                } break;
+            case Z_ERRNO: // -1
+            case Z_STREAM_ERROR: //-2
+            case Z_DATA_ERROR: // -3
+            case Z_MEM_ERROR: // -4
+            case Z_BUF_ERROR: // -5
+            case Z_VERSION_ERROR: // -6
+                {
+                    sLogger.failure("Decompression of account data {} for {} FAILED.", srlPacket.uiId, playerName);
+                } break;
 
             default:
-            {
-                sLogger.failure("Decompression gave a unknown error: {:x}, of account data {} for {} FAILED.",
-                    ZlibResult, srlPacket.uiId, _player->getName());
-            } break;
+                {
+                    sLogger.failure("Decompression gave a unknown error: {:x}, of account data {} for {} FAILED.",
+                                    zlibResult, srlPacket.uiId, playerName);
+                } break;
         }
     }
     else
     {
-        memcpy(data.get(), recvPacket.contents() + 8, srlPacket.uiDecompressedSize);
+        memcpy(data.get(), recvPacket.contents() + dataOffset, srlPacket.uiDecompressedSize);
         SetAccountData(srlPacket.uiId, std::move(data), false, srlPacket.uiDecompressedSize);
     }
 
-#if VERSION_STRING > TBC
-    SendPacket(SmsgUpdateAccountDataComplete(srlPacket.uiId, 0).serialise().get());
-#endif
+    sendComplete();
 }
 
 void WorldSession::handleRequestAccountData(WorldPacket& recvPacket)
@@ -890,10 +1030,13 @@ void WorldSession::handleRequestAccountData(WorldPacket& recvPacket)
     if (!worldConfig.server.useAccountData)
         return;
 
-    uint32_t accountDataId;
-    recvPacket >> accountDataId;
+    CmsgRequestAccountData srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REQUEST_ACCOUNT_DATA id {}.", accountDataId);
+    const uint32_t accountDataId = srlPacket.accountDataId;
+
+    sLogger.debugOpcode("Received CMSG_REQUEST_ACCOUNT_DATA id {}.", accountDataId);
 
     if (accountDataId > 8)
     {
@@ -902,178 +1045,146 @@ void WorldSession::handleRequestAccountData(WorldPacket& recvPacket)
     }
 
     AccountDataEntry* accountDataEntry = GetAccountData(accountDataId);
-    WorldPacket data;
-    data.SetOpcode(SMSG_UPDATE_ACCOUNT_DATA);
-    data << accountDataId;
 
-    if (!accountDataEntry || !accountDataEntry->data)
-    {
-        data << uint32_t(0);
-    }
-    else
-    {
-        data << accountDataEntry->sz;
+    const uint8_t* rawData = (accountDataEntry && accountDataEntry->data)
+                                 ? reinterpret_cast<const uint8_t*>(accountDataEntry->data.get())
+                                 : nullptr;
+    const uint32_t rawSize = rawData ? accountDataEntry->sz : 0;
 
-        if (accountDataEntry->sz > 200)
-        {
-            data.resize(accountDataEntry->sz + 800);
-
-            uLongf destSize;
-            if (compress(data.contents() + (sizeof(uint32_t) * 2), &destSize, reinterpret_cast<const uint8_t*>(accountDataEntry->data.get()), accountDataEntry->sz) != Z_OK)
-            {
-                sLogger.debug("CMSG_REQUEST_ACCOUNT_DATA: Error while compressing data");
-                return;
-            }
-
-            data.resize(destSize + 8);
-        }
-        else
-        {
-            data.append(accountDataEntry->data.get(), accountDataEntry->sz);
-        }
-    }
-
-    SendPacket(&data);
+    SmsgUpdateAccountData updatePacket(accountDataId, rawData, rawSize);
+    sendManagedPacket(updatePacket);
 }
 
-#if VERSION_STRING < Cata
 void WorldSession::handleBugOpcode(WorldPacket& recv_data)
 {
-    CmsgBug srlPacket;
-    if (!srlPacket.deserialise(recv_data))
-        return;
+    uint32_t suggestion = 0;
+    std::string type = "0";
+    std::string content;
 
-    if (srlPacket.suggestion == 0)
-        sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BUG [Bug Report]");
+    if (getClientProtocol().isMainlineAtMost(WoW::Expansion::_WotLK))
+    {
+        CmsgBug srlPacket;
+        if (!srlPacket.deserialise(recv_data))
+            return;
+
+        suggestion = srlPacket.suggestion;
+        type = std::move(srlPacket.type);
+        content = std::move(srlPacket.content);
+
+        if (suggestion == 0)
+            sLogger.debugOpcode("Received CMSG_BUG [Bug Report].");
+        else
+            sLogger.debugOpcode("Received CMSG_BUG [Suggestion].");
+    }
     else
-        sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BUG [Suggestion]");
+    {
+        if (recv_data.size() < 2)
+            return;
 
-    uint64_t accountId = GetAccountId();
-    uint32_t timeStamp = uint32_t(UNIXTIME);
-    uint32_t reportId = sObjectMgr.generateReportId();
+        uint8_t unk1 = 0;
+        uint8_t unk2 = 0;
+        recv_data >> unk1 >> unk2;
+
+        const uint32_t length = (static_cast<uint32_t>(unk1) << 4) | (unk2 >> 4);
+        content = recv_data.readString(length);
+
+        sLogger.debugOpcode("Received CMSG_BUG [Bug Report] length: {} message: {}.", length, content);
+    }
+
+    const uint64_t accountId = GetAccountId();
+    const auto timeStamp = static_cast<uint32_t>(UNIXTIME);
+    const uint32_t reportId = sObjectMgr.generateReportId();
 
     std::stringstream ss;
-
     ss << "INSERT INTO playerbugreports VALUES('";
     ss << reportId << "','";
     ss << accountId << "','";
     ss << timeStamp << "','";
-    ss << srlPacket.suggestion << "','";
-    ss << CharacterDatabase.EscapeString(srlPacket.type) << "','";
-    ss << CharacterDatabase.EscapeString(srlPacket.content) << "')";
+    ss << suggestion << "','";
+    ss << CharacterDatabase.escapeString(type) << "','";
+    ss << CharacterDatabase.escapeString(content) << "')";
 
-    CharacterDatabase.ExecuteNA(ss.str().c_str());
+    CharacterDatabase.executeNA(ss.str().c_str());
 }
-#else
-void WorldSession::handleBugOpcode(WorldPacket& recv_data)
-{
-    uint8_t unk1;
-    uint8_t unk2;
-
-    recv_data >> unk1;
-    recv_data >> unk2;
-
-    uint32_t lenght = 0;
-    lenght = unk1 * 16;
-    lenght += unk2 / 16;
-
-    std::string bugMessage;
-    bugMessage = recv_data.ReadString(lenght);
-
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BUG [Bug Report] lenght: {} message: {}", lenght, bugMessage);
-
-    uint64_t accountId = GetAccountId();
-    uint32_t timeStamp = uint32_t(UNIXTIME);
-    uint32_t reportId = sObjectMgr.generateReportId();
-
-    std::stringstream ss;
-
-    ss << "INSERT INTO playerbugreports VALUES('";
-    ss << reportId << "','";
-    ss << accountId << "','";
-    ss << timeStamp << "',";
-    ss << "'0',";
-    ss << "'0','";
-    ss << CharacterDatabase.EscapeString(bugMessage) << "')";
-
-    CharacterDatabase.ExecuteNA(ss.str().c_str());
-}
-#endif
 
 void WorldSession::handleSuggestionOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
+    if (!getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata))
+        return;
+
+    if (recvPacket.size() < 2)
+        return;
+
     uint8_t unk1;
     uint8_t unk2;
 
     recvPacket >> unk1;
     recvPacket >> unk2;
 
-    uint32_t lenght = 0;
-    lenght = unk1 * 16;
-    lenght += unk2 / 16;
+    const uint32_t length = (static_cast<uint32_t>(unk1) << 4) | (unk2 >> 4);
+    const std::string suggestionMessage = recvPacket.readString(length);
 
-    std::string suggestionMessage;
-    suggestionMessage = recvPacket.ReadString(lenght);
-
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_SUGGESTIONS [Suggestion] lenght: {} message: {}", lenght, suggestionMessage);
+    sLogger.debugOpcode("Received CMSG_SUGGESTIONS [Suggestion] length: {} message: {}.", length, suggestionMessage);
 
     uint64_t accountId = GetAccountId();
-    uint32_t timeStamp = uint32_t(UNIXTIME);
+    uint32_t timeStamp = static_cast<uint32_t>(UNIXTIME);
     uint32_t reportId = sObjectMgr.generateReportId();
 
     std::stringstream ss;
-
     ss << "INSERT INTO playerbugreports VALUES('";
     ss << reportId << "','";
     ss << accountId << "','";
     ss << timeStamp << "',";
     ss << "'1',";
     ss << "'1','";
-    ss << CharacterDatabase.EscapeString(suggestionMessage) << "')";
+    ss << CharacterDatabase.escapeString(suggestionMessage) << "')";
 
-    CharacterDatabase.ExecuteNA(ss.str().c_str());
-#endif
+    CharacterDatabase.executeNA(ss.str().c_str());
 }
 
 void WorldSession::handleReturnToGraveyardOpcode(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING >= Cata
+    if (!getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata))
+        return;
+
     if (_player->isAlive())
         return;
 
     _player->repopAtGraveyard(_player->GetPositionX(), _player->GetPositionY(), _player->GetPositionZ(), _player->GetMapId());
-#endif
 }
 
 void WorldSession::handleLogDisconnectOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
+    if (!getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
     uint32_t disconnectReason;
     recvPacket >> disconnectReason; // 13 - closed window
 
-    sLogger.debug("Player {} disconnected on {} - Reason {}", _player->getName(), Util::GetCurrentDateTimeString(), disconnectReason);
-#endif
+    sLogger.debug("Player {} disconnected on {} - Reason {}", _player != nullptr ? _player->getName() : "-", Util::GetCurrentDateTimeString(), disconnectReason);
 }
 
 void WorldSession::handleCompleteCinematic(WorldPacket& /*recvPacket*/)
 {
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_COMPLETE_CINEMATIC");
+    sLogger.debugOpcode("Received CMSG_COMPLETE_CINEMATIC.");
 
     _player->setStandState(STANDSTATE_STAND);
 }
 
 void WorldSession::handleNextCinematic(WorldPacket& /*recvPacket*/)
 {
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_NEXT_CINEMATIC_CAMERA");
+    sLogger.debugOpcode("Received CMSG_NEXT_CINEMATIC_CAMERA.");
 
-    _player->SetPosition(float(_player->GetPositionX() + 0.01), float(_player->GetPositionY() + 0.01),
-        float(_player->GetPositionZ() + 0.01), _player->GetOrientation());
+    _player->SetPosition(_player->GetPositionX() + 0.01f, _player->GetPositionY() + 0.01f,
+                         _player->GetPositionZ() + 0.01f, _player->GetOrientation());
 }
 
 void WorldSession::handleReadyForAccountDataTimes(WorldPacket& /*recvPacket*/)
 {
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_READY_FOR_ACCOUNT_DATA_TIMES");
+    sLogger.debugOpcode("Received CMSG_READY_FOR_ACCOUNT_DATA_TIMES.");
 
     sendAccountDataTimes(GLOBAL_CACHE_MASK);
 }
@@ -1081,7 +1192,7 @@ void WorldSession::handleReadyForAccountDataTimes(WorldPacket& /*recvPacket*/)
 void WorldSession::handleSummonResponseOpcode(WorldPacket& recvPacket)
 {
     CmsgSummonResponse srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (!srlPacket.isClickOn)
@@ -1089,7 +1200,7 @@ void WorldSession::handleSummonResponseOpcode(WorldPacket& recvPacket)
 
     if (!_player->m_summonData.summonerId)
     {
-        SendNotification("You do not have permission to perform that function.");
+        sendNotification("You do not have permission to perform that function.");
         return;
     }
 
@@ -1099,11 +1210,13 @@ void WorldSession::handleSummonResponseOpcode(WorldPacket& recvPacket)
     _player->safeTeleport(_player->m_summonData.mapId, _player->m_summonData.instanceId, _player->m_summonData.position);
 
     _player->m_summonData.summonerId = _player->m_summonData.instanceId = _player->m_summonData.mapId = 0;
+
+    _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_ACCEPTED_SUMMONINGS, 1);
 }
 
 void WorldSession::handleLogoutCancelOpcode(WorldPacket& /*recvPacket*/)
 {
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_LOGOUT_CANCEL");
+    sLogger.debugOpcode("Received CMSG_LOGOUT_CANCEL.");
 
     if (!LoggingOut)
         return;
@@ -1112,7 +1225,8 @@ void WorldSession::handleLogoutCancelOpcode(WorldPacket& /*recvPacket*/)
 
     SetLogoutTimer(0);
 
-    SendPacket(SmsgLogoutCancelAck().serialise().get());
+    SmsgLogoutCancelAck managedPacket;
+    sendManagedPacket(managedPacket);
 
     _player->setMoveRoot(false);
 
@@ -1123,11 +1237,19 @@ void WorldSession::handleLogoutCancelOpcode(WorldPacket& /*recvPacket*/)
     sLogger.debug("Sent SMSG_LOGOUT_CANCEL_ACK");
 }
 
-void WorldSession::handlePlayerLogoutOpcode(WorldPacket& /*recvPacket*/)
+void WorldSession::handlePlayerLogoutOpcode(WorldPacket& recvPacket)
 {
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_PLAYER_LOGOUT");
+    if (getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Mop))
+    {
+        // MoP client sends 0x1349 (CMSG_LOGOUT_REQUEST); if it is mapped as CMSG_PLAYER_LOGOUT (internal 75), handle as logout request
+        sLogger.debug("handlePlayerLogoutOpcode called (MoP) - delegating to handleLogoutRequestOpcode");
+        handleLogoutRequestOpcode(recvPacket);
+        return;
+    }
+
+    sLogger.debugOpcode("Received CMSG_PLAYER_LOGOUT.");
     if (!HasGMPermissions())
-        SendNotification("You do not have permission to perform that function.");
+        sendNotification("You do not have permission to perform that function.");
     else
         LogoutPlayer(true);
 }
@@ -1135,36 +1257,39 @@ void WorldSession::handlePlayerLogoutOpcode(WorldPacket& /*recvPacket*/)
 void WorldSession::handleCorpseReclaimOpcode(WorldPacket& recvPacket)
 {
     CmsgReclaimCorpse srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_RECLAIM_CORPSE");
+    sLogger.debugOpcode("Received CMSG_RECLAIM_CORPSE.");
 
     if (srlPacket.guid.getRawGuid() == 0)
         return;
 
-    auto corpse = sObjectMgr.getCorpseByGuid(srlPacket.guid.getGuidLow());
+    auto corpse = _player->getWorldMap() ? _player->getWorldMap()->getRegistry().getCorpse(srlPacket.guid) : nullptr;
     if (corpse == nullptr)
         return;
 
     WoWGuid wowGuid;
     wowGuid.init(corpse->getOwnerGuid());
 
-    if (wowGuid.getGuidLowPart() != _player->getGuidLow() && corpse->getFlags() == 5)
+    if (wowGuid.getCounter() != _player->getGuidLow() && corpse->getFlags() == 5)
     {
-        SendPacket(SmsgResurrectFailed(1).serialise().get());
+        SmsgResurrectFailed managedPacket(1);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (corpse->GetDistance2dSq(_player) > CORPSE_MINIMUM_RECLAIM_RADIUS_SQ)
     {
-        SendPacket(SmsgResurrectFailed(1).serialise().get());
+        SmsgResurrectFailed managedPacket(1);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (time(nullptr) < corpse->getDeathClock() + CORPSE_RECLAIM_TIME)
     {
-        SendPacket(SmsgResurrectFailed(1).serialise().get());
+        SmsgResurrectFailed managedPacket(1);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -1172,454 +1297,218 @@ void WorldSession::handleCorpseReclaimOpcode(WorldPacket& recvPacket)
     _player->setHealth(_player->getMaxHealth() / 2);
 }
 
-
 void WorldSession::handleLoadScreenOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    uint32_t mapId;
-
-    recvPacket >> mapId;
-    recvPacket.readBit();
-#endif
-}
-
-void WorldSession::handleUITimeRequestOpcode(WorldPacket& /*recvPacket*/)
-{
-#if VERSION_STRING >= Cata
-    WorldPacket data(SMSG_UI_TIME, 4);
-    data << uint32_t(time(nullptr));
-    SendPacket(&data);
-#endif
-}
-
-void WorldSession::handleTimeSyncRespOpcode(WorldPacket& recvPacket)
-{
-#if VERSION_STRING >= Cata
-    uint32_t counter;
-    uint32_t clientTicks;
-    recvPacket >> counter;
-    recvPacket >> clientTicks;
-#endif
-}
-
-void WorldSession::handleObjectUpdateFailedOpcode(WorldPacket& recvPacket)
-{
-#if VERSION_STRING >= Cata
-    WoWGuid guid;
-
-#if VERSION_STRING == Cata
-    guid[6] = recvPacket.readBit();
-    guid[7] = recvPacket.readBit();
-    guid[4] = recvPacket.readBit();
-    guid[0] = recvPacket.readBit();
-    guid[1] = recvPacket.readBit();
-    guid[5] = recvPacket.readBit();
-    guid[3] = recvPacket.readBit();
-    guid[2] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(guid[6]);
-    recvPacket.ReadByteSeq(guid[7]);
-    recvPacket.ReadByteSeq(guid[2]);
-    recvPacket.ReadByteSeq(guid[3]);
-    recvPacket.ReadByteSeq(guid[1]);
-    recvPacket.ReadByteSeq(guid[4]);
-    recvPacket.ReadByteSeq(guid[0]);
-    recvPacket.ReadByteSeq(guid[5]);
-#elif VERSION_STRING == Mop
-    guid[3] = recvPacket.readBit();
-    guid[5] = recvPacket.readBit();
-    guid[6] = recvPacket.readBit();
-    guid[0] = recvPacket.readBit();
-    guid[1] = recvPacket.readBit();
-    guid[2] = recvPacket.readBit();
-    guid[7] = recvPacket.readBit();
-    guid[4] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(guid[0]);
-    recvPacket.ReadByteSeq(guid[6]);
-    recvPacket.ReadByteSeq(guid[5]);
-    recvPacket.ReadByteSeq(guid[7]);
-    recvPacket.ReadByteSeq(guid[2]);
-    recvPacket.ReadByteSeq(guid[1]);
-    recvPacket.ReadByteSeq(guid[3]);
-    recvPacket.ReadByteSeq(guid[4]);
-#endif
-
-    sLogger.failure("handleObjectUpdateFailedOpcode : Object update failed for playerguid {}", WoWGuid::getGuidLowPartFromUInt64(guid));
-
-    if (_player == nullptr)
-        return;
-
-    if (_player->getGuid() == guid)
-    {
-        LogoutPlayer(true);
-        return;
-    }
-
-    //_player->updateVisibility();
-#endif
-}
-
-
-
-#define DB2_REPLY_SPARSE 2442913102
-#define DB2_REPLY_ITEM   1344507586
-
-void WorldSession::sendItemDb2Reply(uint32_t entry)
-{
-#if VERSION_STRING >= Cata
-#if VERSION_STRING < Mop
-    WorldPacket data(SMSG_DB_REPLY, 44);
-    ItemProperties const* proto = sMySQLStore.getItemProperties(entry);
-    if (!proto)
-    {
-        data << uint32_t(-1);                                   // entry
-        data << uint32_t(DB2_REPLY_ITEM);
-        data << uint32_t(1322512289);                           // hotfix date
-        data << uint32_t(0);                                    // size of next block
-        return;
-    }
-
-    data << uint32_t(entry);
-    data << uint32_t(DB2_REPLY_ITEM);
-    data << uint32_t(1322512290);                               // hotfix date
-
-    ByteBuffer buff;
-    buff << uint32_t(entry);
-    buff << uint32_t(proto->Class);
-    buff << uint32_t(proto->SubClass);
-    buff << int32_t(0);                                         // unk?
-    buff << uint32_t(proto->LockMaterial);
-    buff << uint32_t(proto->DisplayInfoID);
-    buff << uint32_t(proto->InventoryType);
-    buff << uint32_t(proto->SheathID);
-
-    data << uint32_t(buff.size());
-    data.append(buff);
-
-    SendPacket(&data);
-#endif
-#endif
-}
-
-void WorldSession::sendItemSparseDb2Reply(uint32_t entry)
-{
-#if VERSION_STRING >= Cata
-#if VERSION_STRING < Mop
-    WorldPacket data(SMSG_DB_REPLY, 526);
-    ItemProperties const* proto = sMySQLStore.getItemProperties(entry);
-    if (!proto)
-    {
-        data << uint32_t(-1);                                   // entry
-        data << uint32_t(DB2_REPLY_SPARSE);
-        data << uint32_t(1322512289);                           // hotfix date
-        data << uint32_t(0);                                    // size of next block
-        return;
-    }
-
-    data << uint32_t(entry);
-    data << uint32_t(DB2_REPLY_SPARSE);
-    data << uint32_t(1322512290);                               // hotfix date
-
-    ByteBuffer buff;
-    buff << uint32_t(entry);
-    buff << uint32_t(proto->Quality);
-    buff << uint32_t(proto->Flags);
-    buff << uint32_t(proto->Flags2);
-    buff << float(1.0f);
-    buff << float(1.0f);
-    buff << uint32_t(proto->MaxCount);
-    buff << int32_t(proto->BuyPrice);
-    buff << uint32_t(proto->SellPrice);
-    buff << uint32_t(proto->InventoryType);
-    buff << int32_t(proto->AllowableClass);
-    buff << int32_t(proto->AllowableRace);
-    buff << uint32_t(proto->ItemLevel);
-    buff << uint32_t(proto->RequiredLevel);
-    buff << uint32_t(proto->RequiredSkill);
-    buff << uint32_t(proto->RequiredSkillRank);
-    buff << uint32_t(0);                                        // req spell
-    buff << uint32_t(proto->RequiredPlayerRank1);
-    buff << uint32_t(proto->RequiredPlayerRank2);
-    buff << uint32_t(proto->RequiredFactionStanding);
-    buff << uint32_t(proto->RequiredFaction);
-    buff << int32_t(proto->MaxCount);
-    buff << int32_t(0);                                         // stackable
-    buff << uint32_t(proto->ContainerSlots);
-
-    auto it = proto->generalStatsMap.begin();
-    for (uint8_t i = 0; i < MAX_ITEM_PROTO_STATS; ++i)
-    {
-        if (it != proto->generalStatsMap.end())
-        {
-            data << it->first;
-            ++it;
-        }
-        else
-        {
-            data << uint32_t(0);
-        }
-    }
-
-    auto it2 = proto->generalStatsMap.begin();
-    for (uint8_t i = 0; i < MAX_ITEM_PROTO_STATS; ++i)
-    {
-        if (it2 != proto->generalStatsMap.end())
-        {
-            data << it2->second;
-            ++it;
-        }
-        else
-        {
-            data << int32_t(0);
-        }
-    }
-
-    for (uint32_t x = 0; x < MAX_ITEM_PROTO_STATS; ++x)
-        buff << int32_t(0);                                     // unk
-
-    for (uint32_t x = 0; x < MAX_ITEM_PROTO_STATS; ++x)
-        buff << int32_t(0);                                     // unk
-
-    buff << uint32_t(proto->ScalingStatsEntry);
-    buff << uint32_t(0);                                        // damage type
-    buff << uint32_t(proto->Delay);
-    buff << float(40);                                          // ranged range
-
-    for (uint32_t x = 0; x < MAX_ITEM_PROTO_SPELLS; ++x)
-        buff << int32_t(0);
-
-    for (uint32_t x = 0; x < MAX_ITEM_PROTO_SPELLS; ++x)
-        buff << uint32_t(0);
-
-    for (uint32_t x = 0; x < MAX_ITEM_PROTO_SPELLS; ++x)
-        buff << int32_t(0);
-
-    for (uint32_t x = 0; x < MAX_ITEM_PROTO_SPELLS; ++x)
-        buff << int32_t(0);
-
-    for (uint32_t x = 0; x < MAX_ITEM_PROTO_SPELLS; ++x)
-        buff << uint32_t(0);
-
-    for (uint32_t x = 0; x < MAX_ITEM_PROTO_SPELLS; ++x)
-        buff << int32_t(0);
-
-    buff << uint32_t(proto->Bonding);
-
-    // item name
-    utf8_string name = proto->Name;
-    buff << uint16_t(name.length());
-    if (name.length())
-        buff << name;
-
-    for (uint32_t i = 0; i < 3; ++i)                            // other 3 names
-        buff << uint16_t(0);
-
-    std::string desc = proto->Description;
-    buff << uint16_t(desc.length());
-    if (desc.length())
-        buff << desc;
-
-    buff << uint32_t(proto->PageId);
-    buff << uint32_t(proto->PageLanguage);
-    buff << uint32_t(proto->PageMaterial);
-    buff << uint32_t(proto->QuestId);
-    buff << uint32_t(proto->LockId);
-    buff << int32_t(proto->LockMaterial);
-    buff << uint32_t(proto->SheathID);
-    buff << int32_t(proto->RandomPropId);
-    buff << int32_t(proto->RandomSuffixId);
-    buff << uint32_t(proto->ItemSet);
-
-    buff << uint32_t(0);// area
-    buff << uint32_t(proto->MapID);
-    buff << uint32_t(proto->BagFamily);
-    buff << uint32_t(proto->TotemCategory);
-
-    for (uint32_t x = 0; x < MAX_ITEM_PROTO_SOCKETS; ++x)
-        buff << uint32_t(proto->Sockets[x].SocketColor);
-
-    for (uint32_t x = 0; x < MAX_ITEM_PROTO_SOCKETS; ++x)
-        buff << uint32_t(proto->Sockets[x].Unk);
-
-    buff << uint32_t(proto->SocketBonus);
-    buff << uint32_t(proto->GemProperties);
-    buff << float(proto->ArmorDamageModifier);
-    buff << int32_t(proto->ExistingDuration);
-    buff << uint32_t(proto->ItemLimitCategory);
-    buff << uint32_t(proto->HolidayId);
-    buff << float(proto->ScalingStatsFlag);                     // StatScalingFactor
-    buff << uint32_t(0);                                        // archaeology unk
-    buff << uint32_t(0);                                        // archaeology findinds count
-
-    data << uint32_t(buff.size());
-    data.append(buff);
-
-    SendPacket(&data);
-#endif
-#endif
-}
-
-void WorldSession::handleRequestHotfix(WorldPacket& recvPacket)
-{
-#if VERSION_STRING >= Cata
-#if VERSION_STRING == Cata
-    uint32_t type;
-    recvPacket >> type;
-
-    uint32_t count = recvPacket.readBits(23);
-
-    auto guids = std::make_unique<WoWGuid[]>(count);
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        guids[i][0] = recvPacket.readBit();
-        guids[i][4] = recvPacket.readBit();
-        guids[i][7] = recvPacket.readBit();
-        guids[i][2] = recvPacket.readBit();
-        guids[i][5] = recvPacket.readBit();
-        guids[i][3] = recvPacket.readBit();
-        guids[i][6] = recvPacket.readBit();
-        guids[i][1] = recvPacket.readBit();
-    }
-
-    uint32_t entry;
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        recvPacket.ReadByteSeq(guids[i][5]);
-        recvPacket.ReadByteSeq(guids[i][6]);
-        recvPacket.ReadByteSeq(guids[i][7]);
-        recvPacket.ReadByteSeq(guids[i][0]);
-        recvPacket.ReadByteSeq(guids[i][1]);
-        recvPacket.ReadByteSeq(guids[i][3]);
-        recvPacket.ReadByteSeq(guids[i][4]);
-        recvPacket >> entry;
-        recvPacket.ReadByteSeq(guids[i][2]);
-
-        switch (type)
-        {
-            case DB2_REPLY_ITEM:
-                sendItemDb2Reply(entry);
-                break;
-            case DB2_REPLY_SPARSE:
-                sendItemSparseDb2Reply(entry);
-                break;
-            default:
-                sLogger.debug("Received unknown hotfix type {}", type);
-                recvPacket.clear();
-                break;
-        }
-    }
-#elif VERSION_STRING == Mop
-    uint32_t type;
-    recvPacket >> type;
-
-    if (type != DB2_REPLY_ITEM && type != DB2_REPLY_SPARSE)
+    if (!getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata))
     {
         recvPacket.rfinish();
         return;
     }
 
-    uint32_t count = recvPacket.readBits(21);
+    uint32_t mapId;
 
-    auto guids = std::make_unique<WoWGuid[]>(count);
-    for (uint32_t i = 0; i < count; ++i)
+    recvPacket >> mapId;
+    recvPacket.readBit();
+}
+
+void WorldSession::handleGetUndeleteCooldownStatusOpcode(WorldPacket& /*recvPacket*/)
+{
+    // deleted characters are not kept for a restore, the feature is never on cooldown
+    constexpr uint32_t maxCooldown = 30 * 24 * 60 * 60;
+
+    SmsgUndeleteCooldownStatusResponse managedPacket(false, maxCooldown, 0);
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleQueryCountdownTimerOpcode(WorldPacket& recvPacket)
+{
+    CmsgQueryCountdownTimer srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    // answered only while the group of the player has that countdown
+    const auto group = _player->getGroup();
+    if (group == nullptr || srlPacket.timerType < 0)
+        return;
+
+    uint32_t totalTime = 0;
+    uint32_t timeLeft = 0;
+    if (!group->getCountdown(static_cast<uint32_t>(srlPacket.timerType), totalTime, timeLeft))
+        return;
+
+    SmsgStartTimer managedPacket(srlPacket.timerType, timeLeft, totalTime);
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleNoResponseOpcode(WorldPacket& /*recvPacket*/)
+{
+    // notifications of the client the server has nothing to answer to
+}
+
+void WorldSession::handleGetLastCatalogFetchOpcode(WorldPacket& /*recvPacket*/)
+{
+    // no shop catalog was fetched
+    SmsgLastCatalogFetchResponse managedPacket(0);
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleRequestLatestSplashScreenOpcode(WorldPacket& /*recvPacket*/)
+{
+    // no splash screen to show
+    SmsgSplashScreenShowLatest managedPacket(0);
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleGetGarrisonInfoOpcode(WorldPacket& /*recvPacket*/)
+{
+    SmsgGetGarrisonInfoResult managedPacket(_player->getTeam() == TEAM_HORDE ? 0 : 1);
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleAdventureJournalUpdateSuggestionsOpcode(WorldPacket& recvPacket)
+{
+    // the level up bit goes back with the empty answer
+    SmsgAdventureJournalDataResponse managedPacket(recvPacket.readBit());
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleServerTimeOffsetRequestOpcode(WorldPacket& /*recvPacket*/)
+{
+    SmsgServerTimeOffset managedPacket(static_cast<int64_t>(UNIXTIME));
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleSocialContractRequestOpcode(WorldPacket& /*recvPacket*/)
+{
+    // the social contract is not shown
+    SmsgSocialContractRequestResponse managedPacket(false);
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleBattlenetRequestOpcode(WorldPacket& recvPacket)
+{
+    CmsgBattlenetRequest srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    sLogger.debugOpcode("Received CMSG_BATTLENET_REQUEST service 0x{:08X} method {} token {}.", srlPacket.getServiceHash(), srlPacket.getMethodId(), srlPacket.token);
+
+    // the 1.60 character screen asks its realm connection for the realm of its characters before it creates one
+    namespace Rpc = AscEmu::BattlenetRpc;
+    if (getClientProtocol().isForever() && srlPacket.getServiceHash() == Rpc::GameUtilitiesService &&
+        (srlPacket.getMethodId() & Rpc::MethodIdMask) == Rpc::ClientRequestMethod)
     {
-        guids[i][6] = recvPacket.readBit();
-        guids[i][3] = recvPacket.readBit();
-        guids[i][0] = recvPacket.readBit();
-        guids[i][1] = recvPacket.readBit();
-        guids[i][4] = recvPacket.readBit();
-        guids[i][5] = recvPacket.readBit();
-        guids[i][7] = recvPacket.readBit();
-        guids[i][2] = recvPacket.readBit();
-    }
-
-    uint32_t entry;
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        recvPacket.ReadByteSeq(guids[i][1]);
-        recvPacket >> entry;
-        recvPacket.ReadByteSeq(guids[i][0]);
-        recvPacket.ReadByteSeq(guids[i][5]);
-        recvPacket.ReadByteSeq(guids[i][6]);
-        recvPacket.ReadByteSeq(guids[i][4]);
-        recvPacket.ReadByteSeq(guids[i][7]);
-        recvPacket.ReadByteSeq(guids[i][2]);
-        recvPacket.ReadByteSeq(guids[i][3]);
-
-        switch (type)
+        const auto request = Rpc::readRequest(srlPacket.data);
+        if (request.command.starts_with("Command_LastCharPlayedRequest"))
         {
-            /*case DB2_REPLY_ITEM:
-                sendItemDb2Reply(entry);
-                break;
-            case DB2_REPLY_SPARSE:
-                sendItemSparseDb2Reply(entry);
-                break;*/
-            default:
-                sLogger.debug("Received unknown hotfix type {}", type);
-                recvPacket.clear();
-                break;
+            std::vector<uint8_t> answer;
+            Rpc::writeBlobAttribute(answer, "Param_RealmEntry", Rpc::compressText(AscEmu::Forever::LastPlayedRealmEntry));
+            Rpc::writeIntAttribute(answer, "Param_LastPlayedTime", static_cast<uint64_t>(UNIXTIME));
+            Rpc::writeBlobAttribute(answer, "Param_UtilityInfo", Rpc::compressText("JSONUtilityInfo:{\"realmPermissions\":512}"));
+
+            SmsgBattlenetResponse response(SmsgBattlenetResponse::StatusOk, srlPacket.methodType, srlPacket.token, std::move(answer));
+            sendManagedPacket(response);
+            return;
         }
-
-        WorldPacket data(SMSG_DB_REPLY, 16);
-        data << uint32_t(entry);
-        data << uint32_t(time(NULL));
-        data << uint32_t(type);
-        data << uint32_t(0);
-
-        SendPacket(&data);
     }
-#endif
-#endif
+
+    // no other Battle.net service is served through the world connection, the call is answered as not implemented
+    SmsgBattlenetResponse response(SmsgBattlenetResponse::StatusNotImplemented, srlPacket.methodType, srlPacket.token);
+    sendManagedPacket(response);
+}
+
+void WorldSession::handleUITimeRequestOpcode(WorldPacket& /*recvPacket*/)
+{
+    if (!getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata))
+        return;
+
+    SmsgUiTime managedPacket(static_cast<uint32_t>(time(nullptr)));
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleTimeSyncRespOpcode(WorldPacket& recvPacket)
+{
+    // Wire format (counter, clientTicks) is unchanged across every version.
+    // This is the client's reply to the SMSG_TIME_SYNC_REQUEST that Player::sendTimeSync()
+    // already sends periodically (every 10s) for every version.
+    uint32_t counter;
+    uint32_t clientTicks;
+    recvPacket >> counter;
+    recvPacket >> clientTicks;
+
+    if (_player != nullptr)
+        _player->handleTimeSyncResponse(counter, clientTicks);
+}
+
+void WorldSession::handleObjectUpdateFailedOpcode(WorldPacket& recvPacket)
+{
+    sLogger.info("WORLD: handleObjectUpdateFailedOpcode ENTERED size={}", static_cast<unsigned>(recvPacket.size()));
+
+    CmsgObjectUpdateFailed srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    sLogger.warning("handleObjectUpdateFailedOpcode : Object update failed for playerguid {}", srlPacket.guid.getCounter());
 }
 
 void WorldSession::handleRequestCemeteryListOpcode(WorldPacket& /*recvPacket*/)
 {
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REQUEST_CEMETERY_LIST");
+    sLogger.debugOpcode("Received CMSG_REQUEST_CEMETERY_LIST.");
 
-#if VERSION_STRING == Cata
-    auto result = WorldDatabase.Query("SELECT id FROM graveyards WHERE faction = %u OR faction = 3;", _player->getTeam());
-    if (result)
+    struct GraveyardDistance
     {
-        WorldPacket data(SMSG_REQUEST_CEMETERY_LIST_RESPONSE, 8 * result->GetRowCount());
-        data.writeBit(false); // unk bit
-        data.flushBits();
-        data.writeBits(result->GetRowCount(), 24);
-        data.flushBits();
+        MySQLStructure::Graveyards const* graveyard;
+        float distance;
+    };
 
-        do
-        {
-            Field* field = result->Fetch();
-            data << uint32_t(field[0].asUint32());
-        } while (result->NextRow());
+    std::vector<GraveyardDistance> graveyards;
 
-        SendPacket(&data);
-    }
-#else // Mop
-    auto result = WorldDatabase.Query("SELECT id FROM graveyards WHERE faction = %u OR faction = 3;", _player->getTeam());
-    if (result)
+    for (const auto& graveyardStore : *sMySQLStore.getGraveyardsStore())
     {
-        WorldPacket data(SMSG_REQUEST_CEMETERY_LIST_RESPONSE, 8 * result->GetRowCount());
-        data.writeBits(result->GetRowCount(), 22);
-        data.writeBit(false); // triggered gossip
-        do
-        {
-            Field* field = result->Fetch();
-            data << uint32_t(field[0].asUint32());
-        } while (result->NextRow());
+        MySQLStructure::Graveyards const* graveyard =
+            sMySQLStore.getGraveyard(graveyardStore.second.id);
 
-        SendPacket(&data);
+        if (!graveyard || graveyard->mapId != _player->GetMapId())
+            continue;
+
+        if (graveyard->factionId != _player->getTeam() && graveyard->factionId != 3)
+            continue;
+
+        LocationVector graveyardLocation(graveyard->position_x, graveyard->position_y, graveyard->position_z);
+
+        graveyards.push_back({graveyard, _player->GetPosition().distanceSquare(graveyardLocation)});
     }
-#endif
+
+    std::sort(
+        graveyards.begin(),
+        graveyards.end(),
+        [](const GraveyardDistance& a, const GraveyardDistance& b)
+        {
+            return a.distance < b.distance;
+        }
+    );
+
+    SmsgRequestCemeteryListResponse cemeteryPacket;
+    for (auto nearGraveyards : graveyards)
+    {
+        if (cemeteryPacket.graveyards.size() < 16)
+            cemeteryPacket.graveyards.push_back(nearGraveyards.graveyard->id);
+    }
+
+    sendManagedPacket(cemeteryPacket);
 }
-
-
 
 void WorldSession::handleRemoveGlyph(WorldPacket& recvPacket)
 {
-#if VERSION_STRING > TBC
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) ||
+        !getClientProtocol().isMainlineAtLeast(WoW::Expansion::_WotLK))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
     CmsgRemoveGlyph srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (srlPacket.glyphNumber > 5)
@@ -1636,11 +1525,9 @@ void WorldSession::handleRemoveGlyph(WorldPacket& recvPacket)
     _player->setGlyph(srlPacket.glyphNumber, 0);
     _player->removeAllAurasById(glyphPropertiesEntry->SpellID);
     _player->m_specs[_player->m_talentActiveSpec].setGlyph(0, srlPacket.glyphNumber);
-    _player->smsg_TalentsInfo(false);
-#endif
+    _player->sendTalentsInfo();
 }
 
-#if VERSION_STRING > TBC
 namespace BarberShopResult
 {
     enum
@@ -1649,17 +1536,22 @@ namespace BarberShopResult
         NoMoney = 1
     };
 }
-#endif
 
 void WorldSession::handleBarberShopResult(WorldPacket& recvPacket)
 {
-#if VERSION_STRING > TBC
-    // todo: Here was SMSG_BARBER_SHOP:RESULT... maybe itr is MSG or it was just wrong. Check it!
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) ||
+        !getClientProtocol().isMainlineAtLeast(WoW::Expansion::_WotLK))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    //\ todo: Here was SMSG_BARBER_SHOP:RESULT... maybe itr is MSG or it was just wrong. Check it!
     CmsgAlterAppearance srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_ALTER_APPEARANCE");
+    sLogger.debugOpcode("Received CMSG_ALTER_APPEARANCE.");
 
     const uint32_t oldHair = _player->getHairStyle();
     const uint32_t oldHairColor = _player->getHairColor();
@@ -1671,23 +1563,20 @@ void WorldSession::handleBarberShopResult(WorldPacket& recvPacket)
     if (!barberShopHair)
         return;
 
-    const auto newHair = barberShopHair->hair_id;
-
+    const auto newHair = barberShopHair->hairId;
     const auto newHairColor = srlPacket.hairColor;
 
     const auto barberShopFacial = sBarberShopStyleStore.lookupEntry(srlPacket.facialHairOrPiercing);
     if (!barberShopFacial)
         return;
 
-    const auto newFacial = barberShopFacial->hair_id;
+    const auto newFacial = barberShopFacial->hairId;
 
     const auto barberShopSkinColor = sBarberShopStyleStore.lookupEntry(srlPacket.skinColor);
     if (barberShopSkinColor && barberShopSkinColor->race != _player->getRace())
         return;
 
-    auto level = _player->getLevel();
-    if (level >= 100)
-        level = 100;
+    const auto level = std::clamp<uint32_t>(_player->getLevel(), 1, 100);
 
     const auto gtBarberShopCostBaseEntry = sBarberShopCostBaseStore.lookupEntry(level - 1);
     if (!gtBarberShopCostBaseEntry)
@@ -1703,37 +1592,39 @@ void WorldSession::handleBarberShopResult(WorldPacket& recvPacket)
 
     if (!_player->hasEnoughCoinage(cost))
     {
-        SendPacket(SmsgBarberShopResult(BarberShopResult::NoMoney).serialise().get());
+        SmsgBarberShopResult managedPacket(BarberShopResult::NoMoney);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-    SendPacket(SmsgBarberShopResult(BarberShopResult::Ok).serialise().get());
+    SmsgBarberShopResult managedPacket(BarberShopResult::Ok);
+    sendManagedPacket(managedPacket);
 
     _player->setHairStyle(static_cast<uint8_t>(newHair));
     _player->setHairColor(static_cast<uint8_t>(newHairColor));
     _player->setFacialFeatures(static_cast<uint8_t>(newFacial));
     if (barberShopSkinColor)
-        _player->setSkinColor(static_cast<uint8_t>(barberShopSkinColor->hair_id));
+        _player->setSkinColor(static_cast<uint8_t>(barberShopSkinColor->hairId));
+
+    _player->refreshCustomizationsFromLook();
 
     _player->modCoinage(-static_cast<int32_t>(cost));
 
     _player->setStandState(STANDSTATE_STAND);
     _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_VISIT_BARBER_SHOP, 1, 0, 0);
     _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GOLD_SPENT_AT_BARBER, cost, 0, 0);
-#endif
 }
 
 void WorldSession::handleRepopRequestOpcode(WorldPacket& /*recvPacket*/)
 {
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REPOP_REQUEST");
+    sLogger.debugOpcode("Received CMSG_REPOP_REQUEST.");
 
     if (_player->getDeathState() != JUST_DIED)
         return;
 
     if (_player->getTransGuid())
     {
-        auto transport = _player->GetTransport();
-        if (transport != nullptr)
+        if (auto transport = _player->GetTransport(); transport != nullptr)
             transport->RemovePassenger(_player);
     }
 
@@ -1743,42 +1634,42 @@ void WorldSession::handleRepopRequestOpcode(WorldPacket& /*recvPacket*/)
 void WorldSession::handleWhoIsOpcode(WorldPacket& recvPacket)
 {
     CmsgWhoIs srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     sLogger.debug("Received WHOIS command from player {} for character {}", _player->getName(), srlPacket.characterName);
 
     if (!_player->getSession()->CanUseCommand('3'))
     {
-        SendNotification("You do not have permission to perform that function.");
+        sendNotification("You do not have permission to perform that function.");
         return;
     }
 
     if (srlPacket.characterName.empty())
     {
-        SendNotification("You did not enter a character name!");
+        sendNotification("You did not enter a character name!");
         return;
     }
 
-    auto resultAcctId = CharacterDatabase.Query("SELECT acct FROM characters WHERE name = '%s'", srlPacket.characterName.c_str());
+    auto resultAcctId = CharacterDatabase.query("SELECT acct FROM characters WHERE name = '%s'", srlPacket.characterName.c_str());
     if (!resultAcctId)
     {
-        SendNotification("%s does not exit!", srlPacket.characterName.c_str());
+        sendNotification("{} does not exist!", srlPacket.characterName);
         return;
     }
 
-    Field* fields_acctID = resultAcctId->Fetch();
+    Field* fields_acctID = resultAcctId->fetch();
     const uint32_t accId = fields_acctID[0].asUint32();
 
-    //todo: this will not work! no table accounts in character_db!!!
-    auto accountInfoResult = CharacterDatabase.Query("SELECT acct, login, gm, email, lastip, muted FROM accounts WHERE acct = %u", accId);
+    //\ todo: this will not work! no table accounts in character_db!!!
+    auto accountInfoResult = CharacterDatabase.query("SELECT acct, login, gm, email, lastip, muted FROM accounts WHERE acct = %u", accId);
     if (!accountInfoResult)
     {
-        SendNotification("Account information for %s not found!", srlPacket.characterName.c_str());
+        sendNotification("Account information for {} not found!", srlPacket.characterName);
         return;
     }
 
-    Field* fields = accountInfoResult->Fetch();
+    Field* fields = accountInfoResult->fetch();
     std::string acctID = fields[0].asCString();
     if (acctID.empty())
         acctID = "Unknown";
@@ -1804,11 +1695,10 @@ void WorldSession::handleWhoIsOpcode(WorldPacket& recvPacket)
         acctMuted = "Unknown";
 
     std::string msg = srlPacket.characterName + "'s " + "account information: acctID: " + acctID + ", Name: "
-    + acctName + ", Permissions: " + acctPerms + ", E-Mail: " + acctEmail + ", lastIP: " + acctIP + ", Muted: " + acctMuted;
+        + acctName + ", Permissions: " + acctPerms + ", E-Mail: " + acctEmail + ", lastIP: " + acctIP + ", Muted: " + acctMuted;
 
-    WorldPacket data(SMSG_WHOIS, msg.size() + 1);
-    data << msg;
-    SendPacket(&data);
+    SmsgWhois managedPacket(msg);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleAmmoSetOpcode(WorldPacket& recvPacket)
@@ -1825,69 +1715,54 @@ void WorldSession::handleAmmoSetOpcode(WorldPacket& recvPacket)
 
     if (itemProperties->Class != ITEM_CLASS_PROJECTILE || _player->getItemInterface()->GetItemCount(ammoId) == 0)
     {
-        sCheatLog.writefromsession(_player->getSession(), "Definitely cheating. tried to add %u as ammo.", ammoId);
+        sCheatLog.writefromsession(_player->getSession(), "Attempted to add invalid ammo. Ammo ID: {}.", ammoId);
         _player->getSession()->Disconnect();
         return;
     }
 
-    if (itemProperties->RequiredLevel)
+    // Ammo slots (PLAYER_AMMO_ID) existed up to WotLK and were removed in Cataclysm
+    const bool hasAmmoSlot = !WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) &&
+        !getClientProtocol().isContentAtLeast(WoW::Expansion::_Cata);
+
+    const auto failAmmoSet = [&](uint8_t error)
     {
-        if (_player->getLevel() < itemProperties->RequiredLevel)
-        {
-            _player->getItemInterface()->buildInventoryChangeError(nullptr, nullptr, INV_ERR_ITEM_RANK_NOT_ENOUGH);
-#if VERSION_STRING < Cata
+        _player->getItemInterface()->buildInventoryChangeError(nullptr, nullptr, error);
+        if (hasAmmoSlot)
             _player->setAmmoId(0);
-#endif
-            _player->calculateDamage();
-            return;
-        }
+        _player->calculateDamage();
+    };
+
+    if (itemProperties->RequiredLevel && _player->getLevel() < itemProperties->RequiredLevel)
+    {
+        failAmmoSet(INV_ERR_ITEM_RANK_NOT_ENOUGH);
+        return;
     }
+
     if (itemProperties->RequiredSkill)
     {
-        if (!_player->hasSkillLine(itemProperties->RequiredSkill))
+        if (!_player->hasSkillLine(itemProperties->RequiredSkill) ||
+            (itemProperties->RequiredSkillRank &&
+                _player->getSkillLineCurrent(itemProperties->RequiredSkill, false) < itemProperties->RequiredSkillRank))
         {
-            _player->getItemInterface()->buildInventoryChangeError(nullptr, nullptr, INV_ERR_ITEM_RANK_NOT_ENOUGH);
-#if VERSION_STRING < Cata
-            _player->setAmmoId(0);
-#endif
-            _player->calculateDamage();
+            failAmmoSet(INV_ERR_ITEM_RANK_NOT_ENOUGH);
             return;
-        }
-
-        if (itemProperties->RequiredSkillRank)
-        {
-            if (_player->getSkillLineCurrent(itemProperties->RequiredSkill, false) < itemProperties->RequiredSkillRank)
-            {
-                _player->getItemInterface()->buildInventoryChangeError(nullptr, nullptr, INV_ERR_ITEM_RANK_NOT_ENOUGH);
-#if VERSION_STRING < Cata
-                _player->setAmmoId(0);
-#endif
-                _player->calculateDamage();
-                return;
-            }
         }
     }
+
     switch (_player->getClass())
     {
-        case PRIEST:        // allowing priest, warlock, mage to equip ammo will mess up wand shoot. stop it.
+        case PRIEST: // allowing priest, warlock, mage to equip ammo will mess up wand shoot. stop it.
         case WARLOCK:
         case MAGE:
-        case SHAMAN:        // these don't get messed up since they don't use wands, but they don't get to use bows/guns/crossbows anyways
-        case DRUID:         // we wouldn't want them cheating extra stats from ammo, would we?
+        case SHAMAN: // these don't get messed up since they don't use wands, but they don't get to use bows/guns/crossbows anyway
+        case DRUID: // we wouldn't want them cheating extra stats from ammo, would we?
         case PALADIN:
-#if VERSION_STRING > TBC
         case DEATHKNIGHT:
-#endif
-            _player->getItemInterface()->buildInventoryChangeError(nullptr, nullptr, INV_ERR_YOU_CAN_NEVER_USE_THAT_ITEM);
-#if VERSION_STRING < Cata
-            _player->setAmmoId(0);
-#endif
-            _player->calculateDamage();
+            failAmmoSet(INV_ERR_YOU_CAN_NEVER_USE_THAT_ITEM);
             return;
         default:
-#if VERSION_STRING < Cata
-            _player->setAmmoId(ammoId);
-#endif
+            if (hasAmmoSlot)
+                _player->setAmmoId(ammoId);
             _player->calculateDamage();
             break;
     }
@@ -1896,12 +1771,12 @@ void WorldSession::handleAmmoSetOpcode(WorldPacket& recvPacket)
 void WorldSession::handleGameObjectUse(WorldPacket& recvPacket)
 {
     CmsgGameobjUse srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_GAMEOBJ_USE: {} (gobj guidLow)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_GAMEOBJ_USE: {} (gobj guidLow).", srlPacket.guid.getCounter());
 
-    auto gameObject = _player->getWorldMap()->getGameObject(srlPacket.guid.getGuidLowPart());
+    auto gameObject = _player->getWorldMapGameObject(srlPacket.guid.getRawGuid());
     if (!gameObject)
         return;
 
@@ -1941,21 +1816,20 @@ void WorldSession::handleGameObjectUse(WorldPacket& recvPacket)
             gameObject->onUse(_player);
             break;
         default:
-            sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_GAMEOBJ_USE for unhandled type {}.", gameObject->getGoType());
+            sLogger.debugOpcode("Received CMSG_GAMEOBJ_USE for unhandled type {}.", gameObject->getGoType());
             break;
     }
 }
 
 void WorldSession::handleInspectOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Mop
     CmsgInspect srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_INSPECT: {} (player guid)", static_cast<uint32_t>(srlPacket.guid));
+    sLogger.debugOpcode("Received CMSG_INSPECT: {} (player guid).", static_cast<uint32_t>(srlPacket.guid));
 
-    auto inspectedPlayer = _player->getWorldMap()->getPlayer(static_cast<uint32_t>(srlPacket.guid));
+    auto inspectedPlayer = _player->getWorldMapPlayer(srlPacket.guid);
     if (inspectedPlayer == nullptr)
     {
         sLogger.debug("Error received CMSG_INSPECT for unknown player!");
@@ -1967,127 +1841,110 @@ void WorldSession::handleInspectOpcode(WorldPacket& recvPacket)
     if (_player->m_comboPoints)
         _player->updateComboPoints();
 
-    ByteBuffer packedGuid;
-    WorldPacket data(SMSG_INSPECT_TALENT, 1000);
-    packedGuid.appendPackGUID(inspectedPlayer->getGuid());
-    data.append(packedGuid);
-
-    data << uint32_t(inspectedPlayer->getActiveSpec().getTalentPoints());
-    data << uint8_t(inspectedPlayer->m_talentSpecsCount);
-    data << uint8_t(inspectedPlayer->m_talentActiveSpec);
-    for (uint8_t s = 0; s < inspectedPlayer->m_talentSpecsCount; ++s)
+    const auto& protocol = getClientProtocol();
+    if (!protocol.isContentAtLeast(WoW::Expansion::_Mop))
     {
-#ifdef FT_DUAL_SPEC
-        const PlayerSpec playerSpec = inspectedPlayer->m_specs[s];
-#else
-        const PlayerSpec playerSpec = inspectedPlayer->m_spec;
-#endif
+        const bool isTbcClient = protocol.isTbc();
+        std::vector<uint8_t> legacyTalentBits;
+        if (isTbcClient)
+            legacyTalentBits.assign(SmsgInspectTalent::LEGACY_TALENT_BYTES, 0);
 
-        uint8_t talentCount = 0;
-        const auto talentCountPos = data.wpos();
-        data << uint8_t(talentCount);
+        std::vector<InspectSpecEntry> specs;
+        specs.reserve(inspectedPlayer->m_talentSpecsCount);
+
+        // the rows have no order, the talents are sent in id order
+        std::vector<uint32_t> sortedTalentIds;
+        sortedTalentIds.reserve(sTalentStore.size());
+        for (auto const& talentRow : sTalentStore)
+            sortedTalentIds.push_back(talentRow.first);
+        std::sort(sortedTalentIds.begin(), sortedTalentIds.end());
 
         const auto talentTabIds = getTalentTabPages(inspectedPlayer->getClass());
-        for (uint8_t i = 0; i < 3; ++i)
+        for (uint8_t s = 0; s < inspectedPlayer->m_talentSpecsCount; ++s)
         {
-            const uint32_t talentTabId = talentTabIds[i];
-            for (uint32_t j = 0; j < sTalentStore.getNumRows(); ++j)
+            InspectSpecEntry entry;
+            entry.primaryTalentTree = inspectedPlayer->m_FirstTalentTreeLock;
+
+            uint32_t talentTabPos = 0;
+            for (uint8_t i = 0; i < 3; ++i)
             {
-                const auto talentInfo = sTalentStore.lookupEntry(j);
-                if (talentInfo == nullptr)
-                    continue;
-
-                if (talentInfo->TalentTree != talentTabId)
-                    continue;
-
-                int32_t talentMaxRank = -1;
-                for (int32_t k = 4; k > -1; --k)
+                for (const auto talentId : sortedTalentIds)
                 {
-                    if (talentInfo->RankID[k] != 0 && inspectedPlayer->hasSpell(talentInfo->RankID[k]))
+                    const auto talentInfo = sTalentStore.lookupEntry(talentId);
+                    if (talentInfo == nullptr || talentInfo->talentTree != talentTabIds[i])
+                        continue;
+
+                    int32_t talentMaxRank = -1;
+                    for (int32_t k = 4; k > -1; --k)
                     {
-                        talentMaxRank = k;
-                        break;
+                        if (talentInfo->rankId[k] != 0 && inspectedPlayer->hasSpell(talentInfo->rankId[k]))
+                        {
+                            talentMaxRank = k;
+                            break;
+                        }
+                    }
+
+                    if (talentMaxRank < 0)
+                        continue;
+
+                    entry.talents.emplace_back(talentInfo->id, static_cast<uint8_t>(talentMaxRank));
+                    // TBC clients read the talents as a bit field, one bit per rank in talent tab order
+                    if (isTbcClient && s == inspectedPlayer->m_talentActiveSpec)
+                    {
+                        // Bit index of the learned rank, stored in groups of 7 bits with the high bit of every byte unused
+                        const uint32_t rankIndex = talentTabPos + getTalentInspectBitPosInTab(talentInfo->id) + static_cast<uint32_t>(talentMaxRank);
+                        const uint32_t rankIndex8 = (rankIndex / 7) * 8 + (rankIndex % 7);
+                        const uint32_t slot = rankIndex8 / 8;
+                        if (slot < legacyTalentBits.size())
+                            legacyTalentBits[slot] |= static_cast<uint8_t>(1 << (rankIndex8 % 8));
                     }
                 }
 
-                if (talentMaxRank < 0)
-                    continue;
-
-                data << uint32_t(talentInfo->TalentID);
-                data << uint8_t(talentMaxRank);
-
-                ++talentCount;
+                if (isTbcClient && s == inspectedPlayer->m_talentActiveSpec)
+                    talentTabPos += getTalentTabInspectBitSize(talentTabIds[i]);
             }
+
+            const auto& glyphs = inspectedPlayer->m_specs[s].getGlyphs();
+            entry.glyphs.assign(glyphs.begin(), glyphs.end());
+            specs.push_back(std::move(entry));
         }
-        data.put<uint8_t>(talentCountPos, talentCount);
 
-#ifdef FT_GLYPHS
-        data << uint8_t(GLYPHS_COUNT);
+        SmsgInspectTalent managedPacket(inspectedPlayer, inspectedPlayer->getActiveSpec().getTalentPoints(), inspectedPlayer->m_talentActiveSpec, std::move(specs));
+        if (isTbcClient)
+            managedPacket.legacyTalentBits = std::move(legacyTalentBits);
 
-        for (const auto& glyph : playerSpec.getGlyphs())
-            data << uint16_t(glyph);
-#endif
+        sendManagedPacket(managedPacket);
     }
-
-    uint32_t slotMask = 0;
-    const auto slotMaskPos = data.wpos();
-    data << uint32_t(slotMask);
-
-    auto itemInterface = inspectedPlayer->getItemInterface();
-    for (uint32_t i = EQUIPMENT_SLOT_START; i < EQUIPMENT_SLOT_END; ++i)
+    else
     {
-        const auto inventoryItem = itemInterface->GetInventoryItem(static_cast<uint16_t>(i));
-        if (!inventoryItem)
-            continue;
-
-        slotMask |= (1 << i);
-
-        data << uint32_t(inventoryItem->getEntry());
-
-        uint16_t enchantMask = 0;
-        const auto enchantMaskPos = data.wpos();
-
-        data << uint16_t(enchantMask);
-
-        for (uint8_t slot = 0; slot < MAX_ENCHANTMENT_SLOT; ++slot)
+        std::vector<uint32_t> talentIds;
+        for (auto const& [talentId, talentInfo] : sTalentStore)
         {
-            const uint32_t enchantId = inventoryItem->getEnchantmentId(slot);
-            if (!enchantId)
+            if (talentInfo.playerClass != inspectedPlayer->getClass())
                 continue;
 
-            enchantMask |= (1 << slot);
-            data << uint16_t(enchantId);
+            if (inspectedPlayer->hasSpell(talentInfo.spellId))
+                talentIds.push_back(talentId);
         }
-        data.put<uint16_t>(enchantMaskPos, enchantMask);
+        // the rows have no order, the talents are sent in id order
+        std::sort(talentIds.begin(), talentIds.end());
 
-        data << uint16_t(0);
-        FastGUIDPack(data, inventoryItem->getCreatorGuid());
-        data << uint32_t(0);
+        const auto& activeSpec = inspectedPlayer->m_specs[inspectedPlayer->m_talentActiveSpec];
+        SmsgInspectResultsUpdate managedPacket(
+            inspectedPlayer,
+            std::move(talentIds),
+            std::vector<uint16_t>(activeSpec.getGlyphs().begin(), activeSpec.getGlyphs().end()),
+            activeSpec.getSpecializationId());
+        sendManagedPacket(managedPacket);
     }
-    data.put<uint32_t>(slotMaskPos, slotMask);
-
-#if VERSION_STRING >= Cata
-    if (Guild* guild = sGuildMgr.getGuildById(inspectedPlayer->getGuildId()))
-    {
-        data << guild->getGUID();
-        data << uint32_t(guild->getLevel());
-        data << uint64_t(guild->getExperience());
-        data << uint32_t(guild->getMembersCount());
-    }
-#endif
-
-    SendPacket(&data);
-#endif
 }
 
-
-void WorldSession::readAddonInfoPacket(ByteBuffer &recvPacket)
+void WorldSession::readAddonInfoPacket(ByteBuffer& recvPacket)
 {
-#if VERSION_STRING >= Cata
     if (recvPacket.rpos() + 4 > recvPacket.size())
         return;
 
-    uint32_t recvSize;
+    uint32_t recvSize = 0;
     recvPacket >> recvSize;
 
     if (!recvSize)
@@ -2100,14 +1957,15 @@ void WorldSession::readAddonInfoPacket(ByteBuffer &recvPacket)
     }
 
     uLongf uSize = recvSize;
-
-    uint32_t pos = static_cast<uint32_t>(recvPacket.rpos());
+    const uint32_t pos = static_cast<uint32_t>(recvPacket.rpos());
 
     ByteBuffer unpackedInfo;
     unpackedInfo.resize(recvSize);
 
     if (uncompress(unpackedInfo.contents(), &uSize, recvPacket.contents() + pos, static_cast<uLong>(recvPacket.size() - pos)) == Z_OK)
     {
+        const bool isPreMop = getClientProtocol().isMainlineAtMost(WoW::Expansion::_Cata);
+
         uint32_t addonsCount;
         unpackedInfo >> addonsCount;
 
@@ -2122,17 +1980,15 @@ void WorldSession::readAddonInfoPacket(ByteBuffer &recvPacket)
                 return;
 
             unpackedInfo >> addonName;
-
             unpackedInfo >> enabledState;
             unpackedInfo >> crc;
             unpackedInfo >> unknown;
 
             sLogger.debug("AddOn: {} (CRC: 0x{:x}) - enabled: 0x{:x} - Unknown2: 0x{:x}", addonName, crc, enabledState, unknown);
-#if VERSION_STRING < Mop
-            AddonEntry addon(addonName, enabledState, crc, 2, true);
-#else
-            AddonEntry addon(addonName, true, crc, 2, enabledState);
-#endif
+
+            AddonEntry addon = isPreMop
+                                   ? AddonEntry(addonName, enabledState, crc, 2, true)
+                                   : AddonEntry(addonName, true, crc, 2, enabledState);
 
             SavedAddon const* savedAddon = sAddonMgr.getAddonInfoForAddonName(addonName);
             if (savedAddon)
@@ -2148,7 +2004,7 @@ void WorldSession::readAddonInfoPacket(ByteBuffer &recvPacket)
                 sLogger.debug("Addon: {}: unknown (CRC: 0x{:x}) - accountId {} (storing addon name and checksum to database)", addon.name, addon.crc, GetAccountId());
             }
 
-            m_addonList.push_back(addon);
+            m_addonList.push_back(std::move(addon));
         }
 
         uint32_t addonTime;
@@ -2158,112 +2014,19 @@ void WorldSession::readAddonInfoPacket(ByteBuffer &recvPacket)
     {
         sLogger.failure("Decompression of addon section of CMSG_AUTH_SESSION failed.");
     }
-#endif
-
 }
 
 void WorldSession::sendAddonInfo()
 {
-#if VERSION_STRING >= Cata
-#if VERSION_STRING < Mop
-    WorldPacket data(SMSG_ADDON_INFO, 4);
-    for (auto itr : m_addonList)
-    {
-        data << uint8_t(itr.state);
+    SmsgAddonInfo managedPacket(&m_addonList, sAddonMgr.getBannedAddonsList(), GetAccountId());
+    sendManagedPacket(managedPacket);
 
-        uint8_t crcpub = itr.usePublicKeyOrCRC;
-        data << uint8_t(crcpub);
-        if (crcpub)
-        {
-            uint8_t usepk = (itr.crc != STANDARD_ADDON_CRC);    // standard addon CRC
-            data << uint8_t(usepk);
-            if (usepk)                                          // add public key if crc is wrong
-            {
-                sLogger.debug("AddOn: {}: CRC checksum mismatch: got 0x{:x} - expected 0x{:x} - sending pubkey to accountID {}",
-                    itr.name, itr.crc, STANDARD_ADDON_CRC, GetAccountId());
-
-                data.append(PublicKey, sizeof(PublicKey));
-            }
-
-            data << uint32_t(0);
-        }
-
-        data << uint8_t(0);
-    }
-
-    m_addonList.clear();
-
-    std::list<BannedAddon> const* bannedAddons = sAddonMgr.getBannedAddonsList();
-    data << uint32_t(bannedAddons->size());
-    for (auto itr = bannedAddons->begin(); itr != bannedAddons->end(); ++itr)
-    {
-        data << uint32_t(itr->id);
-        data.append(itr->nameMD5, sizeof(itr->nameMD5));
-        data.append(itr->versionMD5, sizeof(itr->versionMD5));
-        data << uint32_t(itr->timestamp);
-        data << uint32_t(1); // banned?
-    }
-
-    SendPacket(&data);
-#else
-    WorldPacket data(SMSG_ADDON_INFO, 1000);
-
-    std::list<BannedAddon> const* bannedAddons = sAddonMgr.getBannedAddonsList();
-
-    data.writeBits(static_cast<uint32_t>(bannedAddons->size()), 18);
-    data.writeBits(static_cast<uint32_t>(m_addonList.size()), 23);
-
-    for (auto itr : m_addonList)
-    {
-        data.writeBit(0); // Has URL
-        data.writeBit(itr.enabled);
-        data.writeBit(!itr.usePublicKeyOrCRC);
-    }
-
-    data.flushBits();
-
-    for (auto itr : m_addonList)
-    {
-        if (!itr.usePublicKeyOrCRC)
-        {
-            size_t pos = data.wpos();
-            for (int i = 0; i < 256; i++)
-                data << uint8_t(0);
-
-            for (int i = 0; i < 256; i++)
-                data.put(pos + publicKeyOrder[i], PublicKey[i]);
-        }
-
-        if (itr.enabled)
-        {
-            data << uint8_t(itr.enabled);
-            data << uint64_t(0); // sch: normal value - uint32_t
-        }
-
-        data << uint8_t(itr.state);
-    }
-
-    m_addonList.clear();
-
-    for (auto itr = bannedAddons->begin(); itr != bannedAddons->end(); ++itr)
-    {
-        data << uint32_t(itr->id);
-        data << uint32_t(1); // banned?
-
-        for (int32_t i = 0; i < 8; i++)
-            data << uint32_t(0);
-
-        data << uint32_t(itr->timestamp);
-    }
-
-    SendPacket(&data);
-#endif
-#endif
+    if (getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata))
+        m_addonList.clear();
 }
 
 bool WorldSession::isAddonRegistered(const std::string& addon_name) const
 {
-#if VERSION_STRING >= Cata
     if (!isAddonMessageFiltered)
         return true;
 
@@ -2272,29 +2035,58 @@ bool WorldSession::isAddonRegistered(const std::string& addon_name) const
 
     auto itr = std::find(mRegisteredAddonPrefixesVector.begin(), mRegisteredAddonPrefixesVector.end(), addon_name);
     return itr != mRegisteredAddonPrefixesVector.end();
-#else
-    return false;
-#endif
 }
 
 void WorldSession::handleUnregisterAddonPrefixesOpcode(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING >= Cata
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_UNREGISTER_ALL_ADDON_PREFIXES");
+    sLogger.debugOpcode("Received CMSG_UNREGISTER_ALL_ADDON_PREFIXES.");
 
     mRegisteredAddonPrefixesVector.clear();
-#endif
+}
+
+void WorldSession::handleFarSightOpcode(WorldPacket& recvPacket)
+{
+    CmsgFarSight srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    sLogger.debugOpcode("Received CMSG_FAR_SIGHT: {} (apply).", srlPacket.apply);
+
+    if (srlPacket.apply)
+    {
+        const auto farsightGuid = WoWGuid(_player->getFarsightGuid());
+        const auto dynObj = _player->getWorldMap()->getDynamicObject(farsightGuid.getCounter());
+        if (dynObj == nullptr)
+        {
+            sLogger.debugOpcode("Player {} requested non-existing farsight object {}.", _player->getGuidLow(), farsightGuid.getCounter());
+            return;
+        }
+
+        _player->getWorldMap()->changeFarsightLocation(_player, dynObj);
+    }
+    else
+    {
+        _player->getWorldMap()->changeFarsightLocation(_player, nullptr);
+        _player->setFarsightGuid(0);
+    }
 }
 
 void WorldSession::handleClearTargetOpcode(WorldPacket& /*recvPacket*/)
 {
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received handleClearTargetOpcode");
-    SendPacket(SmsgClearTarget().serialise().get());
+    sLogger.debugOpcode("Received handleClearTargetOpcode.");
+
+    SmsgClearTarget sendPacket;
+    sendManagedPacket(sendPacket);
 }
 
 void WorldSession::handleAddonRegisteredPrefixesOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
+    if (!getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata))
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
     uint32_t addonCount = recvPacket.readBits(25);
 
     if (addonCount > 64)
@@ -2308,8 +2100,9 @@ void WorldSession::handleAddonRegisteredPrefixesOpcode(WorldPacket& recvPacket)
     for (uint32_t i = 0; i < addonCount; ++i)
         nameLengths[i] = static_cast<uint8_t>(recvPacket.readBits(5));
 
+    mRegisteredAddonPrefixesVector.reserve(mRegisteredAddonPrefixesVector.size() + addonCount);
     for (uint32_t i = 0; i < addonCount; ++i)
-        mRegisteredAddonPrefixesVector.push_back(recvPacket.ReadString(nameLengths[i]));
+        mRegisteredAddonPrefixesVector.push_back(recvPacket.readString(nameLengths[i]));
 
     if (mRegisteredAddonPrefixesVector.size() > 64)
     {
@@ -2318,110 +2111,115 @@ void WorldSession::handleAddonRegisteredPrefixesOpcode(WorldPacket& recvPacket)
     }
 
     isAddonMessageFiltered = true;
-#endif
 }
 
 void WorldSession::handleReportOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REPORT");
+    if (!getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata))
+        return;
 
-    uint8_t spam_type;                                      // 0 - mail, 1 - chat
-    uint64_t spammer_guid;
+    sLogger.debugOpcode("Received CMSG_REPORT.");
+
+    uint8_t spamType; // 0 - mail, 1 - chat
+    uint64_t spammerGUID;
     uint32_t unk1 = 0;
     uint32_t unk2 = 0;
     uint32_t unk3 = 0;
-    uint32_t unk4 = 0;
 
-    std::string description;
-    recvPacket >> spam_type;                                // unk 0x01 const, may be spam type (mail/chat)
-    recvPacket >> spammer_guid;                             // player guid
+    recvPacket >> spamType; // unk 0x01 const, may be spam type (mail/chat)
+    recvPacket >> spammerGUID; // player guid
 
-    switch (spam_type)
+    switch (spamType)
     {
         case 0:
-        {
-            recvPacket >> unk1;                             // const 0
-            recvPacket >> unk2;                             // probably mail id
-            recvPacket >> unk3;                             // const 0
+            {
+                recvPacket >> unk1; // const 0
+                recvPacket >> unk2; // probably mail id
+                recvPacket >> unk3; // const 0
 
-            sLogger.debug("Received REPORT SPAM: type {}, guid {}, unk1 {}, unk2 {}, unk3 {}", spam_type, WoWGuid::getGuidLowPartFromUInt64(spammer_guid), unk1, unk2, unk3);
-
-        } break;
+                sLogger.debug("Received REPORT SPAM: type {}, guid {}, unk1 {}, unk2 {}, unk3 {}",
+                              spamType, WoWGuid::getLowGuidFromRaw(spammerGUID), unk1, unk2, unk3);
+            } break;
         case 1:
-        {
-            recvPacket >> unk1;                             // probably language
-            recvPacket >> unk2;                             // message type?
-            recvPacket >> unk3;                             // probably channel id
-            recvPacket >> unk4;                             // unk random value
-            recvPacket >> description;                      // spam description string (messagetype, channel name, player name, message)
+            {
+                uint32_t unk4 = 0;
+                std::string description;
+                recvPacket >> unk1; // probably language
+                recvPacket >> unk2; // message type?
+                recvPacket >> unk3; // probably channel id
+                recvPacket >> unk4; // unk random value
+                recvPacket >> description; // spam description string (messagetype, channel name, player name, message)
 
-            sLogger.debug("Received REPORT SPAM: type {}, guid {}, unk1 {}, unk2 {}, unk3 {}, unk4 {}, message {}", spam_type, WoWGuid::getGuidLowPartFromUInt64(spammer_guid), unk1, unk2, unk3, unk4, description);
-
-        } break;
+                sLogger.debug("Received REPORT SPAM: type {}, guid {}, unk1 {}, unk2 {}, unk3 {}, unk4 {}, message {}",
+                              spamType, WoWGuid::getLowGuidFromRaw(spammerGUID), unk1, unk2, unk3, unk4, description);
+            } break;
+        default:
+            {
+                sLogger.debug("Received REPORT SPAM: unhandled type {}, guid {}",
+                              spamType, WoWGuid::getLowGuidFromRaw(spammerGUID));
+                recvPacket.rfinish();
+                return;
+            }
     }
 
     // Complaint Received message
-    WorldPacket data(SMSG_REPORT_RESULT, 1);
-    data << uint8_t(0);                                     // 1 reset reported player 0 ignore
-    data << uint8_t(0);
-
-    SendPacket(&data);
-#endif
+    SmsgReportResult managedPacket;
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleReportPlayerOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REPORT_PLAYER {}", static_cast<uint32_t>(recvPacket.size()));
+    if (!getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata))
+        return;
 
-    uint8_t unk3 = 0;                                       // type
-    uint8_t unk4 = 0;                                       // guid - 1
+    sLogger.debugOpcode("Received CMSG_REPORT_PLAYER {}.", static_cast<uint32_t>(recvPacket.size()));
+
+    uint8_t unk3 = 0; // type
+    uint8_t unk4 = 0; // guid - 1
     uint32_t unk5 = 0;
     uint64_t unk6 = 0;
     uint32_t unk7 = 0;
     uint32_t unk8 = 0;
 
-    std::string message;
+    uint32_t length = recvPacket.readBits(9); // length * 2
+    recvPacket >> unk3; // type
+    recvPacket >> unk4; // guid - 1?
+    std::string message = recvPacket.readString(length / 2); // message
+    recvPacket >> unk5; // unk
+    recvPacket >> unk6; // unk
+    recvPacket >> unk7; // unk
+    recvPacket >> unk8; // unk
 
-    uint32_t length = recvPacket.readBits(9);               // length * 2
-    recvPacket >> unk3;                                     // type
-    recvPacket >> unk4;                                     // guid - 1?
-    message = recvPacket.ReadString(length / 2);            // message
-    recvPacket >> unk5;                                     // unk
-    recvPacket >> unk6;                                     // unk
-    recvPacket >> unk7;                                     // unk
-    recvPacket >> unk8;                                     // unk
+    //\ todo: check if we need to read message again for some types, like cheat, char name, guild name, arena team name
 
     switch (unk3)
     {
-        case 0:     // chat spamming
+        case 0: // chat spamming
             sLogger.debug("Chat spamming report for guid: {} received.", unk4 + 1);
             break;
-        case 2:     // cheat
+        case 2: // cheat
             recvPacket >> message;
             sLogger.debug("Cheat report for guid: {} received. Message {}", unk4 + 1, message);
             break;
-        case 6:     // char name
+        case 6: // char name
             recvPacket >> message;
             sLogger.debug("char name report for guid: {} received. Message {}", unk4 + 1, message);
             break;
-        case 12:     // guild name
+        case 12: // guild name
             recvPacket >> message;
             sLogger.debug("guild name report for guid: {} received. Message {}", unk4 + 1, message);
             break;
-        case 18:     // arena team name
+        case 18: // arena team name
             recvPacket >> message;
             sLogger.debug("arena team name report for guid: {} received. Message {}", unk4 + 1, message);
             break;
-        case 20:     // chat language
+        case 20: // chat language
             sLogger.debug("Chat language report for guid: {} received.", unk4 + 1);
             break;
         default:
             sLogger.debug("type is {}", unk3);
             break;
     }
-#endif
 }
 
 void WorldSession::HandleMirrorImageOpcode(WorldPacket& recv_data)
@@ -2431,11 +2229,13 @@ void WorldSession::HandleMirrorImageOpcode(WorldPacket& recv_data)
 
     sLogger.debug("Received CMG_GET_MIRRORIMAGE_DATA");
 
-    uint64_t GUID;
+    CmsgGetMirrorimageData srlPacket;
+    if (!parsePacket(recv_data, srlPacket))
+        return;
 
-    recv_data >> GUID;
+    const uint64_t GUID = srlPacket.guid.getRawGuid();
 
-    Unit* Image = _player->getWorldMap()->getUnit(GUID);
+    Unit* Image = _player->getWorldMapUnit(GUID);
     if (Image == nullptr)
         return; // ups no unit found with that GUID on the map. Spoofed packet?
 
@@ -2443,96 +2243,43 @@ void WorldSession::HandleMirrorImageOpcode(WorldPacket& recv_data)
         return;
 
     uint64_t CasterGUID = Image->getCreatedByGuid();
-    Unit* Caster = _player->getWorldMap()->getUnit(CasterGUID);
+    Unit* Caster = _player->getWorldMapUnit(CasterGUID);
 
     if (Caster == nullptr)
-        return; // apperantly this mirror image mirrors nothing, poor lonely soul :(Maybe it's the Caster's ghost called Casper
+        return; // Apparently this mirror image mirrors nothing, poor lonely soul :(Maybe it's the Caster's ghost called Casper
 
-    WorldPacket data(SMSG_MIRRORIMAGE_DATA, 68);
-
-    data << uint64_t(GUID);
-    data << uint32_t(Caster->getDisplayId());
-    data << uint8_t(Caster->getRace());
-
-    if (Caster->isPlayer())
+    if (_socket->getClientProtocol().isMop())
     {
-        if (const auto pcaster = dynamic_cast<Player*>(Caster))
+        if (Caster->isPlayer())
         {
-            data << uint8_t(pcaster->getGender());
-            data << uint8_t(pcaster->getClass());
-
-            // facial features
-            data << uint8_t(pcaster->getSkinColor());
-            data << uint8_t(pcaster->getFace());
-            data << uint8_t(pcaster->getHairStyle());
-            data << uint8_t(pcaster->getHairColor());
-            data << uint8_t(pcaster->getFacialFeatures());
-
-            if (pcaster->isInGuild())
-                data << uint32_t(pcaster->getGuildId());
-            else
-                data << uint32_t(0);
-
-            static const uint32_t imageitemslots[] =
-            {
-                EQUIPMENT_SLOT_HEAD,
-                EQUIPMENT_SLOT_SHOULDERS,
-                EQUIPMENT_SLOT_BODY,
-                EQUIPMENT_SLOT_CHEST,
-                EQUIPMENT_SLOT_WAIST,
-                EQUIPMENT_SLOT_LEGS,
-                EQUIPMENT_SLOT_FEET,
-                EQUIPMENT_SLOT_WRISTS,
-                EQUIPMENT_SLOT_HANDS,
-                EQUIPMENT_SLOT_BACK,
-                EQUIPMENT_SLOT_TABARD
-            };
-
-            for (uint8_t i = 0; i < 11; ++i)
-            {
-                Item* item = pcaster->getItemInterface()->GetInventoryItem(static_cast <int16_t> (imageitemslots[i]));
-                if (item != nullptr)
-                    data << uint32_t(item->getItemProperties()->DisplayInfoID);
-                else
-                    data << uint32_t(0);
-            }
+            SmsgMirrorimageComponentedData managedPacket(GUID, dynamic_cast<Player*>(Caster));
+            sendManagedPacket(managedPacket);
+        }
+        else
+        {
+            SmsgMirrorimageCreatureData managedPacket(GUID, Caster);
+            sendManagedPacket(managedPacket);
         }
     }
-    else // do not send player data for creatures
+    else
     {
-        data << uint8_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
-        data << uint32_t(0);
+        SmsgMirrorimageData managedPacket(GUID, Caster);
+        sendManagedPacket(managedPacket);
     }
-
-    SendPacket(&data);
 
     sLogger.debug("Sent SMSG_MIRRORIMAGE_DATA");
 }
 
 void WorldSession::sendClientCacheVersion(uint32_t version)
 {
-#if VERSION_STRING > TBC
-    WorldPacket data(SMSG_CLIENTCACHE_VERSION, 4);
-    data << uint32_t(version);
-    SendPacket(&data);
-#endif
+    SmsgClientcacheVersion managedPacket(version);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::sendAccountDataTimes(uint32_t mask)
 {
-    SendPacket(SmsgAccountDataTimes(static_cast<uint32_t>(UNIXTIME), 1, mask, NUM_ACCOUNT_DATA_TYPES).serialise().get());
+    SmsgAccountDataTimes sendPacket(static_cast<uint32_t>(UNIXTIME), 1, mask, getAccountDataCount(), _player != nullptr ? _player->getGuid() : 0);
+    sendManagedPacket(sendPacket);
 }
 
 void WorldSession::sendMOTD()
@@ -2553,12 +2300,16 @@ void WorldSession::sendMOTD()
     if (pos < str_motd.length())
         motdLines.push_back(str_motd.substr(pos));
 
-#if VERSION_STRING > Classic
-    SendPacket(SmsgMotd(motdLines).serialise().get());
-#else
-    for (const auto& line : motdLines)
-        GetPlayer()->sendChatMessage(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, line.c_str());
-#endif
+    if (_socket->getClientProtocol().expansion > WoW::Expansion::_Vanilla)
+    {
+        SmsgMotd managedPacket(motdLines);
+        sendManagedPacket(managedPacket);
+    }
+    else
+    {
+        for (const auto& line : motdLines)
+            GetPlayer()->sendChatMessage(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, line);
+    }
 }
 
 void WorldSession::handleInstanceLockResponse(WorldPacket& recvPacket)

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
@@ -35,7 +35,7 @@ bool Cold_Snap(uint8_t /*effectIndex*/, Spell* pSpell)
 
 bool Living_Bomb(uint8_t effectIndex, Aura* pAura, bool apply)
 {
-    Unit* caster = pAura->GetUnitCaster();
+    Unit* caster = pAura->getUnitCaster();
     if (caster && !apply)
         caster->castSpell(pAura->getOwner(), pAura->getSpellInfo()->getEffectBasePoints(effectIndex) + 1, true);
     return true;
@@ -47,7 +47,7 @@ bool SummonWaterElemental(uint8_t /*effectIndex*/, Spell* pSpell)
     if (caster == NULL)
         return true;
 
-    if (caster->hasAurasWithId(70937))    // Glyph of Eternal Water
+    if (caster->hasAurasWithId(70937)) // Glyph of Eternal Water
         caster->castSpell(caster, 70908, true);
     else
         caster->castSpell(caster, 70907, true);
@@ -69,7 +69,7 @@ bool TormentOfTheWeak(uint8_t effectIndex, Aura* a, bool apply)
 
 bool FingersOfFrost(uint8_t effectIndex, Aura* a, bool apply) // Should be visible to client by using ID 74396
 {
-    Player* caster = a->GetPlayerCaster();
+    Player* caster = a->getPlayerCaster();
 
     if (caster == NULL)
         return true;
@@ -84,7 +84,7 @@ bool FingersOfFrost(uint8_t effectIndex, Aura* a, bool apply) // Should be visib
 
 bool BrainFreeze(uint8_t effectIndex, Aura* a, bool apply)
 {
-    Player* caster = a->GetPlayerCaster();
+    Player* caster = a->getPlayerCaster();
 
     if (caster == NULL)
         return true;
@@ -116,7 +116,7 @@ bool MagicAbsorbtion(uint8_t effectIndex, Aura* a, bool apply)
 
 bool MirrorImage(uint8_t effectIndex, Aura* pAura, bool apply)
 {
-    Unit* caster = pAura->GetUnitCaster();
+    Unit* caster = pAura->getUnitCaster();
     if (caster != NULL && apply && effectIndex == 2)
         if (caster->getGuid() == pAura->getOwner()->getCreatedByGuid())
             caster->castSpell(pAura->getOwner(), pAura->getSpellInfo()->getEffectTriggerSpell(effectIndex), true);
@@ -126,46 +126,46 @@ bool MirrorImage(uint8_t effectIndex, Aura* pAura, bool apply)
 
 void SetupLegacyMageSpells(ScriptMgr* mgr)
 {
+    const auto contentExp = WoW::getContentExpansion(WoW::getServerExpansion());
+    const bool isAtLeastTbc = WoW::isServerContentAtLeast(WoW::Expansion::_TBC);
+    const bool isAtLeastWotlk = WoW::isServerContentAtLeast(WoW::Expansion::_WotLK);
+    const bool isWotlk = (contentExp == WoW::Expansion::_WotLK);
+    const bool isWowForever = WoW::isServerExpansion(WoW::Expansion::_WoWForever);
+
     mgr->register_dummy_spell(11958, &Cold_Snap);
-    mgr->register_dummy_aura(44457, &Living_Bomb);
-    mgr->register_dummy_aura(55359, &Living_Bomb);
-    mgr->register_dummy_aura(55360, &Living_Bomb);
 
-    mgr->register_dummy_spell(31687, &SummonWaterElemental);
+    if (isAtLeastTbc)
+        mgr->register_dummy_spell(31687, &SummonWaterElemental);
 
-    uint32_t tormentoftheweakids[] =
+    if (isAtLeastWotlk)
     {
-        29447,
-        55339,
-        55340,
-        0
-    };
-    mgr->register_dummy_aura(tormentoftheweakids, &TormentOfTheWeak);
+        mgr->register_dummy_aura(44457, &Living_Bomb);
+        if (isWotlk)
+        {
+            mgr->register_dummy_aura(55359, &Living_Bomb);
+            mgr->register_dummy_aura(55360, &Living_Bomb);
 
-    uint32_t fingersoffrostids[] =
+            uint32_t tormentoftheweakids[] = {29447, 55339, 55340, 0};
+            mgr->register_dummy_aura(tormentoftheweakids, &TormentOfTheWeak);
+        }
+
+        uint32_t fingersoffrostids[] = {44543, 44545, 0};
+        mgr->register_dummy_aura(fingersoffrostids, &FingersOfFrost);
+
+        uint32_t brainfreezeids[] = {44546, 44548, 44549, 0};
+        mgr->register_dummy_aura(brainfreezeids, &BrainFreeze);
+
+        mgr->register_dummy_aura(55342, &MirrorImage);
+    }
+
+    if (isWowForever)
     {
-        44543,
-        44545,
-        0
-    };
-    mgr->register_dummy_aura(fingersoffrostids, &FingersOfFrost);
-
-    uint32_t brainfreezeids[] =
+        uint32_t magicabsorbtionids[] = {29441, 0};
+        mgr->register_dummy_aura(magicabsorbtionids, &MagicAbsorbtion);
+    }
+    else
     {
-        44546,
-        44548,
-        44549,
-        0
-    };
-    mgr->register_dummy_aura(brainfreezeids, &BrainFreeze);
-
-    uint32_t magicabsorbtionids[] =
-    {
-        29441,
-        29444,
-        0
-    };
-    mgr->register_dummy_aura(magicabsorbtionids, &MagicAbsorbtion);
-
-    mgr->register_dummy_aura(55342, &MirrorImage);
+        uint32_t magicabsorbtionids[] = {29441, 29444, 0};
+        mgr->register_dummy_aura(magicabsorbtionids, &MagicAbsorbtion);
+    }
 }

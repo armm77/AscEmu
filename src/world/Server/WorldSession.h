@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -27,17 +27,19 @@
 #include "Objects/Units/Players/PlayerDefines.hpp"
 #include "Data/Flags.hpp"
 #include "Objects/MovementInfo.hpp"
-#include "Utilities/CallBack.h"
+#include "Utilities/CallBack.hpp"
 #include "Management/AddonMgr.h"
 #include <Utilities/utf8.hpp>
 #include <memory>
+#include <atomic>
 #include <string>
-#include "Logging/StringFormat.hpp"
+#include "Server/ClientProtocol.hpp"
+#include "Server/Packets/SmsgMessageChat.h"
+#include "Server/WorldSocket.hpp"
 
 struct QuestProperties;
 class Player;
 class WorldPacket;
-class WorldSocket;
 class WorldSession;
 class MapMgr;
 class Creature;
@@ -52,6 +54,13 @@ struct LfgReward;
 struct LfgRoleCheck;
 struct Loot;
 class WoWGuid;
+class BattlePetCollection;
+
+namespace Achievements
+{
+    class AccountAchievements;
+}
+
 class Query;
 class QueryResult;
 
@@ -60,7 +69,7 @@ class QueryResult;
 #define PLAYER_LOGOUT_DELAY (20 * 1000) // 20 seconds should be more than enough.
 
 ///\todo refactoring these types. In use? Implement it!
-enum AccountDataType
+enum AccountDataType : uint8_t
 {
     GLOBAL_CONFIG_CACHE             = 0,                    // 0x01 g
     PER_CHARACTER_CONFIG_CACHE      = 1,                    // 0x02 p
@@ -70,11 +79,8 @@ enum AccountDataType
     PER_CHARACTER_MACROS_CACHE      = 5,                    // 0x20 p
     PER_CHARACTER_LAYOUT_CACHE      = 6,                    // 0x40 p
     PER_CHARACTER_CHAT_CACHE        = 7,                    // 0x80 p
-#if VERSION_STRING > TBC
-    NUM_ACCOUNT_DATA_TYPES          = 8
-#else
+    NUM_ACCOUNT_DATA_TYPES_WOTLK    = 8,
     NUM_ACCOUNT_DATA_TYPES          = 32
-#endif
 };
 
 const uint8_t GLOBAL_CACHE_MASK        = 0x15;
@@ -93,72 +99,74 @@ class SERVER_DECL WorldSession
 {
     friend class WorldSocket;
 
-    public:
-        WorldSession(uint32_t id, std::string name, WorldSocket* sock);
-        ~WorldSession();
+public:
+    WorldSession(uint32_t id, std::string name, WorldSocket* sock);
+    ~WorldSession();
 
-        Player* m_loggingInPlayer;
+    Player* m_loggingInPlayer;
 
-        void SendPacket(WorldPacket* packet);
+    [[nodiscard]] uint8_t getAccountDataCount() const noexcept
+    {
+        if (_socket && _socket->getClientProtocol().isMainlineAtLeast(WoW::Expansion::_WotLK))
+            return NUM_ACCOUNT_DATA_TYPES_WOTLK;
 
-        void OutPacket(uint16_t opcode);
+        return NUM_ACCOUNT_DATA_TYPES;
+    }
 
-        void SendChatPacket(WorldPacket* data, uint32_t langpos, int32_t lang, WorldSession* originator);
+    void SendPacket(WorldPacket* packet);
 
-        uint32_t m_currMsTime;
-        uint32_t m_lastPing;
-        uint32_t m_loginTime;
+    void OutPacket(uint16_t opcode);
 
-        uint32_t GetAccountId() const { return _accountId; }
-        Player* GetPlayer() { return _player; }
-        Player* GetPlayerOrThrow();
+    void sendChatPacket(AscEmu::Packets::SmsgMessageChat& data, uint32_t lang, WorldSession* originator);
 
-        // Acct flags
-        void SetAccountFlags(uint32_t /*flags*/)
-        {
-            // TODO: add a config to determine what flags are allowed on the server.
-            // For now, override the db value depending on the AE Version.
-            // _accountFlags = flags;
+    uint32_t m_currMsTime;
+    uint32_t m_lastPing;
+    uint32_t m_loginTime;
 
-            switch (getAEVersion())
-            {
-                case 5875:
-                    _accountFlags = 0;
-                    break;
-                case 8606:
-                    _accountFlags = ACCOUNT_FLAG_XPACK_01;
-                    break;
-                case 12340:
-                    _accountFlags = AF_FULL_WOTLK;
-                    break;
-                case 15595:
-                    _accountFlags = AF_FULL_CATA;
-                    break;
-                case 18414:
-                    _accountFlags = AF_FULL_MOP;
-                    break;
-            }
-        }
-        bool HasFlag(uint32_t flag) { return (_accountFlags & flag) != 0; }
-        uint32_t GetFlags() { return _accountFlags; }
+    uint32_t GetAccountId() const { return _accountId; }
+    Player* GetPlayer() { return _player; }
+    Player* GetPlayerOrThrow();
 
-        // GM Permission System
-        void LoadSecurity(std::string securitystring);
-        std::unique_ptr<char[]> GetPermissions() const;
+    // Acct flags
+    void SetAccountFlags(uint32_t /*flags*/)
+    {
+        // TODO: add a config to determine what flags are allowed on the server.
+        // For now, override the db value depending on the server expansion, Mop and later hold every flag.
+        // _accountFlags = flags;
+
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+            _accountFlags = AF_FULL_MOP;
+        else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            _accountFlags = AF_FULL_CATA;
+        else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            _accountFlags = AF_FULL_WOTLK;
+        else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+            _accountFlags = ACCOUNT_FLAG_XPACK_01;
+        else
+            _accountFlags = 0;
+    }
+
+    bool HasFlag(uint32_t flag) { return (_accountFlags & flag) != 0; }
+    uint32_t GetFlags() { return _accountFlags; }
+
+    // GM Permission System
+    void LoadSecurity(std::string securitystring);
+    std::unique_ptr<char[]> GetPermissions() const;
 
     //MIT
     bool hasPermissions() const;
     bool hasPermission(const char* requiredPermission) const;
 
-        bool HasGMPermissions() const;
+    bool HasGMPermissions() const;
 
-        bool CanUseCommand(char cmdstr);
-        bool canUseCommand(const std::string& cmdstr) const;
+    bool CanUseCommand(char cmdstr);
+    bool canUseCommand(const std::string& cmdstr) const;
 
         void SetSocket(WorldSocket* sock)
         {
             _socket = sock;
         }
+
         void SetPlayer(Player* plr) { _player = plr; }
 
         void SetAccountData(uint32_t index, std::unique_ptr<char[]> data, bool initial, uint32_t sz)
@@ -169,7 +177,7 @@ class SERVER_DECL WorldSession
             sAccountData[index].data = std::move(data);
             sAccountData[index].sz = sz;
 
-            if (!initial && !sAccountData[index].bIsDirty)      // Mark as "changed" or "dirty"
+            if (!initial && !sAccountData[index].bIsDirty) // Mark as "changed" or "dirty"
                 sAccountData[index].bIsDirty = true;
             else if (initial)
                 sAccountData[index].bIsDirty = false;
@@ -193,36 +201,90 @@ class SERVER_DECL WorldSession
 
         WorldSocket* GetSocket() { return _socket; }
 
+        // second connection of 7.x clients: movement, queries and interaction opcodes arrive there
+        void setInstanceSocket(WorldSocket* sock) { _instanceSocket = sock; }
+        WorldSocket* getInstanceSocket() { return _instanceSocket; }
+        uint64_t getInstanceConnectKey() const { return m_instanceConnectKey; }
+
+        /// Client version of this session, the configured expansion when no socket is attached
+        [[nodiscard]] WoW::ClientProtocol getClientProtocol() const noexcept
+        {
+            return _socket != nullptr
+                       ? _socket->getClientProtocol()
+                       : WoW::ClientProtocol{.expansion = WoW::getServerExpansion()};
+        }
+
         void Disconnect();
 
         uint8_t Update(uint32_t InstanceID);
+        uint8_t processQueuedPackets(uint32_t InstanceID);
 
-        void SendNotification(const char* message, ...);
+        template <typename... Args>
+        void sendNotification(fmt::format_string<Args...> format, Args&&... args)
+        {
+            sendNotification(fmt::format(fmt::runtime(format), std::forward<Args>(args)...));
+        }
 
-        void SetInstance(uint32_t Instance) { instanceId = Instance; }
+        void sendNotification(std::string_view message);
+
+        static constexpr uint32_t GLOBAL_SESSION_INSTANCE = 0xFFFFFFFFu;
+
+        void SetInstance(uint32_t Instance) { instanceId.store(Instance, std::memory_order_release); }
+        void SetGlobalUpdateOwner() { SetInstance(GLOBAL_SESSION_INSTANCE); }
+        void SetMapUpdateOwner(uint32_t Instance) { SetInstance(Instance); }
+        bool IsGlobalUpdateOwner() const { return GetInstance() == GLOBAL_SESSION_INSTANCE; }
         uint32_t GetLatency() const { return _latency; }
+
         std::string GetAccountName() { return _accountName; }
         const char* GetAccountNameS() const { return _accountName.c_str(); }
-        const char* LocalizedWorldSrv(uint32_t id);
-        const char* LocalizedGossipOption(uint32_t id);
-        const char* LocalizedMapName(uint32_t id);
-        const char* LocalizedBroadCast(uint32_t id);
 
-#if VERSION_STRING != Cata
+        [[nodiscard]] std::string localizedGossipOption(uint32_t id) const;
+        [[nodiscard]] std::string localizedWorldSrv(uint32_t id) const;
+        [[nodiscard]] std::string localizedMapName(uint32_t id) const;
+        [[nodiscard]] std::string localizedBroadCast(uint32_t id) const;
+
         uint32_t GetClientBuild() { return client_build; }
         void SetClientBuild(uint32_t build) { client_build = build; }
-#else
-        uint16_t GetClientBuild() { return client_build; }
-        void SetClientBuild(uint16_t build) { client_build = build; }
-#endif
+
+        template <typename TPacket>
+        bool parsePacket(WorldPacket& packet, TPacket& managedPacket)
+        {
+            if (_socket == nullptr)
+                return false;
+
+            managedPacket.setClientProtocol(_socket->getClientProtocol());
+            return managedPacket.deserialise(packet);
+        }
+
+        // map of the player of this session, 0 without a player
+        uint32_t getPlayerMapId() const;
+
+        template <typename TPacket>
+        std::unique_ptr<WorldPacket> buildPacket(TPacket& managedPacket)
+        {
+            if (_socket == nullptr)
+                return nullptr;
+
+            managedPacket.setClientProtocol(_socket->getClientProtocol());
+            managedPacket.setReceiverMapId(getPlayerMapId());
+            return managedPacket.serialise();
+        }
+
+        template <typename TPacket>
+        void sendManagedPacket(TPacket& managedPacket)
+        {
+            if (auto packet = buildPacket(managedPacket))
+            {
+                SendPacket(packet.get());
+            }
+        }
 
         bool bDeleted;
-        uint32_t GetInstance() { return instanceId; }
+        uint32_t GetInstance() const { return instanceId.load(std::memory_order_acquire); }
         std::mutex deleteMutex;
         int32_t m_moveDelayTime;
         int32_t m_clientTimeDelay;
 
-        
         bool IsLoggingOut() { return _loggingOut; }
 
         //////////////////////////////////////////////////////////////////////////////////////////
@@ -249,6 +311,7 @@ class SERVER_DECL WorldSession
         //////////////////////////////////////////////////////////////////////////////////////////
         // AuctionHandler.cpp
         void handleAuctionHelloOpcode(WorldPacket& recvPacket);
+        void handleAuctionHelloRequestOpcode(WorldPacket& recvPacket); // Mop
         void handleAuctionListItems(WorldPacket& recvPacket);
         void handleAuctionListBidderItems(WorldPacket& recvPacket);
         void handleAuctionSellItem(WorldPacket& recvPacket);
@@ -281,25 +344,27 @@ class SERVER_DECL WorldSession
         void handleRequestPvPRewardsOpcode(WorldPacket& /*recvPacket*/);    //>= Cata
         void handleRequestPvpOptionsOpcode(WorldPacket& /*recvPacket*/);    //>= Cata
 
-
         //////////////////////////////////////////////////////////////////////////////////////////
         // CalendarHandler.cpp
         // \todo handle it
-        void handleCalendarGetCalendar(WorldPacket& /*recvPacket*/);    //> TBC
-        void handleCalendarComplain(WorldPacket& recvPacket);           //> TBC
-        void handleCalendarGetNumPending(WorldPacket& /*recvPacket*/);  //> TBC
-        void handleCalendarAddEvent(WorldPacket& recvPacket);           //> TBC
-        void handleCalendarGetEvent(WorldPacket& recvPacket);           //> TBC
-        void handleCalendarGuildFilter(WorldPacket& recvPacket);        //> TBC
-        void handleCalendarArenaTeam(WorldPacket& recvPacket);          //> TBC
-        void handleCalendarUpdateEvent(WorldPacket& recvPacket);        //> TBC
-        void handleCalendarRemoveEvent(WorldPacket& recvPacket);        //> TBC
-        void handleCalendarCopyEvent(WorldPacket& recvPacket);          //> TBC
-        void handleCalendarEventInvite(WorldPacket& recvPacket);        //> TBC
-        void handleCalendarEventRsvp(WorldPacket& recvPacket);          //> TBC
-        void handleCalendarEventRemoveInvite(WorldPacket& recvPacket);  //> TBC
-        void handleCalendarEventStatus(WorldPacket& recvPacket);        //> TBC
+        void handleCalendarGetCalendar(WorldPacket& /*recvPacket*/);        //> TBC
+        void handleCalendarComplain(WorldPacket& recvPacket);               //> TBC
+        void handleCalendarGetNumPending(WorldPacket& /*recvPacket*/);      //> TBC
+        void handleCalendarAddEvent(WorldPacket& recvPacket);               //> TBC
+        void handleCalendarGetEvent(WorldPacket& recvPacket);               //> TBC
+        void handleCalendarGuildFilter(WorldPacket& recvPacket);            //> TBC
+        void handleCalendarArenaTeam(WorldPacket& recvPacket);              //> TBC
+        void handleCalendarUpdateEvent(WorldPacket& recvPacket);            //> TBC
+        void handleCalendarRemoveEvent(WorldPacket& recvPacket);            //> TBC
+        void handleCalendarCopyEvent(WorldPacket& recvPacket);              //> TBC
+        void handleCalendarEventInvite(WorldPacket& recvPacket);            //> TBC
+        void handleCalendarEventRsvp(WorldPacket& recvPacket);              //> TBC
+        void handleCalendarEventRemoveInvite(WorldPacket& recvPacket);      //> TBC
+        void handleCalendarEventStatus(WorldPacket& recvPacket);            //> TBC
         void handleCalendarEventModeratorStatus(WorldPacket& recvPacket);   //> TBC
+        void handleCalendarEventSignup(WorldPacket& recvPacket);            //> TBC
+        void handleCalendarEventInviteNotes(WorldPacket& recvPacket);       //> TBC
+        void handleSetSavedInstanceExtend(WorldPacket& recvPacket);         //> TBC
 
 public:
         void sendCalendarRaidLockout(InstanceSaved const* save, bool add);  //> TBC
@@ -333,7 +398,6 @@ protected:
         void loadPlayerFromDBProc(QueryResultVector& results);
         uint8_t deleteCharacter(WoWGuid guid);
 
-        void initGMMyMaster();
         void sendServerStats();
         void fullLogin(Player* player);
         void characterEnumProc(QueryResult* result);
@@ -344,14 +408,23 @@ protected:
         void handleSetFactionInactiveOpcode(WorldPacket& recvPacket);
         void handleCharDeleteOpcode(WorldPacket& recvPacket);
         void handlePlayerLoginOpcode(WorldPacket& recvPacket);
+        void continuePlayerLogin(uint32_t guidLow);
+        void sendConnectToInstance(uint32_t serial);
+        void handleAuthContinuedSessionOpcode(WorldPacket& recvPacket);
+        void handleConnectToFailedOpcode(WorldPacket& recvPacket);
         void handleCharRenameOpcode(WorldPacket& recvPacket);
         void handleCharCreateOpcode(WorldPacket& recvPacket);
-        void handleSetPlayerDeclinedNamesOpcode(WorldPacket& recvPacket); // declined names (Cyrillic client)
+        void handleCheckCharacterNameAvailabilityOpcode(WorldPacket& recvPacket);   // Forever
+        void handleGetRegionwideCharacterDataOpcode(WorldPacket& recvPacket);       // Forever
+        void handleSetForeverExperiencePresetOpcode(WorldPacket& recvPacket);       // Forever
+        void handleSelectForeverExperiencePresetOpcode(WorldPacket& recvPacket);    // Forever
+        void handleGetLastCatalogFetchOpcode(WorldPacket& /*recvPacket*/);          // Forever
+        void handleSetPlayerDeclinedNamesOpcode(WorldPacket& recvPacket);           // declined names (Cyrillic client)
         void handleCharEnumOpcode(WorldPacket& /*recvPacket*/);
 
-        void handleCharFactionOrRaceChange(WorldPacket& recvPacket);    //> TBC
-        void handleCharCustomizeLooksOpcode(WorldPacket& recvPacket);   //> TBC
-        
+        void handleCharFactionOrRaceChange(WorldPacket& recvPacket); //> TBC
+        void handleCharCustomizeLooksOpcode(WorldPacket& recvPacket); //> TBC
+
         //////////////////////////////////////////////////////////////////////////////////////////
         // ChatHandler.cpp
     public:
@@ -375,7 +448,14 @@ protected:
         // DuelHandler.cpp
         void handleDuelAccepted(WorldPacket& /*recvPacket*/);
         void handleDuelCancelled(WorldPacket& /*recvPacket*/);
+        void handleDuelProposed(WorldPacket& recvPacket); //>= Mop
+        void handleDuelResponse(WorldPacket& recvPacket); //>= Mop
 
+    private:
+        void performDuelAccept();
+        void performDuelCancel();
+
+    protected:
         //////////////////////////////////////////////////////////////////////////////////////////
         // GMTicketHandler.cpp
         void handleGMTicketCreateOpcode(WorldPacket& recvPacket);
@@ -386,6 +466,7 @@ protected:
         void handleGMTicketGetTicketOpcode(WorldPacket& /*recvPacket*/);
         void handleGMTicketSystemStatusOpcode(WorldPacket& /*recvPacket*/);
         void handleGMTicketToggleSystemStatusOpcode(WorldPacket& /*recvPacket*/);
+        void handleGMTicketCaseStatusOpcode(WorldPacket& /*recvPacket*/);
 
         //////////////////////////////////////////////////////////////////////////////////////////
         // GroupHandler.cpp
@@ -415,13 +496,17 @@ protected:
         void handleGroupAssistantLeader(WorldPacket& recvPacket);
         void handleGroupPromote(WorldPacket& recvPacket);
         void handleReadyCheckOpcode(WorldPacket& recvPacket);
+        void handleRaidReadyCheckOpcode(WorldPacket& recvPacket);
+        void handleRaidReadyCheckConfirmOpcode(WorldPacket& recvPacket);
+        void handleSetPartyAssignmentOpcode(WorldPacket& recvPacket);
+        void handleGroupInitiateRolePollOpcode(WorldPacket& recvPacket);
 
         //////////////////////////////////////////////////////////////////////////////////////////
         // GuildHandler.cpp
         void handleGuildQuery(WorldPacket& recvPacket);
         void handleInviteToGuild(WorldPacket& recvPacket);
 
-        void handleGuildInfo(WorldPacket& /*recvPacket*/);          //< Cata
+        void handleGuildInfo(WorldPacket& /*recvPacket*/); //< Cata
 
         void handleSaveGuildEmblem(WorldPacket& recvPacket);
         void handleGuildAccept(WorldPacket& /*recvPacket*/);
@@ -445,6 +530,7 @@ protected:
         void handleGuildBankDepositMoney(WorldPacket& recvPacket);
         void handleGuildBankUpdateTab(WorldPacket& recvPacket);
         void handleGuildBankSwapItems(WorldPacket& recvPacket);
+        void handleGuildBankMoveItemOpcode(WorldPacket& recvPacket);
         void handleGuildBankQueryTab(WorldPacket& recvPacket);
         void handleGuildBankerActivate(WorldPacket& recvPacket);
         void handleGuildSetRank(WorldPacket& recvPacket);
@@ -452,13 +538,14 @@ protected:
         //\brief this was an MSG opcode on versions < Cata.
         //       now it is split into CMSG and SMSG packets since cata.
         void handleGuildBankMoneyWithdrawn(WorldPacket& /*recvPacket*/);
+        void handleSaveCufProfiles(WorldPacket& recvPacket);   //Mop
 
         //\brief this was two seperated opcodes on versions < Cata.
         //       now it is one since cata.
-        void handleGuildSetPublicNote(WorldPacket& recvPacket);     //<Cata
-        void handleGuildSetOfficerNote(WorldPacket& recvPacket);    //<Cata
+        void handleGuildSetPublicNote(WorldPacket& recvPacket); //<Cata
+        void handleGuildSetOfficerNote(WorldPacket& recvPacket); //<Cata
 
-        void handleGuildSetNoteOpcode(WorldPacket& recvPacket);     //>=Cata
+        void handleGuildSetNoteOpcode(WorldPacket& recvPacket); //>=Cata
 
         //\brief this was an empty opcodes on versions < Cata.
         //       now it has some content since cata.
@@ -466,8 +553,8 @@ protected:
 
         //\brief this was an MSG opcode on versions < Cata.
         //       now it is split into CMSG and SMSG packets since cata.
-        void handleGuildBankQueryText(WorldPacket& recvPacket); //<Cata
-        void handleQueryGuildBankTabText(WorldPacket& recvPacket);  //>=Cata
+        void handleGuildBankQueryText(WorldPacket& recvPacket);
+        void handleQueryGuildBankTabText(WorldPacket& recvPacket); //>=Cata
 
         void handleCharterShowSignatures(WorldPacket& recvPacket);
         void handleCharterOffer(WorldPacket& recvPacket);
@@ -509,24 +596,24 @@ protected:
         void sendSellItem(uint64_t vendorguid, uint64_t itemid, uint8_t error);
 
         // Void Storage
-        void handleVoidStorageUnlock(WorldPacket& recvData);        //>= Cata
-        void handleVoidStorageQuery(WorldPacket& recvData);         //>= Cata
-        void handleVoidStorageTransfer(WorldPacket& recvData);      //>= Cata
-        void handleVoidSwapItem(WorldPacket& recvData);             //>= Cata
-        void sendVoidStorageTransferResult(uint8_t result);         //>= Cata
+        void handleVoidStorageUnlock(WorldPacket& recvData); //>= Cata
+        void handleVoidStorageQuery(WorldPacket& recvData); //>= Cata
+        void handleVoidStorageTransfer(WorldPacket& recvData); //>= Cata
+        void handleVoidSwapItem(WorldPacket& recvData); //>= Cata
+        void sendVoidStorageTransferResult(uint8_t result); //>= Cata
 
         // Transmogrification
-        void handleTransmogrifyItems(WorldPacket& recvData);        //>= Cata
+        void handleTransmogrifyItems(WorldPacket& recvData); //>= Cata
 
         // Reforge
-        void handleReforgeItemOpcode(WorldPacket& recvData);        //>= Cata
-        void sendReforgeResult(bool success);                       //>= Cata
+        void handleReforgeItemOpcode(WorldPacket& recvData); //>= Cata
+        void sendReforgeResult(bool success); //>= Cata
 
-        void sendRefundInfo(uint64_t guid);                             //>= WotLK
+        void sendRefundInfo(uint64_t guid); //>= WotLK
 
     protected:
-        void handleItemRefundInfoOpcode(WorldPacket& recvPacket);       //>= WotLK
-        void handleItemRefundRequestOpcode(WorldPacket& recvPacket);    //>= WotLK
+        void handleItemRefundInfoOpcode(WorldPacket& recvPacket); //>= WotLK
+        void handleItemRefundRequestOpcode(WorldPacket& recvPacket); //>= WotLK
 
         void handleUseItemOpcode(WorldPacket& recvPacket);
         void handleSwapItemOpcode(WorldPacket& recvPacket);
@@ -548,12 +635,12 @@ protected:
         void handleAutoStoreBankItemOpcode(WorldPacket& recvPacket);
         void handleCancelTemporaryEnchantmentOpcode(WorldPacket& recvPacket);
 
-        void handleInsertGemOpcode(WorldPacket& recvPacket);        //> Classic
+        void handleInsertGemOpcode(WorldPacket& recvPacket); //> Classic
 
         void handleWrapItemOpcode(WorldPacket& recvPacket);
-        void handleEquipmentSetUse(WorldPacket& recvPacket);        //> TBC
-        void handleEquipmentSetSave(WorldPacket& recvPacket);       //> TBC
-        void handleEquipmentSetDelete(WorldPacket& recvPacket);     //> TBC
+        void handleEquipmentSetUse(WorldPacket& recvPacket); //> TBC
+        void handleEquipmentSetSave(WorldPacket& recvPacket); //> TBC
+        void handleEquipmentSetDelete(WorldPacket& recvPacket); //> TBC
 
         //////////////////////////////////////////////////////////////////////////////////////////
         // LfgHandler.cpp
@@ -570,22 +657,48 @@ protected:
         void sendLfgQueueStatus(uint32_t dungeon, int32_t waitTime, int32_t avgWaitTime, int32_t waitTimeTanks, int32_t waitTimeHealer, int32_t waitTimeDps, uint32_t queuedTime, uint8_t tanks, uint8_t healers, uint8_t dps);
         void sendLfgPlayerReward(uint32_t RandomDungeonEntry, uint32_t DungeonEntry, uint8_t done, const LfgReward* reward, QuestProperties const* qReward);
         void sendLfgBootPlayer(const LfgPlayerBoot* pBoot);
-        void sendLfgUpdateProposal(uint32_t proposalId, const LfgProposal *pProp);
+        void sendLfgUpdateProposal(uint32_t proposalId, const LfgProposal* pProp);
 
     protected:
         void handleLfgSetCommentOpcode(WorldPacket& recvPacket);
-        void handleLfgLockInfoOpcode(WorldPacket& recvPacket);      //>= Cata
+        void handleLfgLockInfoOpcode(WorldPacket& recvPacket); //>= Cata
 
-        void handleLfgJoinOpcode(WorldPacket& recvPacket);          //> TBC
-        void handleLfgLeaveOpcode(WorldPacket& recvPacket);         //> TBC
-        void handleLfgSearchOpcode(WorldPacket& recvPacket);        //> TBC
-        void handleLfgSearchLeaveOpcode(WorldPacket& recvPacket);   //> TBC
-        void handleLfgProposalResultOpcode(WorldPacket& recvPacket);//> TBC
-        void handleLfgSetRolesOpcode(WorldPacket& recvPacket);      //> TBC
-        void handleLfgSetBootVoteOpcode(WorldPacket& recvPacket);   //> TBC
+        void handleLfgJoinOpcode(WorldPacket& recvPacket); //> TBC
+        void handleLfgLeaveOpcode(WorldPacket& recvPacket); //> TBC
+        void handleLfgSearchOpcode(WorldPacket& recvPacket); //> TBC
+        void handleLfgSearchLeaveOpcode(WorldPacket& recvPacket); //> TBC
+        void handleLfgProposalResultOpcode(WorldPacket& recvPacket); //> TBC
+        void handleLfgSetRolesOpcode(WorldPacket& recvPacket); //> TBC
+        void handleLfgSetBootVoteOpcode(WorldPacket& recvPacket); //> TBC
         void handleLfgPlayerLockInfoRequestOpcode(WorldPacket& recvPacket); //> TBC
-        void handleLfgTeleportOpcode(WorldPacket& recvPacket);      //> TBC
-        void handleLfgPartyLockInfoRequestOpcode(WorldPacket& recvPacket);  //> TBC
+        void handleLfgTeleportOpcode(WorldPacket& recvPacket); //> TBC
+        void handleLfgPartyLockInfoRequestOpcode(WorldPacket& recvPacket); //> TBC
+        void handleLfgGetStatusOpcode(WorldPacket& recvPacket); //>= WotLK
+
+        //////////////////////////////////////////////////////////////////////////////////////////
+        // MeetingStoneHandler.cpp
+        // TBC-only "Looking For Group" matchmaking (predates the WotLK+ Dungeon Finder above -
+        // do not confuse the two, they are unrelated systems using unrelated opcodes). Classic's
+        // own meeting-stone mechanic is a different, simpler group+area-id queue that is not
+        // implemented here (see MeetingStoneMgr.hpp).
+    protected:
+        bool m_meetingStoneAutoJoin = false;
+        bool m_meetingStoneAutoFill = false;
+
+        void handleSetLookingForGroupOpcode(WorldPacket& recvPacket);
+        void handleClearLookingForGroupOpcode(WorldPacket& recvPacket);
+        void handleSetLookingForMoreOpcode(WorldPacket& recvPacket);
+        void handleClearLookingForMoreOpcode(WorldPacket& recvPacket);
+        void handleLfgSetAutoJoinOpcode(WorldPacket& recvPacket);
+        void handleLfgClearAutoJoinOpcode(WorldPacket& recvPacket);
+        void handleLfmSetAutoFillOpcode(WorldPacket& recvPacket);
+        void handleLfmClearAutoFillOpcode(WorldPacket& recvPacket);
+        void handleMeetingstoneInfoOpcode(WorldPacket& recvPacket);
+        void handleAcceptLfgMatchOpcode(WorldPacket& recvPacket);
+        void handleDeclineLfgMatchOpcode(WorldPacket& recvPacket);
+        void handleCancelPendingLfgOpcode(WorldPacket& recvPacket);
+        void handleMeetingStoneSetCommentOpcode(WorldPacket& recvPacket);
+        void handleMsgLookingForGroupOpcode(WorldPacket& recvPacket);
 
         //////////////////////////////////////////////////////////////////////////////////////////
         // LootHandler.cpp
@@ -595,6 +708,7 @@ protected:
 
     protected:
         void handleAutostoreLootItemOpcode(WorldPacket& recvPacket);
+        void handleLootCurrencyOpcode(WorldPacket& recvPacket);
         void handleLootMoneyOpcode(WorldPacket& /*recvPacket*/);
         void handleLootOpcode(WorldPacket& recvPacket);
         void handleLootReleaseOpcode(WorldPacket& recvPacket);
@@ -620,7 +734,7 @@ protected:
     public:
         void sendAccountDataTimes(uint32_t mask);
         void sendMOTD();
-        void sendClientCacheVersion(uint32_t version);    //> TBC
+        void sendClientCacheVersion(uint32_t version); //> TBC
 
     protected:
         void handleStandStateChangeOpcode(WorldPacket& recvPacket);
@@ -635,6 +749,8 @@ protected:
         void handlePlayedTimeOpcode(WorldPacket& recvPacket);
         void handleSetActionButtonOpcode(WorldPacket& recvPacket);
         void handleSetWatchedFactionIndexOpcode(WorldPacket& recvPacket);
+        void handleRequestForcedReactions(WorldPacket& recvPacket); // Mop
+        void handleRequestConquestFormulaConstants(WorldPacket& recvPacket); // Mop
         void handleRandomRollOpcode(WorldPacket& recvPacket);
         void handleRealmSplitOpcode(WorldPacket& recvPacket);
         void handleSetTaxiBenchmarkOpcode(WorldPacket& recvPacket);
@@ -643,7 +759,7 @@ protected:
         void handleDungeonDifficultyOpcode(WorldPacket& recvPacket);
         void handleRaidDifficultyOpcode(WorldPacket& recvPacket);
         void handleInstanceLockResponse(WorldPacket& recvPacket);
-        void handleViolenceLevel(WorldPacket& recvPacket);                  //>= Cata
+        void handleViolenceLevel(WorldPacket& recvPacket); //>= Cata
         void handleSetAutoLootPassOpcode(WorldPacket& recvPacket);
         void handleSetActionBarTogglesOpcode(WorldPacket& recvPacket);
         void handleLootRollOpcode(WorldPacket& recvPacket);
@@ -660,9 +776,9 @@ protected:
         void handleRequestAccountData(WorldPacket& recvPacket);
         void handleBugOpcode(WorldPacket& recvPacket);
 
-        void handleSuggestionOpcode(WorldPacket& recvPacket);               //>= Cata
-        void handleReturnToGraveyardOpcode(WorldPacket& /*recvPacket*/);    //>= Cata
-        void handleLogDisconnectOpcode(WorldPacket& recvPacket);            //>= Cata
+        void handleSuggestionOpcode(WorldPacket& recvPacket); //>= Cata
+        void handleReturnToGraveyardOpcode(WorldPacket& /*recvPacket*/); //>= Cata
+        void handleLogDisconnectOpcode(WorldPacket& recvPacket); //>= Cata
 
         void handleCompleteCinematic(WorldPacket& /*recvPacket*/);
         void handleNextCinematic(WorldPacket& /*recvPacket*/);
@@ -672,47 +788,68 @@ protected:
         void handlePlayerLogoutOpcode(WorldPacket& /*recvPacket*/);
         void handleCorpseReclaimOpcode(WorldPacket& recvPacket);
 
-        void handleLoadScreenOpcode(WorldPacket& recvPacket);               //>= Cata
-        void handleUITimeRequestOpcode(WorldPacket& /*recvPacket*/);        //>= Cata
-        void handleTimeSyncRespOpcode(WorldPacket& recvPacket);             //>= Cata
-        void handleObjectUpdateFailedOpcode(WorldPacket& recvPacket);       //>= Cata
-        void handleRequestHotfix(WorldPacket& recvPacket);                  //>= Cata
-        void handleRequestCemeteryListOpcode(WorldPacket& /*recvPacket*/);  //>= Cata
-        void sendItemDb2Reply(uint32_t entry);                              //>= Cata
-        void sendItemSparseDb2Reply(uint32_t entry);                        //>= Cata
+        void handleLoadScreenOpcode(WorldPacket& recvPacket); //>= Cata
+        void handleUITimeRequestOpcode(WorldPacket& /*recvPacket*/); //>= Cata
+        void handleGetUndeleteCooldownStatusOpcode(WorldPacket& /*recvPacket*/); //>= WoD
+        void handleNoResponseOpcode(WorldPacket& /*recvPacket*/);
+        void handleQueryCountdownTimerOpcode(WorldPacket& recvPacket); //>= WoD
+        void handleServerTimeOffsetRequestOpcode(WorldPacket& /*recvPacket*/); //>= Dragonflight
+        void handleSocialContractRequestOpcode(WorldPacket& /*recvPacket*/); //>= Dragonflight
+        void handleBattlenetRequestOpcode(WorldPacket& recvPacket); //>= TheWarWithin
+        void handleRequestLatestSplashScreenOpcode(WorldPacket& /*recvPacket*/); //>= Shadowlands
+        void handleGetGarrisonInfoOpcode(WorldPacket& /*recvPacket*/); //>= Legion
+        void handleAdventureJournalUpdateSuggestionsOpcode(WorldPacket& recvPacket); //>= Shadowlands
+        void handleTimeSyncRespOpcode(WorldPacket& recvPacket);
+        void handleObjectUpdateFailedOpcode(WorldPacket& recvPacket); //>= Cata
+        void handleRequestCemeteryListOpcode(WorldPacket& /*recvPacket*/); //>= Cata
 
-        void handleRemoveGlyph(WorldPacket& recvPacket);                    //> TBC
-        void handleBarberShopResult(WorldPacket& recvPacket);               //> TBC
+        void handleRemoveGlyph(WorldPacket& recvPacket); //> TBC
+        void handleBarberShopResult(WorldPacket& recvPacket); //> TBC
         void handleRepopRequestOpcode(WorldPacket& /*recvPacket*/);
         void handleWhoIsOpcode(WorldPacket& recvPacket);
         void handleAmmoSetOpcode(WorldPacket& recvPacket);
         void handleGameObjectUse(WorldPacket& recvPacket);
         void handleInspectOpcode(WorldPacket& recvPacket);
 
-    //\todo move to seperated file
+        //////////////////////////////////////////////////////////////////////////////////////////
+        // HotfixHandler.cpp
+        void handleRequestHotfix(WorldPacket& recvPacket); //>= Cata
+        void sendItemDb2Reply(uint32_t entry); //>= Cata
+        void writeItemRecordLegion(uint32_t entry, ByteBuffer& record);
+        void writeItemSparseRecordLegion(uint32_t entry, ByteBuffer& record);
+        void writeItemRecordTheWarWithin(uint32_t entry, ByteBuffer& record, bool midnightLayout);
+        void writeItemSparseRecordTheWarWithin(uint32_t entry, ByteBuffer& record, bool midnightLayout);
+        void writeBroadcastTextRecordTheWarWithin(uint32_t entry, ByteBuffer& record);
+        void sendItemSparseDb2Reply(uint32_t entry); //>= Cata
+        void sendBroadcastDb2Reply(uint32_t entry); //>= Mop
+
+    // \todo move to seperated file
     private:
-        bool isAddonMessageFiltered;                                        //>= Cata
-        std::vector<std::string> mRegisteredAddonPrefixesVector;            //>= Cata
-        typedef std::list<AddonEntry> AddonsList;                           //>= Cata
-        AddonsList m_addonList;                                             //>= Cata
+        bool isAddonMessageFiltered; //>= Cata
+        std::vector<std::string> mRegisteredAddonPrefixesVector; //>= Cata
+        typedef std::list<AddonEntry> AddonsList; //>= Cata
+        AddonsList m_addonList; //>= Cata
 
     public:
-        bool isAddonRegistered(const std::string& addon_name) const;        //>= Cata
-        void readAddonInfoPacket(ByteBuffer& recvPacket);                   //>= Cata
-        void sendAddonInfo();                                               //>= Cata
+        bool isAddonRegistered(const std::string& addon_name) const; //>= Cata
+        void readAddonInfoPacket(ByteBuffer& recvPacket); //>= Cata
+        void sendAddonInfo(); //>= Cata
 
     protected:
         void handleUnregisterAddonPrefixesOpcode(WorldPacket& /*recvPacket*/);  //>= Cata
-        void handleClearTargetOpcode(WorldPacket& /*recvPacket*/);   //>= Mop
-        void handleAddonRegisteredPrefixesOpcode(WorldPacket& recvPacket);  //>= Cata
-        void handleReportOpcode(WorldPacket& recvPacket);                   //>= Cata
-        void handleReportPlayerOpcode(WorldPacket& recvPacket);             //>= Cata
+        void handleClearTargetOpcode(WorldPacket& /*recvPacket*/); //>= Mop
+        void handleFarSightOpcode(WorldPacket& recvPacket);
+        void handleAddonRegisteredPrefixesOpcode(WorldPacket& recvPacket); //>= Cata
+        void handleReportOpcode(WorldPacket& recvPacket); //>= Cata
+        void handleReportPlayerOpcode(WorldPacket& recvPacket); //>= Cata
 
         void HandleMirrorImageOpcode(WorldPacket& recvPacket);
 
         //////////////////////////////////////////////////////////////////////////////////////////
         // MovementHandler.cpp
         void handleSetActiveMoverOpcode(WorldPacket& recvPacket);
+        void handleMoveInitActiveMoverCompleteOpcode(WorldPacket& recvPacket); //>= Shadowlands
+        void handleMoveTimeSkippedOpcode(WorldPacket& recvPacket);
         void updatePlayerMovementVars(uint16_t opcode);
         bool isHackDetectedInMovementData(uint16_t opcode);
 
@@ -721,6 +858,7 @@ protected:
         void handleForceSpeedChangeAck(WorldPacket& recvPacket);
         void handleWorldTeleportOpcode(WorldPacket& recvPacket);
         void handleMountSpecialAnimOpcode(WorldPacket& /*recvPacket*/);
+        bool recoverFailedWorldport(const char* reason);
         void handleMoveWorldportAckOpcode(WorldPacket& /*recvPacket*/);
         void handleMoveTeleportAckOpcode(WorldPacket& recvPacket);
         void handleMoveNotActiveMoverOpcode(WorldPacket& recvPacket);
@@ -732,6 +870,7 @@ protected:
         void sendBankerList(Creature* creature);
         void sendAuctionList(Creature* creature);
         void sendSpiritHealerRequest(Creature* creature);
+        void resurrectAtSpiritHealer();
         void sendCharterRequest(Creature* creature);
         void sendInnkeeperBind(Creature* creature);
         void sendTrainerList(Creature* creature);
@@ -771,11 +910,30 @@ protected:
         void handleDismissCritter(WorldPacket& recvPacket);
 
         //////////////////////////////////////////////////////////////////////////////////////////
+        // BattlePetHandler.cpp
+    public:
+        BattlePetCollection& getBattlePets() { return *m_battlePets; }
+        Achievements::AccountAchievements& getAccountAchievements() { return *m_accountAchievements; }
+
+    protected:
+        void handleBattlePetRequestJournal(WorldPacket& recvPacket);
+        void handleBattlePetRequestJournalLock(WorldPacket& recvPacket);
+        void handleBattlePetDeletePet(WorldPacket& recvPacket);
+        void handleBattlePetSummon(WorldPacket& recvPacket);
+        void handleBattlePetSetBattleSlot(WorldPacket& recvPacket);
+        void handleBattlePetModifyName(WorldPacket& recvPacket);
+        void handleBattlePetQueryName(WorldPacket& recvPacket);
+        void handleBattlePetSetFlags(WorldPacket& recvPacket);
+        void handleBattlePetClearFanfare(WorldPacket& recvPacket);
+        void handleUseCritterItem(WorldPacket& recvPacket);
+
+        //////////////////////////////////////////////////////////////////////////////////////////
         // QueryHandler.cpp
         void handleGameObjectQueryOpcode(WorldPacket& recvPacket);
         void handleQueryTimeOpcode(WorldPacket& recvPacket);
         void handleCreatureQueryOpcode(WorldPacket& recvPacket);
         void handleNameQueryOpcode(WorldPacket& recvPacket);
+        void handleRealmNameQueryOpcode(WorldPacket& recvPacket);
         void handleInrangeQuestgiverQuery(WorldPacket& /*recvPacket*/);
         void handleCorpseQueryOpcode(WorldPacket& /*recvPacket*/);
         void handleItemNameQueryOpcode(WorldPacket& recvPacket);
@@ -788,6 +946,12 @@ protected:
         std::unique_ptr<WorldPacket> buildQuestQueryResponse(QuestProperties const* qst);
 
     protected:
+        // one builder per client layout
+        std::unique_ptr<WorldPacket> buildQuestQueryResponseLegacy(QuestProperties const* qst);
+        std::unique_ptr<WorldPacket> buildQuestQueryResponseCata(QuestProperties const* qst);
+        std::unique_ptr<WorldPacket> buildQuestQueryResponseMop(QuestProperties const* qst);
+        std::unique_ptr<WorldPacket> buildQuestQueryResponseModern(QuestProperties const* qst);
+
         void handleQuestPushResultOpcode(WorldPacket& recvPacket);
         void handleQuestgiverAcceptQuestOpcode(WorldPacket& recvPacket);
         void handleQuestQueryOpcode(WorldPacket& recvPacket);
@@ -800,15 +964,18 @@ protected:
         void handleQuestgiverCompleteQuestOpcode(WorldPacket& recvPacket);
         void handleQuestlogRemoveQuestOpcode(WorldPacket& recvPacket);
         void handlePushQuestToPartyOpcode(WorldPacket& recvPacket);
-        void handleQuestPOIQueryOpcode(WorldPacket& recvPacket);        //> TBC
+        void handleQuestPOIQueryOpcode(WorldPacket& recvPacket); //> TBC
+        void handleQuestNpcQueryOpcode(WorldPacket& recvPacket); //>= Mop
 
         //////////////////////////////////////////////////////////////////////////////////////////
         // SkillHandler.cpp
         void handleUnlearnSkillOpcode(WorldPacket& recvPacket);
         void handleLearnTalentOpcode(WorldPacket& recvPacket);
+        void handleTraitsCommitConfigOpcode(WorldPacket& recvPacket); // Forever
         void handleUnlearnTalents(WorldPacket& recvPacket);
         void handleLearnMultipleTalentsOpcode(WorldPacket& recvPacket); //< Cata
-        void handleLearnPreviewTalentsOpcode(WorldPacket& recvPacket);  //>=Cata
+        void handleLearnPreviewTalentsOpcode(WorldPacket& recvPacket); //>=Cata
+        void handleSetPrimaryTalentTreeOpcode(WorldPacket& recvPacket); //>=Mop
 
         //////////////////////////////////////////////////////////////////////////////////////////
         // SocialHandler.cpp
@@ -822,6 +989,8 @@ protected:
         //////////////////////////////////////////////////////////////////////////////////////////
         // SpellHandler.cpp
         void handleSpellClick(WorldPacket& recvPacket);
+
+        const SpellInfo* getSpellInfo(uint32_t _spellId) const;
         void handleCastSpellOpcode(WorldPacket& recvPacket);
         void handleCancelCastOpcode(WorldPacket& recvPacket);
         void handleCancelAuraOpcode(WorldPacket& recvPacket);
@@ -830,6 +999,7 @@ protected:
         void handlePetCastSpell(WorldPacket& recvPacket);
         void handleCancelTotem(WorldPacket& recvPacket);
         void handleUpdateProjectilePosition(WorldPacket& recvPacket);
+        void handleRequestCategoryCooldownsOpcode(WorldPacket& recvPacket);
 
         //////////////////////////////////////////////////////////////////////////////////////////
         // TaxiHandler.cpp
@@ -839,6 +1009,7 @@ protected:
         void sendDoFlight(uint32_t mountDisplayId, uint32_t path, uint32_t pathNode = 0);
         bool sendLearnNewTaxiNode(Creature* unit);
         void sendDiscoverNewTaxiNode(uint32_t nodeid);
+        void sendActivateTaxiReply(uint32_t error);
 
     protected:
         void handleTaxiNodeStatusQueryOpcode(WorldPacket& recvPacket);
@@ -901,16 +1072,30 @@ protected:
         Player* _player;
         WorldSocket* _socket;
 
+        // second connection, the key the client has to answer with and the login that waits for it
+        WorldSocket* _instanceSocket = nullptr;
+        uint64_t m_instanceConnectKey = 0;
+        uint32_t m_connectToSerial = 0;
+        uint32_t m_pendingLoginGuid = 0;
+
+        // connection a server packet is sent through
+        WorldSocket* socketForServerPacket(uint32_t opcode) const;
+
         // Preallocated buffers for movement handlers
         MovementInfo sessionMovementInfo;
 
         uint32_t _accountId;
         uint32_t _accountFlags;
         std::string _accountName;
-#if VERSION_STRING > TBC
-        bool has_level_55_char; // death knights
-        bool has_dk;
-#endif
+
+        bool has_level_55_char{false}; // death knights
+        bool has_dk{false};
+
+        // 1.60: the list is sent once more when the client names its characters after a creation
+        bool m_characterListRefreshPending{false};
+        // 1.60: experience preset picked on the character screen
+        bool m_classicExperiencePreset{false};
+
         // uint16_t _TEMP_ERR_CREATE_CODE; // increments
         uint8_t _side;
 
@@ -927,37 +1112,42 @@ protected:
         bool LoggingOut; // Player requesting to be logged out
 
         uint32_t _latency;
-#if VERSION_STRING < Cata
         uint32_t client_build;
-#else
-        uint16_t client_build;
-#endif
-        uint32_t instanceId;
+        std::atomic<uint32_t> instanceId;
         uint8_t _updatecount;
+
+        // Ownership can move between the global world thread and a map thread
+        // while an Update() call is still unwinding. Never execute two session
+        // updates concurrently during that handoff.
+        std::atomic_bool m_updateInProgress{false};
+        uint32_t m_skippedUpdates = 0;
+
+        std::unique_ptr<BattlePetCollection> m_battlePets;
+        std::unique_ptr<Achievements::AccountAchievements> m_accountAchievements;
 
 public:
     static void registerOpcodeHandler();
 
-        uint32_t floodLines;
-        time_t floodTime;
+    uint32_t floodLines;
+    time_t floodTime;
 
-        void SystemMessage(const char* format, ...);
+    void sendSystemMessagePacket(std::string_view message);
 
-    void sendSystemMessagePacket(std::string& _message);
-
-    // Variadic template version of systemMessage
-    template<typename... Args>
-    void systemMessage(const std::string& format, Args&&... args)
+    void systemMessage(std::string_view message)
     {
-        // Use the custom StringFormat function to format the string
-        std::string formattedMessage = AscEmu::StringFormat(format, std::forward<Args>(args)...);
-
-        // Send the formatted message via packet
-        sendSystemMessagePacket(formattedMessage);
+        sendSystemMessagePacket(message);
     }
 
-        uint32_t language;
-        uint32_t m_muted;
+    // Variadic template version of systemMessage
+    template <typename... Args>
+    void systemMessage(fmt::format_string<Args...> format, Args&&... args)
+    {
+        // Format the string and send the message via packet
+        sendSystemMessagePacket(fmt::format(fmt::runtime(format), std::forward<Args>(args)...));
+    }
+
+    uint32_t language;
+    uint32_t m_muted;
 };
 
 #endif // WORLDSESSION_H

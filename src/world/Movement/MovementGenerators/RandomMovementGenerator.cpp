@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -113,7 +113,7 @@ void RandomMovementGenerator<Creature>::setRandomLocation(Creature* owner)
 
     LocationVector position(_reference);
     float distance = Util::getRandomFloat(0.f, _maxWanderDistance);
-    float angle = Util::getRandomFloat(0.f, float(M_PI * 2));
+    float angle = Util::getRandomFloat(0.f, (AscEmu::Math::PiF * 2));
     owner->movePositionToFirstCollision(position, distance, angle);
 
     // Check if the destination is in LOS

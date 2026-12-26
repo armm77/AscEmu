@@ -1,12 +1,14 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 #include "Definitions/ProcFlags.hpp"
+#include "Definitions/SpellFamily.hpp"
+
 #include <memory>
 #include <unordered_map>
 #include <cstdint>
@@ -30,7 +32,7 @@ class SERVER_DECL SpellProc
 
 public:
     SpellProc();
-    ~SpellProc();
+    virtual ~SpellProc();
 
     // NOTE these virtual methods are legacy script functions
     // please use SpellScript class
@@ -74,6 +76,7 @@ public:
     Unit* getProcOwner() const;
 
     uint64_t getCasterGuid() const;
+    Unit* getCasterUnit() const;
     uint32_t getProcChance() const;
     float_t getProcsPerMinute() const;
     SpellProcFlags getProcFlags() const;
@@ -81,6 +84,9 @@ public:
 
     uint32_t getProcClassMask(uint8_t i) const;
     void setProcClassMask(uint8_t i, uint32_t mask);
+
+    SpellFamily getProcFamilyName() const;
+    void setProcFamilyName(SpellFamily name);
 
     void setProcFlags(SpellProcFlags procFlags);
     void setExtraProcFlags(SpellExtraProcFlags extraProcFlags);
@@ -97,8 +103,14 @@ public:
     bool isCastedByProcCreator() const;
     void setCastedByProcCreator(bool);
 
+    bool isCastedByProcInitiator() const;
+    void setCastedByProcInitiator(bool);
+
     bool isCastedOnProcOwner() const;
     void setCastedOnProcOwner(bool);
+
+    uint64_t getOriginalCasterGuidForProcSpell() const;
+    void setOriginalCasterGuidForProcSpell(uint64_t);
 
     // Returns 0 if effect index has not been overridden
     int32_t getOverrideEffectDamage(uint8_t effIndex) const;
@@ -144,12 +156,24 @@ private:
     // not by the unit (proc owner) who has Earth Shield
     bool m_castedByProcCreator = false;
 
+    // If set true, the proc spell is casted by the unit who is the victim/initiator for proc
+    // By default, the proc owner casts the spell
+    // Example: TBC Paladin Judgement of Light; the heal spell should be casted by the player who attacks (initiator) the judged target (proc owner)
+    bool m_castedByProcInitiator = false;
+
     // If set true, the proc spell is casted on the proc owner, not on victim
     // By default, the spell is casted on victim
     bool m_castOnProcOwner = false;
 
+    // In rare cases spell is actually casted via another caster
+    uint64_t m_originalCasterGuidForProcSpell = 0;
+
     // Mask used to compare with casting spell's family mask
     uint32_t mProcClassMask[3] = { 0, 0, 0 };
+
+    // Must match with casting spell's family name if procClassMask is used
+    // By default this is mOrigSpell's family name
+    SpellFamily mProcFamilyName = SPELLFAMILY_GENERIC;
 
     // Mask used on spell effect
     uint32_t mGroupRelation[3] = { 0, 0, 0 };

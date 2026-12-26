@@ -1,13 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -36,11 +35,14 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-#if VERSION_STRING != Mop
-            packet << itemClass << proficiency;
-#elif VERSION_STRING == Mop
-            packet << proficiency << itemClass;
-#endif
+            if (m_protocol.expansion >= WoW::Expansion::_Mop)
+            {
+                packet << proficiency << itemClass;
+            }
+            else
+            {
+                packet << itemClass << proficiency;
+            }
             return true;
         }
 

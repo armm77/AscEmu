@@ -1,4 +1,4 @@
-# Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+# Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 
 # set up our project name.
 set(EXECUTABLE_NAME mmaps_generator)
@@ -19,7 +19,6 @@ include_directories(
     ${CMAKE_SOURCE_DIR}/src/collision/Management
     ${CMAKE_SOURCE_DIR}/src/collision/Maps
     ${CMAKE_SOURCE_DIR}/src/collision/Models
-    ${CMAKE_SOURCE_DIR}/dep/loadlib
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
@@ -31,6 +30,7 @@ target_link_libraries(${EXECUTABLE_NAME}
     collision
     Detour
     Recast
+    mpqlib
 )
 
 install(TARGETS ${EXECUTABLE_NAME} RUNTIME DESTINATION ${ASCEMU_TOOLS_PATH})

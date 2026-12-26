@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -20,9 +20,9 @@
  */
 
 #include "Objects/Units/Stats.h"
-#include "AEVersion.hpp"
 #include "Objects/Item.hpp"
 #include "Creatures/Creature.h"
+#include "Creatures/CreatureLevelTuning.hpp"
 #include "Creatures/Pet.h"
 #include "Logging/Log.hpp"
 #include "Server/World.h"
@@ -35,156 +35,101 @@
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Random.hpp"
 #include "Utilities/Util.hpp"
+#include "Version/ObjectLayout.hpp"
 
-// APGL End
-// MIT Start
+using Version::UnitField;
 
 bool isGrayLevel(uint32_t attackerLevel, uint32_t victimLevel)
 {
-    if (victimLevel >= attackerLevel)
-        return false;
-
-    // https://wow.gamepedia.com/Experience_point#Mob_gray_level
-    const uint8_t grayLevelForLevel[59] =
-    {
-        0, 0, 0, 0, 0, 1, 2, 3, 4, 4,               // 1-10
-        5, 6, 7, 8, 9, 10, 11, 12, 13, 13,          // 11-20
-        14, 15, 16, 17, 18, 19, 20, 21, 22, 22,     // 21-30
-        23, 24, 25, 26, 27, 28, 29, 30, 31, 31,     // 31-40
-        32, 33, 34, 35, 35, 36, 37, 38, 39, 39,     // 41-50
-        40, 41, 42, 43, 43, 44, 45, 46, 47          // 51-59
-    };
-
-    if (attackerLevel <= 59)
-    {
-        const auto grayLevel = grayLevelForLevel[attackerLevel - 1];
-        return victimLevel <= grayLevel;
-    }
-    else
-    {
-        // At level 60 and higher the gray level is simply 9 levels below
-        return (attackerLevel - victimLevel) >= 9;
-    }
+    return getConColor(static_cast<uint16_t>(attackerLevel), static_cast<uint16_t>(victimLevel)) == 0;
 }
 
-// MIT End
-// APGL Start
-
-uint32_t getConColor(uint16_t AttackerLvl, uint16_t VictimLvl)
+namespace
 {
-#if VERSION_STRING == Classic
-    const uint32_t grayLevel[DBC_PLAYER_LEVEL_CAP + 1] =
+    // Pre-Squish: Classic to BfA (to level 120)
+    constexpr std::array<uint32_t, 121> grayLevelPreSquish =
     {
-        0,                                          //0
-        0, 0, 0, 0, 0, 0, 1, 2, 3, 4,               //1-10
-        5, 6, 7, 8, 9, 10, 11, 12, 13, 13,          //11-20
-        14, 15, 16, 17, 18, 19, 20, 21, 22, 22,     //21-30
-        23, 24, 25, 26, 27, 28, 29, 30, 31, 31,     //31-40
-        32, 33, 34, 35, 35, 36, 37, 38, 39, 39,     //41-50
-        40, 41, 42, 43, 43, 44, 45, 46, 47, 47      //51-60
+        0,                                                  // 0
+        0, 0, 0, 0, 0, 0, 1, 2, 3, 4,                       // 1-10
+        5, 6, 7, 8, 9, 10, 11, 12, 13, 13,                  // 11-20
+        14, 15, 16, 17, 18, 19, 20, 21, 22, 22,             // 21-30
+        23, 24, 25, 26, 27, 28, 29, 30, 31, 31,             // 31-40
+        32, 33, 34, 35, 35, 36, 37, 38, 39, 39,             // 41-50
+        40, 41, 42, 43, 43, 44, 45, 46, 47, 47,             // 51-60
+        48, 49, 50, 51, 51, 52, 53, 54, 55, 56,             // 61-70
+        57, 58, 59, 60, 61, 62, 63, 64, 65, 65,             // 71-80
+        65, 66, 67, 68, 69, 70, 71, 72, 74, 75,             // 81-90
+        76, 77, 78, 79, 80, 81, 82, 83, 84, 85,             // 91-100 (WoD)
+        86, 87, 88, 89, 90, 91, 92, 93, 94, 95,             // 101-110 (Legion)
+        96, 97, 98, 99, 100, 101, 102, 103, 104, 105        // 111-120 (BfA)
     };
-#endif
 
-#if VERSION_STRING == TBC
-    const uint32_t grayLevel[DBC_PLAYER_LEVEL_CAP + 1] =
+    // Post-Squish: Shadowlands to Midnight (to level 90)
+    constexpr std::array<uint32_t, 91> grayLevelPostSquish =
     {
-        0,                                          //0
-        0, 0, 0, 0, 0, 0, 1, 2, 3, 4,               //1-10
-        5, 6, 7, 8, 9, 10, 11, 12, 13, 13,          //11-20
-        14, 15, 16, 17, 18, 19, 20, 21, 22, 22,     //21-30
-        23, 24, 25, 26, 27, 28, 29, 30, 31, 31,     //31-40
-        32, 33, 34, 35, 35, 36, 37, 38, 39, 39,     //41-50
-        40, 41, 42, 43, 43, 44, 45, 46, 47, 47,     //51-60
-        48, 49, 50, 51, 51, 52, 53, 54, 55, 56      //61-70
+        0,                                                  // 0
+        0, 0, 0, 0, 0, 0, 1, 2, 3, 4,                       // 1-10
+        5, 6, 7, 8, 8, 9, 10, 11, 12, 12,                   // 11-20
+        13, 14, 15, 16, 16, 17, 18, 19, 20, 20,             // 21-30
+        21, 22, 23, 24, 25, 26, 27, 28, 29, 30,             // 31-40
+        31, 32, 33, 34, 35, 36, 37, 38, 39, 40,             // 41-50
+        41, 42, 43, 44, 45, 46, 47, 48, 49, 50,             // 51-60 (Shadowlands)
+        51, 52, 53, 54, 55, 56, 57, 58, 59, 60,             // 61-70 (Dragonflight)
+        61, 62, 63, 64, 65, 66, 67, 68, 69, 70,             // 71-80 (The War Within)
+        71, 72, 73, 74, 75, 76, 77, 78, 79, 80              // 81-90 (Midnight)
     };
-#endif
+}
 
-#if VERSION_STRING == WotLK
-    const uint32_t grayLevel[DBC_PLAYER_LEVEL_CAP + 1] =
+uint32_t getConColor(uint16_t attackerLevel, uint16_t victimLevel)
+{
+    if (attackerLevel + 5 <= victimLevel)
     {
-        0,                                          //0
-        0, 0, 0, 0, 0, 0, 1, 2, 3, 4,               //1-10
-        5, 6, 7, 8, 9, 10, 11, 12, 13, 13,          //11-20
-        14, 15, 16, 17, 18, 19, 20, 21, 22, 22,     //21-30
-        23, 24, 25, 26, 27, 28, 29, 30, 31, 31,     //31-40
-        32, 33, 34, 35, 35, 36, 37, 38, 39, 39,     //41-50
-        40, 41, 42, 43, 43, 44, 45, 46, 47, 47,     //51-60
-        48, 49, 50, 51, 51, 52, 53, 54, 55, 56,     //61-70
-        57, 58, 59, 60, 61, 62, 63, 64, 65, 65      //71-80
-    };
-#endif
-
-#if VERSION_STRING == Cata
-    const uint32_t grayLevel[DBC_PLAYER_LEVEL_CAP + 1] =
-    {
-        0,                                          //0
-        0, 0, 0, 0, 0, 0, 1, 2, 3, 4,               //1-10
-        5, 6, 7, 8, 9, 10, 11, 12, 13, 13,          //11-20
-        14, 15, 16, 17, 18, 19, 20, 21, 22, 22,     //21-30
-        23, 24, 25, 26, 27, 28, 29, 30, 31, 31,     //31-40
-        32, 33, 34, 35, 35, 36, 37, 38, 39, 39,     //41-50
-        40, 41, 42, 43, 43, 44, 45, 46, 47, 47,     //51-60
-        48, 49, 50, 51, 51, 52, 53, 54, 55, 56,     //61-70
-        57, 58, 59, 60, 61, 62, 63, 64, 65, 65,     //71-80
-        65, 66, 67, 68, 69                          //81-85
-    };
-#endif
-
-#if VERSION_STRING == Mop
-    const uint32_t grayLevel[DBC_PLAYER_LEVEL_CAP + 1] =
-    {
-        0,                                          //0
-        0, 0, 0, 0, 0, 0, 1, 2, 3, 4,               //1-10
-        5, 6, 7, 8, 9, 10, 11, 12, 13, 13,          //11-20
-        14, 15, 16, 17, 18, 19, 20, 21, 22, 22,     //21-30
-        23, 24, 25, 26, 27, 28, 29, 30, 31, 31,     //31-40
-        32, 33, 34, 35, 35, 36, 37, 38, 39, 39,     //41-50
-        40, 41, 42, 43, 43, 44, 45, 46, 47, 47,     //51-60
-        48, 49, 50, 51, 51, 52, 53, 54, 55, 56,     //61-70
-        57, 58, 59, 60, 61, 62, 63, 64, 65, 65,     //71-80
-        65, 66, 67, 68, 69, 70, 71, 72, 74, 75      //81-90
-    };
-#endif
-
-    if (AttackerLvl + 5 <= VictimLvl)
-    {
-        if (AttackerLvl + 10 <= VictimLvl)
+        if (attackerLevel + 10 <= victimLevel)
         {
-            return 5;
+            return 5; // red
         }
-        return 4;
+        return 4; // orange
     }
-    else
+
+    switch (victimLevel - attackerLevel)
     {
-        switch (VictimLvl - AttackerLvl)
-        {
-            case 4:
-            case 3:
-                return 3;
-                break;
-            case 2:
-            case 1:
-            case 0:
-            case -1:
-            case -2:
-                return 2;
-                break;
-            default:
-                // More adv formula for grey/green lvls:
-                if (AttackerLvl <= 6)
-                {
-                    return 1; //All others are green.
-                }
-                else
-                {
-                    if (AttackerLvl > DBC_PLAYER_LEVEL_CAP)
-                        return 1;//gm
-                    if (AttackerLvl < DBC_PLAYER_LEVEL_CAP && VictimLvl <= grayLevel[AttackerLvl])
-                        return 0;
-                    else
-                        return 1;
-                }
-        }
+        case 4:
+        case 3:
+            return 3; // yellow
+        case 2:
+        case 1:
+        case 0:
+        case -1:
+        case -2:
+            return 2; // yello/green
+        default:
+            // More adv formula for grey/green lvls:
+            if (attackerLevel <= 6)
+            {
+                return 1; // All others are green.
+            }
+
+            const uint32_t maxLevel = worldConfig.player.playerLevelCap;
+            if (attackerLevel > maxLevel)
+            {
+                return 1; // GM-Level over cap level is always green
+            }
+
+            // Post-squish for mainline since shadowland (excluded modern classic)
+            const auto expansion = WoW::getServerExpansion();
+            const bool isPostSquish = (expansion >= WoW::Expansion::_Shadowlands && expansion <= WoW::Expansion::_Midnight);
+            std::span<const uint32_t> grayLevels = grayLevelPreSquish;
+            if (isPostSquish)
+            {
+                grayLevels = grayLevelPostSquish;
+            }
+
+            if (attackerLevel < grayLevels.size() && victimLevel <= grayLevels[attackerLevel])
+            {
+                return 0; // grey
+            }
+
+            return 1; // green
     }
 }
 
@@ -204,7 +149,7 @@ uint32_t CalculateXpToGive(Unit* pVictim, Unit* pAttacker)
     if (victimI->Type == UNIT_TYPE_CRITTER)
         return 0;
 
-    uint32_t VictimLvl = pVictim->getLevel();
+    uint32_t VictimLvl = CreatureLevelTuning::levelForTarget(static_cast<Creature*>(pVictim), pAttacker);
     uint32_t AttackerLvl = pAttacker->getLevel();
 
     if (pAttacker->isPet() && static_cast< Pet* >(pAttacker)->getPlayerOwner())
@@ -221,7 +166,7 @@ uint32_t CalculateXpToGive(Unit* pVictim, Unit* pAttacker)
     float g = 5;
 
     // get zero diff
-    if (AttackerLvl >= DBC_PLAYER_LEVEL_CAP)
+    if (AttackerLvl >= worldConfig.player.playerLevelCap)
     {
         zd = 21;
         g = 17;
@@ -571,7 +516,6 @@ uint32_t GainStat(uint16_t level, uint8_t playerclass, uint8_t Stat)
             }
         }
         break;
-#if VERSION_STRING > TBC
         case DEATHKNIGHT:
         {
             switch (Stat)
@@ -594,8 +538,6 @@ uint32_t GainStat(uint16_t level, uint8_t playerclass, uint8_t Stat)
             }
         }
         break;
-#endif
-#if VERSION_STRING > CATA
         case MONK:
         {
             switch (Stat)
@@ -618,12 +560,11 @@ uint32_t GainStat(uint16_t level, uint8_t playerclass, uint8_t Stat)
             }
         }
         break;
-#endif
     }
     return gain;
 }
 
-uint32_t CalculateDamage(Unit* pAttacker, Unit* pVictim, uint32_t weapon_damage_type, const uint32_t* /*spellgroup*/, SpellInfo const* ability)   // spellid is used only for 2-3 spells, that have AP bonus
+uint32_t CalculateDamage(Unit* pAttacker, Unit* pVictim, uint32_t weapon_damage_type, SpellInfo const* ability)   // spellid is used only for 2-3 spells, that have AP bonus
 {
     ///\todo Some awesome formula to determine how much damage to deal consider this is melee damage weapon_damage_type: 0 = melee, 1 = offhand(dualwield), 2 = ranged
 
@@ -632,7 +573,7 @@ uint32_t CalculateDamage(Unit* pAttacker, Unit* pVictim, uint32_t weapon_damage_
 
     //type of this UNIT_FIELD_ATTACK_POWER_MODS is unknown, not even uint32_t disabled for now.
 
-    uint16_t offset;
+    uint32_t offset;
     Item* it = nullptr;
 
     if (ability)
@@ -662,24 +603,24 @@ uint32_t CalculateDamage(Unit* pAttacker, Unit* pVictim, uint32_t weapon_damage_
 
     if (pAttacker->m_isDisarmed && pAttacker->isPlayer())
     {
-        offset = getOffsetForStructuredField(WoWUnit, minimum_damage);
+        offset = Version::layouts().unit.index(UnitField::MinimumDamage);
         it = static_cast< Player* >(pAttacker)->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
     }
     else if (weapon_damage_type == MELEE)
     {
-        offset = getOffsetForStructuredField(WoWUnit, minimum_damage);
+        offset = Version::layouts().unit.index(UnitField::MinimumDamage);
         min_damage = pAttacker->getMinDamage();
         max_damage = pAttacker->getMaxDamage();
     }
     else if (weapon_damage_type == OFFHAND)
     {
-        offset = getOffsetForStructuredField(WoWUnit, minimum_offhand_damage);
+        offset = Version::layouts().unit.index(UnitField::MinimumOffhandDamage);
         min_damage = pAttacker->getMinOffhandDamage();
         max_damage = pAttacker->getMaxOffhandDamage();
     }
     else  // weapon_damage_type == RANGED
     {
-        offset = getOffsetForStructuredField(WoWUnit, minimum_ranged_damage);
+        offset = Version::layouts().unit.index(UnitField::MinimumRangedDamage);
         min_damage = pAttacker->getMinRangedDamage();
         max_damage = pAttacker->getMaxRangedDamage();
     }
@@ -694,7 +635,7 @@ uint32_t CalculateDamage(Unit* pAttacker, Unit* pVictim, uint32_t weapon_damage_
     float bonus;
     float wspeed;
 
-    if (offset == getOffsetForStructuredField(WoWUnit, minimum_ranged_damage))
+    if (offset == Version::layouts().unit.index(UnitField::MinimumRangedDamage))
     {
         //starting from base attack power then we apply mods on it
         //ap += pAttacker->getCalculatedRangedAttackPower();
@@ -830,7 +771,7 @@ uint32_t CalculateDamage(Unit* pAttacker, Unit* pVictim, uint32_t weapon_damage_
             }
         }
 
-        if (offset == getOffsetForStructuredField(WoWUnit, minimum_damage))
+        if (offset == Version::layouts().unit.index(UnitField::MinimumDamage))
             bonus = (wspeed - pAttacker->getBaseAttackTime(MELEE)) / 14000.0f * ap;
         else
             bonus = (wspeed - pAttacker->getBaseAttackTime(OFFHAND)) / 14000.0f * ap;

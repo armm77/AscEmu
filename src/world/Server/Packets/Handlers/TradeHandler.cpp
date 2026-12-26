@@ -1,11 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "Server/Packets/CmsgClearTradeItem.h"
 #include "Server/Packets/CmsgInitiateTrade.h"
 #include "Server/Packets/SmsgTradeStatus.h"
+#include "Server/Packets/SmsgTradeStatusExtended.h"
 #include "Server/Packets/CmsgSetTradeGold.h"
 #include "Server/Packets/CmsgSetTradeItem.h"
 #include "Server/World.h"
@@ -26,35 +27,11 @@ using namespace AscEmu::Packets;
 
 void WorldSession::handleInitiateTradeOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Cata
     CmsgInitiateTrade srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    const auto playerTarget = _player->getWorldMapPlayer(srlPacket.guid.getGuidLow());
-#else
-    WoWGuid targetGuid;
-
-    targetGuid[0] = recvPacket.readBit();
-    targetGuid[3] = recvPacket.readBit();
-    targetGuid[5] = recvPacket.readBit();
-    targetGuid[1] = recvPacket.readBit();
-    targetGuid[4] = recvPacket.readBit();
-    targetGuid[6] = recvPacket.readBit();
-    targetGuid[7] = recvPacket.readBit();
-    targetGuid[2] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(targetGuid[7]);
-    recvPacket.ReadByteSeq(targetGuid[4]);
-    recvPacket.ReadByteSeq(targetGuid[3]);
-    recvPacket.ReadByteSeq(targetGuid[5]);
-    recvPacket.ReadByteSeq(targetGuid[1]);
-    recvPacket.ReadByteSeq(targetGuid[2]);
-    recvPacket.ReadByteSeq(targetGuid[6]);
-    recvPacket.ReadByteSeq(targetGuid[0]);
-
-    const auto playerTarget = _player->getWorldMapPlayer(static_cast<uint32_t>(targetGuid));
-#endif
+    const auto playerTarget = _player->getWorldMapPlayer(srlPacket.guid.getRawGuid());
 
     if (_player->m_TradeData != nullptr)
     {
@@ -125,36 +102,7 @@ void WorldSession::handleInitiateTradeOpcode(WorldPacket& recvPacket)
     _player->m_TradeData = std::make_unique<TradeData>(_player, playerTarget);
     playerTarget->m_TradeData = std::make_unique<TradeData>(playerTarget, _player);
 
-#if VERSION_STRING < Cata
     playerTarget->m_session->sendTradeResult(TRADE_STATUS_PROPOSED, _player->getGuid());
-#else
-    WorldPacket data(SMSG_TRADE_STATUS, 12);
-    data.writeBit(false);
-    data.writeBits(TRADE_STATUS_PROPOSED, 5);
-
-    WoWGuid source_guid = _player->getGuid();
-    data.WriteByteMask(source_guid[2]);
-    data.WriteByteMask(source_guid[4]);
-    data.WriteByteMask(source_guid[6]);
-    data.WriteByteMask(source_guid[0]);
-    data.WriteByteMask(source_guid[1]);
-    data.WriteByteMask(source_guid[3]);
-    data.WriteByteMask(source_guid[7]);
-    data.WriteByteMask(source_guid[5]);
-
-    data.WriteByteSeq(source_guid[4]);
-    data.WriteByteSeq(source_guid[1]);
-    data.WriteByteSeq(source_guid[2]);
-    data.WriteByteSeq(source_guid[3]);
-    data.WriteByteSeq(source_guid[0]);
-    data.WriteByteSeq(source_guid[7]);
-    data.WriteByteSeq(source_guid[6]);
-    data.WriteByteSeq(source_guid[5]);
-
-    data << uint32_t(0);              // unk
-
-    playerTarget->getSession()->SendPacket(&data);
-#endif
 }
 
 void WorldSession::handleBeginTradeOpcode(WorldPacket& /*recvPacket*/)
@@ -178,22 +126,15 @@ void WorldSession::handleBeginTradeOpcode(WorldPacket& /*recvPacket*/)
 
 void WorldSession::handleSetTradeGold(WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Cata
     CmsgSetTradeGold srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
-
-    const auto tradeMoney = srlPacket.tradeGoldAmount;
-#else
-    uint64_t tradeMoney;
-    recvPacket >> tradeMoney;
-#endif
 
     const auto tradeData = _player->getTradeData();
     if (tradeData == nullptr)
         return;
 
-    tradeData->setTradeMoney(tradeMoney);
+    tradeData->setTradeMoney(srlPacket.tradeGoldAmount);
 }
 
 void WorldSession::handleAcceptTrade(WorldPacket& /*recvPacket*/)
@@ -388,20 +329,16 @@ void WorldSession::handleAcceptTrade(WorldPacket& /*recvPacket*/)
         {
             tradeItem->setGiftCreatorGuid(_player->getGuid());
             // TODO: what about temp enchantments and refundable items since old owner has pointers to the item
-#if VERSION_STRING >= WotLK
             if (tradeItem->hasFlags(ITEM_FLAG_BOP_TRADEABLE))
                 _player->getItemInterface()->removeTradeableItem(tradeItem);
-#endif
 
             tradeItems[i] = _player->getItemInterface()->SafeRemoveAndRetreiveItemByGuid(tradeItem->getGuid(), true);
         }
         if (auto* const targetTradeItem = targetTradeData->getTradeItem(static_cast<TradeSlots>(i)))
         {
             targetTradeItem->setGiftCreatorGuid(tradeTarget->getGuid());
-#if VERSION_STRING >= WotLK
             if (targetTradeItem->hasFlags(ITEM_FLAG_BOP_TRADEABLE))
                 tradeTarget->getItemInterface()->removeTradeableItem(targetTradeItem);
-#endif
 
             targetTradeItems[i] = tradeTarget->getItemInterface()->SafeRemoveAndRetreiveItemByGuid(targetTradeItem->getGuid(), true);
         }
@@ -413,20 +350,16 @@ void WorldSession::handleAcceptTrade(WorldPacket& /*recvPacket*/)
         if (tradeItems[i] != nullptr)
         {
             tradeItems[i]->setOwner(tradeTarget);
-#if VERSION_STRING >= WotLK
             if (tradeItems[i]->hasFlags(ITEM_FLAG_BOP_TRADEABLE))
                 tradeTarget->getItemInterface()->addTradeableItem(tradeItems[i].get());
-#endif
 
             tradeTarget->getItemInterface()->AddItemToFreeSlot(std::move(tradeItems[i]));
         }
         if (targetTradeItems[i] != nullptr)
         {
             targetTradeItems[i]->setOwner(_player);
-#if VERSION_STRING >= WotLK
             if (targetTradeItems[i]->hasFlags(ITEM_FLAG_BOP_TRADEABLE))
                 _player->getItemInterface()->addTradeableItem(targetTradeItems[i].get());
-#endif
 
             _player->getItemInterface()->AddItemToFreeSlot(std::move(targetTradeItems[i]));
         }
@@ -435,24 +368,14 @@ void WorldSession::handleAcceptTrade(WorldPacket& /*recvPacket*/)
     // Trade money
     if (targetTradeData->getTradeMoney() > 0)
     {
-#if VERSION_STRING < Cata
-        _player->modCoinage((int32_t)targetTradeData->getTradeMoney());
-        tradeTarget->modCoinage(-(int32_t)targetTradeData->getTradeMoney());
-#else
         _player->modCoinage((int64_t)targetTradeData->getTradeMoney());
         tradeTarget->modCoinage(-(int64_t)targetTradeData->getTradeMoney());
-#endif
     }
 
     if (tradeData->getTradeMoney() > 0)
     {
-#if VERSION_STRING < Cata
-        tradeTarget->modCoinage((int32_t)tradeData->getTradeMoney());
-        _player->modCoinage(-(int32_t)tradeData->getTradeMoney());
-#else
         tradeTarget->modCoinage((int64_t)tradeData->getTradeMoney());
         _player->modCoinage(-(int64_t)tradeData->getTradeMoney());
-#endif
     }
 
     // Cast spells
@@ -481,7 +404,7 @@ void WorldSession::handleCancelTrade(WorldPacket& /*recvPacket*/)
 void WorldSession::handleSetTradeItem(WorldPacket& recvPacket)
 {
     CmsgSetTradeItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto tradeData = _player->getTradeData();
@@ -506,7 +429,7 @@ void WorldSession::handleSetTradeItem(WorldPacket& recvPacket)
 
         if (!tradeItem->isTradeableWith(tradeData->getTradeTarget()))
         {
-            sCheatLog.writefromsession(this, "tried to cheat trade a soulbound item");
+            sCheatLog.writefromsession(this, "Attempted to trade soulbound item.");
             // not a good idea since we can trade soulbound items if item flag is set. 
             // Would Disconnect the Trader when the Trader is not on the allowedGuids list.
             //Disconnect(); 
@@ -528,7 +451,7 @@ void WorldSession::handleSetTradeItem(WorldPacket& recvPacket)
     {
         if (tradeData->getTradeItem(TradeSlots(i)) == tradeItem || playerTarget->getTradeData()->getTradeItem(TradeSlots(i)) == tradeItem)
         {
-            sCheatLog.writefromsession(this, "tried to dupe an item through trade");
+            sCheatLog.writefromsession(this, "Attempted item duplication via trade.");
             Disconnect();
             return;
         }
@@ -539,7 +462,7 @@ void WorldSession::handleSetTradeItem(WorldPacket& recvPacket)
         const auto item = _player->getItemInterface()->GetInventoryItem(srlPacket.sourceBag);
         if (item == nullptr || srlPacket.sourceSlot >= item->getItemProperties()->ContainerSlots)
         {
-            sCheatLog.writefromsession(this, "tried to cheat trade a soulbound item");
+            sCheatLog.writefromsession(this, "Attempted to trade soulbound item.");
             Disconnect();
         }
     }
@@ -550,7 +473,7 @@ void WorldSession::handleSetTradeItem(WorldPacket& recvPacket)
 void WorldSession::handleClearTradeItem(WorldPacket& recvPacket)
 {
     CmsgClearTradeItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto tradeData = _player->getTradeData();
@@ -565,7 +488,6 @@ void WorldSession::handleClearTradeItem(WorldPacket& recvPacket)
 
 void WorldSession::handleBusyTrade(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING < Cata
     const auto tradeData = _player->getTradeData();
     if (tradeData == nullptr)
     {
@@ -577,12 +499,10 @@ void WorldSession::handleBusyTrade(WorldPacket& /*recvPacket*/)
     tradeData->getTradeTarget()->getSession()->sendTradeResult(TRADE_STATUS_PLAYER_BUSY);
 
     _player->cancelTrade(false, true);
-#endif
 }
 
 void WorldSession::handleIgnoreTrade(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING < Cata
     const auto tradeData = _player->getTradeData();
     if (tradeData == nullptr)
     {
@@ -595,12 +515,10 @@ void WorldSession::handleIgnoreTrade(WorldPacket& /*recvPacket*/)
 
     // Client sends this opcode after trade is created so TradeData must be cleaned
     _player->cancelTrade(false, true);
-#endif
 }
 
 void WorldSession::handleUnacceptTrade(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING < Cata
     const auto tradeData = _player->getTradeData();
     if (tradeData == nullptr)
         return;
@@ -609,261 +527,18 @@ void WorldSession::handleUnacceptTrade(WorldPacket& /*recvPacket*/)
     tradeData->getTradeTarget()->getSession()->sendTradeResult(TRADE_STATUS_UNACCEPTED);
 
     _player->getTradeData()->setTradeAccepted(false, true);
-#endif
 }
 
-#if VERSION_STRING < Cata
 void WorldSession::sendTradeResult(TradeStatus result, uint64_t guid /*= 0*/)
 {
-    SendPacket(SmsgTradeStatus(result, guid).serialise().get());
+    SmsgTradeStatus managedPacket(result, guid);
+    sendManagedPacket(managedPacket);
 }
-#else
-void WorldSession::sendTradeResult(TradeStatus result, uint64_t /*guid = 0*/)
-{
-    WorldPacket data(SMSG_TRADE_STATUS, 4 + 8);
-    data.writeBit(false);
-    data.writeBits(result, 5);
-
-    switch (result)
-    {
-        case TRADE_STATUS_PROPOSED:
-        {
-            WoWGuid guid;
-
-            data.writeBit(guid[2]);
-            data.writeBit(guid[4]);
-            data.writeBit(guid[6]);
-            data.writeBit(guid[0]);
-            data.writeBit(guid[1]);
-            data.writeBit(guid[3]);
-            data.writeBit(guid[7]);
-            data.writeBit(guid[5]);
-
-            data.flushBits();
-
-            data.WriteByteSeq(guid[4]);
-            data.WriteByteSeq(guid[1]);
-            data.WriteByteSeq(guid[2]);
-            data.WriteByteSeq(guid[3]);
-            data.WriteByteSeq(guid[0]);
-            data.WriteByteSeq(guid[7]);
-            data.WriteByteSeq(guid[6]);
-            data.WriteByteSeq(guid[5]);
-            break;
-        }
-        case TRADE_STATUS_INITIATED:
-        {
-            data.flushBits();
-            data << uint32_t(0);
-            break;
-        }
-        case TRADE_STATUS_FAILED:
-        {
-            data.writeBit(false);
-            data.flushBits();
-            data << uint32_t(0);
-            data << uint32_t(0);
-            break;
-        }
-        case TRADE_STATUS_LOOT_ITEM:
-        case TRADE_STATUS_ONLY_CONJURED:
-        {
-            data.flushBits();
-            data << uint8_t(0);
-            break;
-        }
-        case TRADE_STATUS_CURRENCY_NOT_TRADEABLE:
-        case TRADE_STATUS_CURRENCY:
-        {
-            data.flushBits();
-            data << uint32_t(0);
-            data << uint32_t(0);
-        }
-        default:
-            data.flushBits();
-            break;
-    }
-
-    SendPacket(&data);
-}
-#endif
 
 void WorldSession::sendTradeUpdate(bool tradeState /*= true*/)
 {
     TradeData* tradeData = tradeState ? _player->getTradeData()->getTargetTradeData() : _player->getTradeData();
-    WorldPacket data(SMSG_TRADE_STATUS_EXTENDED, 21 + (TRADE_SLOT_COUNT * 73));
 
-#if VERSION_STRING < Cata
-    data << uint8_t(tradeState ? 1 : 0);
-    data << uint32_t(0); // unk
-    data << uint32_t(TRADE_SLOT_COUNT);
-    data << uint32_t(TRADE_SLOT_COUNT);
-    data << uint32_t(tradeData->getTradeMoney());
-    data << uint32_t(tradeData->getSpell()); // This is the spell which is casted on the lowest item
-
-    uint8_t itemCount = 0;
-    for (uint8_t i = 0; i < TRADE_SLOT_COUNT; ++i)
-    {
-        data << uint8_t(i);
-
-        const auto item = tradeData->getTradeItem(TradeSlots(i));
-        if (item == nullptr)
-        {
-            // Need to send empty fields, otherwise slots get messed up
-            data << uint32_t(0);
-            data << uint32_t(0);
-            data << uint32_t(0);
-            data << uint32_t(0);
-            data << uint64_t(0);
-            data << uint32_t(0);
-            for (uint8_t ench = SOCK_ENCHANTMENT_SLOT1; ench < BONUS_ENCHANTMENT_SLOT; ++ench)
-                data << uint32_t(0);
-            data << uint64_t(0);
-            data << uint32_t(0);
-            data << uint32_t(0);
-            data << uint32_t(0);
-            data << uint32_t(0);
-            data << uint32_t(0);
-            data << uint32_t(0);
-            continue;
-        }
-
-        ++itemCount;
-        if (const auto itemProperties = item->getItemProperties())
-        {
-            data << uint32_t(itemProperties->ItemId);
-            data << uint32_t(itemProperties->DisplayInfoID);
-            data << uint32_t(item->getStackCount());
-            data << uint32_t(item->hasFlags(ITEM_FLAG_WRAPPED) ? 1 : 0);
-
-            // Enchantment stuff
-            data << uint64_t(item->getGiftCreatorGuid());
-            data << uint32_t(item->getEnchantmentId(PERM_ENCHANTMENT_SLOT));
-            for (uint8_t ench = SOCK_ENCHANTMENT_SLOT1; ench < BONUS_ENCHANTMENT_SLOT; ++ench)
-                data << uint32_t(item->getEnchantmentId(ench));
-
-            data << uint64_t(item->getCreatorGuid()); // Item creator
-            data << uint32_t(item->getSpellCharges(0)); // Spell charges
-            data << uint32_t(item->getPropertySeed());
-            data << uint32_t(item->getRandomPropertiesId());
-            data << uint32_t(itemProperties->LockId);
-            data << uint32_t(item->getMaxDurability());
-            data << uint32_t(item->getDurability());
-        }
-    }
-#else
-    data << uint32_t(0);                  // unk
-    data << uint32_t(0);                  // unk
-    data << uint64_t(tradeData->getTradeMoney());
-    data << uint32_t(tradeData->getSpell());
-    data << uint32_t(TRADE_SLOT_COUNT);
-    data << uint32_t(0);                  // unk
-    data << uint8_t(tradeState ? 1 : 0);
-    data << uint32_t(TRADE_SLOT_COUNT);
-
-    uint8_t count = 0;
-    for (uint8_t i = 0; i < TRADE_SLOT_COUNT; ++i)
-    {
-        if (Item* item = tradeData->getTradeItem(TradeSlots(i)))
-            ++count;
-    }
-
-    data.writeBits(count, 22);
-
-    for (uint8_t i = 0; i < TRADE_SLOT_COUNT; ++i)
-    {
-        if (Item* item = tradeData->getTradeItem(TradeSlots(i)))
-        {
-            WoWGuid creatorGuid = item->getCreatorGuid();
-            WoWGuid giftCreatorGuid = item->getGiftCreatorGuid();
-
-            data.writeBit(giftCreatorGuid[7]);
-            data.writeBit(giftCreatorGuid[1]);
-            bool notWrapped = data.writeBit(!item->hasFlags(ITEM_FLAG_WRAPPED));     //wrapped
-            data.writeBit(giftCreatorGuid[3]);
-
-            if (notWrapped)
-            {
-                data.writeBit(creatorGuid[7]);
-                data.writeBit(creatorGuid[1]);
-                data.writeBit(creatorGuid[4]);
-                data.writeBit(creatorGuid[6]);
-                data.writeBit(creatorGuid[2]);
-                data.writeBit(creatorGuid[3]);
-                data.writeBit(creatorGuid[5]);
-                data.writeBit(item->getItemProperties()->LockId != 0);
-                data.writeBit(creatorGuid[0]);
-            }
-            data.writeBit(giftCreatorGuid[6]);
-            data.writeBit(giftCreatorGuid[4]);
-            data.writeBit(giftCreatorGuid[2]);
-            data.writeBit(giftCreatorGuid[0]);
-            data.writeBit(giftCreatorGuid[5]);
-        }
-    }
-
-    data.flushBits();
-
-    for (uint8_t i = 0; i < TRADE_SLOT_COUNT; ++i)
-    {
-        if (Item* item = tradeData->getTradeItem(TradeSlots(i)))
-        {
-            WoWGuid creatorGuid = item->getCreatorGuid();
-            WoWGuid giftCreatorGuid = item->getGiftCreatorGuid();
-
-            if (!item->hasFlags(ITEM_FLAG_WRAPPED))
-            {
-                data.WriteByteSeq(creatorGuid[1]);
-
-                data << uint32_t(item->getEnchantmentId(PERM_ENCHANTMENT_SLOT));
-                for (uint8_t enchant_slot = SOCK_ENCHANTMENT_SLOT1; enchant_slot < BONUS_ENCHANTMENT_SLOT; ++enchant_slot)
-                {
-                    data << uint32_t(item->getEnchantmentId(enchant_slot));
-                }
-
-                data << uint32_t(item->getMaxDurability());
-
-                data.WriteByteSeq(creatorGuid[6]);
-                data.WriteByteSeq(creatorGuid[2]);
-                data.WriteByteSeq(creatorGuid[7]);
-                data.WriteByteSeq(creatorGuid[4]);
-
-                data << uint32_t(item->getEnchantmentId(REFORGE_ENCHANTMENT_SLOT));
-                data << uint32_t(item->getDurability());
-                data << uint32_t(item->getRandomPropertiesId());
-
-                data.WriteByteSeq(creatorGuid[3]);
-
-                data << uint32_t(0);                      // unk
-
-                data.WriteByteSeq(creatorGuid[0]);
-
-                data << uint32_t(item->getSpellCharges(0));
-                data << uint32_t(item->getPropertySeed());
-
-                data.WriteByteSeq(creatorGuid[5]);
-            }
-
-            data.WriteByteSeq(giftCreatorGuid[6]);
-            data.WriteByteSeq(giftCreatorGuid[1]);
-            data.WriteByteSeq(giftCreatorGuid[7]);
-            data.WriteByteSeq(giftCreatorGuid[4]);
-
-            data << uint32_t(item->getItemProperties()->ItemId);
-
-            data.WriteByteSeq(giftCreatorGuid[0]);
-
-            data << uint32_t(item->getStackCount());
-
-            data.WriteByteSeq(giftCreatorGuid[5]);
-
-            data << uint8_t(i);                           // slot
-
-            data.WriteByteSeq(giftCreatorGuid[2]);
-            data.WriteByteSeq(giftCreatorGuid[3]);
-        }
-    }
-#endif
-
-    SendPacket(&data);
+    SmsgTradeStatusExtended managedPacket(tradeData, tradeState);
+    sendManagedPacket(managedPacket);
 }

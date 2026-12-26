@@ -1,14 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -29,18 +27,58 @@ namespace AscEmu::Packets
         {
         }
 
-    protected:
-        bool internalSerialise(WorldPacket& /*packet*/) override
+        bool deserialise(WorldPacket& packet) override
         {
-            return false;
+            if (packet.remaining() < expectedSize())
+                return false;
+
+            return internalDeserialise(packet);
+        }
+
+    protected:
+        size_t expectedSize() const override
+        {
+            if (m_protocol.expansion <= WoW::Expansion::_Cata)
+                return m_minimum_size;
+            else if (m_protocol.isMop())
+                return 5; // uint32 spellId + packed guid mask byte
+            return 0;
         }
 
         bool internalDeserialise(WorldPacket& packet) override
         {
-            uint64_t unpacked_guid;
-            packet >> unpacked_guid >> spellId;
-            guid.init(unpacked_guid);
-            return true;
+            if (m_protocol.expansion < WoW::Expansion::_Mop)
+            {
+                uint64_t unpacked_guid;
+                packet >> unpacked_guid >> spellId;
+                guid.init(unpacked_guid);
+                return true;
+            }
+            else if (m_protocol.isMop())
+            {
+                packet >> spellId;
+
+                guid[0] = packet.readBit();
+                guid[3] = packet.readBit();
+                guid[1] = packet.readBit();
+                guid[4] = packet.readBit();
+                guid[6] = packet.readBit();
+                guid[2] = packet.readBit();
+                guid[7] = packet.readBit();
+                guid[5] = packet.readBit();
+
+                packet.readByteSeq(guid[0]);
+                packet.readByteSeq(guid[5]);
+                packet.readByteSeq(guid[3]);
+                packet.readByteSeq(guid[4]);
+                packet.readByteSeq(guid[7]);
+                packet.readByteSeq(guid[2]);
+                packet.readByteSeq(guid[6]);
+                packet.readByteSeq(guid[1]);
+                return true;
+            }
+
+            return false;
         }
     };
 }

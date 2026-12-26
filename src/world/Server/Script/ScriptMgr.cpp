@@ -1,11 +1,10 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "ScriptMgr.hpp"
 
-#include "AEVersion.hpp"
 #include "WorldConf.h"
 #include "CreatureAIScript.hpp"
 #include "Management/GameEvent.hpp"
@@ -21,10 +20,11 @@ This file is released under the MIT license. See README-MIT for more information
 
 #include <fstream>
 
-#include <git_version.hpp>
+#include "BuildInfo.hpp"
 
 #include "AchievementScript.hpp"
-#include "DynLib.hpp"
+#include "Management/Achievements/AchievementTrees.hpp"
+#include "Platform/DynamicLibrary.hpp"
 #include "QuestScript.hpp"
 #include "Logging/Logger.hpp"
 #include "Management/GameEventMgr.hpp"
@@ -33,16 +33,6 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/ServerState.h"
 #include "Spell/Spell.hpp"
 #include "Spell/SpellInfo.hpp"
-
-#ifdef WIN32
-    #define LIBMASK ".dll";
-#else
-    #ifndef __APPLE__
-        #define LIBMASK ".so";
-    #else
-        #define LIBMASK ".dylib";
-    #endif
-#endif
 
 ScriptMgr::ScriptMgr() = default;
 ScriptMgr::~ScriptMgr() = default;
@@ -53,7 +43,6 @@ ScriptMgr& ScriptMgr::getInstance()
     return mInstance;
 }
 
-#ifdef FT_ACHIEVEMENTS
 bool ScriptMgr::callScriptedAchievementCriteriaCanComplete(uint32_t criteriaId, Player* player, Object* target) const
 {
     const auto achievementCriteriaScript = getAchievementCriteriaScript(criteriaId);
@@ -62,7 +51,6 @@ bool ScriptMgr::callScriptedAchievementCriteriaCanComplete(uint32_t criteriaId, 
 
     return achievementCriteriaScript->canCompleteCriteria(criteriaId, player, target);
 }
-#endif
 
 SpellCastResult ScriptMgr::callScriptedSpellCanCast(Spell* spell, uint32_t* parameter1, uint32_t* parameter2) const
 {
@@ -73,7 +61,7 @@ SpellCastResult ScriptMgr::callScriptedSpellCanCast(Spell* spell, uint32_t* para
     return spellScript->onCanCast(spell, parameter1, parameter2);
 }
 
-void ScriptMgr::callScriptedSpellAtStartCasting(Spell* spell)
+void ScriptMgr::callScriptedSpellAtStartCasting(Spell* spell) const
 {
     const auto spellScript = getSpellScript(spell->getSpellInfo()->getId());
     if (spellScript == nullptr)
@@ -82,7 +70,7 @@ void ScriptMgr::callScriptedSpellAtStartCasting(Spell* spell)
     spellScript->doAtStartCasting(spell);
 }
 
-void ScriptMgr::callScriptedSpellFilterTargets(Spell* spell, uint8_t effectIndex, std::vector<uint64_t>* effectTargets)
+void ScriptMgr::callScriptedSpellFilterTargets(Spell* spell, uint8_t effectIndex, std::vector<uint64_t>* effectTargets) const
 {
     const auto spellScript = getSpellScript(spell->getSpellInfo()->getId());
     if (spellScript == nullptr)
@@ -91,7 +79,7 @@ void ScriptMgr::callScriptedSpellFilterTargets(Spell* spell, uint8_t effectIndex
     spellScript->filterEffectTargets(spell, effectIndex, effectTargets);
 }
 
-void ScriptMgr::callScriptedSpellBeforeHit(Spell* spell, uint8_t effectIndex)
+void ScriptMgr::callScriptedSpellBeforeHit(Spell* spell, uint8_t effectIndex) const
 {
     const auto spellScript = getSpellScript(spell->getSpellInfo()->getId());
     if (spellScript == nullptr)
@@ -100,7 +88,7 @@ void ScriptMgr::callScriptedSpellBeforeHit(Spell* spell, uint8_t effectIndex)
     spellScript->doBeforeEffectHit(spell, effectIndex);
 }
 
-void ScriptMgr::callScriptedSpellAfterMiss(Spell* spell, Unit* unitTarget)
+void ScriptMgr::callScriptedSpellAfterMiss(Spell* spell, Unit* unitTarget) const
 {
     const auto spellScript = getSpellScript(spell->getSpellInfo()->getId());
     if (spellScript == nullptr)
@@ -136,16 +124,16 @@ SpellScriptCheckDummy ScriptMgr::callScriptedSpellOnDummyOrScriptedEffect(Spell*
     return spellScript->onDummyOrScriptedEffect(spell, effectIndex);
 }
 
-void ScriptMgr::callScriptedSpellAfterSpellEffect(Spell* spell, uint8_t effectIndex)
+void ScriptMgr::callScriptedSpellAfterSpellEffect(Spell* spell, uint8_t effectIndex, DamageInfo const& damageInfo) const
 {
     const auto spellScript = getSpellScript(spell->getSpellInfo()->getId());
     if (spellScript == nullptr)
         return;
 
-    spellScript->afterSpellEffect(spell, effectIndex);
+    spellScript->afterSpellEffect(spell, effectIndex, damageInfo);
 }
 
-void ScriptMgr::callScriptedAuraOnCreate(Aura* aur)
+void ScriptMgr::callScriptedAuraOnCreate(Aura* aur) const
 {
     const auto spellScript = getSpellScript(aur->getSpellId());
     if (spellScript == nullptr)
@@ -154,7 +142,7 @@ void ScriptMgr::callScriptedAuraOnCreate(Aura* aur)
     spellScript->onAuraCreate(aur);
 }
 
-void ScriptMgr::callScriptedAuraOnApply(Aura* aur)
+void ScriptMgr::callScriptedAuraOnApply(Aura* aur) const
 {
     const auto spellScript = getSpellScript(aur->getSpellId());
     if (spellScript == nullptr)
@@ -163,7 +151,7 @@ void ScriptMgr::callScriptedAuraOnApply(Aura* aur)
     spellScript->onAuraApply(aur);
 }
 
-void ScriptMgr::callScriptedAuraOnRemove(Aura* aur, AuraRemoveMode mode)
+void ScriptMgr::callScriptedAuraOnRemove(Aura* aur, AuraRemoveMode mode) const
 {
     const auto spellScript = getSpellScript(aur->getSpellId());
     if (spellScript == nullptr)
@@ -172,7 +160,7 @@ void ScriptMgr::callScriptedAuraOnRemove(Aura* aur, AuraRemoveMode mode)
     spellScript->onAuraRemove(aur, mode);
 }
 
-void ScriptMgr::callScriptedAuraOnRefreshOrGainNewStack(Aura* aur, uint32_t newStackCount, uint32_t oldStackCount)
+void ScriptMgr::callScriptedAuraOnRefreshOrGainNewStack(Aura* aur, uint32_t newStackCount, uint32_t oldStackCount) const
 {
     const auto spellScript = getSpellScript(aur->getSpellId());
     if (spellScript == nullptr)
@@ -208,7 +196,16 @@ SpellScriptExecuteState ScriptMgr::callScriptedAuraOnPeriodicTick(Aura* aur, Aur
     return spellScript->onAuraPeriodicTick(aur, aurEff, damage);
 }
 
-void ScriptMgr::callScriptedSpellProcCreate(SpellProc* spellProc, Object* obj)
+SpellScriptExecuteState ScriptMgr::callScriptedAuraOnAbsorb(Aura* aur, AuraEffectModifier* aurEff, uint32_t* absorbed, uint32_t* dmg, bool initialCheck) const
+{
+    const auto spellScript = getSpellScript(aur->getSpellId());
+    if (spellScript == nullptr)
+        return SpellScriptExecuteState::EXECUTE_NOT_HANDLED;
+
+    return spellScript->onAuraAbsorb(aur, aurEff, absorbed, dmg, initialCheck);
+}
+
+void ScriptMgr::callScriptedSpellProcCreate(SpellProc* spellProc, Object* obj) const
 {
     const auto spellScript = getSpellScript(spellProc->getSpell()->getId());
     if (spellScript == nullptr)
@@ -281,7 +278,7 @@ bool ScriptMgr::callScriptedSpellCanProcOnTriggered(SpellProc* spellProc, Unit* 
     return spellScript->canProcOnTriggered(spellProc, victim, castingSpell, triggeredFromAura);
 }
 
-SpellScriptExecuteState ScriptMgr::callScriptedSpellProcCastSpell(SpellProc* spellProc, Unit* caster, Unit* victim, Spell* spellToProc)
+SpellScriptExecuteState ScriptMgr::callScriptedSpellProcCastSpell(SpellProc* spellProc, Unit* caster, Unit* victim, Spell* spellToProc) const
 {
     const auto spellScript = getSpellScript(spellProc->getSpell()->getId());
     if (spellScript == nullptr)
@@ -290,7 +287,6 @@ SpellScriptExecuteState ScriptMgr::callScriptedSpellProcCastSpell(SpellProc* spe
     return spellScript->onCastProcSpell(spellProc, caster, victim, spellToProc);
 }
 
-#ifdef FT_ACHIEVEMENTS
 AchievementCriteriaScript* ScriptMgr::getAchievementCriteriaScript(uint32_t criteriaId) const
 {
     for (const auto& itr : _achievementCriteriaScripts)
@@ -302,8 +298,8 @@ AchievementCriteriaScript* ScriptMgr::getAchievementCriteriaScript(uint32_t crit
 
 void ScriptMgr::register_achievement_criteria_script(uint32_t criteriaId, AchievementCriteriaScript* acs)
 {
-    const auto criteriaEntry = sAchievementCriteriaStore.lookupEntry(criteriaId);
-    if (criteriaEntry == nullptr)
+    // the criteria of every version, the trees are loaded before the scripts
+    if (sAchievementTrees.getCriteria(criteriaId) == nullptr)
     {
         sLogger.failure("ScriptMgr tried to register a script for achievement criteria id {} but criteria does not exist!", criteriaId);
         return;
@@ -323,7 +319,6 @@ void ScriptMgr::register_achievement_criteria_script(uint32_t* criteriaIds, Achi
     for (uint32_t i = 0; criteriaIds[i] != 0; ++i)
         register_achievement_criteria_script(criteriaIds[i], acs);
 }
-#endif
 
 SpellScript* ScriptMgr::getSpellScript(uint32_t spellId) const
 {
@@ -414,7 +409,7 @@ void ScriptMgr::_register_spell_script(uint32_t spellId, SpellScript* ss)
 
 struct ScriptingEngine_dl
 {
-    std::unique_ptr<Arcemu::DynLib> dl = nullptr;
+    std::unique_ptr<AscEmu::Platform::DynamicLibrary> dl = nullptr;
     exp_script_register InitializeCall = nullptr;
     uint32_t Type = 0;
 };
@@ -426,44 +421,49 @@ void ScriptMgr::LoadScripts()
     std::string modulePath = PREFIX;
     modulePath += '/';
 
-    std::string libMask = LIBMASK;
-
     std::vector<ScriptingEngine_dl> scriptingEngineDls;
 
     uint32_t dllCount = 0;
 
-    auto directoryContentMap = Util::getDirectoryContent(modulePath, libMask);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(modulePath, ec))
+    {
+        sLogger.info("ScriptMgr : Modules directory not found, skipping external scripts.");
+        return;
+    }
+
+    auto directoryContentMap = Util::getDirectoryContent(modulePath);
     for (const auto content : directoryContentMap)
     {
         std::stringstream loadMessageStream;
         auto fileName = modulePath + content.second;
-        auto dynLib = std::make_unique<Arcemu::DynLib>(fileName.c_str());
+        auto dynLib = std::make_unique<AscEmu::Platform::DynamicLibrary>(fileName.c_str());
 
-        loadMessageStream << dynLib->GetName() << " : ";
+        loadMessageStream << dynLib->path().filename().string() << " : ";
 
-        if (!dynLib->Load())
+        if (!dynLib->load())
         {
-            loadMessageStream << "ERROR: Cannot open library.";
+            loadMessageStream << "ERROR: Cannot open library: " << dynLib->lastError();
             sLogger.failure(loadMessageStream.str());
             continue;
         }
 
-        auto serverStateCall = reinterpret_cast<exp_set_serverstate_singleton>(dynLib->GetAddressForSymbol("_exp_set_serverstate_singleton"));
+        const auto serverStateCall = dynLib->symbol<exp_set_serverstate_singleton>("_exp_set_serverstate_singleton");
         if (!serverStateCall)
         {
-            loadMessageStream << "ERROR: Cannot find set_serverstate_call function.";
+            loadMessageStream << "ERROR: Cannot find set_serverstate_call function: " << dynLib->lastError();
             sLogger.failure(loadMessageStream.str());
             continue;
         }
 
         serverStateCall(ServerState::instance());
 
-        auto versionCall = reinterpret_cast<exp_get_version>(dynLib->GetAddressForSymbol("_exp_get_version"));
-        auto registerCall = reinterpret_cast<exp_script_register>(dynLib->GetAddressForSymbol("_exp_script_register"));
-        auto typeCall = reinterpret_cast<exp_get_script_type>(dynLib->GetAddressForSymbol("_exp_get_script_type"));
+        const auto versionCall = dynLib->symbol<exp_get_version>("_exp_get_version");
+        const auto registerCall = dynLib->symbol<exp_script_register>("_exp_script_register");
+        const auto typeCall = dynLib->symbol<exp_get_script_type>("_exp_get_script_type");
         if (!versionCall || !registerCall || !typeCall)
         {
-            loadMessageStream << "ERROR: Cannot find version functions.";
+            loadMessageStream << "ERROR: Cannot find required script export functions: " << dynLib->lastError();
             sLogger.failure(loadMessageStream.str());
             continue;
         }
@@ -471,14 +471,14 @@ void ScriptMgr::LoadScripts()
         std::string dllVersion = versionCall();
         uint32_t scriptType = typeCall();
 
-        if (dllVersion != AE_BUILD_HASH)
+        if (dllVersion != BuildInfo::hash)
         {
-            loadMessageStream << "ERROR: Version mismatch.";
+            loadMessageStream << "ERROR: Version mismatch. Expected " << BuildInfo::hash << ", got " << dllVersion << ".";
             sLogger.failure(loadMessageStream.str());
             continue;
         }
 
-        loadMessageStream << std::string(AE_BUILD_HASH) << " : ";
+        loadMessageStream << dllVersion << " : ";
 
         if ((scriptType & SCRIPT_TYPE_SCRIPT_ENGINE) != 0)
         {
@@ -532,10 +532,8 @@ void ScriptMgr::UnloadScripts()
         delete *itr;
     _questscripts.clear();
 
-#ifdef FT_ACHIEVEMENTS
     for (auto itr = _achievementCriteriaScripts.begin(); itr != _achievementCriteriaScripts.end();)
         itr = _achievementCriteriaScripts.erase(itr);
-#endif
 
     for (auto itr = _spellScripts.begin(); itr != _spellScripts.end();)
         itr = _spellScripts.erase(itr);
@@ -667,14 +665,12 @@ void ScriptMgr::register_dummy_aura(uint32_t entry, exp_handle_dummy_aura callba
     SpellInfo const* sp = sSpellMgr.getSpellInfo(entry);
     if (sp == nullptr)
     {
-        sLogger.debugFlag(AscEmu::Logging::LF_SPELL, "ScriptMgr tried to register a dummy aura handler for invalid Spell ID: {}.", entry);
+        sLogger.debugSpell("ScriptMgr tried to register a dummy aura handler for invalid Spell ID: {}.", entry);
         return;
     }
 
-#if VERSION_STRING >= TBC
-    if (!sp->hasEffectApplyAuraName(SPELL_AURA_DUMMY) && !sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_TRIGGER_DUMMY))
-        sLogger.debugFlag(AscEmu::Logging::LF_SPELL, "ScriptMgr registered a dummy aura handler for Spell ID: {} ({}), but spell has no dummy aura!", entry, sp->getName());
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) && !sp->hasEffectApplyAuraName(SPELL_AURA_DUMMY) && !sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_TRIGGER_DUMMY))
+        sLogger.debugSpell("ScriptMgr registered a dummy aura handler for Spell ID: {} ({}), but spell has no dummy aura!", entry, sp->getName());
 
     _auras.insert(HandleDummyAuraMap::value_type(entry, callback));
 }
@@ -683,19 +679,19 @@ void ScriptMgr::register_dummy_spell(uint32_t entry, exp_handle_dummy_spell call
 {
     if (_spells.contains(entry))
     {
-        sLogger.debugFlag(AscEmu::Logging::LF_SPELL, "ScriptMgr tried to register a script for Spell ID: {} but this spell has already one", entry);
+        sLogger.debugSpell("ScriptMgr tried to register a script for Spell ID: {} but this spell has already one.", entry);
         return;
     }
 
     SpellInfo const* sp = sSpellMgr.getSpellInfo(entry);
     if (sp == nullptr)
     {
-        sLogger.debugFlag(AscEmu::Logging::LF_SPELL, "ScriptMgr tried to register a dummy handler for invalid Spell ID: {}.", entry);
+        sLogger.debugSpell("ScriptMgr tried to register a dummy handler for invalid Spell ID: {}.", entry);
         return;
     }
 
     if (!sp->hasEffect(SPELL_EFFECT_DUMMY) && !sp->hasEffect(SPELL_EFFECT_SCRIPT_EFFECT) && !sp->hasEffect(SPELL_EFFECT_SEND_EVENT))
-        sLogger.debugFlag(AscEmu::Logging::LF_SPELL_EFF, "ScriptMgr registered a dummy handler for Spell ID: {} ({}), but spell has no dummy/script/send event effect!", entry, sp->getName());
+        sLogger.debugSpellEffect("ScriptMgr registered a dummy handler for Spell ID: {} ({}), but spell has no dummy/script/send event effect!", entry, sp->getName());
 
     _spells.insert(HandleDummySpellMap::value_type(entry, callback));
 }
@@ -738,16 +734,20 @@ void ScriptMgr::register_instance_script(uint32_t pMapId, exp_create_instance_ai
     mInstances.insert(InstanceCreateMap::value_type(pMapId, pCallback));
 }
 
-void ScriptMgr::register_creature_script(uint32_t* entries, exp_create_creature_ai callback)
+void ScriptMgr::registerCreatureScript(std::span<const uint32_t> entries, exp_create_creature_ai callback)
 {
-    for (uint32_t y = 0; entries[y] != 0; ++y)
-        register_creature_script(entries[y], callback);
+    for (uint32_t entry : entries)
+    {
+        register_creature_script(entry, callback);
+    }
 }
 
-void ScriptMgr::register_gameobject_script(uint32_t* entries, exp_create_gameobject_ai callback)
+void ScriptMgr::registerGameobjectScript(std::span<const uint32_t> entries, exp_create_gameobject_ai callback)
 {
-    for (uint32_t y = 0; entries[y] != 0; ++y)
-        register_gameobject_script(entries[y], callback);
+    for (uint32_t entry : entries)
+    {
+        register_gameobject_script(entry, callback);
+    }
 }
 
 void ScriptMgr::register_dummy_aura(uint32_t* entries, exp_handle_dummy_aura callback)
@@ -774,19 +774,19 @@ void ScriptMgr::register_script_effect(uint32_t entry, exp_handle_script_effect 
 
     if (itr != SpellScriptEffects.end())
     {
-        sLogger.debugFlag(AscEmu::Logging::LF_SPELL_EFF, "ScriptMgr tried to register more than 1 script effect handlers for Spell {}", entry);
+        sLogger.debugSpellEffect("ScriptMgr tried to register more than 1 script effect handlers for Spell {}.", entry);
         return;
     }
 
     SpellInfo const* sp = sSpellMgr.getSpellInfo(entry);
     if (sp == nullptr)
     {
-        sLogger.debugFlag(AscEmu::Logging::LF_SPELL_EFF, "ScriptMgr tried to register a script effect handler for invalid Spell {}.", entry);
+        sLogger.debugSpellEffect("ScriptMgr tried to register a script effect handler for invalid Spell {}.", entry);
         return;
     }
 
     if (!sp->hasEffect(SPELL_EFFECT_SCRIPT_EFFECT) && !sp->hasEffect(SPELL_EFFECT_SEND_EVENT))
-        sLogger.debugFlag(AscEmu::Logging::LF_SPELL_EFF, "ScriptMgr registered a script effect handler for Spell ID: {} ({}), but spell has no scripted effect!", entry, sp->getName());
+        sLogger.debugSpellEffect("ScriptMgr registered a script effect handler for Spell ID: {} ({}), but spell has no scripted effect!", entry, sp->getName());
 
     SpellScriptEffects.insert(std::pair< uint32_t, exp_handle_script_effect >(entry, callback));
 }
@@ -919,15 +919,9 @@ void ScriptMgr::register_creature_gossip(uint32_t entry, GossipScript* script)
 
     const auto itr = creaturegossip_.find(entry);
     if (itr == creaturegossip_.end())
-    {
         creaturegossip_.insert(std::make_pair(entry, script));
-        // keeping track of all created gossips to delete them all on shutdown
-        _customgossipscripts.insert(script);
-    }
-    else
-    {
-        delete script;
-    }
+
+    _customgossipscripts.insert(script);
 }
 
 bool ScriptMgr::has_creature_gossip(uint32_t entry) const
@@ -1006,46 +1000,40 @@ GossipScript* ScriptMgr::get_item_gossip(uint32_t entry) const
 
 void ScriptMgr::ReloadScriptEngines()
 {
-    // for all scripting engines that allow reloading, assuming there will be new scripting engines.
-    exp_get_script_type version_function;
-    exp_engine_reload engine_reloadfunc;
-
-    for (DynamicLibraryMap::iterator itr = dynamiclibs.begin(); itr != dynamiclibs.end(); ++itr)
+    for (const auto& dl : dynamiclibs)
     {
-        const auto& dl = *itr;
-
-        version_function = reinterpret_cast<exp_get_script_type>(dl->GetAddressForSymbol("_exp_get_script_type"));
-        if (version_function == nullptr)
+        if (dl == nullptr || !dl->isLoaded())
             continue;
 
-        if ((version_function() & SCRIPT_TYPE_SCRIPT_ENGINE) != 0)
-        {
-            engine_reloadfunc = reinterpret_cast<exp_engine_reload>(dl->GetAddressForSymbol("_export_engine_reload"));
-            if (engine_reloadfunc != nullptr)
-                engine_reloadfunc();
-        }
+        const auto typeCall = dl->symbol<exp_get_script_type>("_exp_get_script_type");
+        if (typeCall == nullptr)
+            continue;
+
+        if ((typeCall() & SCRIPT_TYPE_SCRIPT_ENGINE) == 0)
+            continue;
+
+        const auto reloadCall = dl->symbol<exp_engine_reload>("_export_engine_reload");
+        if (reloadCall != nullptr)
+            reloadCall();
     }
 }
 
 void ScriptMgr::UnloadScriptEngines()
 {
-    // for all scripting engines that allow unloading, assuming there will be new scripting engines.
-    exp_get_script_type version_function;
-    exp_engine_unload engine_unloadfunc;
-
-    for (DynamicLibraryMap::iterator itr = dynamiclibs.begin(); itr != dynamiclibs.end(); ++itr)
+    for (const auto& dl : dynamiclibs)
     {
-        const auto& dl = *itr;
-
-        version_function = reinterpret_cast<exp_get_script_type>(dl->GetAddressForSymbol("_exp_get_script_type"));
-        if (version_function == nullptr)
+        if (dl == nullptr || !dl->isLoaded())
             continue;
 
-        if ((version_function() & SCRIPT_TYPE_SCRIPT_ENGINE) != 0)
-        {
-            engine_unloadfunc = reinterpret_cast<exp_engine_unload>(dl->GetAddressForSymbol("_exp_engine_unload"));
-            if (engine_unloadfunc != nullptr)
-                engine_unloadfunc();
-        }
+        const auto typeCall = dl->symbol<exp_get_script_type>("_exp_get_script_type");
+        if (typeCall == nullptr)
+            continue;
+
+        if ((typeCall() & SCRIPT_TYPE_SCRIPT_ENGINE) == 0)
+            continue;
+
+        const auto unloadCall = dl->symbol<exp_engine_unload>("_exp_engine_unload");
+        if (unloadCall != nullptr)
+            unloadCall();
     }
 }

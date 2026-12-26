@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -18,11 +18,13 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/WorldSession.h"
 #include "Server/WorldSessionLog.hpp"
 #include "Server/Packets/SmsgArenaError.h"
-#include "Server/Packets/CmsgBattlemasterJoin.h"
+#include "Server/Packets/SmsgBattlefieldList.h"
+#include "Server/Packets/SmsgBattlefieldStatusFailed.h"
 #include "Server/Packets/SmsgGroupJoinedBattleground.h"
 #include "Server/Packets/SmsgBattlefieldStatus.h"
 #include "Storage/WorldStrings.h"
 #include "Utilities/Random.hpp"
+#include "Utilities/Util.hpp"
 
 using namespace AscEmu::Packets;
 
@@ -38,8 +40,7 @@ void BattlegroundManager::initialize()
 
     sEventMgr.AddEvent(this, &BattlegroundManager::eventQueueUpdate, EVENT_BATTLEGROUND_QUEUE_UPDATE, 15000, 0, 0);
 
-    for (auto& m_instance : m_instances)
-        m_instance.clear();
+    m_instances.clear();
 }
 
 void BattlegroundManager::registerBgFactory(uint32_t map, BattlegroundFactoryMethod method)
@@ -70,228 +71,108 @@ void BattlegroundManager::registerMapForBgType(uint32_t type, uint32_t map)
     m_bgMaps[type] = map;
 }
 
-#if VERSION_STRING <= WotLK
-void BattlegroundManager::handleBattlegroundListPacket(WorldSession* session, uint32_t battlegroundType, uint8_t from)
+void BattlegroundManager::handleBattlegroundListPacket(WoWGuid& wowGuid, WorldSession* session, uint32_t battlegroundType, uint8_t from)
 {
-
-    WorldPacket data(SMSG_BATTLEFIELD_LIST, 18);
-
-#if VERSION_STRING == WotLK
-    // Send 0 instead of GUID when using the BG UI instead of Battlemaster
-    if (from == 0)
-        data << uint64_t(session->GetPlayer()->getGuid());
-    else
-        data << uint64_t(0);
-
-    data << from;
-    data << uint32_t(battlegroundType);                                     // typeid
-
-    data << uint8_t(0);                                                     // unk
-    data << uint8_t(0);                                                     // unk
-
-    // Rewards
-    data << uint8_t(0);                                                     // 3.3.3 hasWin
-    data << uint32_t(0);                                                    // 3.3.3 winHonor
-    data << uint32_t(0);                                                    // 3.3.3 winArena
-    data << uint32_t(0);                                                    // 3.3.3 lossHonor
-
-    uint8_t isRandom = battlegroundType == BattlegroundDef::TYPE_RANDOM;
-    data << uint8_t(isRandom);                                              // 3.3.3 isRandom
-
-    // Random bgs
-    if (isRandom == 1)
-    {
-        auto hasWonRbgToday = session->GetPlayer()->hasWonRbgToday();
-        uint32_t honorPointsForWinning, honorPointsForLosing, arenaPointsForWinning, arenaPointsForLosing;
-
-        session->GetPlayer()->fillRandomBattlegroundReward(true, honorPointsForWinning, arenaPointsForWinning);
-        session->GetPlayer()->fillRandomBattlegroundReward(false, honorPointsForLosing, arenaPointsForLosing);
-
-        // rewards
-        data << uint8_t(hasWonRbgToday);
-        data << uint32_t(honorPointsForWinning);
-        data << uint32_t(arenaPointsForWinning);
-        data << uint32_t(honorPointsForLosing);
-    }
-
-    if (Battleground::isTypeArena(battlegroundType))
-    {
-        data << uint32_t(0);
-        session->SendPacket(&data);
-        return;
-    }
-
-    if (battlegroundType >= BATTLEGROUND_NUM_TYPES) // VLack: Nasty hackers might try to abuse this packet to crash us...
+    // from Cata on the client requests the list right after login, its standard addons need 5 seconds
+    const bool levelGroups = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata);
+    if (levelGroups && session->m_currMsTime - session->m_loginTime < 5 * 1000)
         return;
 
-    uint32_t Count = 0;
-    const size_t pos = data.wpos();
+    if (!isValidBattlegroundType(battlegroundType))
+        return;
 
-    data << uint32_t(0); // Count
+    SmsgBattlefieldList managedPacket;
+    managedPacket.playerGuid = session->GetPlayer()->getGuid();
+    managedPacket.guid = wowGuid;
+    managedPacket.from = from;
+    managedPacket.battlegroundType = battlegroundType;
+    managedPacket.minLevel = 10;
+    managedPacket.maxLevel = static_cast<uint8_t>(worldConfig.player.playerLevelCap);
 
-    // Append the battlegrounds
-    std::lock_guard instanceLock(m_instanceLock);
-    for (auto itr : m_instances[battlegroundType])
+    if (battlegroundType == BattlegroundDef::TYPE_RANDOM)
     {
-        if (itr.second->CanPlayerJoin(session->GetPlayer(), battlegroundType) && !itr.second->hasEnded())
-        {
-            data << uint32_t(itr.first);
-            ++Count;
-        }
+        managedPacket.hasWonRbgToday = session->GetPlayer()->hasWonRbgToday();
+        uint32_t arenaPointsForLosing;
+
+        session->GetPlayer()->fillRandomBattlegroundReward(true, managedPacket.honorPointsForWinning, managedPacket.arenaPointsForWinning);
+        session->GetPlayer()->fillRandomBattlegroundReward(false, managedPacket.honorPointsForLosing, arenaPointsForLosing);
     }
 
-    data.put<uint32_t>(pos, Count);
-#elif VERSION_STRING <= TBC
-
-    data << uint64_t(session->GetPlayer()->getGuid());
-    data << uint32_t(battlegroundType);
-
-    if (Battleground::isTypeArena(battlegroundType))
+    // up to WotLK arenas have no instance list, from Cata on the list is bound to the level group
+    if (levelGroups || !Battleground::isTypeArena(battlegroundType))
     {
-        data << uint8_t(5);
-        data << uint32_t(0);
-    }
-    else
-    {
-        data << uint8_t(0);
-
-        if (battlegroundType >= BATTLEGROUND_NUM_TYPES) // VLack: Nasty hackers might try to abuse this packet to crash us...
-            return;
-
-        uint32_t Count = 0;
-        const size_t pos = data.wpos();
-
-        data << uint32_t(0); // Count
-
-        // Append the battlegrounds
         std::lock_guard instanceLock(m_instanceLock);
         for (auto itr : m_instances[battlegroundType])
         {
-            if (itr.second->CanPlayerJoin(session->GetPlayer(), battlegroundType) && !itr.second->hasEnded())
-            {
-                data << uint32_t(itr.first);
-                ++Count;
-            }
-        }
-
-        data.put<uint32_t>(pos, Count);
-    }
-#endif
-
-    session->SendPacket(&data);
-}
-#else
-void BattlegroundManager::handleBattlegroundListPacket(WoWGuid& wowGuid, WorldSession* session, uint32_t battlegroundType)
-{
-    // Zyres: For some reason client requests bg list on login after reaching level 10
-    // patiently wait 5 seconds after login. This issue is located in the client standard addons.
-    if (session->m_currMsTime - session->m_loginTime < 5 * 1000)
-        return;
-
-    std::vector<uint32_t> _bgList;
-
-    std::lock_guard instanceLock(m_instanceLock);
-    for (auto itr : m_instances[battlegroundType])
-    {
-        if (itr.second->CanPlayerJoin(session->GetPlayer(), battlegroundType) && !itr.second->hasEnded())
-        {
-            if (session->GetPlayer()->getLevelGrouping() != itr.second->getLevelGroup())
+            if (!itr.second->CanPlayerJoin(session->GetPlayer(), battlegroundType) || itr.second->hasEnded())
                 continue;
-            _bgList.push_back(itr.second->getId());
+
+            if (levelGroups && session->GetPlayer()->getLevelGrouping() != itr.second->getLevelGroup())
+                continue;
+
+            managedPacket.bgInstanceIds.push_back(itr.first);
         }
     }
 
-    WorldPacket data(SMSG_BATTLEFIELD_LIST, 38 + _bgList.size());
-
-    data << int32_t(0);
-    data << int32_t(0);
-    data << int32_t(0);
-    data << int32_t(battlegroundType);
-    data << int32_t(0);
-    data << int32_t(0);
-    data << int32_t(0);
-    data << uint8_t(80);
-    data << uint8_t(10);
-
-    data.writeBit(wowGuid[0]);
-    data.writeBit(wowGuid[1]);
-    data.writeBit(wowGuid[7]);
-    data.writeBit(0);
-    data.writeBit(0);
-    data.writeBits(_bgList.size(), 24);
-    data.writeBit(wowGuid[6]);
-    data.writeBit(wowGuid[4]);
-    data.writeBit(wowGuid[2]);
-    data.writeBit(wowGuid[3]);
-    data.writeBit(1);
-    data.writeBit(wowGuid[5]);
-    data.writeBit(0);
-    data.flushBits();
-
-    data.WriteByteSeq(wowGuid[6]);
-    data.WriteByteSeq(wowGuid[1]);
-    data.WriteByteSeq(wowGuid[7]);
-    data.WriteByteSeq(wowGuid[5]);
-
-    for (int32_t bgId : _bgList)
-        data << int32_t(bgId);
-
-    data.WriteByteSeq(wowGuid[0]);
-    data.WriteByteSeq(wowGuid[2]);
-    data.WriteByteSeq(wowGuid[4]);
-    data.WriteByteSeq(wowGuid[3]);
-
-    session->SendPacket(&data);
+    session->sendManagedPacket(managedPacket);
 }
-#endif
 
-void BattlegroundManager::handleBattlegroundJoin(WorldSession* session, WorldPacket& packet)
+void BattlegroundManager::handleBattlegroundJoin(WorldSession* session, uint32_t bgType, uint32_t instanceId, bool asGroup)
 {
     Player* plr = session->GetPlayer();
     const uint32_t pguid = plr->getGuidLow();
     const uint32_t lgroup = plr->getLevelGrouping();
 
-    CmsgBattlemasterJoin srlPacket;
-    if (!srlPacket.deserialise(packet))
-        return;
-
-    if (srlPacket.bgType == BattlegroundDef::TYPE_RANDOM)
+    if (bgType == BattlegroundDef::TYPE_RANDOM)
         plr->setIsQueuedForRbg(true);
     else
         plr->setIsQueuedForRbg(false);
 
-    if (srlPacket.bgType >= BATTLEGROUND_NUM_TYPES || srlPacket.bgType == 0 || m_bgMaps.find(srlPacket.bgType) == m_bgMaps.end() && srlPacket.bgType != BattlegroundDef::TYPE_RANDOM)
+    if (!isValidBattlegroundType(bgType))
     {
-        sCheatLog.writefromsession(session, "tried to crash the server by joining battleground that does not exist (0)");
+        // 6.x+ clients pick from their own battleground list, an entry the server has no map for is no cheat
+        if (session->getClientProtocol().expansion >= WoW::Expansion::_WoD)
+        {
+            session->systemMessage("This battleground is not available.");
+            return;
+        }
+
+        sCheatLog.writefromsession(session, "Attempted to join invalid battleground type: {}.", bgType);
         plr->softDisconnect();
         return;
     }
 
-    if (srlPacket.instanceId)
+    if (instanceId)
     {
         // We haven't picked the first instance. This means we've specified an instance to join
         std::lock_guard instanceLock(m_instanceLock);
 
-        const auto itr = m_instances[srlPacket.bgType].find(srlPacket.instanceId);
-        if (itr == m_instances[srlPacket.bgType].end())
+        const auto itr = m_instances[bgType].find(instanceId);
+        if (itr == m_instances[bgType].end())
         {
-            session->systemMessage(session->LocalizedWorldSrv(SS_JOIN_INVALID_INSTANCE));
+            session->systemMessage(session->localizedWorldSrv(SS_JOIN_INVALID_INSTANCE));
             return;
         }
     }
 
+    if (asGroup)
+    {
+        handleBattlegroundGroupJoin(session, bgType, instanceId);
+        return;
+    }
+
     // Queue him!
     std::lock_guard queueLock(m_queueLock);
-    m_queuedPlayers[srlPacket.bgType][lgroup].push_back(pguid);
-    sLogger.info("BattlegroundManager : Player {} is now in battleground queue for instance {}", session->GetPlayer()->getGuidLow(), srlPacket.instanceId + 1);
+    m_queuedPlayers[bgType][lgroup].push_back(pguid);
+    sLogger.info("BattlegroundManager : Player {} is now in battleground queue for instance {}", session->GetPlayer()->getGuidLow(), instanceId + 1);
 
     plr->setIsQueuedForBg(true);
-    plr->setQueuedBgInstanceId(srlPacket.instanceId);
-    plr->setBgQueueType(srlPacket.bgType);
+    plr->setQueuedBgInstanceId(instanceId);
+    plr->setBgQueueType(bgType);
 
     plr->setBGEntryPoint(plr->GetPositionX(), plr->GetPositionY(), plr->GetPositionZ(), plr->GetOrientation(), plr->GetMapId(), plr->GetInstanceID());
 
-    sendBattlefieldStatus(plr, BattlegroundDef::STATUS_INQUEUE, srlPacket.bgType, srlPacket.instanceId, 0, m_bgMaps[srlPacket.bgType], 0);
+    sendBattlefieldStatus(plr, BattlegroundDef::STATUS_INQUEUE, bgType, instanceId, 0, m_bgMaps[bgType], 0);
 }
 
 void ErasePlayerFromList(uint32_t guid, std::list<uint32_t>* l)
@@ -339,57 +220,29 @@ void BattlegroundManager::handleGetBattlegroundQueueCommand(WorldSession* sessio
 
     bool foundSomething = false;
 
-    for (uint32_t _bgType = 0; _bgType < BATTLEGROUND_NUM_TYPES; ++_bgType)
+    for (const auto& [_bgType, levelGroups] : m_queuedPlayers)
     {
         for (uint8_t _levelGroup = 0; _levelGroup < BattlegroundDef::MAX_LEVEL_GROUP; ++_levelGroup)
         {
-            if (m_queuedPlayers[_bgType][_levelGroup].empty())
+            const auto& playerQueue = levelGroups[_levelGroup];
+            if (playerQueue.empty())
                 continue;
 
             foundSomething = true;
 
-            ss << session->LocalizedWorldSrv(GetBattlegroundCaption(static_cast<BattlegroundDef::Types>(_bgType)));
+            ss << session->localizedWorldSrv(GetBattlegroundCaption(static_cast<BattlegroundDef::Types>(_bgType)));
 
-            switch (_levelGroup)
-            {
-                case 0:
-                    ss << " (<10)";
-                    break;
-                case 1:
-                    ss << " (<20)";
-                    break;
-                case 2:
-                    ss << " (<30)";
-                    break;
-                case 3:
-                    ss << " (<40)";
-                    break;
-                case 4:
-                    ss << " (<50)";
-                    break;
-                case 5:
-                    ss << " (<60)";
-                    break;
-                case 6:
-                    ss << " (<70)";
-                    break;
-                case 7:
-                    ss << " (<80)";
-                    break;
-            }
+            ss << " (<" << ((_levelGroup + 1) * 10) << ")";
 
-            ss << ": ";
-
-            ss << static_cast<uint32_t>(m_queuedPlayers[_bgType][_levelGroup].size()) << " players queued";
+            ss << ": " << static_cast<uint32_t>(playerQueue.size()) << " players queued";
 
             if (!Battleground::isTypeArena(_bgType))
             {
                 int ally = 0, horde = 0;
 
-                for (auto it3 = m_queuedPlayers[_bgType][_levelGroup].begin(); it3 != m_queuedPlayers[_bgType][_levelGroup].end();)
+                for (const uint32_t playerGuid : playerQueue)
                 {
-                    auto it4 = it3++;
-                    Player* plr = sObjectMgr.getPlayer(*it4);
+                    Player* plr = sObjectMgr.getPlayer(playerGuid);
                     if (!plr || plr->getLevelGrouping() != _levelGroup)
                         continue;
 
@@ -401,33 +254,35 @@ void BattlegroundManager::handleGetBattlegroundQueueCommand(WorldSession* sessio
 
                 ss << " (Alliance: " << ally << " Horde: " << horde;
 
-                if (static_cast<int>(m_queuedPlayers[_bgType][_levelGroup].size()) > ally + horde)
-                    ss << " Unknown: " << static_cast<int>(m_queuedPlayers[_bgType][_levelGroup].size()) - ally - horde;
+                if (static_cast<int>(playerQueue.size()) > ally + horde)
+                    ss << " Unknown: " << static_cast<int>(playerQueue.size()) - ally - horde;
 
                 ss << ")";
             }
 
-            session->SystemMessage(ss.str().c_str());
-            ss.rdbuf()->str("");
-        }
-
-        if (Battleground::isTypeArena(_bgType))
-        {
-            if (!m_queuedGroups[_bgType].empty())
-            {
-                foundSomething = true;
-
-                ss << session->LocalizedWorldSrv(GetBattlegroundCaption(static_cast<BattlegroundDef::Types>(_bgType))) << " (rated): ";
-                ss << static_cast<uint32_t>(m_queuedGroups[_bgType].size()) << " groups queued";
-
-                session->SystemMessage(ss.str().c_str());
-                ss.rdbuf()->str("");
-            }
+            session->systemMessage(ss.str().c_str());
+            ss.str("");
+            ss.clear();
         }
     }
 
+    for (const auto& [_bgType, groupQueue] : m_queuedGroups)
+    {
+        if (!Battleground::isTypeArena(_bgType) || groupQueue.empty())
+            continue;
+
+        foundSomething = true;
+
+        ss << session->localizedWorldSrv(GetBattlegroundCaption(static_cast<BattlegroundDef::Types>(_bgType))) << " (rated): ";
+        ss << static_cast<uint32_t>(groupQueue.size()) << " groups queued";
+
+        session->systemMessage(ss.str().c_str());
+        ss.str("");
+        ss.clear();
+    }
+
     if (!foundSomething)
-        session->SystemMessage("There's nobody queued.");
+        session->systemMessage("There's nobody queued.");
 }
 
 void BattlegroundManager::eventQueueUpdate()
@@ -435,7 +290,7 @@ void BattlegroundManager::eventQueueUpdate()
     this->eventQueueUpdate(false);
 }
 
-uint32_t BattlegroundManager::getArenaGroupQInfo(Group* group, uint8_t type, uint32_t* averageRating)
+uint32_t BattlegroundManager::getArenaGroupQInfo(Group* group, uint32_t type, uint32_t* averageRating)
 {
     uint32_t count = 0;
     uint32_t rating = 0;
@@ -447,7 +302,23 @@ uint32_t BattlegroundManager::getArenaGroupQInfo(Group* group, uint8_t type, uin
     if (leader == nullptr)
         return 0;
 
-    const auto arenaTeam = leader->getArenaTeam(type - BattlegroundDef::TYPE_ARENA_2V2);
+    uint8_t arenaSlot = 0;
+    switch (type)
+    {
+        case BattlegroundDef::TYPE_ARENA_2V2:
+            arenaSlot = 0;
+            break;
+        case BattlegroundDef::TYPE_ARENA_3V3:
+            arenaSlot = 1;
+            break;
+        case BattlegroundDef::TYPE_ARENA_5V5:
+            arenaSlot = 2;
+            break;
+        default:
+            return 0;
+    }
+
+    const auto arenaTeam = leader->getArenaTeam(arenaSlot);
     if (arenaTeam == nullptr)
         return 0;
 
@@ -455,7 +326,7 @@ uint32_t BattlegroundManager::getArenaGroupQInfo(Group* group, uint8_t type, uin
     {
         if (Player* member = sObjectMgr.getPlayer(groupMember->guid))
         {
-            if (arenaTeam == member->getArenaTeam(type - BattlegroundDef::TYPE_ARENA_2V2))
+            if (arenaTeam == member->getArenaTeam(arenaSlot))
             {
                 if (const auto arenaTeamMember = arenaTeam->getMemberByGuid(member->getGuidLow()))
                 {
@@ -498,9 +369,11 @@ void BattlegroundManager::addGroupToArena(Battleground* battleground, Group* gro
     }
 }
 
-int BattlegroundManager::createArenaType(uint8_t type, Group* group1, Group* group2)
+int BattlegroundManager::createArenaType(uint32_t type, Group* group1, Group* group2)
 {
-    const auto arena = dynamic_cast<Arena*>(createInstance(type, BattlegroundDef::LEVEL_GROUP_70));
+    const uint32_t maxLevelGroup = Player::getLevelGrouping(worldConfig.player.playerLevelCap);
+    const auto arena = dynamic_cast<Arena*>(createInstance(type, maxLevelGroup));
+
     if (arena == nullptr)
     {
         sLogger.failure("{} ({}): Couldn't create Arena Instance", __FILE__, __LINE__);
@@ -575,13 +448,14 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
     std::queue<uint32_t> teams[MAX_PLAYER_TEAMS];
 
     std::lock_guard queueLock(m_queueLock);
-    std::lock_guard instanceLock(m_instanceLock);
+    std::unique_lock instanceLock(m_instanceLock);
 
-    for (uint32_t _bgType = 0; _bgType < BATTLEGROUND_NUM_TYPES; ++_bgType)
+    for (auto& [_bgType, levelGroups] : m_queuedPlayers)
     {
         for (uint8_t _levelGroup = 0; _levelGroup < BattlegroundDef::MAX_LEVEL_GROUP; ++_levelGroup)
         {
-            if (m_queuedPlayers[_bgType][_levelGroup].empty())
+            auto& queuedPlayers = levelGroups[_levelGroup];
+            if (queuedPlayers.empty())
                 continue;
 
             tempPlayerVec[0].clear();
@@ -589,7 +463,7 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
 
             // We try to add the players who queued for a specific Bg/Arena instance to
             // the Bg/Arena where they queued to, and add the rest to another list
-            for (it3 = m_queuedPlayers[_bgType][_levelGroup].begin(); it3 != m_queuedPlayers[_bgType][_levelGroup].end();)
+            for (it3 = queuedPlayers.begin(); it3 != queuedPlayers.end();)
             {
                 it4 = it3++;
                 playerGuid = *it4;
@@ -598,31 +472,37 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
                 // Player has left the game or switched level group since queuing (by leveling for example)
                 if (!player || player->getLevelGrouping() != _levelGroup)
                 {
-                    m_queuedPlayers[_bgType][_levelGroup].erase(it4);
+                    queuedPlayers.erase(it4);
                     continue;
                 }
 
                 // queued to a specific instance id?
                 if (player->hasQueuedBgInstanceId())
                 {
-                    iitr = m_instances[_bgType].find(player->getQueuedBgInstanceId());
-                    if (iitr == m_instances[_bgType].end())
+                    battleground = nullptr;
+                    if (const auto instMapIt = m_instances.find(_bgType); instMapIt != m_instances.end())
+                    {
+                        iitr = instMapIt->second.find(player->getQueuedBgInstanceId());
+                        if (iitr != instMapIt->second.end())
+                            battleground = iitr->second;
+                    }
+
+                    if (battleground == nullptr)
                     {
                         // queue no longer valid, since instance has closed since queuing
-                        player->getSession()->SystemMessage(player->getSession()->LocalizedWorldSrv(SS_QUEUE_BG_INSTANCE_ID_NO_VALID_DELETED), player->getQueuedBgInstanceId());
+                        player->getSession()->systemMessage(fmt::runtime(player->getSession()->localizedWorldSrv(SS_QUEUE_BG_INSTANCE_ID_NO_VALID_DELETED)), player->getQueuedBgInstanceId());
                         player->setIsQueuedForBg(false);
                         player->setBgQueueType(0);
                         player->setQueuedBgInstanceId(0);
-                        m_queuedPlayers[_bgType][_levelGroup].erase(it4);
+                        queuedPlayers.erase(it4);
                         continue;
                     }
 
                     // can we join the specified Bg instance?
-                    battleground = iitr->second;
                     if (battleground->CanPlayerJoin(player, battleground->getType()))
                     {
                         battleground->addPlayer(player, player->getTeam());
-                        m_queuedPlayers[_bgType][_levelGroup].erase(it4);
+                        queuedPlayers.erase(it4);
                     }
                 }
                 else
@@ -644,7 +524,11 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
 
             for (unsigned int tmpJoinBgType : tryJoinVec)
             {
-                for (iitr = m_instances[tmpJoinBgType].begin(); iitr != m_instances[tmpJoinBgType].end(); ++iitr)
+                const auto instMapIt = m_instances.find(tmpJoinBgType);
+                if (instMapIt == m_instances.end())
+                    continue;
+
+                for (iitr = instMapIt->second.begin(); iitr != instMapIt->second.end(); ++iitr)
                 {
                     if (iitr->second->hasEnded() || iitr->second->getLevelGroup() != _levelGroup)
                         continue;
@@ -670,7 +554,7 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
                                 arena->addPlayer(player, team);
                                 team = arena->GetFreeTeam();
                             }
-                            ErasePlayerFromList(playerGuid, &m_queuedPlayers[_bgType][_levelGroup]);
+                            ErasePlayerFromList(playerGuid, &queuedPlayers);
                         }
                     }
                     else
@@ -692,7 +576,7 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
                 }
             }
 
-            // Now that that we added everyone we could to a running Bg/Arena
+            // Now that we added everyone we could to a running Bg/Arena
             // We shall see if we can start a new one!
             if (Battleground::isTypeArena(_bgType))
             {
@@ -703,7 +587,13 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
 
                 if (canCreateInstance(_bgType, _levelGroup))
                 {
+                    // createInstance() owns m_instanceLock while registering the new instance.
+                    // eventQueueUpdate() already holds it, so release it to avoid recursively
+                    // locking the same non-recursive mutex.
+                    instanceLock.unlock();
                     arena = dynamic_cast<Arena*>(createInstance(_bgType, _levelGroup));
+                    instanceLock.lock();
+
                     if (arena == nullptr)
                     {
                         sLogger.failure("{} ({}): Couldn't create Arena Instance", __FILE__, __LINE__);
@@ -769,7 +659,7 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
                             player->setBgTeam(localeTeam);
                             arena->addPlayer(player, player->getBgTeam());
                             // remove from the main queue (painful!)
-                            ErasePlayerFromList(player->getGuidLow(), &m_queuedPlayers[_bgType][_levelGroup]);
+                            ErasePlayerFromList(player->getGuidLow(), &queuedPlayers);
                         }
                     }
                 }
@@ -803,11 +693,19 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
                 }
 
                 uint32_t minPlayers = sBattlegroundManager.getMinimumPlayers(bgToStart);
-                if (forceStart || tempPlayerVec[0].size() >= minPlayers && tempPlayerVec[1].size() >= minPlayers && bgToStart != BattlegroundDef::TYPE_RANDOM)
+                const bool isNotRandom = (bgToStart != BattlegroundDef::TYPE_RANDOM);
+                const bool hasEnoughPlayers = (tempPlayerVec[0].size() >= minPlayers) && (tempPlayerVec[1].size() >= minPlayers);
+
+                if (forceStart || (hasEnoughPlayers && isNotRandom))
                 {
                     if (canCreateInstance(bgToStart, _levelGroup))
                     {
+                        // createInstance() registers the instance under m_instanceLock.
+                        // Do not hold the same mutex while calling it.
+                        instanceLock.unlock();
                         battleground = createInstance(bgToStart, _levelGroup);
+                        instanceLock.lock();
+
                         if (battleground == nullptr)
                             return;
 
@@ -836,27 +734,27 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
     }
 
     // Handle paired arena team joining
-    Group* group1, *group2;
-    uint32_t teamids[2] = { 0, 0 };
-    uint32_t avgRating[2] = { 0, 0 };
+    Group *group1, *group2;
+    uint32_t teamids[2] = {0, 0};
+    uint32_t avgRating[2] = {0, 0};
     uint32_t n;
     std::list<uint32_t>::iterator itz;
-    for (uint8_t i = BattlegroundDef::TYPE_ARENA_2V2; i <= BattlegroundDef::TYPE_ARENA_5V5; ++i)
+    for (auto& [i, queuedGroups] : m_queuedGroups)
     {
-        if (!forceStart && m_queuedGroups[i].size() < 2) // got enough to have an arena battle ;P
+        if (!forceStart && queuedGroups.size() < 2) // got enough to have an arena battle ;P
             continue;
 
-        for (uint32_t j = 0; j < static_cast<uint32_t>(m_queuedGroups[i].size()); j++)
+        for (uint32_t j = 0; j < static_cast<uint32_t>(queuedGroups.size()); j++)
         {
             group1 = group2 = nullptr;
-            n = Util::getRandomUInt(static_cast<uint32_t>(m_queuedGroups[i].size())) - 1;
-            for (itz = m_queuedGroups[i].begin(); itz != m_queuedGroups[i].end() && n > 0; ++itz)
+            n = Util::getRandomUInt(static_cast<uint32_t>(queuedGroups.size())) - 1;
+            for (itz = queuedGroups.begin(); itz != queuedGroups.end() && n > 0; ++itz)
                 --n;
 
-            if (itz == m_queuedGroups[i].end())
-                itz = m_queuedGroups[i].begin();
+            if (itz == queuedGroups.end())
+                itz = queuedGroups.begin();
 
-            if (itz == m_queuedGroups[i].end())
+            if (itz == queuedGroups.end())
             {
                 sLogger.failure("Internal error at {}:{}", __FILE__, __LINE__);
                 return;
@@ -866,19 +764,19 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
             if (group1 == nullptr)
                 continue;
 
-            if (forceStart && m_queuedGroups[i].size() == 1)
+            if (forceStart && queuedGroups.size() == 1)
             {
                 if (createArenaType(i, group1, nullptr) == -1)
                     return;
 
-                m_queuedGroups[i].remove(group1->GetID());
+                queuedGroups.remove(group1->GetID());
                 continue;
             }
 
             teamids[0] = getArenaGroupQInfo(group1, i, &avgRating[0]);
 
             std::list<uint32_t> possibleGroups;
-            for (itz = m_queuedGroups[i].begin(); itz != m_queuedGroups[i].end(); ++itz)
+            for (itz = queuedGroups.begin(); itz != queuedGroups.end(); ++itz)
             {
                 group2 = sObjectMgr.getGroupById(*itz);
                 if (group2)
@@ -909,8 +807,8 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
                 if (group2)
                 {
                     if (createArenaType(i, group1, group2) == -1) return;
-                    m_queuedGroups[i].remove(group1->GetID());
-                    m_queuedGroups[i].remove(group2->GetID());
+                    queuedGroups.remove(group1->GetID());
+                    queuedGroups.remove(group2->GetID());
                 }
             }
         }
@@ -919,41 +817,69 @@ void BattlegroundManager::eventQueueUpdate(bool forceStart)
 
 void BattlegroundManager::removePlayerFromQueues(Player* player)
 {
-    if (player->getBgQueueType() >= BATTLEGROUND_NUM_TYPES)
+    if (!player)
+        return;
+
+    const uint32_t queueType = player->getBgQueueType();
+    if (queueType != 0 && !isValidBattlegroundType(queueType))
     {
-        sLogger.failure("BattlegroundManager::removePlayerFromQueues queueType {} is not valid!", BATTLEGROUND_NUM_TYPES);
+        sLogger.failure("BattlegroundManager::removePlayerFromQueues queueType {} is not valid!", queueType);
         return;
     }
 
-    std::lock_guard queueLock(m_queueLock);
+    const uint32_t levelGroup = player->getLevelGrouping();
+    const uint32_t playerGuid = player->getGuidLow();
 
-    sEventMgr.RemoveEvents(player, EVENT_BATTLEGROUND_QUEUE_UPDATE);
+    uint32_t groupId = 0;
+    if (auto group = player->getGroup())
+        groupId = group->GetID();
 
-    uint32_t lgroup = player->getLevelGrouping();
-
-    std::list<uint32_t>::iterator itr = m_queuedPlayers[player->getBgQueueType()][lgroup].begin();
-    while (itr != m_queuedPlayers[player->getBgQueueType()][lgroup].end())
     {
-        if (*itr == player->getGuidLow())
+        std::lock_guard queueLock(m_queueLock);
+
+        sEventMgr.RemoveEvents(player, EVENT_BATTLEGROUND_QUEUE_UPDATE);
+
+        if (queueType != 0 && levelGroup < BattlegroundDef::MAX_LEVEL_GROUP)
         {
-            sLogger.debug("Removing player {} from queue instance {} type {}", player->getGuidLow(), player->getQueuedBgInstanceId(), player->getBgQueueType());
-            m_queuedPlayers[player->getBgQueueType()][lgroup].erase(itr);
-            break;
+            if (const auto queueMapIt = m_queuedPlayers.find(queueType); queueMapIt != m_queuedPlayers.end())
+            {
+                auto& queue = queueMapIt->second[levelGroup];
+                for (auto itr = queue.begin(); itr != queue.end(); ++itr)
+                {
+                    if (*itr == playerGuid)
+                    {
+                        sLogger.debug(
+                            "Removing player {} from queue instance {} type {}",
+                            playerGuid,
+                            player->getQueuedBgInstanceId(),
+                            queueType);
+
+                        queue.erase(itr);
+                        break;
+                    }
+                }
+            }
         }
 
-        ++itr;
+        player->setIsQueuedForBg(false);
+        player->setBgTeam(player->getTeam());
+        player->setPendingBattleground(nullptr);
     }
 
-    player->setIsQueuedForBg(false);
-    player->setBgTeam(player->getTeam());
-    player->setPendingBattleground(nullptr);
-
+    // Packet/session work does not need the queue mutex.
     sendBattlefieldStatus(player, BattlegroundDef::STATUS_NOFLAGS, 0, 0, 0, 0, 0);
 
-    if (auto group = player->getGroup())
+    // removeGroupFromQueues() acquires m_queueLock itself. Calling it while
+    // removePlayerFromQueues() owns m_queueLock causes a recursive lock and
+    // std::system_error("resource deadlock would occur").
+    if (groupId != 0)
     {
-        sLogger.debug("Player {} removed whilst in a group. Removing players group {} from queue", player->getGuidLow(), group->GetID());
-        removeGroupFromQueues(group->GetID());
+        sLogger.debug(
+            "Player {} removed whilst in a group. Removing players group {} from queue",
+            playerGuid,
+            groupId);
+
+        removeGroupFromQueues(groupId);
     }
 }
 
@@ -1007,6 +933,14 @@ uint32_t BattlegroundManager::getMinimumPlayers(uint32_t dbcIndex)
             return worldConfig.bg.minPlayerCountStrandOfTheAncients;
         case BattlegroundDef::TYPE_ISLE_OF_CONQUEST:
             return worldConfig.bg.minPlayerCountIsleOfConquest;
+        case BattlegroundDef::TYPE_TWIN_PEAKS:
+            return worldConfig.bg.minPlayerCountTwinPeaks;
+        case BattlegroundDef::TYPE_BATTLE_FOR_GILNEAS_CITY:
+            return worldConfig.bg.minPlayerCountBattleForGilneas;
+        case BattlegroundDef::TYPE_SILVERSHARD_MINES:
+            return worldConfig.bg.minPlayerCountSilvershardMines;
+        case BattlegroundDef::TYPE_TEMPLE_OF_KOTMOGU:
+            return worldConfig.bg.minPlayerCountTempleOfKotmogu;
         default:
             return 1;
     }
@@ -1035,6 +969,14 @@ uint32_t BattlegroundManager::getMaximumPlayers(uint32_t dbcIndex)
             return worldConfig.bg.maxPlayerCountStrandOfTheAncients;
         case BattlegroundDef::TYPE_ISLE_OF_CONQUEST:
             return worldConfig.bg.maxPlayerCountIsleOfConquest;
+        case BattlegroundDef::TYPE_TWIN_PEAKS:
+            return worldConfig.bg.maxPlayerCountTwinPeaks;
+        case BattlegroundDef::TYPE_BATTLE_FOR_GILNEAS_CITY:
+            return worldConfig.bg.maxPlayerCountBattleForGilneas;
+        case BattlegroundDef::TYPE_SILVERSHARD_MINES:
+            return worldConfig.bg.maxPlayerCountSilvershardMines;
+        case BattlegroundDef::TYPE_TEMPLE_OF_KOTMOGU:
+            return worldConfig.bg.maxPlayerCountTempleOfKotmogu;
         default:
             return 1;
     }
@@ -1042,6 +984,12 @@ uint32_t BattlegroundManager::getMaximumPlayers(uint32_t dbcIndex)
 
 Battleground* BattlegroundManager::createInstance(uint32_t type, uint32_t levelGroup)
 {
+    if (!m_bgMaps.contains(type))
+    {
+        sLogger.failure("BattlegroundManager", "Cannot create battleground with invalid type {}.", type);
+        return nullptr;
+    }
+
     if (!m_bgMaps.contains(type))
     {
         if (!Battleground::isTypeArena(type))
@@ -1093,7 +1041,8 @@ Battleground* BattlegroundManager::createInstance(uint32_t type, uint32_t levelG
         mgr->setBattleground(bg);
         sLogger.info("BattlegroundManager : Created arena battleground type {} for level group {} on map {}.", type, levelGroup, mapid);
         sEventMgr.AddEvent(bg, &Battleground::eventCreate, EVENT_BATTLEGROUND_QUEUE_UPDATE, 1, 1, 0);
-        std::lock_guard instanceLock(m_instanceLock);
+        // m_instanceLock is already held by the caller (eventQueueUpdate) - std::mutex is not
+        // recursive, so locking it again here deadlocks (crashes the WorldMap thread).
         m_instances[type].insert(std::make_pair(iid, bg));
         
         return bg;
@@ -1152,14 +1101,23 @@ Battleground* BattlegroundManager::createInstance(uint32_t type, uint32_t levelG
     // Call the create function
     iid = ++m_maxBattlegroundId[type];
     bg = cfunc(mgr, iid, levelGroup, type);
+    if (bg == nullptr)
+    {
+        sLogger.failure("BattlegroundManager", "Battleground factory returned nullptr for type {}, level group {}.",
+            type, levelGroup);
+        return nullptr;
+    }
+
     bg->SetIsWeekend(isWeekend);
     mgr->setBattleground(bg);
 
-    sEventMgr.AddEvent(bg, &Battleground::eventCreate, EVENT_BATTLEGROUND_QUEUE_UPDATE, 1, 1, 0);
-    sLogger.info("BattlegroundManager : Created battleground type {} for level group {}.", type, levelGroup);
+    {
+        std::lock_guard instanceLock(m_instanceLock);
+        m_instances[type].insert(std::make_pair(iid, bg));
+    }
 
-    std::lock_guard instanceLock(m_instanceLock);
-    m_instances[type].insert(std::make_pair(iid, bg));
+    sLogger.info("BattlegroundManager : Created battleground type {} for level group {}.", type, levelGroup);
+    sEventMgr.AddEvent(bg, &Battleground::eventCreate, EVENT_BATTLEGROUND_QUEUE_UPDATE, 1, 1, 0);
 
     return bg;
 }
@@ -1169,8 +1127,8 @@ void BattlegroundManager::deleteBattleground(Battleground* battleground)
     uint32_t type = battleground->getType();
     uint32_t levelGroup = battleground->getLevelGroup();
 
-    std::lock_guard instanceLock(m_instanceLock);
     std::lock_guard queueLock(m_queueLock);
+    std::lock_guard instanceLock(m_instanceLock);
 
     m_instances[type].erase(battleground->getId());
 
@@ -1184,7 +1142,7 @@ void BattlegroundManager::deleteBattleground(Battleground* battleground)
         {
             if (plr->getQueuedBgInstanceId() == battleground->getId())
             {
-                plr->getSession()->systemMessage(plr->getSession()->LocalizedWorldSrv(SS_QUEUE_BG_INSTANCE_ID_NO_VALID_LONGER_EXISTS), battleground->getId());
+                plr->getSession()->systemMessage(fmt::runtime(plr->getSession()->localizedWorldSrv(SS_QUEUE_BG_INSTANCE_ID_NO_VALID_LONGER_EXISTS)), battleground->getId());
                 sendBattlefieldStatus(plr, BattlegroundDef::STATUS_NOFLAGS, 0, 0, 0, 0, 0);
                 plr->setIsQueuedForBg(false);
                 m_queuedPlayers[type][levelGroup].erase(it2);
@@ -1200,9 +1158,166 @@ void BattlegroundManager::deleteBattleground(Battleground* battleground)
     delete battleground;
 }
 
+void BattlegroundManager::handleBattlegroundGroupJoin(WorldSession* session, uint32_t bgType, uint32_t instanceId)
+{
+    Player* leader = session->GetPlayer();
+    const auto group = leader->getGroup();
+    if (group == nullptr || group->GetLeader() != leader->getPlayerInfo())
+        return;
+
+    if (group->GetSubGroupCount() != 1)
+    {
+        session->systemMessage(session->localizedWorldSrv(SS_SORRY_RAID_GROUPS_JOINING_BG_ARE_UNSUPPORTED));
+        return;
+    }
+
+    // every member has to be able to join, otherwise nobody is queued
+    std::vector<Player*> members;
+    Player* deserter = nullptr;
+
+    group->Lock();
+    for (const auto itx : group->GetSubGroup(0)->getGroupMembers())
+    {
+        Player* member = sObjectMgr.getPlayer(itx->guid);
+        if (member == nullptr)
+        {
+            session->systemMessage("One or more of your party members are offline.");
+            group->Unlock();
+            return;
+        }
+
+        // interfaction groups queue with their own faction, every member ends up on his own side
+        if (member->getTeam() != leader->getTeam() && !worldConfig.player.isInterfactionGroupEnabled)
+        {
+            session->systemMessage("One or more of your party members are not of your faction.");
+            group->Unlock();
+            return;
+        }
+
+        if (member->getLevelGrouping() != leader->getLevelGrouping())
+        {
+            session->systemMessage("One or more of your party members are not in your battleground level range.");
+            group->Unlock();
+            return;
+        }
+
+        if (member != leader && (member->isQueuedForBg() || member->getBattleground() != nullptr))
+        {
+            session->systemMessage(session->localizedWorldSrv(SS_ONE_OR_MORE_OF_PARTY_MEMBERS_ARE_ALREADY_QUEUED_OR_INSIDE_BG));
+            group->Unlock();
+            return;
+        }
+
+        if (deserter == nullptr && member->hasAurasWithId(BattlegroundDef::DESERTER))
+            deserter = member;
+
+        members.push_back(member);
+    }
+    group->Unlock();
+
+    if (deserter != nullptr)
+    {
+        for (Player* member : members)
+            sendGroupJoinedBattleground(member, BattlegroundDef::GROUP_JOIN_STATUS_DESERTERS, bgType, deserter);
+
+        return;
+    }
+
+    std::lock_guard queueLock(m_queueLock);
+    for (Player* member : members)
+    {
+        m_queuedPlayers[bgType][member->getLevelGrouping()].push_back(member->getGuidLow());
+        sLogger.info("BattlegroundManager : Player {} is now in battleground queue for instance {} (group of {})", member->getGuidLow(), instanceId + 1, leader->getGuidLow());
+
+        member->setIsQueuedForRbg(bgType == BattlegroundDef::TYPE_RANDOM);
+        member->setIsQueuedForBg(true);
+        member->setQueuedBgInstanceId(instanceId);
+        member->setBgQueueType(bgType);
+
+        member->setBGEntryPoint(member->GetPositionX(), member->GetPositionY(), member->GetPositionZ(), member->GetOrientation(), member->GetMapId(), member->GetInstanceID());
+
+        sendBattlefieldStatus(member, BattlegroundDef::STATUS_INQUEUE, bgType, instanceId, 0, m_bgMaps[bgType], 0);
+        sendGroupJoinedBattleground(member, static_cast<int32_t>(bgType));
+    }
+}
+
+void BattlegroundManager::sendGroupJoinedBattleground(Player* player, int32_t status, uint32_t bgType, Player* causer)
+{
+    uint32_t mapId = 0;
+    if (status > 0)
+    {
+        const auto itr = m_bgMaps.find(static_cast<uint32_t>(status));
+        if (itr != m_bgMaps.end())
+            mapId = itr->second;
+    }
+
+    if (causer == nullptr)
+        causer = player;
+
+    // serialised for Classic - WotLK only
+    SmsgGroupJoinedBattleground managedPacket(status, mapId, causer->getGuid());
+    player->getSession()->sendManagedPacket(managedPacket);
+
+    // serialised for Cata and later only, the client has no message for successful group joins anymore
+    if (status < 0)
+    {
+        SmsgBattlefieldStatusFailed failedPacket(causer->GetNewGUID(), bgType, 0, getJoinResultForGroupJoinStatus(status), 0);
+        player->getSession()->sendManagedPacket(failedPacket);
+    }
+}
+
+uint32_t BattlegroundManager::getJoinResultForGroupJoinStatus(int32_t status)
+{
+    switch (status)
+    {
+        case BattlegroundDef::GROUP_JOIN_STATUS_DESERTERS:
+            return BattlegroundDef::JOIN_RESULT_DESERTERS;
+        case BattlegroundDef::GROUP_JOIN_STATUS_NOT_IN_TEAM:
+            return BattlegroundDef::JOIN_RESULT_ARENA_TEAM_PARTY_SIZE;
+        case BattlegroundDef::GROUP_JOIN_STATUS_TOO_MANY_QUEUES:
+            return BattlegroundDef::JOIN_RESULT_TOO_MANY_QUEUES;
+        case BattlegroundDef::GROUP_JOIN_STATUS_CANNOT_QUEUE_FOR_RATED:
+            return BattlegroundDef::JOIN_RESULT_CANNOT_QUEUE_FOR_RATED;
+        case BattlegroundDef::GROUP_JOIN_STATUS_QUEUED_FOR_RATED:
+            return BattlegroundDef::JOIN_RESULT_QUEUED_FOR_RATED;
+        case BattlegroundDef::GROUP_JOIN_STATUS_TEAM_LEFT_QUEUE:
+            return BattlegroundDef::JOIN_RESULT_TEAM_LEFT_QUEUE;
+        case BattlegroundDef::GROUP_JOIN_STATUS_NOT_IN_BATTLEGROUND:
+            return BattlegroundDef::JOIN_RESULT_NOT_IN_BATTLEGROUND;
+        case BattlegroundDef::GROUP_JOIN_STATUS_XP_GAIN:
+            return BattlegroundDef::JOIN_RESULT_XP_GAIN;
+        case BattlegroundDef::GROUP_JOIN_STATUS_JOIN_RANGE_INDEX:
+            return BattlegroundDef::JOIN_RESULT_RANGE_INDEX;
+        case BattlegroundDef::GROUP_JOIN_STATUS_JOIN_TIMED_OUT:
+            return BattlegroundDef::JOIN_RESULT_TIMED_OUT;
+        case BattlegroundDef::GROUP_JOIN_STATUS_LFG_CANT_USE_BATTLEGROUND:
+            return BattlegroundDef::JOIN_RESULT_LFG_CANT_USE_BATTLEGROUND;
+        case BattlegroundDef::GROUP_JOIN_STATUS_IN_RANDOM_BG:
+            return BattlegroundDef::JOIN_RESULT_IN_RANDOM_BG;
+        case BattlegroundDef::GROUP_JOIN_STATUS_IN_NON_RANDOM_BG:
+            return BattlegroundDef::JOIN_RESULT_IN_NON_RANDOM_BG;
+        // "not eligible" and the generic failure have no dedicated Cata message
+        case BattlegroundDef::GROUP_JOIN_STATUS_NOT_ELIGIBLE:
+        case BattlegroundDef::GROUP_JOIN_STATUS_JOIN_FAILED:
+        case BattlegroundDef::GROUP_JOIN_STATUS_FAIL:
+        default:
+            return BattlegroundDef::JOIN_RESULT_JOIN_FAILED;
+    }
+}
+
 void BattlegroundManager::sendBattlefieldStatus(Player* player, BattlegroundDef::Status status, uint32_t type, uint32_t instanceId, uint32_t time, uint32_t mapId, uint8_t ratedMatch)
 {
-    player->sendPacket(SmsgBattlefieldStatus(player->GetNewGUID(), status, type, instanceId, time, mapId, ratedMatch, Battleground::isTypeArena(type)).serialise().get());
+    // the queue ticket of 6.x+ clients carries the join time through every state
+    if (player->getBgQueueJoinTime() == 0)
+        player->setBgQueueJoinTime(Util::getMSTime());
+
+    SmsgBattlefieldStatus managedPacket(player->GetNewGUID(), status, type, instanceId, time, mapId, ratedMatch, Battleground::isTypeArena(type));
+    managedPacket.joinTime = player->getBgQueueJoinTime();
+    managedPacket.horde = player->isTeamHorde();
+    player->getSession()->sendManagedPacket(managedPacket);
+
+    if (status == BattlegroundDef::STATUS_NOFLAGS)
+        player->setBgQueueJoinTime(0);
 }
 
 void BattlegroundManager::handleArenaJoin(WorldSession* session, uint32_t battlegroundType, uint8_t asGroup, uint8_t ratedMatch)
@@ -1218,12 +1333,12 @@ void BattlegroundManager::handleArenaJoin(WorldSession* session, uint32_t battle
     {
         if (group->GetSubGroupCount() != 1)
         {
-            session->SystemMessage(session->LocalizedWorldSrv(SS_SORRY_RAID_GROUPS_JOINING_BG_ARE_UNSUPPORTED));
+            session->systemMessage(session->localizedWorldSrv(SS_SORRY_RAID_GROUPS_JOINING_BG_ARE_UNSUPPORTED));
             return;
         }
         if (group->GetLeader() != session->GetPlayer()->getPlayerInfo())
         {
-            session->SystemMessage(session->LocalizedWorldSrv(SS_MUST_BE_PARTY_LEADER_TO_ADD_GROUP_AN_ARENA));
+            session->systemMessage(session->localizedWorldSrv(SS_MUST_BE_PARTY_LEADER_TO_ADD_GROUP_AN_ARENA));
             return;
         }
 
@@ -1267,7 +1382,8 @@ void BattlegroundManager::handleArenaJoin(WorldSession* session, uint32_t battle
         Player* loggedInLeader = sObjectMgr.getPlayer(group->GetLeader()->guid);
         if (loggedInLeader && loggedInLeader->getArenaTeam(type) == nullptr)
         {
-            session->SendPacket(SmsgArenaError(0, static_cast<uint8_t>(maxplayers)).serialise().get());
+            SmsgArenaError managedPacket(0, static_cast<uint8_t>(maxplayers));
+            session->sendManagedPacket(managedPacket);
             return;
         }
 
@@ -1276,14 +1392,14 @@ void BattlegroundManager::handleArenaJoin(WorldSession* session, uint32_t battle
         {
             if (maxplayers == 0)
             {
-                session->SystemMessage(session->LocalizedWorldSrv(SS_TOO_MANY_PLAYERS_PARTY_TO_JOIN_OF_ARENA));
+                session->systemMessage(session->localizedWorldSrv(SS_TOO_MANY_PLAYERS_PARTY_TO_JOIN_OF_ARENA));
                 group->Unlock();
                 return;
             }
 
             if (itx->lastLevel < PLAYER_ARENA_MIN_LEVEL)
             {
-                session->SystemMessage(session->LocalizedWorldSrv(SS_SORRY_SOME_OF_PARTY_MEMBERS_ARE_NOT_LVL_70));
+                session->systemMessage(session->localizedWorldSrv(SS_SORRY_SOME_OF_PARTY_MEMBERS_ARE_NOT_LVL_70));
                 group->Unlock();
                 return;
             }
@@ -1292,7 +1408,7 @@ void BattlegroundManager::handleArenaJoin(WorldSession* session, uint32_t battle
             {
                 if (loggedInPlayer->getBattleground() || loggedInPlayer->isQueuedForBg())
                 {
-                    session->SystemMessage(session->LocalizedWorldSrv(
+                    session->systemMessage(session->localizedWorldSrv(
                         SS_ONE_OR_MORE_OF_PARTY_MEMBERS_ARE_ALREADY_QUEUED_OR_INSIDE_BG));
                     group->Unlock();
                     return;
@@ -1300,7 +1416,7 @@ void BattlegroundManager::handleArenaJoin(WorldSession* session, uint32_t battle
 
                 if (loggedInPlayer->getArenaTeam(type) != loggedInLeader->getArenaTeam(type))
                 {
-                    session->SystemMessage(session->LocalizedWorldSrv(
+                    session->systemMessage(session->localizedWorldSrv(
                         SS_ONE_OR_MORE_OF_YOUR_PARTY_MEMBERS_ARE_NOT_MEMBERS_OF_YOUR_TEAM));
                     group->Unlock();
                     return;
@@ -1318,8 +1434,8 @@ void BattlegroundManager::handleArenaJoin(WorldSession* session, uint32_t battle
                 loggedInPlayer->setIsQueuedForBg(true);
                 loggedInPlayer->setQueuedBgInstanceId(0);
                 loggedInPlayer->setBgQueueType(battlegroundType);
-                //\todo error/bgtype missing, always send all arenas (from legacy)
-                loggedInPlayer->getSession()->SendPacket(SmsgGroupJoinedBattleground(6).serialise().get());
+                sendGroupJoinedBattleground(loggedInPlayer, static_cast<int32_t>(BattlegroundDef::BATTLEMASTER_LIST_ALL_ARENAS));
+
                 loggedInPlayer->setBGEntryPoint(loggedInPlayer->GetPositionX(), loggedInPlayer->GetPositionY(), loggedInPlayer->GetPositionZ(),
                     loggedInPlayer->GetOrientation(), loggedInPlayer->GetMapId(), loggedInPlayer->GetInstanceID());
             }

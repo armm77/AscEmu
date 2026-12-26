@@ -1,11 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "AEVersion.hpp"
+#include "Server/ClientProtocol.hpp"
 
 #include <cstdint>
 
@@ -56,7 +56,7 @@ enum ItemEnchantmentType : uint8_t
     ITEM_ENCHANTMENT_TYPE_PRISMATIC_SOCKET  = 8
 };
 
-enum EquipmentSlots : uint8_t                                      // 19 slots
+enum EquipmentSlots : uint8_t // 19 slots
 {
     EQUIPMENT_SLOT_START        = 0,
     EQUIPMENT_SLOT_HEAD         = 0,
@@ -81,104 +81,66 @@ enum EquipmentSlots : uint8_t                                      // 19 slots
     EQUIPMENT_SLOT_END          = 19
 };
 
-enum InventorySlots                                         // 4 slots
+// slot of a range behind the equipment, reads as the slot of the running server version
+struct InventorySlotValue
 {
-    INVENTORY_SLOT_BAG_START    = 19,
-    INVENTORY_SLOT_BAG_1        = 19,
-    INVENTORY_SLOT_BAG_2        = 20,
-    INVENTORY_SLOT_BAG_3        = 21,
-    INVENTORY_SLOT_BAG_4        = 22,
-    INVENTORY_SLOT_BAG_END      = 23
+    uint8_t legacy;         // 1.x - 8.x
+    uint8_t shadowlands;
+    uint8_t dragonflight;   // 10.x and 11.x
+    uint8_t midnight;
+
+    operator uint8_t() const noexcept
+    {
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Midnight))
+            return midnight;
+
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Dragonflight))
+            return dragonflight;
+
+        return WoW::isServerExpansionAtLeast(WoW::Expansion::_Shadowlands) ? shadowlands : legacy;
+    }
 };
 
-enum InventoryPackSlots                                     // 16 slots
+enum ProfessionSlots : uint8_t // 11 slots, the tool and gear slots of the professions
 {
-    INVENTORY_SLOT_ITEM_START   = 23,
-    INVENTORY_SLOT_ITEM_1       = 23,
-    INVENTORY_SLOT_ITEM_2       = 24,
-    INVENTORY_SLOT_ITEM_3       = 25,
-    INVENTORY_SLOT_ITEM_4       = 26,
-    INVENTORY_SLOT_ITEM_5       = 27,
-    INVENTORY_SLOT_ITEM_6       = 28,
-    INVENTORY_SLOT_ITEM_7       = 29,
-    INVENTORY_SLOT_ITEM_8       = 30,
-    INVENTORY_SLOT_ITEM_9       = 31,
-    INVENTORY_SLOT_ITEM_10      = 32,
-    INVENTORY_SLOT_ITEM_11      = 33,
-    INVENTORY_SLOT_ITEM_12      = 34,
-    INVENTORY_SLOT_ITEM_13      = 35,
-    INVENTORY_SLOT_ITEM_14      = 36,
-    INVENTORY_SLOT_ITEM_15      = 37,
-    INVENTORY_SLOT_ITEM_16      = 38,
-    INVENTORY_SLOT_ITEM_END     = 39
+    PROFESSION_SLOT_START             = 19,
+    PROFESSION_SLOT_PROFESSION1_TOOL  = 19,
+    PROFESSION_SLOT_PROFESSION1_GEAR1 = 20,
+    PROFESSION_SLOT_PROFESSION1_GEAR2 = 21,
+    PROFESSION_SLOT_PROFESSION2_TOOL  = 22,
+    PROFESSION_SLOT_PROFESSION2_GEAR1 = 23,
+    PROFESSION_SLOT_PROFESSION2_GEAR2 = 24,
+    PROFESSION_SLOT_COOKING_TOOL      = 25,
+    PROFESSION_SLOT_COOKING_GEAR1     = 26,
+    PROFESSION_SLOT_FISHING_TOOL      = 27,
+    PROFESSION_SLOT_FISHING_GEAR1     = 28,
+    PROFESSION_SLOT_FISHING_GEAR2     = 29,
+    PROFESSION_SLOT_END               = 30,
+    PROFESSION_SLOT_MAX_COUNT         = 3
 };
 
-enum BankItemSlots                                          // 28 slots
+
+enum ReagentBagSlots : uint8_t // 1 slot >= Dragonflight, the reagent bag slot
 {
-    BANK_SLOT_ITEM_START        = 39,
-    BANK_SLOT_ITEM_1            = 39,
-    BANK_SLOT_ITEM_2            = 40,
-    BANK_SLOT_ITEM_3            = 41,
-    BANK_SLOT_ITEM_4            = 42,
-    BANK_SLOT_ITEM_5            = 43,
-    BANK_SLOT_ITEM_6            = 44,
-    BANK_SLOT_ITEM_7            = 45,
-    BANK_SLOT_ITEM_8            = 46,
-    BANK_SLOT_ITEM_9            = 47,
-    BANK_SLOT_ITEM_10           = 48,
-    BANK_SLOT_ITEM_11           = 49,
-    BANK_SLOT_ITEM_12           = 50,
-    BANK_SLOT_ITEM_13           = 51,
-    BANK_SLOT_ITEM_14           = 52,
-    BANK_SLOT_ITEM_15           = 53,
-    BANK_SLOT_ITEM_16           = 54,
-    BANK_SLOT_ITEM_17           = 55,
-    BANK_SLOT_ITEM_18           = 56,
-    BANK_SLOT_ITEM_19           = 57,
-    BANK_SLOT_ITEM_20           = 58,
-    BANK_SLOT_ITEM_21           = 59,
-    BANK_SLOT_ITEM_22           = 60,
-    BANK_SLOT_ITEM_23           = 61,
-    BANK_SLOT_ITEM_24           = 62,
-    BANK_SLOT_ITEM_25           = 63,
-    BANK_SLOT_ITEM_26           = 64,
-    BANK_SLOT_ITEM_27           = 65,
-    BANK_SLOT_ITEM_28           = 66,
-    BANK_SLOT_ITEM_END          = 67
+    REAGENT_BAG_SLOT_START      = 34,
+    REAGENT_BAG_SLOT_END        = 35
 };
 
-enum BankBagSlots                                           // 7 slots
-{
-    BANK_SLOT_BAG_START         = 67,
-    BANK_SLOT_BAG_1             = 67,
-    BANK_SLOT_BAG_2             = 68,
-    BANK_SLOT_BAG_3             = 69,
-    BANK_SLOT_BAG_4             = 70,
-    BANK_SLOT_BAG_5             = 71,
-    BANK_SLOT_BAG_6             = 72,
-    BANK_SLOT_BAG_7             = 73,
-    BANK_SLOT_BAG_END           = 74
-};
 
-enum BuyBackSlots : uint8_t                                 // 12 slots
-{
-    // stored in m_buybackitems
-    BUYBACK_SLOT_START          = 74,
-    BUYBACK_SLOT_1              = 74,
-    BUYBACK_SLOT_2              = 75,
-    BUYBACK_SLOT_3              = 76,
-    BUYBACK_SLOT_4              = 77,
-    BUYBACK_SLOT_5              = 78,
-    BUYBACK_SLOT_6              = 79,
-    BUYBACK_SLOT_7              = 80,
-    BUYBACK_SLOT_8              = 81,
-    BUYBACK_SLOT_9              = 82,
-    BUYBACK_SLOT_10             = 83,
-    BUYBACK_SLOT_11             = 84,
-    BUYBACK_SLOT_12             = 85,
-    BUYBACK_SLOT_END            = 86,
-    MAX_BUYBACK_SLOT            = BUYBACK_SLOT_END - BUYBACK_SLOT_START
-};
+// 9.x moved the bank, 10.x added the profession slots and the reagent bag, 12.x has no bank item slots and six bank bags
+//                                                              1.x-8.x 9.x 10.x-11.x 12.x
+inline constexpr InventorySlotValue INVENTORY_SLOT_BAG_START   { 19,    19, 30,       30 }; // 4 slots
+inline constexpr InventorySlotValue INVENTORY_SLOT_BAG_END     { 23,    23, 34,       34 };
+inline constexpr InventorySlotValue INVENTORY_SLOT_ITEM_START  { 23,    23, 35,       35 }; // 16 slots, from 9.x on 20 with the slots of a secured account
+inline constexpr InventorySlotValue INVENTORY_SLOT_ITEM_END    { 39,    43, 55,       55 };
+inline constexpr InventorySlotValue BANK_SLOT_ITEM_START       { 39,    51, 63,       63 }; // 28 slots, none from 12.x on
+inline constexpr InventorySlotValue BANK_SLOT_ITEM_END         { 67,    79, 91,       63 };
+inline constexpr InventorySlotValue BANK_SLOT_BAG_START        { 67,    79, 91,       63 }; // 7 slots, 6 from 12.x on
+inline constexpr InventorySlotValue BANK_SLOT_BAG_END          { 74,    86, 98,       69 };
+inline constexpr InventorySlotValue BUYBACK_SLOT_START         { 74,    86, 98,       69 }; // 12 slots, stored in m_buybackitems
+inline constexpr InventorySlotValue BUYBACK_SLOT_END           { 86,    98, 110,      81 };
+
+inline constexpr uint8_t MAX_BUYBACK_SLOT = 12;
 
 // sanity checking
 enum AddItemResult
@@ -191,62 +153,61 @@ enum AddItemResult
 // -1 from client enchantment slot number
 enum EnchantmentSlot : uint8_t
 {
-#if VERSION_STRING <= TBC
-    PERM_ENCHANTMENT_SLOT                   = 0,
-    TEMP_ENCHANTMENT_SLOT                   = 1,
-    SOCK_ENCHANTMENT_SLOT1                  = 2,
-    SOCK_ENCHANTMENT_SLOT2                  = 3,
-    SOCK_ENCHANTMENT_SLOT3                  = 4,
-    BONUS_ENCHANTMENT_SLOT                  = 5,
-    MAX_INSPECTED_ENCHANTMENT_SLOT          = 6,
+    // identical on all versions
+    PERM_ENCHANTMENT_SLOT          = 0,
+    TEMP_ENCHANTMENT_SLOT          = 1,
+    SOCK_ENCHANTMENT_SLOT1         = 2,
+    SOCK_ENCHANTMENT_SLOT2         = 3,
+    SOCK_ENCHANTMENT_SLOT3         = 4,
+    BONUS_ENCHANTMENT_SLOT         = 5,
+    PRISMATIC_ENCHANTMENT_SLOT = 6, // >= WotLK, prismatic socket enchantment slot
+    // 7 is not used on Cata?
+    REFORGE_ENCHANTMENT_SLOT = 8, // >= Cata, reforge enchantment slot
+    TRANSMOGRIFY_ENCHANTMENT_SLOT = 9, // >= Cata, transmogrify enchantment slot
+    MAX_INSPECTED_ENCHANTMENT_SLOT = 10,
 
-    PROP_ENCHANTMENT_SLOT_0                 = 6,  // used with RandomSuffix
-    PROP_ENCHANTMENT_SLOT_1                 = 7,  // used with RandomSuffix
-    PROP_ENCHANTMENT_SLOT_2                 = 8,  // used with RandomSuffix and RandomProperty
-    PROP_ENCHANTMENT_SLOT_3                 = 9,  // used with RandomProperty
-    PROP_ENCHANTMENT_SLOT_4                 = 10, // used with RandomProperty
-    MAX_ENCHANTMENT_SLOT                    = 11
-#endif
+    // These slots begin after inspected enchantments
+    PROP_ENCHANTMENT_SLOT_0 = MAX_INSPECTED_ENCHANTMENT_SLOT,
+    PROP_ENCHANTMENT_SLOT_1,
+    PROP_ENCHANTMENT_SLOT_2,
+    PROP_ENCHANTMENT_SLOT_3,
+    PROP_ENCHANTMENT_SLOT_4,
 
-#if VERSION_STRING == WotLK
-    PERM_ENCHANTMENT_SLOT                   = 0,
-    TEMP_ENCHANTMENT_SLOT                   = 1,
-    SOCK_ENCHANTMENT_SLOT1                  = 2,
-    SOCK_ENCHANTMENT_SLOT2                  = 3,
-    SOCK_ENCHANTMENT_SLOT3                  = 4,
-    BONUS_ENCHANTMENT_SLOT                  = 5,
-    PRISMATIC_ENCHANTMENT_SLOT              = 6,
-    MAX_INSPECTED_ENCHANTMENT_SLOT          = 7,
-
-    PROP_ENCHANTMENT_SLOT_0                 = 7,  // used with RandomSuffix
-    PROP_ENCHANTMENT_SLOT_1                 = 8,  // used with RandomSuffix
-    PROP_ENCHANTMENT_SLOT_2                 = 9,  // used with RandomSuffix and RandomProperty
-    PROP_ENCHANTMENT_SLOT_3                 = 10, // used with RandomProperty
-    PROP_ENCHANTMENT_SLOT_4                 = 11, // used with RandomProperty
-    MAX_ENCHANTMENT_SLOT                    = 12
-#endif
-
-#if VERSION_STRING >= Cata
-    PERM_ENCHANTMENT_SLOT                   = 0,
-    TEMP_ENCHANTMENT_SLOT                   = 1,
-    SOCK_ENCHANTMENT_SLOT1                  = 2,
-    SOCK_ENCHANTMENT_SLOT2                  = 3,
-    SOCK_ENCHANTMENT_SLOT3                  = 4,
-    BONUS_ENCHANTMENT_SLOT                  = 5,
-    PRISMATIC_ENCHANTMENT_SLOT              = 6,
-
-    REFORGE_ENCHANTMENT_SLOT                = 8,
-    TRANSMOGRIFY_ENCHANTMENT_SLOT           = 9,
-    MAX_INSPECTED_ENCHANTMENT_SLOT          = 10,
-
-    PROP_ENCHANTMENT_SLOT_0                 = 10, // used with RandomSuffix
-    PROP_ENCHANTMENT_SLOT_1                 = 11, // used with RandomSuffix
-    PROP_ENCHANTMENT_SLOT_2                 = 12, // used with RandomSuffix and RandomProperty
-    PROP_ENCHANTMENT_SLOT_3                 = 13, // used with RandomProperty
-    PROP_ENCHANTMENT_SLOT_4                 = 14, // used with RandomProperty
-    MAX_ENCHANTMENT_SLOT                    = 15
-#endif
+    MAX_ENCHANTMENT_SLOT,
 };
+
+[[nodiscard]] inline uint8_t getMaxInspectedEnchantmentSlot()
+{
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return MAX_INSPECTED_ENCHANTMENT_SLOT; // 10
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return 7;
+
+    return 6; // Classic & TBC
+}
+
+[[nodiscard]] inline uint8_t getMaxEnchantmentSlot()
+{
+    return getMaxInspectedEnchantmentSlot() + 5; // 11 (Classic/TBC), 12 (WotLK), 15 (Cata+)
+}
+
+[[nodiscard]] inline uint8_t toWireEnchantmentSlot(EnchantmentSlot slot)
+{
+    if (slot >= PROP_ENCHANTMENT_SLOT_0)
+        return getMaxInspectedEnchantmentSlot() + (slot - PROP_ENCHANTMENT_SLOT_0);
+
+    return static_cast<uint8_t>(slot);
+}
+
+[[nodiscard]] inline EnchantmentSlot fromWireEnchantmentSlot(uint8_t wireSlot)
+{
+    const uint8_t maxInspected = getMaxInspectedEnchantmentSlot();
+    if (wireSlot >= maxInspected)
+        return static_cast<EnchantmentSlot>(PROP_ENCHANTMENT_SLOT_0 + (wireSlot - maxInspected));
+
+    return static_cast<EnchantmentSlot>(wireSlot);
+}
 
 enum class RandomEnchantmentType : uint8_t
 {
@@ -470,7 +431,9 @@ enum INVENTORY_TYPES
     INVTYPE_RANGEDRIGHT     = 0x1a,
     INVTYPE_QUIVER          = 0x1b,
     INVTYPE_RELIC           = 0x1c,
-    NUM_INVENTORY_TYPES     = 0x1d
+    INVTYPE_PROFESSION_TOOL = 0x1d,
+    INVTYPE_PROFESSION_GEAR = 0x1e,
+    NUM_INVENTORY_TYPES     = 0x1f
 };
 
 enum ITEM_CLASS
@@ -491,7 +454,28 @@ enum ITEM_CLASS
     ITEM_CLASS_KEY                  = 13,
     ITEM_CLASS_PERMANENT            = 14,
     ITEM_CLASS_MISCELLANEOUS        = 15,
-    ITEM_CLASS_GLYPH                = 16
+    ITEM_CLASS_GLYPH                = 16,
+    ITEM_CLASS_PROFESSION           = 19
+};
+
+// the subclasses of the profession items, the tools and the gear of a profession
+enum ItemSubclassProfession : uint8_t
+{
+    ITEM_SUBCLASS_PROFESSION_BLACKSMITHING  = 0,
+    ITEM_SUBCLASS_PROFESSION_LEATHERWORKING = 1,
+    ITEM_SUBCLASS_PROFESSION_ALCHEMY        = 2,
+    ITEM_SUBCLASS_PROFESSION_HERBALISM      = 3,
+    ITEM_SUBCLASS_PROFESSION_COOKING        = 4,
+    ITEM_SUBCLASS_PROFESSION_MINING         = 5,
+    ITEM_SUBCLASS_PROFESSION_TAILORING      = 6,
+    ITEM_SUBCLASS_PROFESSION_ENGINEERING    = 7,
+    ITEM_SUBCLASS_PROFESSION_ENCHANTING     = 8,
+    ITEM_SUBCLASS_PROFESSION_FISHING        = 9,
+    ITEM_SUBCLASS_PROFESSION_SKINNING       = 10,
+    ITEM_SUBCLASS_PROFESSION_JEWELCRAFTING  = 11,
+    ITEM_SUBCLASS_PROFESSION_INSCRIPTION    = 12,
+    ITEM_SUBCLASS_PROFESSION_ARCHAEOLOGY    = 13,
+    MAX_ITEM_SUBCLASS_PROFESSION            = 14
 };
 
 enum Item_Subclass

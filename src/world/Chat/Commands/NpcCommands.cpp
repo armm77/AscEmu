@@ -1,14 +1,18 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "Chat/ChatCommandHandler.hpp"
+#include "Management/Loot/LootItem.hpp"
+#include "Management/Loot/LootMgr.hpp"
+#include "Management/Loot/LootTemplate.hpp"
 #include "Management/ObjectMgr.hpp"
 #include "Movement/MovementManager.h"
 #include "Objects/Units/Creatures/Creature.h"
 #include "Objects/Units/Creatures/Summons/Summon.hpp"
 #include "Objects/Units/Players/Player.hpp"
+#include "Server/ClientProtocol.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/EventMgr.h"
 #include "Server/WorldSession.h"
@@ -19,6 +23,23 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Storage/MySQLDataStore.hpp"
 #include "Storage/WDB/WDBStores.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
+#include "Map/Visibility/VisibilityTypes.hpp"
+
+
+namespace
+{
+    void syncEditedCreatureSpawn(Creature* creature)
+    {
+        if (!creature || !creature->getWorldMap())
+            return;
+
+        auto& spawnManager = creature->getWorldMap()->getSpawnManager();
+        if (spawnManager.isPersistentSpawn(creature->GetNewGUID().getRawGuid()))
+            creature->SaveToDB();
+        else
+            spawnManager.syncCreatureSpawn(creature);
+    }
+}
 
 //.npc addagent
 bool ChatCommandHandler::HandleNpcAddAgentCommand(const char* args, WorldSession* m_session)
@@ -52,9 +73,9 @@ bool ChatCommandHandler::HandleNpcAddAgentCommand(const char* args, WorldSession
         return true;
     }
 
-    systemMessage(m_session, "Added agent_type {} for spell {} to creature {} ({}).", ai_type, spellId, creature_target->GetCreatureProperties()->Name, creature_target->getEntry());
-    sGMLog.writefromsession(m_session, "added agent_type %u for spell %u to creature %s (%u).", ai_type, spellId, creature_target->GetCreatureProperties()->Name.c_str(), creature_target->getEntry());
-    WorldDatabase.Execute("INSERT INTO ai_agents VALUES(%u, 4, %u, %u, %u, %u, %u, %u, %u, %u, %f, %u",
+    systemMessage(m_session, "Added agent_type {} for spell {} to creature {} (entry: {}).", ai_type, spellId, creature_target->GetCreatureProperties()->Name, creature_target->getEntry());
+    sGMLog.writefromsession(m_session, "Added agent_type {} for spell {} to creature {} (entry: {}).", ai_type, spellId, creature_target->GetCreatureProperties()->Name, creature_target->getEntry());
+    WorldDatabase.execute("INSERT INTO ai_agents VALUES(%u, 4, %u, %u, %u, %u, %u, %u, %u, %u, %f, %u",
         creature_target->getEntry(), ai_type, procEvent, procChance, maxcount, spellId, spellType, spelltargetType, spellCooldown, floatMisc1, Misc2);
 
     auto ai_spell = std::make_unique<AI_Spell>();
@@ -120,7 +141,7 @@ bool ChatCommandHandler::HandleNpcAppearCommand(const char* /*_*/, WorldSession*
 //.npc addtrainerspell
 bool ChatCommandHandler::HandleNpcAddTrainerSpellCommand(const char* args, WorldSession* m_session)
 {
-    /*auto creature_target = GetSelectedCreature(m_session, true);
+    auto creature_target = GetSelectedCreature(m_session, true);
     if (creature_target == nullptr)
         return true;
 
@@ -132,44 +153,63 @@ bool ChatCommandHandler::HandleNpcAddTrainerSpellCommand(const char* args, World
 
     if (sscanf(args, "%u %u %u %u %u", &spellid, &cost, &reqspell, &reqlevel, &delspell) != 5)
     {
-        redSystemMessage(m_session, "Command must be in format: .npc add trainerspell <spell_id> <cost> <required_spell> <required_player_level> <delete_spell_id>.");
+        redSystemMessage(m_session, "Command must be in format: .npc addtrainerspell <spell_id> <cost> <required_spell> <required_player_level> <delete_spell_id>.");
         return true;
     }
 
-    auto creature_trainer = creature_target->GetTrainer();
+    // the spell joins the spell set of the trainer for the build of this server
+    const auto creature_trainer = creature_target->GetTrainer();
     if (creature_trainer == nullptr)
     {
-        redSystemMessage(m_session, "{} ({}) is not a trainer!", creature_target->GetCreatureProperties()->Name, creature_target->getEntry());
+        redSystemMessage(m_session, "{} ({}) is not a trainer, it has no spell set!", creature_target->GetCreatureProperties()->Name, creature_target->getEntry());
         return true;
     }
 
-    auto learn_spell = sSpellMgr.getSpellInfo(spellid);
+    const auto learn_spell = sSpellMgr.getSpellInfo(spellid);
     if (learn_spell == nullptr)
     {
         redSystemMessage(m_session, "Invalid spell {}.", spellid);
         return true;
     }
 
-    if (learn_spell->getEffect(0) == SPELL_EFFECT_INSTANT_KILL || learn_spell->getEffect(1) == SPELL_EFFECT_INSTANT_KILL || learn_spell->getEffect(2) == SPELL_EFFECT_INSTANT_KILL)
+    if (learn_spell->hasEffect(SPELL_EFFECT_INSTANT_KILL))
     {
         redSystemMessage(m_session, "You are not allowed to learn spells with instant kill effect!");
         return true;
     }
 
+    if (const auto spellSet = sObjectMgr.getTrainerSpellSetById(creature_trainer->spellset_id))
+    {
+        for (const auto& trainerSpell : *spellSet)
+        {
+            const auto taught = trainerSpell.castSpell != nullptr ? trainerSpell.castSpell : trainerSpell.learnSpell;
+            if (taught != nullptr && taught->getId() == spellid)
+            {
+                redSystemMessage(m_session, "Spell {} is already in spell set {}.", spellid, creature_trainer->spellset_id);
+                return true;
+            }
+        }
+    }
+
     TrainerSpell sp;
     sp.cost = cost;
-    sp.learnSpell = learn_spell;
-    sp.requiredLevel = reqlevel;
     sp.requiredSpell[0] = reqspell;
+    sp.requiredLevel = reqlevel;
     sp.deleteSpell = delspell;
+    if (!sObjectMgr.resolveTrainerSpell(creature_trainer->spellset_id, 0, spellid, sp))
+    {
+        redSystemMessage(m_session, "Spell {} teaches nothing.", spellid);
+        return true;
+    }
 
-    creature_trainer->Spells.push_back(sp);
-    creature_trainer->SpellCount++;
+    sObjectMgr.addTrainerSpell(creature_trainer->spellset_id, sp);
 
-    systemMessage(m_session, "Added spell {} ({}) to trainer {} ({}).", learn_spell->getName(), learn_spell->getId(), creature_target->GetCreatureProperties()->Name, creature_target->getEntry());
-    sGMLog.writefromsession(m_session, "added spell  %s (%u) to trainer %s (%u)", learn_spell->getName().c_str(), learn_spell->getId(), creature_target->GetCreatureProperties()->Name.c_str(), creature_target->getEntry());
-    WorldDatabase.Execute("REPLACE INTO trainer_spells VALUES(%u, %u, %u, %u, %u, %u, %u, %u, %u, %u)",
-        creature_target->getEntry(), 0, learn_spell->getId(), cost, reqspell, 0, 0, reqlevel, delspell, 0);*/
+    const auto timelineExpansion = WoW::getConfigTimelineExpansion();
+    WorldDatabase.execute("REPLACE INTO trainer_properties_spellset (id, min_expansion, max_expansion, cast_spell, learn_spell, spellcost, reqspell, reqskill, reqskillvalue, reqlevel, deletespell, static, timeline_mask) VALUES(%u, %u, %u, 0, %u, %u, %u, 0, 0, %u, %u, 0, %u)",
+        creature_trainer->spellset_id, timelineExpansion, timelineExpansion, spellid, cost, reqspell, reqlevel, delspell, WoW::getConfigTimelineMask());
+
+    systemMessage(m_session, "Added spell {} ({}) to spell set {} of trainer {} (entry: {}) for expansion {}.", learn_spell->getName(), spellid, creature_trainer->spellset_id, creature_target->GetCreatureProperties()->Name, creature_target->getEntry(), timelineExpansion);
+    sGMLog.writefromsession(m_session, "Added spell {} ({}) to spell set {} of trainer {} (entry: {}).", learn_spell->getName(), spellid, creature_trainer->spellset_id, creature_target->GetCreatureProperties()->Name, creature_target->getEntry());
 
     return true;
 }
@@ -209,8 +249,21 @@ bool ChatCommandHandler::HandleNpcComeCommand(const char* /*args*/, WorldSession
         return true;
 
     auto player = m_session->GetPlayer();
-    creature_target->getMovementManager()->movePoint(0, player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), false, player->GetOrientation());
-    sGMLog.writefromsession(m_session, "used .npc come on %s spawn ID: %u", creature_target->GetCreatureProperties()->Name.c_str(), creature_target->spawnid);
+
+    creature_target->getMovementManager()->movePoint(
+        0,
+        player->GetPositionX(),
+        player->GetPositionY(),
+        player->GetPositionZ(),
+        true,
+        player->GetOrientation());
+
+    sGMLog.writefromsession(
+        m_session,
+        "Moved creature %s (entry: %u, spawn ID: %u) to your location.",
+        creature_target->GetCreatureProperties()->Name.c_str(),
+        creature_target->getEntry(),
+        creature_target->getSpawnId());
 
     return true;
 }
@@ -230,44 +283,43 @@ bool ChatCommandHandler::HandleNpcDeleteCommand(const char* /*args*/, WorldSessi
 
     if (creature_target->isSummon())
     {
-        creature_target->Delete();
+        creature_target->destroy();
+        return true;
     }
-    else
-    {
-        //creature_target->getAIInterface()->hideWayPoints(m_session->GetPlayer());
 
-        uint32_t spawn_id = creature_target->spawnid;
-        if (spawn_id != 0)
-        {
-            blueSystemMessage(m_session, "Creature {} ({}) deleted from creature_spawn table.", creature_target->GetCreatureProperties()->Name, spawn_id);
-            sGMLog.writefromsession(m_session, "used npc delete on creature %s (%u), pos %f %f %f", creature_target->GetCreatureProperties()->Name.c_str(), spawn_id, creature_target->GetPositionX(), creature_target->GetPositionY(), creature_target->GetPositionZ());
-            creature_target->DeleteFromDB();
-        }
+    WorldMap* map = creature_target->getWorldMap();
+    if (map == nullptr)
+        return true;
 
-        if (creature_target->m_spawn)
-        {
-            uint32_t cellx = uint32_t(((Map::Terrain::_maxX - creature_target->m_spawn->x) / Map::Cell::cellSize));
-            uint32_t celly = uint32_t(((Map::Terrain::_maxY - creature_target->m_spawn->y) / Map::Cell::cellSize));
+    auto& spawnManager = map->getSpawnManager();
 
-            if (cellx <= Map::Cell::_sizeX && celly <= Map::Cell::_sizeY)
-            {
-                CellSpawns* sp = creature_target->getWorldMap()->getBaseMap()->getSpawnsList(cellx, celly);
-                if (sp != nullptr)
-                {
-                    for (CreatureSpawnList::iterator itr = sp->CreatureSpawns.begin(); itr != sp->CreatureSpawns.end(); ++itr)
-                        if ((*itr) == creature_target->m_spawn)
-                        {
-                            sp->CreatureSpawns.erase(itr);
-                            break;
-                        }
-                }
-                delete creature_target->m_spawn;
-                creature_target->m_spawn = nullptr;
-            }
-        }
+    const uint32_t spawnId = creature_target->getSpawnId();
+    const bool persistent =
+        spawnManager.isPersistentSpawn(creature_target->GetNewGUID().getRawGuid());
 
-        creature_target->RemoveFromWorld(false, true);
-    }
+    if (persistent)
+        creature_target->DeleteFromDB();
+
+    blueSystemMessage(
+        m_session,
+        "Creature {} ({}) deleted{}.",
+        creature_target->GetCreatureProperties()->Name,
+        spawnId,
+        persistent ? " from creature_spawns" : " (ephemeral)");
+
+    sGMLog.writefromsession(
+        m_session,
+        "Used .npc delete on creature {} (entry: {}, spawn ID: {}, persistent: {}) at X: {}, Y: {}, Z: {}.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getEntry(),
+        spawnId,
+        persistent,
+        creature_target->GetPositionX(),
+        creature_target->GetPositionY(),
+        creature_target->GetPositionZ());
+
+    spawnManager.eraseCreatureSpawnBySpawnID(spawnId);
+    creature_target->despawn();
 
     return true;
 }
@@ -279,8 +331,25 @@ bool ChatCommandHandler::HandleNpcFollowCommand(const char* /*args*/, WorldSessi
     if (creature_target == nullptr)
         return true;
 
-    creature_target->getMovementManager()->moveFollow(m_session->GetPlayer(), PET_FOLLOW_DIST, PET_FOLLOW_ANGLE);
-    sGMLog.writefromsession(m_session, "used npc follow command on %s, sqlid %u", creature_target->GetCreatureProperties()->Name.c_str(), creature_target->spawnid);
+    creature_target->getMovementManager()->moveFollow(
+        m_session->GetPlayer(),
+        PET_FOLLOW_DIST,
+        PET_FOLLOW_ANGLE);
+
+    blueSystemMessage(
+        m_session,
+        "Set creature {} (entry: {}, spawn ID: {}) to follow you.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getEntry(),
+        creature_target->getSpawnId());
+
+    sGMLog.writefromsession(
+        m_session,
+        "Set creature {} (entry: {}, spawn ID: {}) to follow you.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getEntry(),
+        creature_target->getSpawnId());
+
     return true;
 }
 
@@ -326,11 +395,11 @@ bool ChatCommandHandler::HandleNpcInfoCommand(const char* /*args*/, WorldSession
     if (creature_target == nullptr)
         return true;
 
-    uint32_t guid = WoWGuid::getGuidLowPartFromUInt64(m_session->GetPlayer()->getTargetGuid());
+    uint32_t guid = WoWGuid::getLowGuidFromRaw(m_session->GetPlayer()->getTargetGuid());
 
     systemMessage(m_session, "Showing Creature info of {} =============", creature_target->GetCreatureProperties()->Name);
     redSystemMessage(m_session, "EntryID: {}", creature_target->getEntry());
-    redSystemMessage(m_session, "SpawnID: {}", creature_target->GetSQL_id());
+    redSystemMessage(m_session, "SpawnID: {}", creature_target->getSpawnId());
     systemMessage(m_session, "GUID: {}", guid);
     systemMessage(m_session, "Faction: {}", creature_target->getFactionTemplate());
     systemMessage(m_session, "Phase: {}", creature_target->GetPhase());
@@ -362,19 +431,22 @@ bool ChatCommandHandler::HandleNpcInfoCommand(const char* /*args*/, WorldSession
 
     systemMessage(m_session, "Damage (min / max): {} / {}", creature_target->getMinDamage(), creature_target->getMaxDamage());
 
-#if VERSION_STRING < WotLK
-    if (creature_target->getPetLoyalty() != 0)
-        systemMessage(m_session, "Pet loyalty level: {}", creature_target->getPetLoyalty());
-#elif VERSION_STRING < Mop
-    if (creature_target->getPetTalentPoints() != 0)
-        systemMessage(m_session, "Free pet talent points: {}", creature_target->getPetTalentPoints());
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        if (creature_target->getPetLoyalty() != 0)
+            systemMessage(m_session, "Pet loyalty level: {}", creature_target->getPetLoyalty());
+    }
+    else if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        if (creature_target->getPetTalentPoints() != 0)
+            systemMessage(m_session, "Free pet talent points: {}", creature_target->getPetTalentPoints());
+    }
 
     if (creature_target->GetCreatureProperties()->vehicleid > 0)
         systemMessage(m_session, "VehicleID: {}", creature_target->GetCreatureProperties()->vehicleid);
 
     if (creature_target->getServersideFactionTemplate())
-        systemMessage(m_session, "Combat Support: {}", creature_target->getServersideFactionTemplate()->FriendlyMask);
+        systemMessage(m_session, "Combat Support: {}", creature_target->getServersideFactionTemplate()->friendlyMask);
 
     if (creature_target->getCombatHandler().isInCombat())
         systemMessage(m_session, "Is in combat!");
@@ -424,39 +496,42 @@ bool ChatCommandHandler::HandleNpcInfoCommand(const char* /*args*/, WorldSession
 
     sstext << "UNIT_FIELD_BYTES_1 are:" << '\n';
     sstext << " -StandState: " << std::to_string(creature_target->getStandState()) << '\n';
-#if VERSION_STRING < WotLK
-    sstext << " -Pet Loyalty: " << std::to_string(creature_target->getPetLoyalty()) << '\n';
-#elif VERSION_STRING < Mop
-    sstext << " -Pet TP: " << std::to_string(creature_target->getPetTalentPoints()) << '\n';
-#else
-    const auto theBytes = creature_target->getBytes1();
-    sstext << " -Unk1: " << std::to_string(uint16_t((uint8_t)(theBytes >> 8) & 0xFF)) << '\n';
-#endif
-#if VERSION_STRING == Classic
-    sstext << " -ShapeShift Form: " << std::to_string(creature_target->getShapeShiftForm()) << '\n';
-    sstext << " -StandState Flag: " << std::to_string(creature_target->getStandStateFlags()) << '\n';
-#else
-    sstext << " -StandState Flag: " << std::to_string(creature_target->getStandStateFlags()) << '\n';
-    sstext << " -Animation Flag: " << std::to_string(creature_target->getAnimationFlags()) << '\n';
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        sstext << " -Pet Loyalty: " << std::to_string(creature_target->getPetLoyalty()) << '\n';
+    else if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        sstext << " -Pet TP: " << std::to_string(creature_target->getPetTalentPoints()) << '\n';
+    else
+        sstext << " -Unk1: " << std::to_string(uint16_t((uint8_t)(creature_target->getBytes1() >> 8) & 0xFF)) << '\n';
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+    {
+        sstext << " -ShapeShift Form: " << std::to_string(creature_target->getShapeShiftForm()) << '\n';
+        sstext << " -StandState Flag: " << std::to_string(creature_target->getStandStateFlags()) << '\n';
+    }
+    else
+    {
+        sstext << " -StandState Flag: " << std::to_string(creature_target->getStandStateFlags()) << '\n';
+        sstext << " -Animation Flag: " << std::to_string(creature_target->getAnimationFlags()) << '\n';
+    }
     sstext << '\n';
 
     sstext << "UNIT_FIELD_BYTES_2 are:" << '\n';
     sstext << " -SheathType: " << std::to_string(creature_target->getSheathType()) << '\n';
-#if VERSION_STRING == Classic
-    const auto theBytes = creature_target->getBytes2();
-    sstext << " -Unk1: " << uint16_t((uint8_t)(theBytes >> 8) & 0xFF) << '\n';
-    sstext << " -Unk2: " << uint16_t((uint8_t)(theBytes >> 16) & 0xFF) << '\n';
-    sstext << " -Unk3: " << uint16_t((uint8_t)(theBytes >> 24) & 0xFF) << '\n';
-#else
-#if VERSION_STRING == TBC
-    sstext << " -Positive Aura Limit: " << std::to_string(creature_target->getPositiveAuraLimit()) << '\n';
-#else
-    sstext << " -PvP Flag: " << std::to_string(creature_target->getPvpFlags()) << '\n';
-#endif
-    sstext << " -Pet Flag: " << std::to_string(creature_target->getPetFlags()) << '\n';
-    sstext << " -ShapeShift Form: " << std::to_string(creature_target->getShapeShiftForm()) << '\n';
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+    {
+        const auto theBytes = creature_target->getBytes2();
+        sstext << " -Unk1: " << uint16_t((uint8_t)(theBytes >> 8) & 0xFF) << '\n';
+        sstext << " -Unk2: " << uint16_t((uint8_t)(theBytes >> 16) & 0xFF) << '\n';
+        sstext << " -Unk3: " << uint16_t((uint8_t)(theBytes >> 24) & 0xFF) << '\n';
+    }
+    else
+    {
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            sstext << " -Positive Aura Limit: " << std::to_string(creature_target->getPositiveAuraLimit()) << '\n';
+        else
+            sstext << " -PvP Flag: " << std::to_string(creature_target->getPvpFlags()) << '\n';
+        sstext << " -Pet Flag: " << std::to_string(creature_target->getPetFlags()) << '\n';
+        sstext << " -ShapeShift Form: " << std::to_string(creature_target->getShapeShiftForm()) << '\n';
+    }
     sstext << '\0';
 
     systemMessage(m_session, "UNIT_FIELD_BYTES =================");
@@ -469,41 +544,41 @@ bool ChatCommandHandler::HandleNpcInfoCommand(const char* /*args*/, WorldSession
     std::string s = getNpcFlagString(creature_target);
     greenSystemMessage(m_session, "NpcFlags: {}{}", creature_target->getNpcFlags(), s);
 
-#if VERSION_STRING >= WotLK
-    uint8_t pvp_flags = creature_target->getPvpFlags();
-    greenSystemMessage(m_session, "PvPFlags: {}", pvp_flags);
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        uint8_t pvp_flags = creature_target->getPvpFlags();
+        greenSystemMessage(m_session, "PvPFlags: {}", pvp_flags);
 
-    for (uint32_t i = 0; i < numpvpflags; i++)
-        if ((pvp_flags & UnitPvPFlagToName[i].Flag) != 0)
-            greenSystemMessage(m_session, "{}", UnitPvPFlagToName[i].Name.data());
-#endif
+        for (uint32_t i = 0; i < numpvpflags; i++)
+            if ((pvp_flags & UnitPvPFlagToName[i].Flag) != 0)
+                greenSystemMessage(m_session, "{}", UnitPvPFlagToName[i].Name.data());
+    }
 
-#if VERSION_STRING >= TBC
     uint8_t pet_flags = creature_target->getPetFlags();
-    if (pet_flags != 0)
+    if (pet_flags != 0 && WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
     {
         greenSystemMessage(m_session, "PetFlags: {}", pet_flags);
         for (uint32_t i = 0; i < numpetflags; i++)
             if ((pet_flags & PetFlagToName[i].Flag) != 0)
                 greenSystemMessage(m_session, "{}", PetFlagToName[i].Name.data());
     }
-#endif
 
     uint32_t unit_flags = creature_target->getUnitFlags();
     greenSystemMessage(m_session, "UnitFlags: {}", unit_flags);
 
     for (uint32_t i = 0; i < numflags; i++)
         if ((unit_flags & UnitFlagToName[i].Flag) != 0)
-            greenSystemMessage(m_session, "-- {}", UnitFlagToName[i].Name.data());
+            greenSystemMessage(m_session, "-- {}", UnitFlagToName[i].getName().data());
 
-#if VERSION_STRING > Classic
-    uint32_t unit_flags2 = creature_target->getUnitFlags2();
-    greenSystemMessage(m_session, "UnitFlags2: {}", unit_flags2);
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+    {
+        uint32_t unit_flags2 = creature_target->getUnitFlags2();
+        greenSystemMessage(m_session, "UnitFlags2: {}", unit_flags2);
 
-    for (uint32_t i = 0; i < numflags2; i++)
-        if ((unit_flags2 & UnitFlagToName2[i].Flag) != 0)
-            greenSystemMessage(m_session, "-- {}", UnitFlagToName2[i].Name.data());
-#endif
+        for (uint32_t i = 0; i < numflags2; i++)
+            if ((unit_flags2 & UnitFlagToName2[i].Flag) != 0)
+                greenSystemMessage(m_session, "-- {}", UnitFlagToName2[i].Name.data());
+    }
 
     uint32_t dyn_flags = creature_target->getDynamicFlags();
     greenSystemMessage(m_session, "UnitDynamicFlags: {}", dyn_flags);
@@ -545,47 +620,39 @@ bool ChatCommandHandler::HandleNpcInfoCommand(const char* /*args*/, WorldSession
         }
 
         if (creature_target->getCreatedByGuid())
-            systemMessage(m_session, "Creator GUID: {}", WoWGuid::getGuidLowPartFromUInt64(creature_target->getCreatedByGuid()));
+            systemMessage(m_session, "Creator GUID: {}", WoWGuid::getLowGuidFromRaw(creature_target->getCreatedByGuid()));
         if (creature_target->getSummonedByGuid())
-            systemMessage(m_session, "Summoner GUID: {}", WoWGuid::getGuidLowPartFromUInt64(creature_target->getSummonedByGuid()));
+            systemMessage(m_session, "Summoner GUID: {}", WoWGuid::getLowGuidFromRaw(creature_target->getSummonedByGuid()));
         if (creature_target->getCharmedByGuid())
-            systemMessage(m_session, "Charmer GUID: {}", WoWGuid::getGuidLowPartFromUInt64(creature_target->getCharmedByGuid()));
+            systemMessage(m_session, "Charmer GUID: {}", WoWGuid::getLowGuidFromRaw(creature_target->getCharmedByGuid()));
         if (creature_target->getCreatedBySpellId())
-            systemMessage(m_session, "Creator Spell: {}", WoWGuid::getGuidLowPartFromUInt64(creature_target->getCreatedBySpellId()));
+            systemMessage(m_session, "Creator Spell: {}", WoWGuid::getLowGuidFromRaw(creature_target->getCreatedBySpellId()));
     }
 
     if (owner_header_set)
         systemMessage(m_session, "=================================");
 
-    if (creature_target->m_spawn != nullptr)
-        systemMessage(m_session, "Is part of table: {}", creature_target->m_spawn->origine);
+    if (creature_target->getWorldMap()->getSpawnManager().isPersistentSpawn(creature_target->GetNewGUID().getRawGuid()))
+        systemMessage(m_session, "Spawn persistence: database-backed");
     else
-        systemMessage(m_session, "Is spawnd by an internal script");
+        systemMessage(m_session, "Spawn persistence: ephemeral/runtime");
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // equipment
     greenSystemMessage(m_session, "Equipment ============================");
-#if VERSION_STRING < WotLK
-    greenSystemMessage(m_session, "-- Melee: {}", creature_target->getVirtualItemEntry(MELEE));
-    greenSystemMessage(m_session, "-- Offhand: {}", creature_target->getVirtualItemEntry(OFFHAND));
-    greenSystemMessage(m_session, "-- Ranged: {}", creature_target->getVirtualItemEntry(RANGED));
-#else
-    greenSystemMessage(m_session, "-- Melee: {}", creature_target->getVirtualItemSlotId(MELEE));
-    greenSystemMessage(m_session, "-- Offhand: {}", creature_target->getVirtualItemSlotId(OFFHAND));
-    greenSystemMessage(m_session, "-- Ranged: {}", creature_target->getVirtualItemSlotId(RANGED));
-#endif
+    greenSystemMessage(m_session, "-- Melee: {}", creature_target->getVirtualItemSlotOrDisplayId(MELEE));
+    greenSystemMessage(m_session, "-- Offhand: {}", creature_target->getVirtualItemSlotOrDisplayId(OFFHAND));
+    greenSystemMessage(m_session, "-- Ranged: {}", creature_target->getVirtualItemSlotOrDisplayId(RANGED));
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // transport
-    if (auto transporter = creature_target->GetTransport())
+    if (creature_target->GetTransport())
     {
         systemMessage(m_session, "Creature is on Transporter!");
-#if VERSION_STRING < Cata
         if (creature_target->obj_movement_info.hasMovementFlag(MOVEFLAG_TRANSPORT))
             systemMessage(m_session, "Creature has MovementFlag MOVEFLAG_TRANSPORT");
         else
             systemMessage(m_session, "!!!!!!!!! NO MovementFlag MOVEFLAG_TRANSPORT !!!!!!!!!!!!");
-#endif
     }
 
     if (sScriptMgr.has_creature_script(creature_target->getEntry()))
@@ -599,7 +666,7 @@ bool ChatCommandHandler::HandleNpcInfoCommand(const char* /*args*/, WorldSession
         systemMessage(m_session, "Creature doesn't have C++/LUA gossip script");
 
     redSystemMessage(m_session, "EntryID: {}", creature_target->getEntry());
-    redSystemMessage(m_session, "SpawnID: {}", creature_target->GetSQL_id());
+    redSystemMessage(m_session, "SpawnID: {}", creature_target->getSpawnId());
 
     return true;
 }
@@ -611,7 +678,7 @@ bool ChatCommandHandler::HandleNpcListAIAgentCommand(const char* /*args*/, World
     if (creature_target == nullptr)
         return true;
 
-    auto result = WorldDatabase.Query("SELECT * FROM ai_agents where entry=%u", creature_target->getEntry());
+    auto result = WorldDatabase.query("SELECT * FROM ai_agents where entry=%u", creature_target->getEntry());
     if (result == nullptr)
     {
         redSystemMessage(m_session, "Selected Creature {} ({}) has no entries in ai_agents table!", creature_target->GetCreatureProperties()->Name, creature_target->getEntry());
@@ -620,9 +687,9 @@ bool ChatCommandHandler::HandleNpcListAIAgentCommand(const char* /*args*/, World
     systemMessage(m_session, "Agent list for Creature {} ({})", creature_target->GetCreatureProperties()->Name, creature_target->getEntry());
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         systemMessage(m_session, "-- agent: {} | spellId: {} | event: {} | chance: {} | maxcount: {}", fields[1].asUint32(), fields[5].asUint32(), fields[2].asUint32(), fields[3].asUint32(), fields[4].asUint32());
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     return true;
 }
@@ -634,8 +701,10 @@ bool ChatCommandHandler::HandleNpcListLootCommand(const char* args, WorldSession
     if (creature_target == nullptr)
         return true;
 
-    auto loot_result = WorldDatabase.Query("SELECT itemid, normal10percentchance, heroic10percentchance, normal25percentchance, heroic25percentchance, mincount, maxcount FROM loot_creatures WHERE entryid=%u;", creature_target->getEntry());
-    if (loot_result != nullptr)
+    // the loaded template: the set of the build with the references of loot_groups resolved
+    const auto& creatureLoot = sLootMgr.getCreatureLoot();
+    const auto lootTemplate = creatureLoot.find(creature_target->getEntry());
+    if (lootTemplate != creatureLoot.end() && lootTemplate->second->size() != 0)
     {
         uint8_t numFound = 0;
 
@@ -645,19 +714,51 @@ bool ChatCommandHandler::HandleNpcListLootCommand(const char* args, WorldSession
 
         systemMessage(m_session, "Listing loot for Creature {} ({})", creature_target->GetCreatureProperties()->Name, creature_target->getEntry());
 
-        do
+        static const char* const indexNames[4] = { "N10", "N25", "H10", "H25" };
+        const auto listEntry = [&](LootEntry const& entry, uint8_t groupIndex)
         {
-            Field* field = loot_result->Fetch();
+            if (entry.groupId != 0)
+            {
+                systemMessage(m_session, "-- loot group {} x{} chance ({}) group of the set ({})", entry.groupId, entry.rolls, entry.item.chance, entry.referencedGroup);
+                return;
+            }
 
-            auto item_proto = sMySQLStore.getItemProperties(field[0].asUint32());
-            if (item_proto == nullptr || item_proto->Quality < minQuality)
+            if (entry.item.itemproto == nullptr || entry.item.itemproto->Quality < minQuality)
+                return;
+
+            redSystemMessage(m_session, "ItemID: {} {}", entry.item.itemproto->ItemId, sMySQLStore.getItemLinkByProto(entry.item.itemproto, m_session->language));
+            systemMessage(m_session, "-- chance ({}) min/max ({}/{}) exclusive group ({})", entry.item.chance, entry.item.mincount, entry.item.maxcount, groupIndex);
+            ++numFound;
+        };
+
+        for (uint8_t index = 0; index < 4 && numFound <= 25; ++index)
+        {
+            const auto set = lootTemplate->second->getRowSet(index);
+            if (set == nullptr)
                 continue;
 
-            redSystemMessage(m_session, "ItemID: {} {}", item_proto->ItemId, sMySQLStore.getItemLinkByProto(item_proto, m_session->language));
-            systemMessage(m_session, "-- N10 ({}) N25 ({}) H10 ({}) H25 ({}) min/max ({}/{})", field[1].asFloat(), field[3].asFloat(), field[2].asFloat(), field[4].asFloat(), field[5].asUint32(), field[6].asUint32());
+            // a set shared with an earlier index is listed there
+            std::string indexes = indexNames[index];
+            bool listed = false;
+            for (uint8_t other = 0; other < 4; ++other)
+            {
+                if (other == index || lootTemplate->second->getRowSet(other) != set)
+                    continue;
+                if (other < index)
+                    listed = true;
+                else
+                    indexes += std::string(" ") + indexNames[other];
+            }
+            if (listed)
+                continue;
 
-            ++numFound;
-        } while (loot_result->NextRow() && (numFound <= 25));
+            systemMessage(m_session, "Difficulty {}:", indexes);
+            for (const auto& entry : set->getIndependent())
+                listEntry(entry, 0);
+            for (const auto& [groupIndex, entries] : set->getExclusive())
+                for (const auto& entry : entries)
+                    listEntry(entry, groupIndex);
+        }
 
         if (numFound > 25)
             redSystemMessage(m_session, "More than 25 results found. Use .npc listloot <min quality> to increase the results.");
@@ -680,7 +781,13 @@ bool ChatCommandHandler::HandleNpcStopFollowCommand(const char* /*args*/, WorldS
 
     creature_target->getMovementManager()->remove(FOLLOW_MOTION_TYPE);
 
-    sGMLog.writefromsession(m_session, "cancelled npc follow command on %s, sqlid %u", creature_target->GetCreatureProperties()->Name.c_str(), creature_target->spawnid);
+    sGMLog.writefromsession(
+        m_session,
+        "Stopped creature {} (entry: {}, spawn ID: {}) from following you.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getEntry(),
+        creature_target->getSpawnId());
+
     return true;
 }
 
@@ -691,14 +798,27 @@ bool ChatCommandHandler::HandleNpcRespawnCommand(const char* /*args*/, WorldSess
     if (creature_target == nullptr)
         return true;
 
-    if (creature_target->isCreature() && creature_target->getDeathState() == CORPSE && creature_target->spawnid != 0)
+    if (creature_target->isCreature() &&
+        creature_target->getDeathState() == CORPSE &&
+        creature_target->getSpawnId() != 0)
     {
         sEventMgr.RemoveEvents(creature_target, EVENT_CREATURE_RESPAWN);
 
-        blueSystemMessage(m_session, "Respawning Creature: `{}` with entry: {} on map: {} spawnid: {}", creature_target->GetCreatureProperties()->Name,
-            creature_target->getEntry(), creature_target->getWorldMap()->getBaseMap()->getMapId(), creature_target->spawnid);
-        sGMLog.writefromsession(m_session, "respawned Creature: `%s` with entry: %u on map: %u sqlid: %u", creature_target->GetCreatureProperties()->Name.c_str(),
-            creature_target->getEntry(), creature_target->getWorldMap()->getBaseMap()->getMapId(), creature_target->spawnid);
+        blueSystemMessage(
+            m_session,
+            "Respawned creature {} (entry: {}, map: {}, spawn ID: {}).",
+            creature_target->GetCreatureProperties()->Name,
+            creature_target->getEntry(),
+            creature_target->getWorldMap()->getBaseMap()->getMapId(),
+            creature_target->getSpawnId());
+
+        sGMLog.writefromsession(
+            m_session,
+            "Respawned creature {} (entry: {}, map: {}, spawn ID: {}).",
+            creature_target->GetCreatureProperties()->Name,
+            creature_target->getEntry(),
+            creature_target->getWorldMap()->getBaseMap()->getMapId(),
+            creature_target->getSpawnId());
 
         /*
         if (creature_target->getWorldMap()->pInstance != nullptr)
@@ -707,11 +827,14 @@ bool ChatCommandHandler::HandleNpcRespawnCommand(const char* /*args*/, WorldSess
             creature_target->getWorldMap()->pInstance->m_killedNpcs.erase(creature_target->getEntry());
         }*/
 
-        creature_target->Despawn(0, 1000);
+        creature_target->despawn(0, 1000);
     }
     else
     {
-        redSystemMessage(m_session, "You must select a creature's corpse with a valid spawnid.");
+        redSystemMessage(
+            m_session,
+            "You must select a creature's corpse with a valid spawn ID.");
+
         return true;
     }
 
@@ -727,7 +850,12 @@ bool ChatCommandHandler::HandleNpcReturnCommand(const char* /*args*/, WorldSessi
 
     creature_target->getMovementManager()->moveTargetedHome();
 
-    sGMLog.writefromsession(m_session, "returned NPC %s (%u)", creature_target->GetCreatureProperties()->Name.c_str(), creature_target->spawnid);
+    sGMLog.writefromsession(
+        m_session,
+        "Returned creature {} (entry: {}, spawn ID: {}) to its spawn point.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getEntry(),
+        creature_target->getSpawnId());
 
     return true;
 }
@@ -741,7 +869,7 @@ bool ChatCommandHandler::HandleNpcSayCommand(const char* args, WorldSession* m_s
 
     if (!args)
     {
-        redSystemMessage(m_session, "No text set. Use .npc say <text>!");
+        redSystemMessage(m_session, "No text specified. Usage: .npc say <text>");
         return true;
     }
 
@@ -774,73 +902,84 @@ bool ChatCommandHandler::HandleNpcSelectCommand(const char* /*args*/, WorldSessi
     }
 
     player->setTargetGuid(near_creature->getGuid());
-    systemMessage(m_session, "Nearest Creature {} spawnID: {} GUID: {} selected", near_creature->GetCreatureProperties()->Name, near_creature->spawnid, near_creature->getGuid());
+    systemMessage(m_session, "Nearest Creature {} spawnID: {} GUID: {} selected", near_creature->GetCreatureProperties()->Name, near_creature->getSpawnId(), near_creature->getGuid());
     return true;
 }
 
 //.npc spawn
 bool ChatCommandHandler::HandleNpcSpawnCommand(const char* args, WorldSession* m_session)
 {
-    uint32_t entry = std::stoul(args);
-    if (entry == 0)
-        return false;
-
-    auto creature_properties = sMySQLStore.getCreatureProperties(entry);
-    if (creature_properties == nullptr)
+    uint32_t entry = 0;
+    uint32_t persistent = 0;
+    if (!args || sscanf(args, "%u %u", &entry, &persistent) < 1 || entry == 0 || persistent > 1)
     {
-        redSystemMessage(m_session, "Creature with entry {} is not a valid entry (no properties information in database)", entry);
+        redSystemMessage(m_session, "Wrong Syntax! Use: .npc spawn <entry> [persistent 0|1]");
         return true;
     }
 
-    auto creature_spawn = new MySQLStructure::CreatureSpawn;
-    uint8_t gender = creature_properties->generateRandomDisplayIdAndReturnGender(&creature_spawn->displayid);
-    creature_spawn->entry = entry;
-    creature_spawn->id = sObjectMgr.generateCreatureSpawnId();
-    creature_spawn->movetype = 0;
-    creature_spawn->x = m_session->GetPlayer()->GetPositionX();
-    creature_spawn->y = m_session->GetPlayer()->GetPositionY();
-    creature_spawn->z = m_session->GetPlayer()->GetPositionZ();
-    creature_spawn->o = m_session->GetPlayer()->GetOrientation();
-    creature_spawn->emote_state = 0;
-    creature_spawn->flags = creature_properties->NPCFLags;
-    creature_spawn->pvp_flagged = 0;
-    creature_spawn->factionid = creature_properties->Faction;
-    creature_spawn->bytes0 = creature_spawn->setbyte(0, 2, gender);
-    creature_spawn->stand_state = 0;
-    creature_spawn->death_state = 0;
-    creature_spawn->channel_target_creature = creature_spawn->channel_target_go = creature_spawn->channel_spell = 0;
-    creature_spawn->MountedDisplayID = 0;
-    creature_spawn->sheath_state = 0;
-
-    creature_spawn->Item1SlotEntry = creature_properties->itemslot_1;
-    creature_spawn->Item2SlotEntry = creature_properties->itemslot_2;
-    creature_spawn->Item3SlotEntry = creature_properties->itemslot_3;
-
-    creature_spawn->CanFly = 0;
-    creature_spawn->phase = m_session->GetPlayer()->GetPhase();
-    creature_spawn->waypoint_id = 0;
-
-    if (auto creature = m_session->GetPlayer()->getWorldMap()->createCreature(entry))
+    auto const* creatureProperties = sMySQLStore.getCreatureProperties(entry);
+    if (creatureProperties == nullptr)
     {
-        creature->Load(creature_spawn, 0, nullptr);
-        creature->m_loadedFromDB = true;
-        creature->PushToWorld(m_session->GetPlayer()->getWorldMap());
+        redSystemMessage(
+            m_session,
+            "Creature with entry {} is not a valid entry (no properties information in database)",
+            entry);
 
-        // Add to map
-        uint32_t x = m_session->GetPlayer()->getWorldMap()->getPosX(m_session->GetPlayer()->GetPositionX());
-        uint32_t y = m_session->GetPlayer()->getWorldMap()->getPosY(m_session->GetPlayer()->GetPositionY());
-        m_session->GetPlayer()->getWorldMap()->getBaseMap()->getSpawnsListAndCreate(x, y)->CreatureSpawns.push_back(creature_spawn);
-        MapCell* map_cell = m_session->GetPlayer()->getWorldMap()->getCell(x, y);
-        if (map_cell != nullptr)
-            map_cell->setLoaded();
+        return true;
+    }
 
+    Player* player = m_session->GetPlayer();
+    if (player == nullptr || player->getWorldMap() == nullptr)
+        return true;
+
+    Creature* creature = player->getWorldMap()->getSpawnManager().spawnCreature(
+        entry,
+        player->GetPosition());
+
+    if (creature == nullptr)
+    {
+        redSystemMessage(m_session, "Failed to spawn creature with entry {}.", entry);
+        return true;
+    }
+
+    const uint32_t ephemeralSpawnId = creature->getSpawnId();
+
+    if (persistent != 0)
         creature->SaveToDB();
 
-        blueSystemMessage(m_session, "Spawned a creature `{}` with entry {} at {} {} {} on map {}", creature_properties->Name,
-            entry, creature_spawn->x, creature_spawn->y, creature_spawn->z, m_session->GetPlayer()->GetMapId());
-        sGMLog.writefromsession(m_session, "spawned a %s at %u %f %f %f", creature_properties->Name.c_str(), m_session->GetPlayer()->GetMapId(),
-            creature_spawn->x, creature_spawn->y, creature_spawn->z);
+    blueSystemMessage(
+        m_session,
+        "Spawned creature {} (entry: {}, spawn ID: {}, {}) at map: {}, X: {}, Y: {}, Z: {}.",
+        creatureProperties->Name,
+        entry,
+        creature->getSpawnId(),
+        persistent != 0 ? "persistent" : "ephemeral",
+        player->GetMapId(),
+        creature->GetPositionX(),
+        creature->GetPositionY(),
+        creature->GetPositionZ());
+
+    if (persistent != 0 && ephemeralSpawnId != creature->getSpawnId())
+    {
+        systemMessage(
+            m_session,
+            "Ephemeral spawn ID {} migrated to DB spawn ID {}.",
+            ephemeralSpawnId,
+            creature->getSpawnId());
     }
+
+    sGMLog.writefromsession(
+        m_session,
+        "Spawned creature {} (entry: {}, spawn ID: {}, persistent: {}) at map: {}, X: {}, Y: {}, Z: {}.",
+        creatureProperties->Name,
+        entry,
+        creature->getSpawnId(),
+        persistent != 0,
+        player->GetMapId(),
+        creature->GetPositionX(),
+        creature->GetPositionY(),
+        creature->GetPositionZ());
+
     return true;
 }
 
@@ -874,17 +1013,36 @@ bool ChatCommandHandler::HandlePossessCommand(const char* /*args*/, WorldSession
             redSystemMessage(m_session, "You can not possess a pet!");
             return false;
         }
+
         if (unit_target->isPlayer())
         {
             auto player = static_cast<Player*>(unit_target);
-            blueSystemMessage(m_session, "Player {} selected.", player->getName());
-            sGMLog.writefromsession(m_session, "used possess command on PLAYER %s", player->getName().c_str());
+
+            blueSystemMessage(
+                m_session,
+                "Selected player {}.",
+                player->getName());
+
+            sGMLog.writefromsession(
+                m_session,
+                "Possessed player {}.",
+                player->getName());
         }
         else if (unit_target->isCreature())
         {
             auto creature = static_cast<Creature*>(unit_target);
-            blueSystemMessage(m_session, "Creature {} selected.", creature->GetCreatureProperties()->Name);
-            sGMLog.writefromsession(m_session, "used possess command on Creature %s spawn_id %u", creature->GetCreatureProperties()->Name.c_str(), creature->GetSQL_id());
+
+            blueSystemMessage(
+                m_session,
+                "Selected creature {}.",
+                creature->GetCreatureProperties()->Name);
+
+            sGMLog.writefromsession(
+                m_session,
+                "Possessed creature {} (entry: {}, spawn ID: {}).",
+                creature->GetCreatureProperties()->Name,
+                creature->getEntry(),
+                creature->getSpawnId());
         }
     }
     else
@@ -901,7 +1059,6 @@ bool ChatCommandHandler::HandlePossessCommand(const char* /*args*/, WorldSession
 //.npc vendoradditem
 bool ChatCommandHandler::HandleNpcVendorAddItemCommand(const char* args, WorldSession* m_session)
 {
-#if VERSION_STRING < Cata
     char* pitem = strtok(const_cast<char*>(args), " ");
     if (!pitem)
         return false;
@@ -915,7 +1072,7 @@ bool ChatCommandHandler::HandleNpcVendorAddItemCommand(const char* args, WorldSe
         return true;
     }
 
-    Creature* selected_creature = m_session->GetPlayer()->getWorldMap()->getCreature(wowGuid.getGuidLowPart());
+    Creature* selected_creature = m_session->GetPlayer()->getWorldMapCreature(wowGuid.getRawGuid());
     if (selected_creature == nullptr)
     {
         systemMessage(m_session, "You should select a creature.");
@@ -940,6 +1097,7 @@ bool ChatCommandHandler::HandleNpcVendorAddItemCommand(const char* args, WorldSe
     if (pcostid)
         costid = atoi(pcostid);
 
+    // sItemExtendedCostStore does not hava values for Classic (always returning nullptr)
     auto item_extended_cost = (costid > 0) ? sItemExtendedCostStore.lookupEntry(costid) : nullptr;
     if (costid > 0 && sItemExtendedCostStore.lookupEntry(costid) == nullptr)
     {
@@ -950,7 +1108,7 @@ bool ChatCommandHandler::HandleNpcVendorAddItemCommand(const char* args, WorldSe
     ItemProperties const* tmpItem = sMySQLStore.getItemProperties(item);
     if (tmpItem)
     {
-        WorldDatabase.Execute("INSERT INTO vendors VALUES (%u, %u, %u, 0, 0, %u", selected_creature->getEntry(), item, amount, costid);
+        WorldDatabase.execute("INSERT INTO vendors (entry, expansion, item, amount, max_amount, inctime, extended_cost) VALUES (%u, %u, %u, %d, 0, 0, %u)", selected_creature->getEntry(), WoW::getConfigExpansion(), item, amount, costid);
 
         selected_creature->AddVendorItem(item, amount, item_extended_cost);
 
@@ -964,19 +1122,8 @@ bool ChatCommandHandler::HandleNpcVendorAddItemCommand(const char* args, WorldSe
         redSystemMessage(m_session, "Item {} not found in database", item);
     }
 
-    sGMLog.writefromsession(m_session, "added item %u to vendor %u", item, selected_creature->getEntry());
-#else
-    char* pitem = strtok((char*)args, " ");
-    if (!pitem)
-        return false;
+    sGMLog.writefromsession(m_session, "Added item {} to vendor {} (entry: {}).", item, selected_creature->GetCreatureProperties()->Name, selected_creature->getEntry());
 
-    uint64_t guid = m_session->GetPlayer()->getTargetGuid();
-    if (guid == 0)
-    {
-        systemMessage(m_session, "No selection.");
-        return true;
-    }
-#endif
     return true;
 }
 
@@ -995,7 +1142,7 @@ bool ChatCommandHandler::HandleNpcVendorRemoveItemCommand(const char* args, Worl
         return true;
     }
 
-    Creature* selected_creature = m_session->GetPlayer()->getWorldMap()->getCreature(wowGuid.getGuidLowPart());
+    Creature* selected_creature = m_session->GetPlayer()->getWorldMapCreature(wowGuid.getRawGuid());
     if (selected_creature == nullptr)
     {
         systemMessage(m_session, "You should select a creature.");
@@ -1008,21 +1155,21 @@ bool ChatCommandHandler::HandleNpcVendorRemoveItemCommand(const char* args, Worl
     {
         uint32_t creatureId = selected_creature->getEntry();
 
-        WorldDatabase.Execute("DELETE FROM vendors WHERE entry = %u AND item = %u", creatureId, itemguid);
+        WorldDatabase.execute("DELETE FROM vendors WHERE entry = %u AND item = %u", creatureId, itemguid);
 
         selected_creature->RemoveVendorItem(itemguid);
 
         ItemProperties const* tmpItem = sMySQLStore.getItemProperties(itemguid);
         if (tmpItem)
-            blueSystemMessage(m_session, "Item {} ({}) deleted from list.", itemguid, tmpItem->Name);
+            blueSystemMessage(m_session, "Removed item {} ({}) from vendor list.", itemguid, tmpItem->Name);
         else
-            blueSystemMessage(m_session, "Item {} deleted from list.", itemguid);
+            blueSystemMessage(m_session, "Removed item {} from vendor list.", itemguid);
 
-        sGMLog.writefromsession(m_session, "removed item %u from vendor %u", itemguid, creatureId);
+        sGMLog.writefromsession(m_session, "Removed item {} from vendor creature {} (entry: {}).", itemguid, selected_creature->GetCreatureProperties()->Name, creatureId);
     }
     else
     {
-        redSystemMessage(m_session, "Item {} not found in vendorlist.", itemguid);
+        redSystemMessage(m_session, "Item {} not found in vendor list.", itemguid);
     }
 
     return true;
@@ -1079,26 +1226,36 @@ bool ChatCommandHandler::HandleNpcSetCanFlyCommand(const char* /*args*/, WorldSe
     if (creature_target == nullptr)
         return true;
 
-    if (creature_target->IsFlying())
-    {
-        creature_target->setMoveCanFly(false);
+    const bool oldCanFly = creature_target->IsFlying();
+    const bool newCanFly = !oldCanFly;
 
-        if (creature_target->m_spawn != nullptr)
-            WorldDatabase.Execute("UPDATE %s SET CanFly = 1 WHERE id = %u AND min_build <= %u AND max_build >= %u", creature_target->m_spawn->origine.c_str(), creature_target->spawnid, VERSION_STRING, VERSION_STRING);
+    creature_target->setMoveCanFly(newCanFly);
+    syncEditedCreatureSpawn(creature_target);
 
-        greenSystemMessage(m_session, "CanFly permanent set from 0 to 1 for Creature {} ({}).", creature_target->GetCreatureProperties()->Name, creature_target->spawnid);
-        sGMLog.writefromsession(m_session, "changed npc CanFly for creature_spawns ID: %u [%s] from 0 to 1", creature_target->spawnid, creature_target->GetCreatureProperties()->Name.c_str());
-    }
-    else
-    {
-        creature_target->setMoveCanFly(true);
+    const uint32_t spawnId = creature_target->getSpawnId();
+    const bool persistent =
+        creature_target->getWorldMap()->getSpawnManager().isPersistentSpawn(
+            creature_target->GetNewGUID().getRawGuid());
 
-        if (creature_target->m_spawn != nullptr)
-            WorldDatabase.Execute("UPDATE %s SET CanFly = 0 WHERE id = %u AND min_build <= %u AND max_build >= %u", creature_target->m_spawn->origine.c_str(), creature_target->spawnid, VERSION_STRING, VERSION_STRING);
+    greenSystemMessage(
+        m_session,
+        "CanFly changed from {} to {} for creature {} (spawn ID: {}).{}",
+        oldCanFly ? 1 : 0,
+        newCanFly ? 1 : 0,
+        creature_target->GetCreatureProperties()->Name,
+        spawnId,
+        persistent ? " Saved to DB." : " Ephemeral; not saved to DB.");
 
-        greenSystemMessage(m_session, "CanFly permanent set from 1 to 0 for Creature {} ({}).", creature_target->GetCreatureProperties()->Name, creature_target->spawnid);
-        sGMLog.writefromsession(m_session, "changed npc CanFly for creature_spawns ID: %u [%s] from 1 to 0", creature_target->spawnid, creature_target->GetCreatureProperties()->Name.c_str());
-    }
+    sGMLog.writefromsession(
+        m_session,
+        "Changed CanFly for creature {} (entry: {}, spawn ID: {}, persistent: {}) from {} to {}.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getEntry(),
+        spawnId,
+        persistent,
+        oldCanFly ? 1 : 0,
+        newCanFly ? 1 : 0);
+
     return true;
 }
 
@@ -1126,48 +1283,87 @@ bool ChatCommandHandler::HandleNpcSetEquipCommand(const char* args, WorldSession
         return true;
     }
 
-#if VERSION_STRING < WotLK
-    const auto previousValue = creature_target->getVirtualItemEntry(equipment_slot);
-#else
-    const auto previousValue = creature_target->getVirtualItemSlotId(equipment_slot);
-#endif
-
+    const auto previousValue = creature_target->getVirtualItemSlotOrDisplayId(equipment_slot);
 
     switch (equipment_slot)
     {
         case MELEE:
         {
-            if (creature_target->m_spawn != nullptr)
-                creature_target->m_spawn->Item1SlotEntry = item_id;
-            greenSystemMessage(m_session, "Melee slot successfull changed from {} to {} for Creature {}", previousValue, item_id, creature_target->GetCreatureProperties()->Name);
-            sGMLog.writefromsession(m_session, "changed melee slot from %u to %u for creature spawn %u", previousValue, item_id, creature_target->spawnid);
+            greenSystemMessage(
+                m_session,
+                "Melee slot successfully changed from {} to {} for creature {}.",
+                previousValue,
+                item_id,
+                creature_target->GetCreatureProperties()->Name);
+
+            sGMLog.writefromsession(
+                m_session,
+                "Changed melee slot from {} to {} for creature {} (entry: {}, spawn ID: {}).",
+                previousValue,
+                item_id,
+                creature_target->GetCreatureProperties()->Name,
+                creature_target->getEntry(),
+                creature_target->getSpawnId());
+
             break;
         }
+
         case OFFHAND:
         {
-            if (creature_target->m_spawn != nullptr)
-                creature_target->m_spawn->Item2SlotEntry = item_id;
-            greenSystemMessage(m_session, "Offhand slot successfull changed from {} to {} for Creature {}", previousValue, item_id, creature_target->GetCreatureProperties()->Name);
-            sGMLog.writefromsession(m_session, "changed offhand slot from %u to %u for creature spawn %u", previousValue, item_id, creature_target->spawnid);
+            greenSystemMessage(
+                m_session,
+                "Offhand slot successfully changed from {} to {} for creature {}.",
+                previousValue,
+                item_id,
+                creature_target->GetCreatureProperties()->Name);
+
+            sGMLog.writefromsession(
+                m_session,
+                "Changed offhand slot from {} to {} for creature {} (entry: {}, spawn ID: {}).",
+                previousValue,
+                item_id,
+                creature_target->GetCreatureProperties()->Name,
+                creature_target->getEntry(),
+                creature_target->getSpawnId());
+
             break;
         }
+
         case RANGED:
         {
-            if (creature_target->m_spawn != nullptr)
-                creature_target->m_spawn->Item3SlotEntry = item_id;
-            greenSystemMessage(m_session, "Ranged slot successfull changed from {} to {} for Creature {}", previousValue, item_id, creature_target->GetCreatureProperties()->Name);
-            sGMLog.writefromsession(m_session, "changed ranged slot from %u to %u for creature spawn %u", previousValue, item_id, creature_target->spawnid);
+            greenSystemMessage(
+                m_session,
+                "Ranged slot successfully changed from {} to {} for creature {}.",
+                previousValue,
+                item_id,
+                creature_target->GetCreatureProperties()->Name);
+
+            sGMLog.writefromsession(
+                m_session,
+                "Changed ranged slot from {} to {} for creature {} (entry: {}, spawn ID: {}).",
+                previousValue,
+                item_id,
+                creature_target->GetCreatureProperties()->Name,
+                creature_target->getEntry(),
+                creature_target->getSpawnId());
+
             break;
         }
+
         default:
         {
-            redSystemMessage(m_session, "Slot: {} is not a valid slot! Use: (0)melee, (1)offhand, (2)ranged.", equipment_slot);
+            redSystemMessage(
+                m_session,
+                "Invalid slot {}. Valid values: 0 (melee), 1 (offhand), 2 (ranged).",
+                equipment_slot);
+
             return true;
         }
     }
 
-    creature_target->setVirtualItemSlotId(equipment_slot, item_id);
-    creature_target->SaveToDB();
+    creature_target->setVirtualItemSlotOrDisplayId(equipment_slot, item_id);
+    syncEditedCreatureSpawn(creature_target);
+
     return true;
 }
 
@@ -1187,14 +1383,27 @@ bool ChatCommandHandler::HandleNpcSetEmoteCommand(const char* args, WorldSession
     if (creature_target == nullptr)
         return true;
 
-    uint32_t old_emote = creature_target->getEmoteState();
+    const uint32_t oldEmote = creature_target->getEmoteState();
+
     creature_target->setEmoteState(emote);
+    syncEditedCreatureSpawn(creature_target);
 
-    if (creature_target->m_spawn != nullptr)
-        WorldDatabase.Execute("UPDATE %s SET emote_state = '%lu' WHERE id = %lu AND min_build <= %u AND max_build >= %u", creature_target->m_spawn->origine.c_str(), emote, creature_target->spawnid, VERSION_STRING, VERSION_STRING);
+    greenSystemMessage(
+        m_session,
+        "Set creature emote from {} to {} for spawn ID: {}.",
+        oldEmote,
+        emote,
+        creature_target->getSpawnId());
 
-    greenSystemMessage(m_session, "Emote permanent set from {} to {} for spawn ID: {}.", old_emote, emote, creature_target->spawnid);
-    sGMLog.writefromsession(m_session, "changed npc emote of %s ID: %u from %u to %u", creature_target->spawnid, creature_target->GetCreatureProperties()->Name.c_str(), old_emote, emote);
+    sGMLog.writefromsession(
+        m_session,
+        "Changed creature emote for {} (entry: {}, spawn ID: {}) from {} to {}.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getEntry(),
+        creature_target->getSpawnId(),
+        oldEmote,
+        emote);
+
     return true;
 }
 
@@ -1206,7 +1415,7 @@ bool ChatCommandHandler::HandleNpcSetFormationMasterCommand(const char* /*args*/
         return true;
 
     m_session->GetPlayer()->m_formationMaster = creature_target;
-    blueSystemMessage(m_session, "Formation Master set to {} spawn ID: {}.", creature_target->GetCreatureProperties()->Name, creature_target->spawnid);
+    blueSystemMessage(m_session, "Formation Master set to {} spawn ID: {}.", creature_target->GetCreatureProperties()->Name, creature_target->getSpawnId());
     return true;
 }
 
@@ -1226,10 +1435,11 @@ bool ChatCommandHandler::HandleNpcSetFormationClearCommand(const char* /*args*/,
 bool ChatCommandHandler::HandleNpcSetFlagsCommand(const char* args, WorldSession* m_session)
 {
     uint32_t npc_flags;
+
     if (sscanf(args, "%u", &npc_flags) < 1)
     {
         redSystemMessage(m_session, "You need to define the flag value!");
-        redSystemMessage(m_session, ".npc set flags <npc_flag>");
+        redSystemMessage(m_session, ".npc set flags <unit_flags>");
         return true;
     }
 
@@ -1237,18 +1447,27 @@ bool ChatCommandHandler::HandleNpcSetFlagsCommand(const char* args, WorldSession
     if (creature_target == nullptr)
         return false;
 
-	#if VERSION_STRING < Mop
-		uint32_t old_npc_flags = creature_target->getNpcFlags();
-	#else
-		uint64_t old_npc_flags = creature_target->getNpcFlags();
-	#endif
-    creature_target->addNpcFlags(npc_flags);
+    const uint32_t oldNpcFlags = creature_target->getUnitFlags();
 
-    if (creature_target->m_spawn != nullptr)
-        WorldDatabase.Execute("UPDATE %s SET flags = '%lu' WHERE id = %lu AND min_build <= %u AND max_build >= %u", creature_target->m_spawn->origine.c_str(), npc_flags, creature_target->spawnid, VERSION_STRING, VERSION_STRING);
+    creature_target->setUnitFlags(npc_flags);
+    syncEditedCreatureSpawn(creature_target);
 
-    greenSystemMessage(m_session, "Flags changed in spawns table from {} to {} for spawn ID: {}. You may need to clean your client cache.", old_npc_flags, npc_flags, creature_target->spawnid);
-    sGMLog.writefromsession(m_session, "changed npc flags of %s ID: %u from %u to %u", creature_target->GetCreatureProperties()->Name.c_str(), creature_target->spawnid, old_npc_flags, npc_flags);
+    greenSystemMessage(
+        m_session,
+        "Changed creature flags for {} (spawn ID: {}) from {} to {}. You may need to clear your client cache.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getSpawnId(),
+        oldNpcFlags,
+        npc_flags);
+
+    sGMLog.writefromsession(
+        m_session,
+        "Changed creature flags for {} (entry: {}, spawn ID: {}) from {} to {}.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getEntry(),
+        creature_target->getSpawnId(),
+        oldNpcFlags,
+        npc_flags);
 
     return true;
 }
@@ -1269,15 +1488,27 @@ bool ChatCommandHandler::HandleNpcSetPhaseCommand(const char* args, WorldSession
     if (creature_target == nullptr)
         return false;
 
-    uint32_t old_npc_phase = creature_target->GetPhase();
+    const uint32_t oldNpcPhase = creature_target->GetPhase();
+
     creature_target->setPhase(PHASE_SET, npc_phase);
+    syncEditedCreatureSpawn(creature_target);
 
-    if (creature_target->m_spawn != nullptr)
-        WorldDatabase.Execute("UPDATE %s SET phase = '%lu' WHERE id = %lu AND min_build <= %u AND max_build >= %u", creature_target->m_spawn->origine.c_str(), npc_phase, creature_target->spawnid, VERSION_STRING, VERSION_STRING);
+    greenSystemMessage(
+        m_session,
+        "Changed NPC phase of {} (spawn ID: {}) from {} to {}.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getSpawnId(),
+        oldNpcPhase,
+        npc_phase);
 
-
-    greenSystemMessage(m_session, "Phase changed in spawns table from {} to {} for spawn ID: {}.", old_npc_phase, npc_phase, creature_target->spawnid);
-    sGMLog.writefromsession(m_session, "changed npc phase of %s ID: %u from %u to %u", creature_target->GetCreatureProperties()->Name.c_str(), creature_target->spawnid, old_npc_phase, npc_phase);
+    sGMLog.writefromsession(
+        m_session,
+        "Changed NPC phase of {} (entry: {}, spawn ID: {}) from {} to {}.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getEntry(),
+        creature_target->getSpawnId(),
+        oldNpcPhase,
+        npc_phase);
 
     return true;
 }
@@ -1298,15 +1529,28 @@ bool ChatCommandHandler::HandleNpcSetStandstateCommand(const char* args, WorldSe
     if (creature_target == nullptr)
         return true;
 
-    uint8_t old_standstate = creature_target->getStandState();
+    const uint8_t oldStandstate = creature_target->getStandState();
+
     creature_target->setStandState(standstate);
+    syncEditedCreatureSpawn(creature_target);
 
-    if (creature_target->m_spawn != nullptr)
-        WorldDatabase.Execute("UPDATE %s SET standstate = '%lu' WHERE id = %lu AND min_build <= %u AND max_build >= %u", creature_target->m_spawn->origine.c_str(), standstate, creature_target->spawnid, VERSION_STRING, VERSION_STRING);
+    greenSystemMessage(
+        m_session,
+        "Changed NPC standstate of {} (spawn ID: {}) from {} to {}.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getSpawnId(),
+        oldStandstate,
+        standstate);
 
-    greenSystemMessage(m_session, "Standstate changed in spawns table from {} to {} for spawn ID: {}.", old_standstate, standstate, creature_target->spawnid);
-    sGMLog.writefromsession(m_session, "changed npc standstate of %s ID: %u from %u to %u", creature_target->GetCreatureProperties()->Name.c_str(), creature_target->spawnid, old_standstate, standstate);
-    
+    sGMLog.writefromsession(
+        m_session,
+        "Changed NPC standstate of {} (entry: {}, spawn ID: {}) from {} to {}.",
+        creature_target->GetCreatureProperties()->Name,
+        creature_target->getEntry(),
+        creature_target->getSpawnId(),
+        oldStandstate,
+        standstate);
+
     return true;
 }
 
@@ -1329,7 +1573,7 @@ bool ChatCommandHandler::HandleNpcChangeEntry(const char* args, WorldSession* m_
     uint32_t old_entry = creature_target->getEntry();
     creature_target->updateEntry(entry);
 
-    greenSystemMessage(m_session, "CreatureEntry temporarily set from {} to {} for spawn ID: {}.", old_entry, entry, creature_target->spawnid);
+    greenSystemMessage(m_session, "CreatureEntry temporarily set from {} to {} for spawn ID: {}.", old_entry, entry, creature_target->getSpawnId());
 
     return true;
 }

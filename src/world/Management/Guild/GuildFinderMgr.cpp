@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -8,13 +8,16 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/Opcodes.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
-#if VERSION_STRING >= Cata
-
 #include "GuildFinderMgr.hpp"
 #include "Management/Guild/GuildMgr.hpp"
 #include "Management/Guild/Guild.hpp"
 #include "Management/ObjectMgr.hpp"
+#include "Server/Packets/SmsgLfGuildApplicantListUpdated.h"
+#include "Server/Packets/SmsgLfGuildApplicationsListChanged.h"
+#include "Server/PacketBroadcast.hpp"
 #include "Storage/WDB/WDBStores.hpp"
+
+using namespace AscEmu::Packets;
 
 GuildFinderMgr& GuildFinderMgr::getInstance()
 {
@@ -32,10 +35,10 @@ void GuildFinderMgr::loadGuildSettingsFromDB()
 {
     sLogger.info("Loading guild finder guild-related settings...");
 
-    CharacterDatabase.Execute("DELETE gfgs FROM guild_finder_guild_settings gfgs LEFT JOIN guilds g ON gfgs.guildId = g.guildId WHERE g.guildId IS NULL");
+    CharacterDatabase.execute("DELETE gfgs FROM guild_finder_guild_settings gfgs LEFT JOIN guilds g ON gfgs.guildId = g.guildId WHERE g.guildId IS NULL");
 
     //                                                  0                1               2                 3             4           5             6         7
-    auto result = CharacterDatabase.Query("SELECT gfgs.guildId, gfgs.availability, gfgs.classRoles, gfgs.interests, gfgs.level, gfgs.listed, gfgs.comment, c.race "
+    auto result = CharacterDatabase.query("SELECT gfgs.guildId, gfgs.availability, gfgs.classRoles, gfgs.interests, gfgs.level, gfgs.listed, gfgs.comment, c.race "
                                                  "FROM guild_finder_guild_settings gfgs "
                                                  "LEFT JOIN guild_members gm ON gm.guildId = gfgs.guildId "
                                                  "LEFT JOIN characters c ON c.guid = gm.playerid LIMIT 1");
@@ -50,7 +53,7 @@ void GuildFinderMgr::loadGuildSettingsFromDB()
     auto startTime = Util::TimeNow();
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t guildId = fields[0].asUint32();
         uint8_t availability = fields[1].asUint8();
         uint8_t classRoles = fields[2].asUint8();
@@ -62,7 +65,7 @@ void GuildFinderMgr::loadGuildSettingsFromDB()
         PlayerTeam guildTeam = TEAM_ALLIANCE;
         if (auto raceEntry = sChrRacesStore.lookupEntry(fields[7].asUint8()))
         {
-            if (raceEntry->team_id == 1)
+            if (raceEntry->teamId == 1)
             {
                 guildTeam = TEAM_HORDE;
             }
@@ -72,7 +75,7 @@ void GuildFinderMgr::loadGuildSettingsFromDB()
         _lfgGuildStore[guildId] = settings;
 
         ++count;
-    } while(result->NextRow());
+    } while(result->nextRow());
 
     sLogger.info("Loaded {} guild finder guild-related settings in {} ms.", count, Util::GetTimeDifferenceToNow(startTime));
 }
@@ -81,9 +84,9 @@ void GuildFinderMgr::loadMembershipRequestsFromDB()
 {
     sLogger.info("Loading guild finder membership requests...");
 
-    CharacterDatabase.Execute("DELETE gfa FROM guild_finder_applicant gfa LEFT JOIN guilds g ON gfa.guildId = g.guildId WHERE g.guildId IS NULL");
+    CharacterDatabase.execute("DELETE gfa FROM guild_finder_applicant gfa LEFT JOIN guilds g ON gfa.guildId = g.guildId WHERE g.guildId IS NULL");
     //                                               0         1           2            3           4         5         6
-    auto result = CharacterDatabase.Query("SELECT guildId, playerGuid, availability, classRole, interests, comment, submitTime FROM guild_finder_applicant");
+    auto result = CharacterDatabase.query("SELECT guildId, playerGuid, availability, classRole, interests, comment, submitTime FROM guild_finder_applicant");
     if (result == nullptr)
     {
         sLogger.info("Loaded 0 guild finder membership requests. Table `guild_finder_applicant` is empty.");
@@ -94,7 +97,7 @@ void GuildFinderMgr::loadMembershipRequestsFromDB()
     auto startTime = Util::TimeNow();
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t guildId = fields[0].asUint32();
         uint32_t playerId = fields[1].asUint32();
         uint8_t availability = fields[2].asUint8();
@@ -108,7 +111,7 @@ void GuildFinderMgr::loadMembershipRequestsFromDB()
         _membershipRequestStore[guildId].push_back(request);
 
         ++count;
-    } while(result->NextRow());
+    } while(result->nextRow());
 
     sLogger.info("Loaded {} guild finder membership requests in {} ms.", count, Util::GetTimeDifferenceToNow(startTime));
 }
@@ -117,7 +120,7 @@ void GuildFinderMgr::addMembershipRequest(uint32_t guildGuid, MembershipRequest 
 {
     _membershipRequestStore[guildGuid].push_back(request);
 
-    CharacterDatabase.Execute("REPLACE INTO guild_finder_applicant VALUES(%u, %u, %u, %u, %u, '%s', %u)",
+    CharacterDatabase.execute("REPLACE INTO guild_finder_applicant VALUES(%u, %u, %u, %u, %u, '%s', %u)",
         request.getGuildId(), request.getPlayerGUID(), request.getAvailability(), request.getClassRoles(),
         request.getInterests(), request.getComment().c_str(),request.getSubmitTime());
   
@@ -150,7 +153,7 @@ void GuildFinderMgr::removeAllMembershipRequestsFromPlayer(uint32_t playerId)
             continue;
         }
 
-        CharacterDatabase.Execute("DELETE FROM guild_finder_applicant WHERE guildId = %u AND playerGuid = %u", itr2->getGuildId(), itr2->getPlayerGUID());
+        CharacterDatabase.execute("DELETE FROM guild_finder_applicant WHERE guildId = %u AND playerGuid = %u", itr2->getGuildId(), itr2->getPlayerGUID());
 
         itr->second.erase(itr2);
 
@@ -177,7 +180,7 @@ void GuildFinderMgr::removeMembershipRequest(uint32_t playerId, uint32_t guildId
         return;
     }
 
-    CharacterDatabase.Execute("DELETE FROM guild_finder_applicant WHERE guildId = %u AND playerGuid = %u", itr->getGuildId(), itr->getPlayerGUID());
+    CharacterDatabase.execute("DELETE FROM guild_finder_applicant WHERE guildId = %u AND playerGuid = %u", itr->getGuildId(), itr->getPlayerGUID());
 
     _membershipRequestStore[guildId].erase(itr);
 
@@ -284,7 +287,7 @@ void GuildFinderMgr::setGuildSettings(uint32_t guildGuid, LFGuildSettings const&
 {
     _lfgGuildStore[guildGuid] = settings;
     
-    CharacterDatabase.Execute("REPLACE INTO guild_finder_guild_settings VALUES(%u, %u, %u, %u, %u, %u, '%s')", 
+    CharacterDatabase.execute("REPLACE INTO guild_finder_guild_settings VALUES(%u, %u, %u, %u, %u, %u, '%s')", 
         settings.getGUID(), settings.getAvailability(), settings.getClassRoles(), settings.getInterests(),
         settings.getLevel(), settings.isListed(), settings.getComment().c_str());
 }
@@ -296,9 +299,9 @@ void GuildFinderMgr::deleteGuild(uint32_t guildId)
     {
         uint32_t applicant = itr->getPlayerGUID();
 
-        CharacterDatabase.Execute("DELETE FROM guild_finder_applicant WHERE guildId = %u AND playerGuid = %u", itr->getGuildId(), applicant);
+        CharacterDatabase.execute("DELETE FROM guild_finder_applicant WHERE guildId = %u AND playerGuid = %u", itr->getGuildId(), applicant);
 
-        CharacterDatabase.Execute("DELETE FROM guild_finder_guild_settings WHERE guildId = %u", itr->getGuildId());
+        CharacterDatabase.execute("DELETE FROM guild_finder_guild_settings WHERE guildId = %u", itr->getGuildId());
 
         if (Player* player = sObjectMgr.getPlayer(applicant))
         {
@@ -319,18 +322,17 @@ void GuildFinderMgr::deleteGuild(uint32_t guildId)
 
 void GuildFinderMgr::sendApplicantListUpdate(Guild& guild)
 {
-    WorldPacket data(SMSG_LF_GUILD_APPLICANT_LIST_UPDATED, 0);
-    if (Player* player = sObjectMgr.getPlayer(WoWGuid::getGuidLowPartFromUInt64(guild.getLeaderGUID())))
+    SmsgLfGuildApplicantListUpdated managedPacket;
+    if (Player* player = sObjectMgr.getPlayer(WoWGuid::getLowGuidFromRaw(guild.getLeaderGUID())))
     {
-        player->sendMessageToSet(&data, false);
+        PacketBroadcast::sendToSet(*player, managedPacket, false);
     }
 
-    guild.broadcastPacketToRank(&data, GR_OFFICER);
+    PacketBroadcast::sendFromGuildRank(guild, managedPacket, GR_OFFICER);
 }
 
 void GuildFinderMgr::sendMembershipRequestListUpdate(Player& player)
 {
-    WorldPacket data(SMSG_LF_GUILD_APPLICATIONS_LIST_CHANGED, 0);
-    player.sendMessageToSet(&data, false);
+    SmsgLfGuildApplicationsListChanged managedPacket;
+    PacketBroadcast::sendToSet(player, managedPacket, false);
 }
-#endif

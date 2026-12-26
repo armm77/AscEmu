@@ -1,10 +1,10 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "Utilities/Util.hpp"
-#include "Debugging/CrashHandler.h"
+#include "Debugging/CrashHandler.hpp"
 #include "WorldRunnable.h"
 #include "World.h"
 #include "ServerState.h"

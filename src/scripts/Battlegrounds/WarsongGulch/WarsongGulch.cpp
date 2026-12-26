@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -24,16 +24,20 @@
 #include "Management/HonorHandler.h"
 #include "Management/WorldStates.hpp"
 #include "Map/Maps/BattleGroundMap.hpp"
+#include "Map/Management/ObjectFactory.hpp"
+#include "Map/Management/SpawnManager.hpp"
 #include "Objects/GameObjectProperties.hpp"
 #include "Server/Master.h"
 #include "Server/WorldSession.h"
 #include "Server/WorldSessionLog.hpp"
 #include "Spell/SpellMgr.hpp"
 #include "Management/Battleground/BattlegroundDefines.hpp"
+#include "Management/ObjectMgr.hpp"
 #include "Objects/GameObject.h"
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/EventMgr.h"
 #include "Spell/Spell.hpp"
+#include "Utilities/MathConstants.hpp"
 
 WarsongGulch::WarsongGulch(BattlegroundMap* mgr, uint32_t id, uint32_t lgroup, uint32_t t) : Battleground(mgr, id, lgroup, t)
 {
@@ -59,24 +63,24 @@ WarsongGulch::WarsongGulch(BattlegroundMap* mgr, uint32_t id, uint32_t lgroup, u
 
     // take note: these are swapped around for performance bonus
     // warsong flag - horde base
-    m_homeFlags[0] = spawnGameObject(179831, LocationVector(915.367f, 1433.78f, 346.089f, 3.17301f), 0, 210, 2.5f);
+    m_homeFlags[0] = createGameObject(179831, LocationVector(915.367f, 1433.78f, 346.089f, 3.17301f), 0, 210, 2.5f);
     m_homeFlags[0]->setState(GO_STATE_CLOSED);
     m_homeFlags[0]->setGoType(GAMEOBJECT_TYPE_FLAGSTAND);
     m_homeFlags[0]->setAnimationProgress(100);
 
     // silverwing flag - alliance base
-    m_homeFlags[1] = spawnGameObject(179830, LocationVector(1540.29f, 1481.34f, 352.64f, 3.17301f), 0, 1314, 2.5f);
+    m_homeFlags[1] = createGameObject(179830, LocationVector(1540.29f, 1481.34f, 352.64f, 3.17301f), 0, 1314, 2.5f);
     m_homeFlags[1]->setState(GO_STATE_CLOSED);
     m_homeFlags[1]->setGoType(GAMEOBJECT_TYPE_FLAGSTAND);
     m_homeFlags[1]->setAnimationProgress(100);
 
     // dropped flags
-    m_dropFlags[1] = m_mapMgr->createGameObject(179786);
-    if (!m_dropFlags[1]->create(179785, m_mapMgr, 0, LocationVector(), QuaternionData(), GO_STATE_CLOSED))
+    m_dropFlags[1] = m_mapMgr->getSpawnManager().createGameObject(179785, LocationVector());
+    if (m_dropFlags[1] == nullptr)
         DLLLogDetail("WarsongGulch : Could not create dropped flag 1");
 
-    m_dropFlags[0] = m_mapMgr->createGameObject(179786);
-    if (!m_dropFlags[0]->create(179786, m_mapMgr, 0, LocationVector(), QuaternionData(), GO_STATE_CLOSED))
+    m_dropFlags[0] = m_mapMgr->getSpawnManager().createGameObject(179786, LocationVector());
+    if (m_dropFlags[0] == nullptr)
         DLLLogDetail("WarsongGulch : Could not create dropped flag 0");
 
     for (uint8_t i = 0; i < 2; ++i)
@@ -162,7 +166,7 @@ void WarsongGulch::HookOnAreaTrigger(Player* plr, uint32_t id)
         case AREATRIGGER_WSG_H_SPAWN:
             break;
         default:
-            DLLLogDetail("Encountered unhandled areatrigger id %u", id);
+            DLLLogDetail("Encountered unhandled areatrigger id {}", id);
             return;
             break;
     }
@@ -183,9 +187,9 @@ void WarsongGulch::HookOnAreaTrigger(Player* plr, uint32_t id)
         return;
     }
 
-    if (((id == AREATRIGGER_WSG_A_SPAWN && plr->isTeamAlliance()) || (id == AREATRIGGER_WSG_H_SPAWN && plr->isTeamHorde())) && (plr->hasBgFlag() && m_flagHolders[plr->getTeam()] == plr->getGuidLow()))
+    if (((id == AREATRIGGER_WSG_A_SPAWN && plr->isTeamAlliance()) || (id == AREATRIGGER_WSG_H_SPAWN && plr->isTeamHorde())) && (plr->hasBgFlag() && m_flagHolders[plr->getTeam()] == plr->GetNewGUID()))
     {
-        if (m_flagHolders[plr->isTeamHorde() ? TEAM_ALLIANCE : TEAM_HORDE] != 0 || m_dropFlags[plr->isTeamHorde() ? TEAM_ALLIANCE : TEAM_HORDE]->IsInWorld())
+        if (m_flagHolders[plr->isTeamHorde() ? TEAM_ALLIANCE : TEAM_HORDE] || m_dropFlags[plr->isTeamHorde() ? TEAM_ALLIANCE : TEAM_HORDE]->IsInWorld())
         {
             // can't cap while flag dropped
             return;
@@ -193,8 +197,8 @@ void WarsongGulch::HookOnAreaTrigger(Player* plr, uint32_t id)
         float distance = plr->isTeamAlliance() ? plr->CalcDistance(1540.29f, 1481.34f, 352.64f) : plr->CalcDistance(915.367f, 1433.78f, 346.089f);
         if (distance > 50.0f)
         {
-            //50 yards from the spawn, gtfo hacker.
-            sCheatLog.writefromsession(plr->getSession(), "Tried to capture the flag in WSG while being more then 50 yards away. (%f yards)", plr->CalcDistance(915.367f, 1433.78f, 346.089f));
+            // 50 yards from the spawn, gtfo hacker.
+            sCheatLog.writefromsession(plr->getSession(), "{} attempted to capture the Warsong Gulch flag from more than 50 yards away (distance: {:.2f} yards)", plr->getName(), plr->CalcDistance(915.367f, 1433.78f, 346.089f));
             plr->getSession()->Disconnect();
             return;
         }
@@ -212,9 +216,9 @@ void WarsongGulch::HookOnAreaTrigger(Player* plr, uint32_t id)
         playSoundToAll(plr->isTeamHorde() ? BattlegroundDef::HORDE_SCORES : BattlegroundDef::ALLIANCE_SCORES);
 
         if (plr->isTeamHorde())
-            sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, plr->getGuid(), "%s captured the Alliance flag!", plr->getName().c_str());
+            sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, plr->getGuid(), "{} captured the Alliance flag!", plr->getName());
         else
-            sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, plr->getGuid(), "%s captured the Horde flag!", plr->getName().c_str());
+            sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, plr->getGuid(), "{} captured the Horde flag!", plr->getName());
 
         setWorldState(plr->isTeamHorde() ? WORLDSTATE_WSG_ALLIANCE_FLAG_DISPLAY : WORLDSTATE_WSG_HORDE_FLAG_DISPLAY, 1);
 
@@ -233,6 +237,7 @@ void WarsongGulch::HookOnAreaTrigger(Player* plr, uint32_t id)
         {
             (*itr)->m_bgScore.BonusHonor += honorToAdd;
             HonorHandler::AddHonorPointsToPlayer((*itr), honorToAdd);
+            HonorHandler::AddBattlegroundObjectiveXp((*itr), 2);
             plr->modFactionStanding(fact, repToAdd);
         }
 
@@ -282,14 +287,16 @@ void WarsongGulch::HookOnFlagDrop(Player* plr)
 
     setWorldState(plr->isTeamHorde() ? WORLDSTATE_WSG_ALLIANCE_FLAG_DISPLAY : WORLDSTATE_WSG_HORDE_FLAG_DISPLAY, 1);
 
-    sEventMgr.AddEvent(this, &WarsongGulch::ReturnFlag, plr->getTeam(), EVENT_BATTLEGROUND_WSG_AUTO_RETURN_FLAG + plr->getTeam(), 5000, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
+    const auto teamId = plr->getTeam();
+    const uint32_t eventId = static_cast<uint32_t>(EVENT_BATTLEGROUND_WSG_AUTO_RETURN_FLAG) + static_cast<uint32_t>(teamId);
+    sEventMgr.AddEvent(this, &WarsongGulch::ReturnFlag, teamId, eventId, 5000, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
 
     playSoundToAll(BattlegroundDef::FLAG_RETURNED);
 
     if (plr->isTeamHorde())
-        sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, plr->getGuid(), "The Alliance flag was dropped by %s!", plr->getName().c_str());
+        sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, plr->getGuid(), "The Alliance flag was dropped by {}!", plr->getName());
     else
-        sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, plr->getGuid(), "The Horde flag was dropped by %s!", plr->getName().c_str());
+        sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, plr->getGuid(), "The Horde flag was dropped by {}!", plr->getName());
 }
 
 void WarsongGulch::HookFlagDrop(Player* plr, GameObject* obj)
@@ -301,7 +308,7 @@ void WarsongGulch::HookFlagDrop(Player* plr, GameObject* obj)
         if ((obj->getEntry() == SILVERWING_FLAG && plr->isTeamAlliance()) || (obj->getEntry() == WARSONG_FLAG && plr->isTeamHorde()))
         {
             uint32_t x = plr->getTeam() ? TEAM_ALLIANCE : TEAM_HORDE;
-            sEventMgr.RemoveEvents(this, EVENT_BATTLEGROUND_WSG_AUTO_RETURN_FLAG + (plr->isTeamHorde() ? TEAM_ALLIANCE : TEAM_HORDE));
+            sEventMgr.RemoveEvents(this, static_cast<uint8_t>(EVENT_BATTLEGROUND_WSG_AUTO_RETURN_FLAG) + static_cast<uint8_t>(plr->isTeamHorde() ? TEAM_ALLIANCE : TEAM_HORDE));
 
             if (m_dropFlags[x]->IsInWorld())
                 m_dropFlags[x]->RemoveFromWorld(false);
@@ -315,20 +322,20 @@ void WarsongGulch::HookFlagDrop(Player* plr, GameObject* obj)
             playSoundToAll(BattlegroundDef::FLAG_RETURNED);
 
             if (plr->isTeamHorde())
-                sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, plr->getGuid(), "The Horde flag was returned to its base by %s!", plr->getName().c_str());
+                sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, plr->getGuid(), "The Horde flag was returned to its base by {}!", plr->getName());
             else
-                sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, plr->getGuid(), "The Alliance flag was returned to its base by %s!", plr->getName().c_str());
+                sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, plr->getGuid(), "The Alliance flag was returned to its base by {}!", plr->getName());
 
             setWorldState(plr->isTeamHorde() ? WORLDSTATE_WSG_ALLIANCE_FLAG_DISPLAY : WORLDSTATE_WSG_HORDE_FLAG_DISPLAY, 1);
+
+            // Own flag is back home - ends any ongoing "both flags away" assault period.
+            CancelAssaultTimersAndAuras();
         }
         return;
     }
 
-    std::map<uint32_t, Standing>::iterator itr = plr->m_forcedReactions.find(1059);
-    if (itr != plr->m_forcedReactions.end())
-    {
+    if (plr->getForcedReputationRank(1059).has_value())
         return;
-    }
 
     if (plr->isTeamAlliance())
         sEventMgr.RemoveEvents(this, EVENT_BATTLEGROUND_WSG_AUTO_RETURN_FLAG);
@@ -338,15 +345,22 @@ void WarsongGulch::HookFlagDrop(Player* plr, GameObject* obj)
     if (m_dropFlags[plr->getTeam()]->IsInWorld())
         m_dropFlags[plr->getTeam()]->RemoveFromWorld(false);
 
-    m_flagHolders[plr->getTeam()] = plr->getGuidLow();
+    m_flagHolders[plr->getTeam()] = plr->GetNewGUID();
     plr->setHasBgFlag(true);
+
+    // The flag was already away from its base while sitting on the ground, so the "both flags
+    // away" assault period (if it wasn't already running) may need to start now, and this new
+    // carrier inherits whatever tier is currently active - WotLK behaviour is that the
+    // debuff persists across drops/pickups, not reset per carrier.
+    StartAssaultTimersIfBothFlagsAway(plr->getTeam());
+    ApplyCurrentAssaultTier(plr);
 
     /* This is *really* strange. Even though the A9 create sent to the client is exactly the same as the first one, if
      * you spawn and despawn it, then spawn it again it will not show. So we'll assign it a new guid, hopefully that
      * will work.
      * - Burlex
      */
-    m_dropFlags[plr->getTeam()]->SetNewGuid(m_mapMgr->generateGameobjectGuid());
+    m_mapMgr->getSpawnManager().regenerateGameObjectGuid(m_dropFlags[plr->getTeam()]);
 
     SpellInfo const* pSp = sSpellMgr.getSpellInfo(23333 + (plr->getTeam() * 2));
     Spell* sp = sSpellMgr.newSpell(plr, pSp, true, 0);
@@ -356,10 +370,12 @@ void WarsongGulch::HookFlagDrop(Player* plr, GameObject* obj)
     playSoundToAll(plr->isTeamHorde() ? BattlegroundDef::HORDE_CAPTURE : BattlegroundDef::ALLIANCE_CAPTURE);
 
     if (plr->isTeamHorde())
-        sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, plr->getGuid(), "The Alliance's flag has been taken by %s !", plr->getName().c_str());
+        sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, plr->getGuid(), "The Alliance's flag has been taken by {} !", plr->getName());
     else
-        sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, plr->getGuid(), "The Horde's flag has been taken by %s !", plr->getName().c_str());
+        sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, plr->getGuid(), "The Horde's flag has been taken by {} !", plr->getName());
 }
+
+
 
 void WarsongGulch::ReturnFlag(PlayerTeam team)
 {
@@ -375,14 +391,91 @@ void WarsongGulch::ReturnFlag(PlayerTeam team)
         sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, 0, "The Alliance flag was returned to its base!");
     else
         sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, 0, "The Horde flag was returned to its base!");
+
+    // A flag making it back to base - whether walked back or auto-returned - always ends any
+    // ongoing "both flags away" assault period, real WotLK rule.
+    CancelAssaultTimersAndAuras();
+}
+
+void WarsongGulch::StartAssaultTimersIfBothFlagsAway(PlayerTeam pickingTeam)
+{
+    const uint32_t otherTeam = pickingTeam ? TEAM_ALLIANCE : TEAM_HORDE;
+
+    // The other team's flag must currently be away from its base too (held or on the ground) -
+    // the assault debuffs only start once BOTH flags are out at the same time.
+    if (m_flagHolders[otherTeam] == 0 && !m_dropFlags[otherTeam]->IsInWorld())
+        return;
+
+    // Already running from the other flag's earlier pickup - don't reschedule.
+    if (event_HasEvent(EVENT_BATTLEGROUND_WSG_FOCUSED_ASSAULT) || event_HasEvent(EVENT_BATTLEGROUND_WSG_BRUTAL_ASSAULT))
+        return;
+
+    sEventMgr.AddEvent(this, &WarsongGulch::EventFocusedAssault, EVENT_BATTLEGROUND_WSG_FOCUSED_ASSAULT, TIME_FOCUSED_ASSAULT_MS, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
+    sEventMgr.AddEvent(this, &WarsongGulch::EventBrutalAssault, EVENT_BATTLEGROUND_WSG_BRUTAL_ASSAULT, TIME_BRUTAL_ASSAULT_MS, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
+}
+
+void WarsongGulch::EventFocusedAssault()
+{
+    m_assaultTier = 1;
+    for (uint8_t team = 0; team < 2; ++team)
+    {
+        if (m_flagHolders[team] == 0)
+            continue;
+
+        if (Player* carrier = sObjectMgr.getPlayer(m_flagHolders[team].getLowGuid()))
+            carrier->castSpell(carrier, SPELL_FOCUSED_ASSAULT, true);
+    }
+}
+
+void WarsongGulch::EventBrutalAssault()
+{
+    m_assaultTier = 2;
+    for (uint8_t team = 0; team < 2; ++team)
+    {
+        if (m_flagHolders[team] == 0)
+            continue;
+
+        if (Player* carrier = sObjectMgr.getPlayer(m_flagHolders[team].getLowGuid()))
+        {
+            carrier->removeAllAurasById(SPELL_FOCUSED_ASSAULT);
+            carrier->castSpell(carrier, SPELL_BRUTAL_ASSAULT, true);
+        }
+    }
+}
+
+void WarsongGulch::CancelAssaultTimersAndAuras()
+{
+    sEventMgr.RemoveEvents(this, EVENT_BATTLEGROUND_WSG_FOCUSED_ASSAULT);
+    sEventMgr.RemoveEvents(this, EVENT_BATTLEGROUND_WSG_BRUTAL_ASSAULT);
+    m_assaultTier = 0;
+
+    for (uint8_t team = 0; team < 2; ++team)
+    {
+        if (m_flagHolders[team] == 0)
+            continue;
+
+        if (Player* carrier = sObjectMgr.getPlayer(m_flagHolders[team].getLowGuid()))
+        {
+            carrier->removeAllAurasById(SPELL_FOCUSED_ASSAULT);
+            carrier->removeAllAurasById(SPELL_BRUTAL_ASSAULT);
+        }
+    }
+}
+
+void WarsongGulch::ApplyCurrentAssaultTier(Player* plr)
+{
+    if (m_assaultTier == 1)
+        plr->castSpell(plr, SPELL_FOCUSED_ASSAULT, true);
+    else if (m_assaultTier == 2)
+        plr->castSpell(plr, SPELL_BRUTAL_ASSAULT, true);
 }
 
 void WarsongGulch::HookFlagStand(Player* plr, GameObject* obj)
 {
     if (!m_hasStarted)
     {
-        Anticheat_Log->writefromsession(plr->getSession(), "%s tryed to hook the flag in warsong gluch before battleground (ID %u) started.", plr->getName().c_str(), this->m_id);
-        sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, plr->getGuid(), "%s will be removed from the game for cheating.", plr->getName().c_str());
+        sCheatLog.writefromsession(plr->getSession(), "{} attempted to pick up the Warsong Gulch flag before the battleground started (ID: {}).", plr->getName(), this->m_id);
+        sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, plr->getGuid(), "{} attempted to pick up the Warsong Gulch flag before the battleground started and will be removed for cheating.", plr->getName());
         // Remove player from battleground.
         this->removePlayer(plr, false);
         // Kick player from server.
@@ -396,11 +489,8 @@ void WarsongGulch::HookFlagStand(Player* plr, GameObject* obj)
         return;
     }
 
-    std::map<uint32_t, Standing>::iterator itr = plr->m_forcedReactions.find(1059);
-    if (itr != plr->m_forcedReactions.end())
-    {
+    if (plr->getForcedReputationRank(1059).has_value())
         return;
-    }
 
     SpellInfo const* pSp = sSpellMgr.getSpellInfo(23333 + (plr->getTeam() * 2));
     Spell* sp = sSpellMgr.newSpell(plr, pSp, true, 0);
@@ -409,16 +499,19 @@ void WarsongGulch::HookFlagStand(Player* plr, GameObject* obj)
 
     // set the flag holder
     plr->setHasBgFlag(true);
-    m_flagHolders[plr->getTeam()] = plr->getGuidLow();
+    m_flagHolders[plr->getTeam()] = plr->GetNewGUID();
     if (m_homeFlags[plr->getTeam()]->IsInWorld())
         m_homeFlags[plr->getTeam()]->RemoveFromWorld(false);
+
+    // Starts the 10/15-minute assault timers if the other team's flag was already away too.
+    StartAssaultTimersIfBothFlagsAway(plr->getTeam());
 
     playSoundToAll(plr->isTeamHorde() ? BattlegroundDef::HORDE_CAPTURE : BattlegroundDef::ALLIANCE_CAPTURE);
     setWorldState(plr->isTeamHorde() ? WORLDSTATE_WSG_ALLIANCE_FLAG_DISPLAY : WORLDSTATE_WSG_HORDE_FLAG_DISPLAY, 2);
     if (plr->isTeamHorde())
-        sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, plr->getGuid(), "The Alliance's flag has been taken by %s !", plr->getName().c_str());
+        sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, plr->getGuid(), "The Alliance's flag has been taken by {} !", plr->getName());
     else
-        sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, plr->getGuid(), "The Horde's flag has been taken by %s !", plr->getName().c_str());
+        sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, plr->getGuid(), "The Horde's flag has been taken by {} !", plr->getName());
 }
 
 void WarsongGulch::HookOnPlayerKill(Player* plr, Player* /*pVictim*/)
@@ -456,9 +549,9 @@ void WarsongGulch::OnRemovePlayer(Player* plr)
 LocationVector WarsongGulch::GetStartingCoords(uint32_t Team)
 {
     if (Team)        // Horde
-        return LocationVector(933.989685f, 1430.735840f, 345.537140f, M_PI_FLOAT);
+        return LocationVector(933.989685f, 1430.735840f, 345.537140f, AscEmu::Math::PiF);
     else            // Alliance
-        return LocationVector(1519.530273f, 1481.868408f, 352.023743f, M_PI_FLOAT);
+        return LocationVector(1519.530273f, 1481.868408f, 352.023743f, AscEmu::Math::PiF);
 }
 
 void WarsongGulch::HookOnPlayerDeath(Player* plr)
@@ -475,7 +568,7 @@ void WarsongGulch::HookOnPlayerDeath(Player* plr)
 void WarsongGulch::HookOnMount(Player* plr)
 {
     // do we have the flag?
-    if (m_flagHolders[plr->getTeam()] == plr->getGuidLow())
+    if (m_flagHolders[plr->getTeam()] == plr->GetNewGUID())
         HookOnFlagDrop(plr);
 }
 
@@ -483,9 +576,9 @@ bool WarsongGulch::HookHandleRepop(Player* plr)
 {
     LocationVector dest;
     if (plr->isTeamHorde())
-        dest.ChangeCoords({ 1032.644775f, 1388.316040f, 340.559937f, 0.043200f });
+        dest.changeCoords({ 1032.644775f, 1388.316040f, 340.559937f, 0.043200f });
     else
-        dest.ChangeCoords({ 1423.218872f, 1554.663574f, 342.833801f, 3.124139f });
+        dest.changeCoords({ 1423.218872f, 1554.663574f, 342.833801f, 3.124139f });
     plr->safeTeleport(plr->GetMapId(), plr->GetInstanceID(), dest);
     return true;
 }
@@ -495,42 +588,42 @@ void WarsongGulch::SpawnBuff(uint32_t x)
     switch (x)
     {
         case 0:
-            m_buffs[x] = spawnGameObject(179871, LocationVector(1449.9296875f, 1470.70971679688f, 342.634552001953f, -1.64060950279236f), 0, 114, 1);
+            m_buffs[x] = createGameObject(179871, LocationVector(1449.9296875f, 1470.70971679688f, 342.634552001953f, -1.64060950279236f), 0, 114, 1);
             m_buffs[x]->setLocalRotation(0.f, 0.f, 0.73135370016098f, -0.681998312473297f);
             m_buffs[x]->setState(GO_STATE_CLOSED);
             m_buffs[x]->setGoType(GAMEOBJECT_TYPE_TRAP);
             m_buffs[x]->setAnimationProgress(100);
             break;
         case 1:
-            m_buffs[x] = spawnGameObject(179899, LocationVector(1005.17071533203f, 1447.94567871094f, 335.903228759766f, 1.64060950279236f), 0, 114, 1);
+            m_buffs[x] = createGameObject(179899, LocationVector(1005.17071533203f, 1447.94567871094f, 335.903228759766f, 1.64060950279236f), 0, 114, 1);
             m_buffs[x]->setLocalRotation(0.f, 0.f, 0.73135370016098f, 0.681998372077942f);
             m_buffs[x]->setState(GO_STATE_CLOSED);
             m_buffs[x]->setGoType(GAMEOBJECT_TYPE_TRAP);
             m_buffs[x]->setAnimationProgress(100);
             break;
         case 2:
-            m_buffs[x] = spawnGameObject(179904, LocationVector(1317.50573730469f, 1550.85070800781f, 313.234375f, -0.26179963350296f), 0, 114, 1);
+            m_buffs[x] = createGameObject(179904, LocationVector(1317.50573730469f, 1550.85070800781f, 313.234375f, -0.26179963350296f), 0, 114, 1);
             m_buffs[x]->setLocalRotation(0.f, 0.f, 0.130526319146156f, -0.991444826126099f);
             m_buffs[x]->setState(GO_STATE_CLOSED);
             m_buffs[x]->setGoType(GAMEOBJECT_TYPE_TRAP);
             m_buffs[x]->setAnimationProgress(100);
             break;
         case 3:
-            m_buffs[x] = spawnGameObject(179906, LocationVector(1110.45129394531f, 1353.65563964844f, 316.518096923828f, -0.68067866563797f), 0, 114, 1);
+            m_buffs[x] = createGameObject(179906, LocationVector(1110.45129394531f, 1353.65563964844f, 316.518096923828f, -0.68067866563797f), 0, 114, 1);
             m_buffs[x]->setLocalRotation(0.f, 0.f, 0.333806991577148f, -0.94264143705368f);
             m_buffs[x]->setState(GO_STATE_CLOSED);
             m_buffs[x]->setGoType(GAMEOBJECT_TYPE_TRAP);
             m_buffs[x]->setAnimationProgress(100);
             break;
         case 4:
-            m_buffs[x] = spawnGameObject(179905, LocationVector(1320.09375f, 1378.78967285156f, 314.753234863281f, 1.18682384490967f), 0, 114, 1);
+            m_buffs[x] = createGameObject(179905, LocationVector(1320.09375f, 1378.78967285156f, 314.753234863281f, 1.18682384490967f), 0, 114, 1);
             m_buffs[x]->setLocalRotation(0.f, 0.f, 0.559192895889282f, 0.829037606716156f);
             m_buffs[x]->setState(GO_STATE_CLOSED);
             m_buffs[x]->setGoType(GAMEOBJECT_TYPE_TRAP);
             m_buffs[x]->setAnimationProgress(100);
             break;
         case 5:
-            m_buffs[x] = spawnGameObject(179907, LocationVector(1139.68774414063f, 1560.28771972656f, 306.843170166016f, -2.4434609413147f), 0, 114, 1);
+            m_buffs[x] = createGameObject(179907, LocationVector(1139.68774414063f, 1560.28771972656f, 306.843170166016f, -2.4434609413147f), 0, 114, 1);
             m_buffs[x]->setLocalRotation(0.f, 0.f, 0.939692616462708f, -0.342020124197006f);
             m_buffs[x]->setState(GO_STATE_CLOSED);
             m_buffs[x]->setGoType(GAMEOBJECT_TYPE_TRAP);
@@ -549,29 +642,29 @@ void WarsongGulch::OnCreate()
     }
 
     // Alliance Gates
-    GameObject* gate = spawnGameObject(179921, LocationVector(1471.554688f, 1458.778076f, 362.633240f, 0), 33, 114, 2.33271f);
+    GameObject* gate = createGameObject(179921, LocationVector(1471.554688f, 1458.778076f, 362.633240f, 0), 33, 114, 2.33271f);
     gate->setAnimationProgress(100);
     gate->PushToWorld(m_mapMgr);
     m_gates.push_back(gate);
 
-    gate = spawnGameObject(179919, LocationVector(1492.477783f, 1457.912354f, 342.968933f, 0), 33, 114, 2.68149f);
+    gate = createGameObject(179919, LocationVector(1492.477783f, 1457.912354f, 342.968933f, 0), 33, 114, 2.68149f);
     gate->setAnimationProgress(100);
     gate->PushToWorld(m_mapMgr);
     m_gates.push_back(gate);
 
-    gate = spawnGameObject(179918, LocationVector(1503.335327f, 1493.465820f, 352.188843f, 0), 33, 114, 2.26f);
+    gate = createGameObject(179918, LocationVector(1503.335327f, 1493.465820f, 352.188843f, 0), 33, 114, 2.26f);
     gate->setAnimationProgress(100);
     gate->PushToWorld(m_mapMgr);
     m_gates.push_back(gate);
 
     // Horde Gates
-    gate = spawnGameObject(179916, LocationVector(949.1663208f, 1423.7717285f, 345.6241455f, -0.5756807f), 32, 114, 0.900901f);
+    gate = createGameObject(179916, LocationVector(949.1663208f, 1423.7717285f, 345.6241455f, -0.5756807f), 32, 114, 0.900901f);
     gate->setLocalRotation(-0.0167336f, -0.004956f, -0.283972f, 0.9586736f);
     gate->setAnimationProgress(100);
     gate->PushToWorld(m_mapMgr);
     m_gates.push_back(gate);
 
-    gate = spawnGameObject(179917, LocationVector(953.0507202f, 1459.8424072f, 340.6525573f, -1.9966197f), 32, 114, 0.854700f);
+    gate = createGameObject(179917, LocationVector(953.0507202f, 1459.8424072f, 340.6525573f, -1.9966197f), 32, 114, 0.854700f);
     gate->setLocalRotation(-0.1971825f, 0.1575096f, -0.8239487f, 0.5073640f);
     gate->setAnimationProgress(100);
     gate->PushToWorld(m_mapMgr);

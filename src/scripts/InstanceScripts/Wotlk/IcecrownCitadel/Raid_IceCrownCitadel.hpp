@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -960,7 +960,7 @@ enum AdditionalData
     DATA_SAURFANG_DOOR                          = 16,
 };
 
-enum Achievements
+enum IcecrownAchievements
 {
     IM_ON_A_BOAT_10                             = 4536,
     IM_ON_A_BOAT_25                             = 4612
@@ -1115,8 +1115,8 @@ enum GunshipBattleTextIds
     GOSSIP_OPTION_JETPACK2                      = 612,  // You already have my jetpack!
 };
 
-LocationVector const SkybreakerAddsSpawnPos = { 15.91131f, 0.0f, 20.4628f, float(M_PI) };
-LocationVector const OrgrimsHammerAddsSpawnPos = { 60.728395f, 0.0f, 38.93467f, float(M_PI) };
+LocationVector const SkybreakerAddsSpawnPos = { 15.91131f, 0.0f, 20.4628f, AscEmu::Math::PiF };
+LocationVector const OrgrimsHammerAddsSpawnPos = { 60.728395f, 0.0f, 38.93467f, AscEmu::Math::PiF };
 
 // Horde encounter
 LocationVector const SkybreakerTeleportPortal = { 6.666975f, 0.013001f, 20.87888f, 0.0f };
@@ -1444,13 +1444,13 @@ uint32_t const SummonEntries[2] = { NPC_CULT_FANATIC, NPC_CULT_ADHERENT };
 
 uint32_t const BoneSpikeSummonId[3] = { 69062, 72669, 72670 };
 
-static uint32_t gunshipIds[] =
+inline constexpr uint32_t GUNSHIP_IDS[] =
 {
     NPC_GB_SKYBREAKER,
     NPC_GB_ORGRIMS_HAMMER
 };
 
-static uint32_t canonIds[] =
+inline constexpr uint32_t CANON_IDS[] =
 {
     NPC_GB_ALLIANCE_CANON,
     NPC_GB_HORDE_CANON
@@ -1492,7 +1492,8 @@ public:
     static InstanceScript* Create(WorldMap* pMapMgr);
 
     void setLocalData(uint32_t /*type*/, uint32_t /*data*/) override;
-    uint32_t getLocalData(uint32_t type) const;
+    uint32_t getLocalData(uint32_t type) const override;
+    WoWGuid getLocalGuidData(uint32_t type) const override;
     Creature* getLocalCreatureData(uint32_t type) const;
 
     void OnCreaturePushToWorld(Creature* pCreature) override;
@@ -1521,34 +1522,34 @@ protected:
 
     // Entrance
     bool introDone;
-    uint32_t HighlordEntranceGUID;
-    uint32_t LichKingEntranceGUID;
-    uint32_t BolvarEntranceGUID;
-    std::array<std::vector<uint32_t>, 2> nerubarBroodkeepersGUIDs;
+    WoWGuid HighlordEntranceGUID;
+    WoWGuid LichKingEntranceGUID;
+    WoWGuid BolvarEntranceGUID;
+    std::array<std::vector<WoWGuid>, 2> nerubarBroodkeepersGUIDs;
 
     // Marrowgar
-    uint32_t LordMarrowgarGUID;
-    uint32_t MarrowgarIcewall1GUID;
-    uint32_t MarrowgarIcewall2GUID;
-    uint32_t MarrowgarEntranceDoorGUID;
+    WoWGuid LordMarrowgarGUID;
+    WoWGuid MarrowgarIcewall1GUID;
+    WoWGuid MarrowgarIcewall2GUID;
+    WoWGuid MarrowgarEntranceDoorGUID;
     bool bonedAchievement;
 
     // Lady Deathwhisper
-    uint32_t LadyDeathwisperGUID;
-    uint32_t LadyDeathwisperElevatorGUID;
-    uint32_t LadyDeathwisperEntranceDoorGUID;
+    WoWGuid LadyDeathwisperGUID;
+    WoWGuid LadyDeathwisperElevatorGUID;
+    WoWGuid LadyDeathwisperEntranceDoorGUID;
 
     // Gunship Event			
-    uint32_t SkybreakerBossGUID;
-    uint32_t OrgrimmarBossGUID;
-    uint32_t DeathbringerSaurfangGbGUID;
-    uint32_t MuradinBronzebeardGbGUID;
-    uint32_t GbBattleMageGUID;
+    WoWGuid SkybreakerBossGUID;
+    WoWGuid OrgrimmarBossGUID;
+    WoWGuid DeathbringerSaurfangGbGUID;
+    WoWGuid MuradinBronzebeardGbGUID;
+    WoWGuid GbBattleMageGUID;
     bool isPrepared;
 
     // Deathbringer Saurfang
-    uint32_t DeathbringerDoorGUID;
-    uint32_t DeathbringerSaurfangGUID;
+    WoWGuid DeathbringerDoorGUID;
+    WoWGuid DeathbringerSaurfangGUID;
     bool deathbringerGoSpawned;
 };
 

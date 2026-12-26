@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -23,7 +23,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/SpellInfo.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 
-#include "CommonTime.hpp"
+#include "Utilities/CommonTime.hpp"
 
 static CreatureSummonDespawnType getDefaultDespawnTypeForSummon(Summon const* summon)
 {
@@ -90,12 +90,11 @@ void Summon::load(CreatureProperties const* creatureProperties, Unit* unitOwner,
     if (unitOwner->hasUnitFlags(UNIT_FLAG_PVP_ATTACKABLE))
         addUnitFlags(UNIT_FLAG_PVP_ATTACKABLE);
 
-#if VERSION_STRING == TBC
+    // only 2.x has the aura limit field
     if (unitOwner->hasUnitFlags(UNIT_FLAG_PVP_ATTACKABLE))
         setPositiveAuraLimit(POS_AURA_LIMIT_PVP_ATTACKABLE);
     else
         setPositiveAuraLimit(POS_AURA_LIMIT_CREATURE);
-#endif
 
     m_unitOwner = unitOwner;
 
@@ -231,7 +230,7 @@ void Summon::unSummon()
 {
     _onUnsummon();
     // Remove us
-    Despawn(0, 0);
+    despawn(0, 0);
 }
 
 void Summon::dieAndDisappearOnExpire()
@@ -278,29 +277,18 @@ void Summon::setNewLifeTime(uint32_t time)
     m_duration = time;
 }
 
-Group* Summon::getGroup() const
-{
-    if (const auto* const unitOwner = getUnitOwner())
-    {
-        if (const auto* const plrOwner = unitOwner->getPlayerOwnerOrSelf())
-            return plrOwner->getGroup();
-    }
-
-    return nullptr;
-}
-
 //////////////////////////////////////////////////////////////////////////////////////////
 // Override Object functions
-void Summon::OnPushToWorld()
+void Summon::onAttachToWorld()
 {
     // Add summon to owner
     if (m_unitOwner != nullptr && (m_summonProperties != nullptr || isPet()))
         m_unitOwner->getSummonInterface()->addSummonToHandler(this);
 
-    Creature::OnPushToWorld();
+    Creature::onAttachToWorld();
 }
 
-void Summon::OnPreRemoveFromWorld()
+void Summon::onPreDetachFromWorld()
 {
     // Make sure unit is unsummoned properly before removing from world
     if (m_summonActive)
@@ -310,19 +298,23 @@ void Summon::OnPreRemoveFromWorld()
         //plrOwner->sendDestroyObjectPacket(getGuid());
 
     m_unitOwner = nullptr;
-    Creature::OnPreRemoveFromWorld();
+    Creature::onPreDetachFromWorld();
 }
 
 bool Summon::isSummon() const { return true; }
 
 void Summon::onRemoveInRangeObject(Object* object)
 {
+    if (!object)
+        return;
+
     if (m_summonProperties != nullptr || isPet())
     {
-        // Remove non-scripted summon or pet when it goes out of range from owner
+        // Remove non-scripted summon or pet when it goes out of range from owner.
         if (m_unitOwner != nullptr && object->getGuid() == m_unitOwner->getGuid())
         {
-            // Delay unsummon a bit to prevent mutex loop in inrange vectors
+            // Delay unsummon a bit to avoid mutating world/visibility containers while
+            // visibility events are still being drained.
             sEventMgr.AddEvent(this, &Summon::unSummon, EVENT_PET_DELAYED_REMOVE, 10, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT | EVENT_FLAG_DELETES_OBJECT);
             return;
         }
@@ -471,6 +463,9 @@ void CompanionSummon::load(CreatureProperties const* properties_, Unit* companio
     m_aiInterface->setPetOwner(companionOwner);
     m_aiInterface->setMeleeDisabled(true);
 
+    // Pet::loadFromDB does the same three calls (Init/setPetOwner/handleEvent(EVENT_FOLLOWOWNER))
+    m_aiInterface->handleEvent(EVENT_FOLLOWOWNER, this, 0);
+
     m_isInvincible = true;
 
     removePvpFlag();
@@ -568,11 +563,16 @@ void TotemSummon::unSummon()
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Override Object functions
-void TotemSummon::OnPushToWorld()
+void TotemSummon::onAttachToWorld()
 {
-    Summon::OnPushToWorld();
+    Summon::onAttachToWorld();
 
     setupSpells();
+}
+
+void TotemSummon::onPreDetachFromWorld()
+{
+    Summon::onPreDetachFromWorld();
 }
 
 bool TotemSummon::isTotem() const { return true; }
@@ -599,8 +599,10 @@ void TotemSummon::setupSpells()
         totemSpell->hasEffect(SPELL_EFFECT_APPLY_GROUP_AREA_AURA) ||
         totemSpell->hasEffect(SPELL_EFFECT_APPLY_RAID_AREA_AURA) ||
         totemSpell->hasEffect(SPELL_EFFECT_PERSISTENT_AREA_AURA) ||
-        totemSpell->hasEffect(SPELL_EFFECT_APPLY_AURA) && totemSpell->appliesAreaAura(SPELL_AURA_PERIODIC_TRIGGER_SPELL))
+        (totemSpell->hasEffect(SPELL_EFFECT_APPLY_AURA) && totemSpell->appliesAreaAura(SPELL_AURA_PERIODIC_TRIGGER_SPELL)))
+    {
         isCastingTotem = false;
+    }
 
     if (!isCastingTotem)
     {

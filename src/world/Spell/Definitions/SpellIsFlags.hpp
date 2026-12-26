@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -17,9 +17,9 @@ enum SpellIsFlags
     SPELL_FLAG_IS_NOT_USING_DMG_BONUS            = 0x40,
     SPELL_FLAG_IS_CHILD_SPELL                    = 0x80,
     SPELL_FLAG_IS_CASTED_ON_PET_SUMMON_ON_PET    = 0x100,
-    SPELL_FLAG_IS_CASTED_ON_PET_SUMMON_PET_OWNER = 0x200,
-    SPELL_FLAG_IS_EXPIREING_WITH_PET             = 0x400,
-    SPELL_FLAG_IS_EXPIREING_ON_PET               = 0x800,
+    SPELL_FLAG_IS_UNUSED_10                      = 0x200,
+    SPELL_FLAG_IS_UNUSED_11                      = 0x400,
+    SPELL_FLAG_IS_UNUSED_12                      = 0x800,
     SPELL_FLAG_IS_FORCEDDEBUFF                   = 0x1000,
     SPELL_FLAG_IS_FORCEDBUFF                     = 0x2000,
     SPELL_FLAG_IS_INHERITING_LEVEL               = 0x4000,

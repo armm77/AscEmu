@@ -1,13 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
+#include "ItemInstanceHelpers.h"
 #include "ManagedPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -35,55 +35,76 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-#if VERSION_STRING < Cata
-            packet << rawGuid << visualId;
-#elif VERSION_STRING == Cata
-            packet << uint32_t(0) << visualId << type;
+            if (m_protocol.expansion >= WoW::Expansion::_WoD)
+            {
+                // 6.x+: unit, kit, type, duration; mounted bit from 9.x
+                writeClientGuid(packet, m_protocol, m_receiverMapId, rawGuid);
+                packet << static_cast<int32_t>(visualId);
+                packet << static_cast<int32_t>(type);
+                packet << uint32_t(0);
 
-            WoWGuid guid = rawGuid;
-            packet.writeBit(guid[4]);
-            packet.writeBit(guid[7]);
-            packet.writeBit(guid[5]);
-            packet.writeBit(guid[3]);
-            packet.writeBit(guid[1]);
-            packet.writeBit(guid[2]);
-            packet.writeBit(guid[0]);
-            packet.writeBit(guid[6]);
+                if (m_protocol.expansion >= WoW::Expansion::_Shadowlands)
+                {
+                    packet.writeBit(false);
+                    packet.flushBits();
+                }
 
-            packet.flushBits();
+                return true;
+            }
 
-            packet.WriteByteSeq(guid[0]);
-            packet.WriteByteSeq(guid[4]);
-            packet.WriteByteSeq(guid[1]);
-            packet.WriteByteSeq(guid[6]);
-            packet.WriteByteSeq(guid[7]);
-            packet.WriteByteSeq(guid[2]);
-            packet.WriteByteSeq(guid[3]);
-            packet.WriteByteSeq(guid[5]);
+            if (m_protocol.expansion < WoW::Expansion::_Cata)
+            {
+                packet << rawGuid << visualId;
+            }
+            else if (m_protocol.expansion == WoW::Expansion::_Cata)
+            {
+                packet << uint32_t(0) << visualId << type;
 
-#elif VERSION_STRING == Mop
-            WoWGuid guid = rawGuid;
-            packet.writeBit(guid[4]);
-            packet.writeBit(guid[2]);
-            packet.writeBit(guid[6]);
-            packet.writeBit(guid[5]);
-            packet.writeBit(guid[1]);
-            packet.writeBit(guid[3]);
-            packet.writeBit(guid[0]);
-            packet.writeBit(guid[7]);
+                WoWGuid guid = rawGuid;
+                packet.writeBit(guid[4]);
+                packet.writeBit(guid[7]);
+                packet.writeBit(guid[5]);
+                packet.writeBit(guid[3]);
+                packet.writeBit(guid[1]);
+                packet.writeBit(guid[2]);
+                packet.writeBit(guid[0]);
+                packet.writeBit(guid[6]);
 
-            packet.WriteByteSeq(guid[5]);
-            packet.WriteByteSeq(guid[7]);
-            packet << uint32_t(0);
-            packet.WriteByteSeq(guid[1]);
-            packet.WriteByteSeq(guid[0]);
-            packet.WriteByteSeq(guid[6]);
-            packet << type;
-            packet.WriteByteSeq(guid[4]);
-            packet.WriteByteSeq(guid[2]);
-            packet.WriteByteSeq(guid[3]);
-            packet << visualId;
-#endif
+                packet.flushBits();
+
+                packet.writeByteSeq(guid[0]);
+                packet.writeByteSeq(guid[4]);
+                packet.writeByteSeq(guid[1]);
+                packet.writeByteSeq(guid[6]);
+                packet.writeByteSeq(guid[7]);
+                packet.writeByteSeq(guid[2]);
+                packet.writeByteSeq(guid[3]);
+                packet.writeByteSeq(guid[5]);
+            }
+            else if (m_protocol.expansion == WoW::Expansion::_Mop)
+            {
+                WoWGuid guid = rawGuid;
+                packet.writeBit(guid[4]);
+                packet.writeBit(guid[2]);
+                packet.writeBit(guid[6]);
+                packet.writeBit(guid[5]);
+                packet.writeBit(guid[1]);
+                packet.writeBit(guid[3]);
+                packet.writeBit(guid[0]);
+                packet.writeBit(guid[7]);
+
+                packet.writeByteSeq(guid[5]);
+                packet.writeByteSeq(guid[7]);
+                packet << uint32_t(0);
+                packet.writeByteSeq(guid[1]);
+                packet.writeByteSeq(guid[0]);
+                packet.writeByteSeq(guid[6]);
+                packet << type;
+                packet.writeByteSeq(guid[4]);
+                packet.writeByteSeq(guid[2]);
+                packet.writeByteSeq(guid[3]);
+                packet << visualId;
+            }
 
             return true;
         }

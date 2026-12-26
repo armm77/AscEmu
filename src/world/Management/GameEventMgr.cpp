@@ -1,14 +1,15 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "GameEventMgr.hpp"
+#include "Server/ClientProtocol.hpp"
 #include "GameEvent.hpp"
 #include "GameEventDefines.hpp"
 #include "Server/World.h"
 #include "Storage/MySQLDataStore.hpp"
-#include "Debugging/CrashHandler.h"
+#include "Debugging/CrashHandler.hpp"
 #include "Logging/Logger.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Objects/GameObjectProperties.hpp"
@@ -40,7 +41,7 @@ void GameEventMgr::StartArenaEvents()
         auto gameEvent = GetEventById(i);
         if (gameEvent == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Missing arena event (id: {})", i);
+            sLogger.debugDbTables("Missing arena event (id: {}).", i);
             continue;
         }
 
@@ -57,13 +58,13 @@ void GameEventMgr::LoadFromDB()
     sLogger.info("GameEventMgr : Start cleaning gameevent_save");
     {
         const char* cleanEventSaveQuery = "DELETE FROM gameevent_save WHERE state<>4";
-        CharacterDatabase.Execute(cleanEventSaveQuery);
+        CharacterDatabase.execute(cleanEventSaveQuery);
     }
     // Loading event_properties
     {
-        auto result = WorldDatabase.Query("SELECT entry, UNIX_TIMESTAMP(start_time), UNIX_TIMESTAMP(end_time), occurence, "
+        auto result = WorldDatabase.query("SELECT entry, UNIX_TIMESTAMP(start_time), UNIX_TIMESTAMP(end_time), occurence, "
                                           "length, holiday, description, world_event, announce "
-                                          "FROM gameevent_properties WHERE entry > 0 AND min_build <= %u AND max_build >= %u", getAEVersion(), getAEVersion());
+                                          "FROM gameevent_properties WHERE entry > 0 AND min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
         if (!result)
         {
             //mGameEvent.clear();
@@ -74,7 +75,7 @@ void GameEventMgr::LoadFromDB()
         uint32_t pCount = 0;
         do
         {
-            Field* field = result->Fetch();
+            Field* field = result->fetch();
 
             EventNamesQueryResult dbResult;
             dbResult.entry = field[0].asUint32();
@@ -90,22 +91,22 @@ void GameEventMgr::LoadFromDB()
             //if (gameEvent.isValid())
             //{
                 mGameEvents.emplace(dbResult.entry, std::make_unique<GameEvent>(dbResult));
-                sLogger.debug("GameEventMgr : {}, Entry: {}, State: {}, Holiday: {} loaded", dbResult.description, dbResult.entry, dbResult.world_event, dbResult.holiday_id);
+                sLogger.debugDbTables("GameEventMgr : {}, Entry: {}, State: {}, Holiday: {} loaded", dbResult.description, dbResult.entry, dbResult.world_event, dbResult.holiday_id);
                 ++pCount;
             //}
             //else
             //{
             //    sLogger.debug("{} game event Entry: {} isn't a world event and has length = 0, thus it can't be used.", dbResult.description, dbResult.entry);
             //}
-        } while (result->NextRow());
-        sLogger.info("GameEventMgr : {} events loaded from table event_properties", pCount);
+        } while (result->nextRow());
+        sLogger.info("GameEventMgr : {} events loaded from table gameevent_properties", pCount);
     }
     // Loading event_saves from CharacterDB
     sLogger.info("GameEventMgr : Start loading gameevent_save");
     {
         const char* loadEventSaveQuery = "SELECT event_entry, state, next_start FROM gameevent_save";
         bool success = false;
-        auto result = CharacterDatabase.Query(&success, loadEventSaveQuery);
+        auto result = CharacterDatabase.query(&success, loadEventSaveQuery);
 
         if (!success)
         {
@@ -118,13 +119,13 @@ void GameEventMgr::LoadFromDB()
         {
             do
             {
-                Field* field = result->Fetch();
+                Field* field = result->fetch();
                 uint32_t event_id = field[0].asUint8();
 
                 auto gameEvent = GetEventById(event_id);
                 if (gameEvent == nullptr)
                 {
-                    CharacterDatabase.Query("DELETE FROM gameevent_save WHERE event_entry=%u", event_id);
+                    CharacterDatabase.query("DELETE FROM gameevent_save WHERE event_entry=%u", event_id);
                     sLogger.info("Deleted invalid gameevent_save with entry {}", event_id);
                     continue;
                 }
@@ -134,7 +135,7 @@ void GameEventMgr::LoadFromDB()
 
                 ++pCount;
 
-            } while (result->NextRow());
+            } while (result->nextRow());
         }
 
         sLogger.info("GameEventMgr : Loaded {} saved events loaded from table gameevent_saves", pCount);
@@ -147,9 +148,9 @@ void GameEventMgr::LoadFromDB()
                                                     emote_state, npc_respawn_link, channel_spell, channel_target_sqlid, \
                                                     channel_target_sqlid_creature, standstate, death_state, mountdisplayid, sheath_state, \
                                                     slot1item, slot2item, slot3item, CanFly, phase, waypoint_group, event_entry \
-                                                    FROM creature_spawns WHERE min_build <= %u AND max_build >= %u AND event_entry > 0";
+                                                    FROM creature_spawns WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 AND event_entry > 0";
         bool success = false;
-        auto result = WorldDatabase.Query(&success, loadEventCreatureSpawnsQuery, VERSION_STRING, VERSION_STRING);
+        auto result = WorldDatabase.query(&success, loadEventCreatureSpawnsQuery, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
         if (!success)
         {
             sLogger.failure("Query failed: {}", loadEventCreatureSpawnsQuery);
@@ -161,7 +162,7 @@ void GameEventMgr::LoadFromDB()
         {
             do
             {
-                Field* field = result->Fetch();
+                Field* field = result->fetch();
 
                 uint32_t event_id = field[28].asUint32();
 
@@ -215,9 +216,9 @@ void GameEventMgr::LoadFromDB()
 
                 //mNPCGuidList.insert(NPCGuidList::value_type(event_id, id));
 
-            } while (result->NextRow());
+            } while (result->nextRow());
         }
-        sLogger.info("GameEventMgr : {} creature spawns for {} events from table event_creature_spawns loaded.", pCount, static_cast<uint32_t>(mGameEvents.size()));
+        sLogger.info("GameEventMgr : {} creature spawns for {} events from table creature_spawns loaded.", pCount, static_cast<uint32_t>(mGameEvents.size()));
     }
     // Loading event_gameobject from WorldDB
     sLogger.info("GameEventMgr : Start loading game event gameobject spawns");
@@ -225,9 +226,9 @@ void GameEventMgr::LoadFromDB()
         const char* loadEventGameobjectSpawnsQuery = "SELECT id, entry, map, phase, position_x, position_y, \
                                                       position_z, orientation, rotation0, rotation1, rotation2, \
                                                       rotation3, spawntimesecs, state, \
-                                                      event_entry FROM gameobject_spawns WHERE min_build <= %u AND max_build >= %u AND event_entry > 0;";
+                                                      event_entry FROM gameobject_spawns WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 AND event_entry > 0;";
         bool success = false;
-        auto result = WorldDatabase.Query(&success, loadEventGameobjectSpawnsQuery, VERSION_STRING, VERSION_STRING);
+        auto result = WorldDatabase.query(&success, loadEventGameobjectSpawnsQuery, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
         if (!success)
         {
             sLogger.failure("Query failed: {}", loadEventGameobjectSpawnsQuery);
@@ -239,13 +240,13 @@ void GameEventMgr::LoadFromDB()
         {
             do
             {
-                Field* field = result->Fetch();
+                Field* field = result->fetch();
                 uint32_t event_id = field[14].asUint32();
 
                 auto gameEvent = GetEventById(event_id);
                 if (gameEvent == nullptr)
                 {
-                    sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Could not find event for gameobject_spawns entry {}", event_id);
+                    sLogger.debugDbTables("Could not find event for gameobject_spawns entry {}.", event_id);
                     continue;
                 }
 
@@ -256,7 +257,7 @@ void GameEventMgr::LoadFromDB()
                 auto gameobject_info = sMySQLStore.getGameObjectProperties(dbResult.entry);
                 if (gameobject_info == nullptr)
                 {
-                    sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Could not create GameobjectSpawn for invalid entry {} (missing in table gameobject_properties)", dbResult.entry);
+                    sLogger.debugDbTables("Could not create GameobjectSpawn for invalid entry {} (missing in table gameobject_properties).", dbResult.entry);
                     continue;
                 }
                 dbResult.map_id = field[2].asUint32();
@@ -278,7 +279,7 @@ void GameEventMgr::LoadFromDB()
 
                 //mGOBGuidList.insert(GOBGuidList::value_type(event_id, id));
 
-            } while (result->NextRow());
+            } while (result->nextRow());
         }
         sLogger.info("GameEventMgr : {} gameobject spawns for {} events from table gameobject_spawns loaded.", pCount, mGameEvents.size());
     }

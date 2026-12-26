@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -9,12 +9,11 @@ This file is released under the MIT license. See README-MIT for more information
 #include <vector>
 #include <memory>
 
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 #include <Utilities/utf8.hpp>
 
 class CachedCharacterInfo;
 class Field;
-class WorldPacket;
 
 struct ArenaTeamPacketList
 {
@@ -71,7 +70,7 @@ public:
     void saveToDB();
 
     void destroy();
-    void sendPacket(WorldPacket* data) const;
+    void sendMessagePacket(std::string& data) const;
 
     ArenaTeamMember* getMember(CachedCharacterInfo const* cachedCharInfo) const;
     ArenaTeamMember* getMemberByGuid(uint32_t lowGuid) const;

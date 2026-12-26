@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -18,19 +18,20 @@
  */
 
 #include "LogonConsole.h"
+#include "Server/AccountService.hpp"
 #include "Server/Logon.h"
+#include "Server/LogonServerDefines.hpp"
 #include <Logging/Logger.hpp>
 #include <Server/Master.hpp>
-#include <iostream>
 #include <Server/AccountMgr.h>
 #include <Server/IpBanMgr.h>
-#include <Network/Network.h>
+#include <Network/Network.hpp>
 #include <LogonConf.hpp>
 #include <sstream>
 #include <Utilities/Strings.hpp>
-
-#include "Database/Database.h"
-#include "Threading/LegacyThreading.h"
+#include "Database/Database.hpp"
+#include <algorithm>
+#include "Threading/ThreadPool.hpp"
 
 LogonConsole& LogonConsole::getInstance()
 {
@@ -47,17 +48,17 @@ void LogonConsole::TranslateRehash(char* /*str*/)
 
 void LogonConsole::demoTicker(AscEmu::Threading::AEThread& /*thread*/)
 {
-    std::cout << "Thread ticker: " << m_demoCounter << std::endl;
+    fmt::println("Thread ticker: {}", m_demoCounter);
     ++m_demoCounter;
 }
 
 void LogonConsole::threadDemoCmd(char* /*str*/)
 {
-    std::cout << "Thread Demo init" << std::endl;
+    fmt::println("Thread Demo init");
 
     if (m_demoCounter != 0)
     {
-        std::cout << "Existing thread found, rebooting" << std::endl;
+        fmt::println("Existing thread found, rebooting");
         m_demoThread->reboot();
         return;
     }
@@ -93,16 +94,18 @@ void LogonConsole::Kill()
     sLogger.info("Waiting for console thread to terminate....");
     while (_thread != nullptr)
     {
-        Arcemu::Sleep(100);
+        AscEmu::Threading::sleep(100);
     }
     sLogger.info("Console shut down.");
 }
 
-bool LogonConsoleThread::runThread()
+void LogonConsoleThread::run(AscEmu::Threading::AEThread& thread)
 {
-    SetThreadName("Console Interpreter");
     sLogonConsole._thread = this;
-    size_t i = 0, len = 0;
+    kill = false;
+
+    size_t i = 0;
+    size_t len = 0;
     char cmd[96];
 
 #ifndef WIN32
@@ -110,27 +113,27 @@ bool LogonConsoleThread::runThread()
     struct timeval tv;
 #endif
 
-    while (!kill)
+    while (!kill.load() && !thread.isKilled())
     {
 #ifndef WIN32
         tv.tv_sec = 1;
         tv.tv_usec = 0;
         FD_ZERO(&fds);
         FD_SET(STDIN_FILENO, &fds);
-        if(select(1, &fds, NULL, NULL, &tv) <= 0)
+
+        if (select(1, &fds, NULL, NULL, &tv) <= 0)
         {
-            if(!kill.load()) // timeout
+            if (!kill.load() && !thread.isKilled())
                 continue;
             else
                 break;
         }
 #endif
-        // Make sure our buffer is clean to avoid Array bounds overflow
+
         memset(cmd, 0, sizeof(cmd));
-        // Read in single line from "stdin"
         fgets(cmd, 80, stdin);
 
-        if (kill)
+        if (kill.load() || thread.isKilled())
             break;
 
         len = strlen(cmd);
@@ -139,28 +142,24 @@ bool LogonConsoleThread::runThread()
             if (cmd[i] == '\n' || cmd[i] == '\r')
                 cmd[i] = '\0';
         }
+
         sLogonConsole.ProcessCmd(cmd);
     }
 
     sLogonConsole._thread = nullptr;
-    return true;
 }
-///////////////////////////////////////////////////////////////////////////////
-// Protected methods:
-///////////////////////////////////////////////////////////////////////////////
 
-// Process one command
-#define MAX_CONSOLE_INPUT 80
 void LogonConsole::ProcessCmd(char* cmd)
 {
-    typedef void (LogonConsole::*PTranslater)(char * str);
+    using PTranslater = void (LogonConsole::*)(char*);
+
     struct SCmd
     {
-        const char* name;
+        std::string_view name;
         PTranslater tr;
     };
 
-    SCmd cmds[] =
+    static constexpr SCmd cmds[] =
     {
         { "?", &LogonConsole::TranslateHelp },
         { "z", &LogonConsole::threadDemoCmd },
@@ -177,22 +176,23 @@ void LogonConsole::ProcessCmd(char* cmd)
         { "info", &LogonConsole::Info },
     };
 
-    char cmd2[MAX_CONSOLE_INPUT];
-    strncpy(cmd2, cmd, MAX_CONSOLE_INPUT);
-    cmd2[MAX_CONSOLE_INPUT - 1] = '\0';
+    if (!cmd)
+        return;
 
-    for (size_t i = 0; i < strlen(cmd); ++i)
-        cmd2[i] = static_cast<char>(tolower(cmd[i]));
+    std::string input(cmd);
+    std::transform(input.begin(), input.end(), input.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
-    for (size_t i = 0; i < sizeof(cmds) / sizeof(SCmd); i++)
-        if (strncmp(cmd2, cmds[i].name, strlen(cmds[i].name)) == 0)
+    for (const auto& c : cmds)
+    {
+        if (input.starts_with(c.name))
         {
-            (this->*(cmds[i].tr))(cmd + strlen(cmds[i].name));
+            char* args = cmd + c.name.size();
+            (this->*(c.tr))(args);
             return;
         }
+    }
 
-    if (strncmp(cmd, "c", 1) == 0)
-        printf("Console: Unknown console command (use \"help\" for help).\n");
+    fmt::println("[!]Error, Command '{}' doesn't exist. Type '?' or 'help' to get a command overview.", cmd);
 }
 
 void LogonConsole::ReloadAccts(char* /*str*/)
@@ -231,65 +231,51 @@ void LogonConsole::TranslateHelp(char* /*str*/)
 
 void LogonConsole::ProcessHelp(char* /*command*/)
 {
-    std::cout << "Console::Help" << std::endl;
-    std::cout << "=============" << std::endl;
-    std::cout << "Help, ?                   : Prints this help text." << std::endl;
-    std::cout << "Account create            : Creates a new account." << std::endl;
-    std::cout << "Account delete            : Deletes an account." << std::endl;
-    std::cout << "Account set password      : Sets a new password for an account." << std::endl;
-    std::cout << "Account change password   : Change the current password for an account." << std::endl;
-    std::cout << "Info                      : Shows some information about the server." << std::endl;
-    std::cout << "Netstatus                 : Shows network status." << std::endl;
-    std::cout << "Rehash                    : Rehashing config file." << std::endl;
-    std::cout << "Reload                    : Reloads accounts." << std::endl;
-    std::cout << "Shutdown, Exit            : Closes the logonserver." << std::endl;
+    fmt::println("Console::Help");
+    fmt::println("=============");
+    fmt::println("Help, ?                   : Prints this help text.");
+    fmt::println("Account create            : Creates an account for every client version.");
+    fmt::println("Account delete            : Deletes an account.");
+    fmt::println("Account set password      : Sets a new password for an account.");
+    fmt::println("Account change password   : Change the current password for an account.");
+    fmt::println("Info                      : Shows some information about the server.");
+    fmt::println("Netstatus                 : Shows network status.");
+    fmt::println("Rehash                    : Rehashing config file.");
+    fmt::println("Reload                    : Reloads accounts.");
+    fmt::println("Shutdown, Exit            : Closes the logonserver.");
 }
 
 void LogonConsole::Info(char* /*str*/)
 {
-    std::cout << "LogonServer information" << std::endl;
-    std::cout << "=======================" << std::endl;
-    std::cout << "CPU Usage : " << sLogon.getCPUUsage() << "%" << std::endl;
-    std::cout << "RAM Usage : " << sLogon.getRAMUsage() << "MB" << std::endl;
+    fmt::println("LogonServer information");
+    fmt::println("=======================");
+    fmt::println("CPU Usage : {}%", sLogon.getCPUUsage());
+    fmt::println("RAM Usage : {}MB", sLogon.getRAMUsage());
 }
 
 void LogonConsole::AccountCreate(char* str)
 {
     char name[512];
     char password[512];
-    char email[512];
+    char email[512] = {};
 
     int count = sscanf(str, "%s %s %s", name, password, email);
-    if (count != 3)
+    if (count < 2)
     {
-        std::cout << "usage: account create <name> <password> <email>" << std::endl;
-        std::cout << "example: account create ghostcrawler Ih4t3p4l4dins greg.street@blizzard.com" << std::endl;
+        fmt::println("usage: account create <name> <password> [email]");
+        fmt::println("example: account create ghostcrawler Ih4t3p4l4dins greg.street@blizzard.com");
+        fmt::println("The account serves every client version; the 6.x and later clients log in with the name or the email.");
         return;
     }
 
-    checkAccountName(name, ACC_NAME_NOT_EXIST);
-
-    std::string pass;
-    pass.assign(name);
-    pass.push_back(':');
-    pass.append(password);
-
-    std::stringstream query;
-    query << "INSERT INTO `accounts`( `acc_name`,`encrypted_password`,`banned`,`email`,`flags`,`banreason`) VALUES ( '";
-    query << name << "',";
-    query << "SHA( UPPER( '" << pass << "' ) ),'0','";
-    query << email << "','";
-    query << AE_EXPANSION_VERSION << "','' );";
-
-    if (!sLogonSQL->WaitExecuteNA(query.str().c_str()))
+    const auto result = AscEmu::Accounts::createAccount(name, password, email);
+    if (result != AscEmu::Accounts::Result::Ok)
     {
-        std::cout << "Couldn't save new account to database. Aborting." << std::endl;
+        fmt::println("Couldn't create the account: {}.", AscEmu::Accounts::describe(result));
         return;
     }
 
-    sAccountMgr.reloadAccounts(true);
-
-    std::cout << "Account created." << std::endl;
+    fmt::println("Account created.");
 }
 
 void LogonConsole::AccountDelete(char* str)
@@ -299,26 +285,19 @@ void LogonConsole::AccountDelete(char* str)
     int count = sscanf(str, "%s", name);
     if (count != 1)
     {
-        std::cout << "usage: account delete <name>" << std::endl;
-        std::cout << "example: account delete ghostcrawler" << std::endl;
+        fmt::println("usage: account delete <name>");
+        fmt::println("example: account delete ghostcrawler");
         return;
     }
 
-    checkAccountName(name, ACC_NAME_DO_EXIST);
-
-    std::stringstream query;
-    query << "DELETE FROM `accounts` WHERE `acc_name` = '";
-    query << name << "';";
-
-    if (!sLogonSQL->WaitExecuteNA(query.str().c_str()))
+    const auto result = AscEmu::Accounts::deleteAccount(name);
+    if (result != AscEmu::Accounts::Result::Ok)
     {
-        std::cout << "Couldn't delete account. Aborting." << std::endl;
+        fmt::println("Couldn't delete the account: {}.", AscEmu::Accounts::describe(result));
         return;
     }
 
-    sAccountMgr.reloadAccounts(true);
-
-    std::cout << "Account deleted." << std::endl;
+    fmt::println("Account deleted.");
 }
 
 void LogonConsole::AccountSetPassword(char* str)
@@ -329,32 +308,19 @@ void LogonConsole::AccountSetPassword(char* str)
     int count = sscanf(str, "%s %s", name, password);
     if (count != 2)
     {
-        std::cout << "usage: account set password <name> <password>" << std::endl;
-        std::cout << "example: account set password ghostcrawler NewPassWoRd" << std::endl;
+        fmt::println("usage: account set password <name> <password>");
+        fmt::println("example: account set password ghostcrawler NewPassWoRd");
         return;
     }
 
-    checkAccountName(name, ACC_NAME_DO_EXIST);
-
-    std::string pass;
-    pass.assign(name);
-    pass.push_back(':');
-    pass.append(password);
-
-    std::stringstream query;
-    query << "UPDATE `accounts` SET `encrypted_password` = ";
-    query << "SHA( UPPER( '" << pass << "' ) ) WHERE `acc_name` = '";
-    query << name << "'";
-
-    if (!sLogonSQL->WaitExecuteNA(query.str().c_str()))
+    const auto result = AscEmu::Accounts::setPassword(name, password);
+    if (result != AscEmu::Accounts::Result::Ok)
     {
-        std::cout << "Couldn't update password in database. Aborting." << std::endl;
+        fmt::println("Couldn't update the password: {}.", AscEmu::Accounts::describe(result));
         return;
     }
 
-    sAccountMgr.reloadAccounts(true);
-
-    std::cout << "Account password updated." << std::endl;
+    fmt::println("Account password updated.");
 }
 
 void LogonConsole::AccountChangePassword(char* str)
@@ -367,51 +333,25 @@ void LogonConsole::AccountChangePassword(char* str)
     int count = sscanf(str, "%s %s %s %s", account_name, old_password, new_password_1, new_password_2);
     if (count != 4)
     {
-        std::cout << "usage: account change password <account> <old_password> <new_password> <new_password>" << std::endl;
-        std::cout << "example: account change password ghostcrawler OldPasSworD FreshNewPassword FreshNewPassword" << std::endl;
+        fmt::println("usage: account change password <account> <old_password> <new_password> <new_password>");
+        fmt::println("example: account change password ghostcrawler OldPasSworD FreshNewPassword FreshNewPassword");
         return;
     }
-
-    checkAccountName(account_name, ACC_NAME_DO_EXIST);
 
     if (std::string(new_password_1) != std::string(new_password_2))
     {
-        std::cout << "The new passwords doesn't match!" << std::endl;
+        fmt::println("The new passwords don't match!");
         return;
     }
 
-    std::string pass;
-    pass.assign(account_name);
-    pass.push_back(':');
-    pass.append(old_password);
-
-    auto check_oldpass_query = sLogonSQL->Query("SELECT acc_name, encrypted_password FROM accounts WHERE encrypted_password = SHA(UPPER('%s')) AND acc_name = '%s'", pass.c_str(), std::string(account_name).c_str());
-
-    if (!check_oldpass_query)
+    const auto result = AscEmu::Accounts::changePassword(account_name, old_password, new_password_1);
+    if (result != AscEmu::Accounts::Result::Ok)
     {
-        std::cout << "Your current password doesn't match with your input" << std::endl;
+        fmt::println("Couldn't change the password: {}.", AscEmu::Accounts::describe(result));
         return;
     }
-    else
-    {
-        std::string new_pass;
-        new_pass.assign(account_name);
-        new_pass.push_back(':');
-        new_pass.append(new_password_1);
 
-        auto new_pass_query = sLogonSQL->Query("UPDATE accounts SET encrypted_password = SHA(UPPER('%s')) WHERE acc_name = '%s'", new_pass.c_str(), std::string(account_name).c_str());
-
-        if (!new_pass_query)
-        {
-            // The query is already done, don't know why we are here. \todo check sLogonSQL query handling.
-            // std::cout << "Can't update the password. Abort." << std::endl;
-            return;
-        }
-    }
-
-    sAccountMgr.reloadAccounts(true);
-
-    std::cout << "Account password changed." << std::endl;
+    fmt::println("Account password changed.");
 }
 
 void LogonConsole::checkAccountName(std::string name, uint8_t type)
@@ -426,7 +366,7 @@ void LogonConsole::checkAccountName(std::string name, uint8_t type)
         {
             if (sAccountMgr.getAccountByName(aname) == nullptr)
             {
-                std::cout << "There's no account with name " << name << std::endl;
+                fmt::println("There's no account with name {}", name);
             }
 
         } break;
@@ -434,7 +374,7 @@ void LogonConsole::checkAccountName(std::string name, uint8_t type)
         {
             if (sAccountMgr.getAccountByName(aname) != nullptr)
             {
-                std::cout << "There's already an account with name " << name << std::endl;
+                fmt::println("There's already an account with name {}", name);
             }
         } break;
     }

@@ -1,4 +1,4 @@
-#include "../shared/git_version.hpp"
+#include "../shared/BuildInfo.hpp"
 
 IDI_APPICON ICON DISCARDABLE "icon.ico"
 
@@ -20,7 +20,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "AscEmu Logonserver"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.0.0.1"
             VALUE "InternalName", "AE"
             VALUE "LegalCopyright", "AscEmu Community"
             VALUE "OriginalFilename", "logon.exe"

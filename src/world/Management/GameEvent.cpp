@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -57,7 +57,7 @@ GameEventState GameEvent::OnStateChange(GameEventState pOldState, GameEventState
 
     // Save new state to DB before calling handler
     const char* updateQuery = "REPLACE INTO gameevent_save (event_entry, state, next_start) VALUES (%u, %u, %u)";
-    CharacterDatabase.Execute(updateQuery, event_id, pNewState, nextstart);
+    CharacterDatabase.execute(updateQuery, event_id, pNewState, nextstart);
 
     bool shouldStop = true;
     bool shouldStart = true;
@@ -134,7 +134,7 @@ void GameEvent::DestroyAllEntities()
         if (mEventScript != nullptr)
             mEventScript->OnAfterCreatureDespawn(this, npc);
 
-        npc->Delete();
+        npc->destroy();
     }
 
     for (auto gameobject : active_gameobjects)
@@ -145,7 +145,7 @@ void GameEvent::DestroyAllEntities()
         if (mEventScript != nullptr)
             mEventScript->OnAfterGameObjectDespawn(this, gameobject);
 
-        gameobject->Delete();
+        gameobject->destroy();
     }
 
     active_npcs.clear();
@@ -154,13 +154,13 @@ void GameEvent::DestroyAllEntities()
 
 void GameEvent::CreateNPCs()
 {
-    for (const auto npc : npc_data)
+    for (const auto& npc : npc_data)
     {
-        auto mapmgr = sMapMgr.findWorldMap(npc.map_id);
-        if (mapmgr == nullptr)
+        auto mapMgr = sMapMgr.findWorldMap(npc.map_id);
+        if (mapMgr == nullptr)
             continue;
 
-        Creature* creature = mapmgr->createCreature(npc.entry);
+        Creature* creature = mapMgr->getSpawnManager().createCreature(npc.entry, LocationVector(npc.position_x, npc.position_y, npc.position_z, npc.orientation));
         CreatureProperties const* creatureProperties = sMySQLStore.getCreatureProperties(npc.entry);
         if (creatureProperties == nullptr)
         {
@@ -168,7 +168,6 @@ void GameEvent::CreateNPCs()
             continue;
         }
 
-        creature->Load(creatureProperties, npc.position_x, npc.position_y, npc.position_z, npc.orientation);
         if (npc.waypoint_group != 0)
         {
             // todo aaron02
@@ -179,9 +178,9 @@ void GameEvent::CreateNPCs()
         creature->setFaction(npc.faction);
 
         // Equipment
-        creature->setVirtualItemSlotId(MELEE, creatureProperties->itemslot_1);
-        creature->setVirtualItemSlotId(OFFHAND, creatureProperties->itemslot_2);
-        creature->setVirtualItemSlotId(RANGED, creatureProperties->itemslot_3);
+        creature->setVirtualItemSlotOrDisplayId(MELEE, creatureProperties->itemslot_1);
+        creature->setVirtualItemSlotOrDisplayId(OFFHAND, creatureProperties->itemslot_2);
+        creature->setVirtualItemSlotOrDisplayId(RANGED, creatureProperties->itemslot_3);
 
         if (npc.mountdisplayid != 0)
             creature->setMountDisplayId(npc.mountdisplayid);
@@ -193,13 +192,13 @@ void GameEvent::CreateNPCs()
             addToWorld = mEventScript->OnCreatureLoad(this, creature);
         }
         if (addToWorld)
-        {
-            creature->AddToWorld(mapmgr);
+        {        
+            creature->AddToWorld(mapMgr);
             active_npcs.push_back(creature);
         }
         else
         {
-            creature->Delete();
+            creature->destroy();
         }
     }
 }
@@ -208,12 +207,14 @@ void GameEvent::CreateObjects()
 {
     for (auto gobj : gameobject_data)
     {
-        auto mapmgr = sMapMgr.findWorldMap(gobj.map_id);
-        if (mapmgr == nullptr)
+        auto mapMgr = sMapMgr.findWorldMap(gobj.map_id);
+        if (mapMgr == nullptr)
             continue;
 
-        GameObject* gameObject = mapmgr->createGameObject(gobj.entry);
-        gameObject->create(gobj.entry, mapmgr, gobj.phase, LocationVector(gobj.position_x, gobj.position_y, gobj.position_z, gobj.facing), QuaternionData(), GameObject_State(gobj.state));
+        GameObject* gameObject = mapMgr->getSpawnManager().createGameObject(gobj.entry, LocationVector(gobj.position_x, gobj.position_y, gobj.position_z, gobj.facing));
+
+        gameObject->m_phase = gobj.phase;
+        gameObject->setState(static_cast<uint8_t>(gobj.state));
 
         // Set up spawn specific information
         if (MySQLStructure::GameObjectSpawnOverrides const* overrides = sMySQLStore.getGameObjectOverride(gobj.id))
@@ -233,12 +234,12 @@ void GameEvent::CreateObjects()
         }
         if (addToWorld)
         {
-            gameObject->AddToWorld(mapmgr);
+            gameObject->AddToWorld(mapMgr);
             active_gameobjects.push_back(gameObject);
         }
         else
         {
-            gameObject->Delete();
+            gameObject->destroy();
         }
     }
 }

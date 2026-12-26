@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2005-2010 MaNGOS <http://getmangos.com/>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -25,7 +25,10 @@
 #include "DetourNavMesh.h"
 #include "IntermediateValues.h"
 
+#include <cstdio>
+#include <execution>
 #include <limits.h>
+#include <numeric>
 
 
 #define MMAP_MAGIC 0x4d4d4150   // 'MMAP'
@@ -43,11 +46,94 @@ struct MmapTileHeader
         mmapVersion(MMAP_VERSION), size(0), usesLiquids(true) {}
 };
 
+// Mirrors map_extractor's map_fileheader layout (System.cpp) closely enough
+// to read just the leading buildMagic field - the full struct isn't needed
+// here since only these first three uint32_t fields matter for detection.
+struct MapFileHeaderPrefix
+{
+    uint32_t mapMagic;
+    uint32_t versionMagic;
+    uint32_t buildMagic;
+};
+
 namespace MMAP
 {
+    std::optional<mpqlib::ClientVersion> detectClientVersion(const std::string& mapsDir)
+    {
+        std::vector<std::string> files;
+        if (getDirContents(files, mapsDir, "*.map") != LISTFILE_OK || files.empty())
+        {
+            printf("detectClientVersion: no *.map files found in '%s'\n", mapsDir.c_str());
+            return std::nullopt;
+        }
+
+        std::string const path = mapsDir + "/" + files.front();
+        FILE* file = fopen(path.c_str(), "rb");
+        if (!file)
+        {
+            printf("detectClientVersion: couldn't open '%s'\n", path.c_str());
+            return std::nullopt;
+        }
+
+        MapFileHeaderPrefix header{};
+        bool const readOk = fread(&header, sizeof(header), 1, file) == 1;
+        fclose(file);
+
+        if (!readOk)
+        {
+            printf("detectClientVersion: couldn't read header from '%s'\n", path.c_str());
+            return std::nullopt;
+        }
+
+        auto const version = mpqlib::clientVersionFromBuild(header.buildMagic);
+        if (!version)
+            printf("detectClientVersion: '%s' has mapMagic=0x%08X versionMagic=0x%08X buildMagic=%u (unrecognized build)\n",
+                path.c_str(), header.mapMagic, header.versionMagic, header.buildMagic);
+
+        return version;
+    }
+
+    MmapTuning getDefaultMmapTuning(mpqlib::ClientVersion version)
+    {
+        switch (version)
+        {
+            case mpqlib::ClientVersion::Cataclysm:
+            case mpqlib::ClientVersion::MistsOfPandaria:
+            case mpqlib::ClientVersion::WarlordsOfDraenor:
+            case mpqlib::ClientVersion::Legion:
+            case mpqlib::ClientVersion::BattleForAzeroth:
+            case mpqlib::ClientVersion::Shadowlands:
+            case mpqlib::ClientVersion::Dragonflight:
+            case mpqlib::ClientVersion::TheWarWithin:
+            case mpqlib::ClientVersion::Midnight:
+                return { 70.0f, 4 };
+            default:
+                return { 70.0f, 2 };
+        }
+    }
+
+    namespace
+    {
+        // RAII acquire/release for MapBuilder::_computeSlots - std::counting_semaphore
+        // has no built-in lock_guard-style wrapper, and buildMoveMapTile()'s
+        // per-sub-tile lambda (see below) has several early-return failure
+        // paths that all need the permit released exactly once.
+        class SemaphoreGuard
+        {
+        public:
+            explicit SemaphoreGuard(std::counting_semaphore<>& sem) : m_sem(sem) { m_sem.acquire(); }
+            ~SemaphoreGuard() { m_sem.release(); }
+            SemaphoreGuard(SemaphoreGuard const&) = delete;
+            SemaphoreGuard& operator=(SemaphoreGuard const&) = delete;
+        private:
+            std::counting_semaphore<>& m_sem;
+        };
+    }
+
     MapBuilder::MapBuilder(float maxWalkableAngle, bool skipLiquid,
         bool skipContinents, bool skipJunkMaps, bool skipBattlegrounds,
-        bool debugOutput, bool bigBaseUnit, const char* offMeshFilePath) :
+        bool debugOutput, bool bigBaseUnit, const char* offMeshFilePath,
+        int smallWalkableHeight) :
         m_terrainBuilder     (NULL),
         m_debugOutput        (debugOutput),
         m_offMeshFilePath    (offMeshFilePath),
@@ -56,12 +142,19 @@ namespace MMAP
         m_skipBattlegrounds  (skipBattlegrounds),
         m_maxWalkableAngle   (maxWalkableAngle),
         m_bigBaseUnit        (bigBaseUnit),
+        m_smallWalkableHeight(smallWalkableHeight),
         m_rcContext          (NULL),
         _cancelationToken    (false)
     {
         m_terrainBuilder = new TerrainBuilder(skipLiquid);
 
         m_rcContext = new rcContext(false);
+
+        // Default sizing for the debug-only buildMap()/buildSingleTile()
+        // paths, which never call buildAllMaps() (and so never re-size this
+        // to a --threads value) but still want full inner parallelism.
+        unsigned int hwThreads = std::thread::hardware_concurrency();
+        _computeSlots.emplace(hwThreads > 0 ? hwThreads : 1);
 
         discoverTiles();
     }
@@ -82,67 +175,42 @@ namespace MMAP
     /**************************************************************************/
     void MapBuilder::discoverTiles()
     {
-        std::vector<std::string> files;
-        uint32_t mapID, tileX, tileY, tileID, count = 0;
-        char filter[255];
+        // Both folders are listed once; a retail client has tens of thousands of
+        // tiles, one listing per map would take hours. The file names are
+        // <map>_<y>_<x>.map and <map>_<y>_<x>.vmtile, the tile id packs them in the
+        // order the terrain loading expects (x/y for the maps, y/x for the vmaps).
+        std::vector<std::string> mapFiles;
+        std::vector<std::string> vmapTiles;
+        std::vector<std::string> vmapTrees;
+        getDirContents(mapFiles, "maps");
+        getDirContents(vmapTiles, "vmaps", "*.vmtile");
+        getDirContents(vmapTrees, "vmaps", "*.vmtree");
+
+        auto const mapIdOf = [](std::string const& file) { return uint32_t(atoi(file.substr(0, 4).c_str())); };
+        auto const tilePart = [](std::string const& file, size_t offset) { return uint32_t(atoi(file.substr(offset, 2).c_str())); };
 
         printf("Discovering maps... ");
-        getDirContents(files, "maps");
-        for (uint32_t i = 0; i < files.size(); ++i)
-        {
-            mapID = uint32_t(atoi(files[i].substr(0, 4).c_str()));
-            if (std::find(m_tiles.begin(), m_tiles.end(), mapID) == m_tiles.end())
-            {
-                m_tiles.emplace_back(MapTiles(mapID, new std::set<uint32_t>));
-                count++;
-            }
-        }
+        for (std::vector<std::string> const* names : { &mapFiles, &vmapTrees })
+            for (std::string const& file : *names)
+                getTileList(mapIdOf(file));
+        printf("found %zu.\n", m_tiles.size());
 
-        files.clear();
-        getDirContents(files, "vmaps", "*.vmtree");
-        for (uint32_t i = 0; i < files.size(); ++i)
-        {
-            mapID = uint32_t(atoi(files[i].substr(0, 4).c_str()));
-            if (std::find(m_tiles.begin(), m_tiles.end(), mapID) == m_tiles.end())
-            {
-                m_tiles.emplace_back(MapTiles(mapID, new std::set<uint32_t>));
-                count++;
-            }
-        }
-        printf("found %u.\n", count);
-
-        count = 0;
+        uint32_t count = 0;
         printf("Discovering tiles... ");
-        for (TileList::iterator itr = m_tiles.begin(); itr != m_tiles.end(); ++itr)
+        for (std::string const& file : vmapTiles)
         {
-            std::set<uint32_t>* tiles = (*itr).m_tiles;
-            mapID = (*itr).m_mapId;
-
-            sprintf(filter, "%04u*.vmtile", mapID);
-            files.clear();
-            getDirContents(files, "vmaps", filter);
-            for (uint32_t i = 0; i < files.size(); ++i)
-            {
-                tileX = uint32_t(atoi(files[i].substr(8, 2).c_str()));
-                tileY = uint32_t(atoi(files[i].substr(5, 2).c_str()));
-                tileID = StaticMapTree::packTileID(tileY, tileX);
-
-                tiles->insert(tileID);
+            uint32_t const tileY = tilePart(file, 5);
+            uint32_t const tileX = tilePart(file, 8);
+            if (getTileList(mapIdOf(file))->insert(StaticMapTree::packTileID(tileY, tileX)).second)
                 count++;
-            }
+        }
 
-            sprintf(filter, "%04u*", mapID);
-            files.clear();
-            getDirContents(files, "maps", filter);
-            for (uint32_t i = 0; i < files.size(); ++i)
-            {
-                tileY = uint32_t(atoi(files[i].substr(5, 2).c_str()));
-                tileX = uint32_t(atoi(files[i].substr(8, 2).c_str()));
-                tileID = StaticMapTree::packTileID(tileX, tileY);
-
-                if (tiles->insert(tileID).second)
-                    count++;
-            }
+        for (std::string const& file : mapFiles)
+        {
+            uint32_t const tileY = tilePart(file, 5);
+            uint32_t const tileX = tilePart(file, 8);
+            if (getTileList(mapIdOf(file))->insert(StaticMapTree::packTileID(tileX, tileY)).second)
+                count++;
         }
         printf("found %u.\n\n", count);
     }
@@ -165,14 +233,14 @@ namespace MMAP
     {
         while (1)
         {
-            uint32_t mapId = 0;
+            TileWorkItem item;
 
-            _queue.WaitAndPop(mapId);
+            _queue.WaitAndPop(item);
 
             if (_cancelationToken)
                 return;
 
-            buildMap(mapId);
+            buildTile(item.mapId, item.tileX, item.tileY, _navMeshes.at(item.mapId));
         }
     }
 
@@ -180,41 +248,75 @@ namespace MMAP
     {
         printf("Using %u theads for mmaps", threads);
 
-        for (unsigned int i = 0; i < threads; ++i)
-        {
-            _workerThreads.push_back(std::thread(&MapBuilder::WorkerThread, this));
-        }
+        // Match the inner per-sub-tile semaphore to this run's own thread
+        // cap (an explicit --threads 0 means "don't parallelize at all",
+        // which should hold for the inner loop too, not just the outer
+        // queue).
+        _computeSlots.emplace(threads > 0 ? threads : 1);
 
         m_tiles.sort([](MapTiles a, MapTiles b)
         {
             return a.m_tiles->size() > b.m_tiles->size();
         });
 
+        // Set up every map's navmesh and queue its tiles individually
+        // (rather than queuing one whole map per work item) before any
+        // worker thread starts, so a handful of large continents don't end
+        // up monopolizing one thread each while other threads run dry.
         for (TileList::iterator it = m_tiles.begin(); it != m_tiles.end(); ++it)
         {
             uint32_t mapId = it->m_mapId;
-            if (!shouldSkipMap(mapId))
+            if (shouldSkipMap(mapId))
+                continue;
+
+            std::set<uint32_t>* tiles = nullptr;
+            dtNavMesh* navMesh = prepareMapForBuild(mapId, tiles);
+            if (!navMesh)
+                continue;
+
+            _navMeshes[mapId] = navMesh;
+
+            printf("[Map %04i] We have %u tiles.\n", mapId, (unsigned int)tiles->size());
+            for (uint32_t tileId : *tiles)
             {
+                uint32_t tileX, tileY;
+                StaticMapTree::unpackTileID(tileId, tileX, tileY);
+
+                if (shouldSkipTile(mapId, tileX, tileY))
+                    continue;
+
                 if (threads > 0)
-                    _queue.Push(mapId);
+                    _queue.Push(TileWorkItem{ mapId, tileX, tileY });
                 else
-                    buildMap(mapId);
+                    buildTile(mapId, tileX, tileY, navMesh);
             }
         }
 
-        while (!_queue.Empty())
+        if (threads > 0)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            for (unsigned int i = 0; i < threads; ++i)
+            {
+                _workerThreads.push_back(std::thread(&MapBuilder::WorkerThread, this));
+            }
+
+            while (!_queue.Empty())
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            }
+
+            _cancelationToken = true;
+
+            _queue.Cancel();
+
+            for (auto& thread : _workerThreads)
+            {
+                thread.join();
+            }
         }
 
-        _cancelationToken = true;
-
-        _queue.Cancel();
-
-        for (auto& thread : _workerThreads)
-        {
-            thread.join();
-        }
+        for (auto& [mapId, navMesh] : _navMeshes)
+            dtFreeNavMesh(navMesh);
+        _navMeshes.clear();
     }
 
     /**************************************************************************/
@@ -361,12 +463,8 @@ namespace MMAP
     }
 
     /**************************************************************************/
-    void MapBuilder::buildMap(uint32_t mapID)
+    dtNavMesh* MapBuilder::prepareMapForBuild(uint32_t mapID, std::set<uint32_t>*& tilesOut)
     {
-#ifndef __APPLE__
-        //printf("[Thread %u] Building map %04u:\n", uint32_t(ACE_Thread::self()), mapID);
-#endif
-
         std::set<uint32_t>* tiles = getTileList(mapID);
 
         // make sure we process maps which don't have tiles
@@ -382,17 +480,38 @@ namespace MMAP
                     tiles->insert(StaticMapTree::packTileID(i, j));
         }
 
-        if (!tiles->empty())
-        {
-            // build navMesh
-            dtNavMesh* navMesh = NULL;
-            buildNavMesh(mapID, navMesh);
-            if (!navMesh)
-            {
-                printf("[Map %04i] Failed creating navmesh!\n", mapID);
-                return;
-            }
+        tilesOut = tiles;
 
+        if (tiles->empty())
+            return nullptr;
+
+        dtNavMesh* navMesh = NULL;
+        buildNavMesh(mapID, navMesh);
+        if (!navMesh)
+            printf("[Map %04i] Failed creating navmesh!\n", mapID);
+
+        return navMesh;
+    }
+
+    void MapBuilder::buildMap(uint32_t mapID)
+    {
+#ifndef __APPLE__
+        //printf("[Thread %u] Building map %04u:\n", uint32_t(ACE_Thread::self()), mapID);
+#endif
+
+        std::set<uint32_t>* tiles = nullptr;
+        dtNavMesh* navMesh = prepareMapForBuild(mapID, tiles);
+
+        if (!navMesh)
+        {
+            // prepareMapForBuild() already printed the failure reason when
+            // there were tiles to build but navmesh creation itself failed;
+            // an empty tile list is not an error, just nothing to do.
+            if (!tiles->empty())
+                return;
+        }
+        else
+        {
             // now start building mmtiles for each tile
             printf("[Map %04i] We have %u tiles.\n", mapID, (unsigned int)tiles->size());
             for (std::set<uint32_t>::iterator it = tiles->begin(); it != tiles->end(); ++it)
@@ -466,7 +585,16 @@ namespace MMAP
 
         int polyBits = DT_POLY_BITS;
 
-        int maxTiles = static_cast<int>(tiles->size());
+        // A handful of spare tile slots beyond what this map's real terrain
+        // needs, reserved so the live server can inject small, extra
+        // "off-mesh connection only" tiles (see MMapManager's runtime
+        // off-mesh support) as additional layers at an already-used (x,y)
+        // grid position, without needing to rebuild this .mmap file first.
+        // DT_TILE_BITS (21) gives ~2M addressable tile slots regardless of
+        // maxTiles, so this reserve never risks exhausting that budget even
+        // for the smallest instance maps.
+        constexpr int kRuntimeOffMeshTileReserve = 64;
+        int maxTiles = static_cast<int>(tiles->size()) + kRuntimeOffMeshTileReserve;
         int maxPolysPerTile = 1 << polyBits;
 
         /***          calculate bounds of map         ***/
@@ -574,16 +702,44 @@ namespace MMAP
         config.tileSize = VERTEX_PER_TILE;
         config.walkableRadius = m_bigBaseUnit ? 1 : 2;
         config.borderSize = config.walkableRadius + 3;
-        config.maxEdgeLen = VERTEX_PER_TILE + 1;        // anything bigger than tileSize
-        config.walkableHeight = m_bigBaseUnit ? 2 : 6;
-        // a value >= 3|6 allows npcs to walk over some fences
-        // a value >= 4|8 allows npcs to walk over all fences
-        config.walkableClimb = m_bigBaseUnit ? 4 : 8;
+        // ~6 world units regardless of base unit size (was VERTEX_PER_TILE+1,
+        // i.e. deliberately larger than any real edge so this never fired at
+        // all) - Recast only inserts extra vertices along a contour edge
+        // longer than this, so a long/steep ramp edge previously got none,
+        // leaving getSteerTarget()'s path-smoothing funnel nothing to steer
+        // through except the edge's two endpoints - it "sees" the far end
+        // directly and cuts a straight line across the slope instead of
+        // following it. A denser vertex chain along long edges gives it
+        // intermediate points to follow the actual terrain shape instead.
+        config.maxEdgeLen = static_cast<int>(6.0f / config.cs);
+        // walkableHeight/walkableClimb used to be 3|6 and 4|8 (world units
+        // ~1.6 and ~2.13) - climb bigger than height. That climb value was a
+        // deliberate workaround to let npcs walk over fences (see the WMO
+        // MOPY material-flag fix in vmap4_extractor/wmo.cpp/.h), but Recast
+        // requires walkableClimb < walkableHeight for its region/connectivity
+        // logic to treat vertically stacked walkable surfaces as separate -
+        // violating it let the open floor beneath an elevated surface (e.g. a
+        // ramp) get merged into the same region as the surface above it,
+        // producing navmesh points stuck at the lower floor's height the
+        // entire way up a ramp. Now that the MOPY fix gives fences real
+        // collision geometry, the fence-hopping climb value isn't needed
+        // anymore, so both constants move to realistic values (walkableHeight
+        // ~2.13 world units, close to the actual player capsule height) with
+        // climb strictly below height.
+        config.walkableHeight = m_bigBaseUnit ? m_smallWalkableHeight : 8;
+        config.walkableClimb = m_bigBaseUnit ? 3 : 6;
         config.minRegionArea = rcSqr(60);
         config.mergeRegionArea = rcSqr(50);
-        config.maxSimplificationError = 1.8f;           // eliminates most jagged edges (tiny polygons)
-        config.detailSampleDist = config.cs * 64;
-        config.detailSampleMaxError = config.ch * 2;
+        config.maxSimplificationError = 1.8f;
+        // Was cs*64 (~17 world units between height samples) / ch*2 - finer
+        // detail-mesh sampling (inaccurate Z from Detour on slopes).
+        // Unlike maxEdgeLen above, this only affects the height-detail mesh
+        // used by getPolyHeight()/getClosestPointOnPoly(), not the polygon
+        // graph itself - more accurate height without adding any A* nodes
+        // or changing navmesh connectivity, just extra generation time and
+        // .mmtile size for the extra detail vertices.
+        config.detailSampleDist = config.cs * 16;
+        config.detailSampleMaxError = config.ch * 1;
 
         // this sets the dimensions of the heightfield - should maybe happen before border padding
         rcCalcGridSize(config.bmin, config.bmax, config.cs, &config.width, &config.height);
@@ -591,110 +747,140 @@ namespace MMAP
         // allocate subregions : tiles
         Tile* tiles = new Tile[TILES_PER_MAP * TILES_PER_MAP];
 
-        // Initialize per tile config.
-        rcConfig tileCfg = config;
-        tileCfg.width = config.tileSize + config.borderSize*2;
-        tileCfg.height = config.tileSize + config.borderSize*2;
+        // Each sub-tile below writes into its own fixed slot (indexed by
+        // its own x+y*TILES_PER_MAP, matching tiles[]) rather than
+        // compacting into pmmerge/dmmerge as it goes - the compaction pass
+        // further down runs afterward, sequentially, in the same y-major
+        // scan order the original single-threaded loop used, so
+        // rcMergePolyMeshes()/rcMergePolyMeshDetails() see identical input
+        // ordering no matter which sub-tile task happens to finish first.
+        std::vector<rcPolyMesh*> pmeshSlots(TILES_PER_MAP * TILES_PER_MAP, nullptr);
+        std::vector<rcPolyMeshDetail*> dmeshSlots(TILES_PER_MAP * TILES_PER_MAP, nullptr);
 
-        // merge per tile poly and detail meshes
+        std::vector<int> subTileIndices(TILES_PER_MAP * TILES_PER_MAP);
+        std::iota(subTileIndices.begin(), subTileIndices.end(), 0);
+
+        // build all sub-tiles - see _computeSlots's declaration in
+        // MapBuilder.h for why this can safely run alongside
+        // buildAllMaps()'s outer worker-thread pool without oversubscribing.
+        std::for_each(std::execution::par, subTileIndices.begin(), subTileIndices.end(), [&](int idx)
+        {
+            int x = idx % TILES_PER_MAP;
+            int y = idx / TILES_PER_MAP;
+
+            SemaphoreGuard computeSlot(*_computeSlots);
+
+            Tile& tile = tiles[idx];
+
+            // Per-sub-tile config, computed fresh from the shared, never-
+            // mutated `config` above - the original single-threaded loop
+            // reused one shared tileCfg instance across iterations, which
+            // would be a data race if run concurrently.
+            rcConfig tileCfg = config;
+            tileCfg.width = config.tileSize + config.borderSize*2;
+            tileCfg.height = config.tileSize + config.borderSize*2;
+
+            // Calculate the per tile bounding box.
+            tileCfg.bmin[0] = config.bmin[0] + float(x*config.tileSize - config.borderSize)*config.cs;
+            tileCfg.bmin[2] = config.bmin[2] + float(y*config.tileSize - config.borderSize)*config.cs;
+            tileCfg.bmax[0] = config.bmin[0] + float((x+1)*config.tileSize + config.borderSize)*config.cs;
+            tileCfg.bmax[2] = config.bmin[2] + float((y+1)*config.tileSize + config.borderSize)*config.cs;
+
+            // build heightfield
+            tile.solid = rcAllocHeightfield();
+            if (!tile.solid || !rcCreateHeightfield(m_rcContext, *tile.solid, tileCfg.width, tileCfg.height, tileCfg.bmin, tileCfg.bmax, tileCfg.cs, tileCfg.ch))
+            {
+                printf("%s Failed building heightfield!\n", tileString);
+                return;
+            }
+
+            // mark all walkable tiles, both liquids and solids
+            unsigned char* triFlags = new unsigned char[tTriCount];
+            memset(triFlags, NAV_GROUND, tTriCount*sizeof(unsigned char));
+            rcClearUnwalkableTriangles(m_rcContext, tileCfg.walkableSlopeAngle, tVerts, tVertCount, tTris, tTriCount, triFlags);
+            rcRasterizeTriangles(m_rcContext, tVerts, tVertCount, tTris, triFlags, tTriCount, *tile.solid, config.walkableClimb);
+            delete[] triFlags;
+
+            rcFilterLowHangingWalkableObstacles(m_rcContext, config.walkableClimb, *tile.solid);
+            rcFilterLedgeSpans(m_rcContext, tileCfg.walkableHeight, tileCfg.walkableClimb, *tile.solid);
+            rcFilterWalkableLowHeightSpans(m_rcContext, tileCfg.walkableHeight, *tile.solid);
+
+            rcRasterizeTriangles(m_rcContext, lVerts, lVertCount, lTris, lTriFlags, lTriCount, *tile.solid, config.walkableClimb);
+
+            // compact heightfield spans
+            tile.chf = rcAllocCompactHeightfield();
+            if (!tile.chf || !rcBuildCompactHeightfield(m_rcContext, tileCfg.walkableHeight, tileCfg.walkableClimb, *tile.solid, *tile.chf))
+            {
+                printf("%s Failed compacting heightfield!\n", tileString);
+                return;
+            }
+
+            // build polymesh intermediates
+            if (!rcErodeWalkableArea(m_rcContext, config.walkableRadius, *tile.chf))
+            {
+                printf("%s Failed eroding area!\n", tileString);
+                return;
+            }
+
+            if (!rcBuildDistanceField(m_rcContext, *tile.chf))
+            {
+                printf("%s Failed building distance field!\n", tileString);
+                return;
+            }
+
+            if (!rcBuildRegions(m_rcContext, *tile.chf, tileCfg.borderSize, tileCfg.minRegionArea, tileCfg.mergeRegionArea))
+            {
+                printf("%s Failed building regions!\n", tileString);
+                return;
+            }
+
+            tile.cset = rcAllocContourSet();
+            if (!tile.cset || !rcBuildContours(m_rcContext, *tile.chf, tileCfg.maxSimplificationError, tileCfg.maxEdgeLen, *tile.cset))
+            {
+                printf("%s Failed building contours!\n", tileString);
+                return;
+            }
+
+            // build polymesh
+            tile.pmesh = rcAllocPolyMesh();
+            if (!tile.pmesh || !rcBuildPolyMesh(m_rcContext, *tile.cset, tileCfg.maxVertsPerPoly, *tile.pmesh))
+            {
+                printf("%s Failed building polymesh!\n", tileString);
+                return;
+            }
+
+            tile.dmesh = rcAllocPolyMeshDetail();
+            if (!tile.dmesh || !rcBuildPolyMeshDetail(m_rcContext, *tile.pmesh, *tile.chf, tileCfg.detailSampleDist, tileCfg.detailSampleMaxError, *tile.dmesh))
+            {
+                printf("%s Failed building polymesh detail!\n", tileString);
+                return;
+            }
+
+            // free those up
+            // we may want to keep them in the future for debug
+            // but right now, we don't have the code to merge them
+            rcFreeHeightField(tile.solid);
+            tile.solid = NULL;
+            rcFreeCompactHeightfield(tile.chf);
+            tile.chf = NULL;
+            rcFreeContourSet(tile.cset);
+            tile.cset = NULL;
+
+            pmeshSlots[idx] = tile.pmesh;
+            dmeshSlots[idx] = tile.dmesh;
+        });
+
+        // merge per tile poly and detail meshes - compacted here in the
+        // same order the sub-tiles were originally built in sequentially.
         rcPolyMesh** pmmerge = new rcPolyMesh*[TILES_PER_MAP * TILES_PER_MAP];
         rcPolyMeshDetail** dmmerge = new rcPolyMeshDetail*[TILES_PER_MAP * TILES_PER_MAP];
         int nmerge = 0;
-        // build all tiles
-        for (int y = 0; y < TILES_PER_MAP; ++y)
+        for (int idx = 0; idx < TILES_PER_MAP * TILES_PER_MAP; ++idx)
         {
-            for (int x = 0; x < TILES_PER_MAP; ++x)
+            if (pmeshSlots[idx])
             {
-                Tile& tile = tiles[x + y * TILES_PER_MAP];
-
-                // Calculate the per tile bounding box.
-                tileCfg.bmin[0] = config.bmin[0] + float(x*config.tileSize - config.borderSize)*config.cs;
-                tileCfg.bmin[2] = config.bmin[2] + float(y*config.tileSize - config.borderSize)*config.cs;
-                tileCfg.bmax[0] = config.bmin[0] + float((x+1)*config.tileSize + config.borderSize)*config.cs;
-                tileCfg.bmax[2] = config.bmin[2] + float((y+1)*config.tileSize + config.borderSize)*config.cs;
-
-                // build heightfield
-                tile.solid = rcAllocHeightfield();
-                if (!tile.solid || !rcCreateHeightfield(m_rcContext, *tile.solid, tileCfg.width, tileCfg.height, tileCfg.bmin, tileCfg.bmax, tileCfg.cs, tileCfg.ch))
-                {
-                    printf("%s Failed building heightfield!\n", tileString);
-                    continue;
-                }
-
-                // mark all walkable tiles, both liquids and solids
-                unsigned char* triFlags = new unsigned char[tTriCount];
-                memset(triFlags, NAV_GROUND, tTriCount*sizeof(unsigned char));
-                rcClearUnwalkableTriangles(m_rcContext, tileCfg.walkableSlopeAngle, tVerts, tVertCount, tTris, tTriCount, triFlags);
-                rcRasterizeTriangles(m_rcContext, tVerts, tVertCount, tTris, triFlags, tTriCount, *tile.solid, config.walkableClimb);
-                delete[] triFlags;
-
-                rcFilterLowHangingWalkableObstacles(m_rcContext, config.walkableClimb, *tile.solid);
-                rcFilterLedgeSpans(m_rcContext, tileCfg.walkableHeight, tileCfg.walkableClimb, *tile.solid);
-                rcFilterWalkableLowHeightSpans(m_rcContext, tileCfg.walkableHeight, *tile.solid);
-
-                rcRasterizeTriangles(m_rcContext, lVerts, lVertCount, lTris, lTriFlags, lTriCount, *tile.solid, config.walkableClimb);
-
-                // compact heightfield spans
-                tile.chf = rcAllocCompactHeightfield();
-                if (!tile.chf || !rcBuildCompactHeightfield(m_rcContext, tileCfg.walkableHeight, tileCfg.walkableClimb, *tile.solid, *tile.chf))
-                {
-                    printf("%s Failed compacting heightfield!\n", tileString);
-                    continue;
-                }
-
-                // build polymesh intermediates
-                if (!rcErodeWalkableArea(m_rcContext, config.walkableRadius, *tile.chf))
-                {
-                    printf("%s Failed eroding area!\n", tileString);
-                    continue;
-                }
-
-                if (!rcBuildDistanceField(m_rcContext, *tile.chf))
-                {
-                    printf("%s Failed building distance field!\n", tileString);
-                    continue;
-                }
-
-                if (!rcBuildRegions(m_rcContext, *tile.chf, tileCfg.borderSize, tileCfg.minRegionArea, tileCfg.mergeRegionArea))
-                {
-                    printf("%s Failed building regions!\n", tileString);
-                    continue;
-                }
-
-                tile.cset = rcAllocContourSet();
-                if (!tile.cset || !rcBuildContours(m_rcContext, *tile.chf, tileCfg.maxSimplificationError, tileCfg.maxEdgeLen, *tile.cset))
-                {
-                    printf("%s Failed building contours!\n", tileString);
-                    continue;
-                }
-
-                // build polymesh
-                tile.pmesh = rcAllocPolyMesh();
-                if (!tile.pmesh || !rcBuildPolyMesh(m_rcContext, *tile.cset, tileCfg.maxVertsPerPoly, *tile.pmesh))
-                {
-                    printf("%s Failed building polymesh!\n", tileString);
-                    continue;
-                }
-
-                tile.dmesh = rcAllocPolyMeshDetail();
-                if (!tile.dmesh || !rcBuildPolyMeshDetail(m_rcContext, *tile.pmesh, *tile.chf, tileCfg.detailSampleDist, tileCfg.detailSampleMaxError, *tile.dmesh))
-                {
-                    printf("%s Failed building polymesh detail!\n", tileString);
-                    continue;
-                }
-
-                // free those up
-                // we may want to keep them in the future for debug
-                // but right now, we don't have the code to merge them
-                rcFreeHeightField(tile.solid);
-                tile.solid = NULL;
-                rcFreeCompactHeightfield(tile.chf);
-                tile.chf = NULL;
-                rcFreeContourSet(tile.cset);
-                tile.cset = NULL;
-
-                pmmerge[nmerge] = tile.pmesh;
-                dmmerge[nmerge] = tile.dmesh;
+                pmmerge[nmerge] = pmeshSlots[idx];
+                dmmerge[nmerge] = dmeshSlots[idx];
                 nmerge++;
             }
         }
@@ -815,6 +1001,15 @@ namespace MMAP
                 printf("%s Failed building navmesh tile!\n", tileString);
                 break;
             }
+
+            // buildAllMaps() runs many worker threads against tiles that
+            // belong to the same map (and therefore share one dtNavMesh*) -
+            // addTile()/removeTile() mutate that navmesh's internal tile
+            // pool and aren't safe to call concurrently on the same
+            // instance, so serialize just this registration+write+removal
+            // sequence. The expensive rasterization/contour work above
+            // already finished by this point and stays fully parallel.
+            std::lock_guard<std::mutex> tileRegistrationLock(_tileRegistrationMutex);
 
             dtTileRef tileRef = 0;
             //printf("%s Adding tile to navmesh...\n", tileString);

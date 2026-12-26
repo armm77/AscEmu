@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -20,8 +20,14 @@
 #ifndef __LOGONCONSOLE_H
 #define __LOGONCONSOLE_H
 
-#include "CThreads.h"
-#include <Threading/AEThread.h>
+#include <string>
+#include <atomic>
+#include <memory>
+
+namespace AscEmu::Threading
+{
+    class AEThread;
+}
 
 enum checkType
 {
@@ -30,13 +36,14 @@ enum checkType
     ACC_NAME_NOT_EXIST = 2
 };
 
-class LogonConsoleThread : public ThreadBase
+class LogonConsoleThread
 {
-    public:
+public:
     std::atomic<bool> kill;
     LogonConsoleThread();
     ~LogonConsoleThread();
-    bool runThread();
+
+    void run(AscEmu::Threading::AEThread& thread);
 };
 
 class LogonConsole
@@ -54,7 +61,6 @@ class LogonConsole
         ~LogonConsole() = default;
 
     public:
-
         static LogonConsole& getInstance();
 
         LogonConsole(LogonConsole&&) = delete;
@@ -92,6 +98,7 @@ class LogonConsole
         void AccountDelete(char* str);
         void AccountSetPassword(char* str);
         void AccountChangePassword(char* str);
+
 
         void checkAccountName(std::string name, uint8_t type);
 };

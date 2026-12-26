@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -34,8 +34,8 @@ public:
 protected:
     // Common
     InstanceScript* mInstance;
-    uint64_t nextVengefulShadeTargetGUID;
-    std::deque<uint64_t> reanimationQueue;
+    WoWGuid nextVengefulShadeTargetGUID;
+    std::deque<WoWGuid> reanimationQueue;
     uint32_t waveCounter;
     uint8_t dominateMindCount;
     bool introDone;
@@ -114,5 +114,5 @@ protected:
 class DarkMartyrdom : public SpellScript
 {
 public:
-    void afterSpellEffect(Spell* spell, uint8_t effIndex) override;
+    void afterSpellEffect(Spell* spell, uint8_t effIndex, DamageInfo const& damageInfo) override;
 };

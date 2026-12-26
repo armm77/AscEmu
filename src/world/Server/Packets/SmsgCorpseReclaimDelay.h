@@ -1,13 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -34,8 +33,30 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-            packet << reclaimTime;
-            return true;
+            if (m_protocol.expansion >= WoW::Expansion::_WoD)
+            {
+                packet << reclaimTime;
+                return true;
+            }
+
+            if (m_protocol.isMop())
+            {
+                packet.writeBit(reclaimTime == 0);
+                packet.flushBits();
+
+                if (reclaimTime != 0)
+                    packet << reclaimTime;
+
+                return true;
+            }
+            else if (m_protocol.expansion <= WoW::Expansion::_Cata)
+            {
+                packet << reclaimTime;
+
+                return true;
+            }
+
+            return false;
         }
 
         bool internalDeserialise(WorldPacket& /*packet*/) override { return false; }

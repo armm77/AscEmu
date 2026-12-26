@@ -1,34 +1,22 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
-#include <cstdint>
 
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
     class CmsgGuildQuery : public ManagedPacket
     {
     public:
-#if VERSION_STRING < Cata
-        uint32_t guildId;
+        uint32_t guildId = 0;
 
-        CmsgGuildQuery() : CmsgGuildQuery(0)
-        {
-        }
-
-        CmsgGuildQuery(uint32_t guildId) :
-            ManagedPacket(CMSG_GUILD_QUERY, 4),
-            guildId(guildId)
-        {
-        }
-#else
-        uint64_t guildId;
-        uint64_t playerGuid;
+        uint64_t guildId64 = 0;
+        uint64_t playerGuid = 0;
 
         CmsgGuildQuery() : CmsgGuildQuery(0, 0)
         {
@@ -40,20 +28,36 @@ namespace AscEmu::Packets
             playerGuid(playerGuid)
         {
         }
-#endif
 
-        bool internalSerialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
-
+    protected:
         bool internalDeserialise(WorldPacket& packet) override
         {
-            packet >> guildId;
-#if VERSION_STRING >= Cata
-            packet >> playerGuid;
-#endif
-            return true;
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                WoWGuid128 guildGuid;
+                packet >> guildGuid;
+                WoWGuid128 clientPlayerGuid;
+                packet >> clientPlayerGuid;
+                guildId64 = WoWGuid::fromGuid128(guildGuid).getRawGuid();
+                guildId = WoWGuid::fromGuid128(guildGuid).getLowGuid();
+                playerGuid = WoWGuid::fromGuid128(clientPlayerGuid).getRawGuid();
+                return true;
+            }
+
+            if (m_protocol.expansion <= WoW::Expansion::_WotLK)
+            {
+                packet >> guildId;
+                return true;
+            }
+            else if (m_protocol.expansion > WoW::Expansion::_WotLK)
+            {
+                packet >> guildId64;
+                guildId = static_cast<uint32_t>(guildId64);
+                packet >> playerGuid;
+                return true;
+            }
+
+            return false;
         }
     };
 }

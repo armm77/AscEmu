@@ -1,13 +1,14 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+
+#include <cstdint>
+#include <vector>
 
 namespace AscEmu::Packets
 {
@@ -41,39 +42,61 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-#if VERSION_STRING < Mop
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                // caster, flags, then every cooldown with its forced duration and rate (7.x)
+                packet << guid.toGuid128(m_protocol.realmId, 0);
+                packet << uint8_t(isGlobalCooldown);
+                packet << uint32_t(spellMap.size());
 
-            packet << guid;
-#if VERSION_STRING > Classic
-            packet << isGlobalCooldown;
-#endif
-            for (auto const& cooldowns : spellMap)
-                packet << cooldowns.spellId << cooldowns.duration;
-#else
+                for (auto const& cooldowns : spellMap)
+                {
+                    packet << cooldowns.spellId;
+                    packet << cooldowns.duration;
+                    if (m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+                        packet << float(1.0f);          // modifier rate
+                }
 
-            packet.writeBit(guid[0]);
-            packet.writeBit(guid[6]);
-            packet.writeBit(isGlobalCooldown);
-            packet.writeBit(guid[7]);
-            packet.writeBit(guid[3]);
-            packet.writeBit(guid[1]);
-            packet.writeBit(guid[5]);
-            packet.writeBits(spellMap.size(), 21);
-            packet.writeBit(guid[2]);
-            packet.writeBit(guid[4]);
+                return true;
+            }
 
-            for (auto const& cooldowns : spellMap)
-                packet << cooldowns.spellId << cooldowns.duration;
+            if (m_protocol.expansion < WoW::Expansion::_Mop)
+            {
+                packet << guid;
 
-            packet.WriteByteSeq(guid[5]);
-            packet.WriteByteSeq(guid[3]);
-            packet.WriteByteSeq(guid[7]);
-            packet.WriteByteSeq(guid[4]);
-            packet.WriteByteSeq(guid[1]);
-            packet.WriteByteSeq(guid[0]);
-            packet.WriteByteSeq(guid[2]);
-            packet.WriteByteSeq(guid[6]);
-#endif
+                if (m_protocol.expansion > WoW::Expansion::_Vanilla)
+                    packet << isGlobalCooldown;
+
+                for (auto const& cooldowns : spellMap)
+                    packet << cooldowns.spellId << cooldowns.duration;
+            }
+            else
+            {
+                packet.writeBit(guid[0]);
+                packet.writeBit(guid[6]);
+                packet.writeBit(isGlobalCooldown);
+                packet.writeBit(guid[7]);
+                packet.writeBit(guid[3]);
+                packet.writeBit(guid[1]);
+                packet.writeBit(guid[5]);
+                packet.writeBits(spellMap.size(), 21);
+                packet.writeBit(guid[2]);
+                packet.writeBit(guid[4]);
+                packet.flushBits();
+
+                for (auto const& cooldowns : spellMap)
+                    packet << cooldowns.spellId << cooldowns.duration;
+
+                packet.writeByteSeq(guid[5]);
+                packet.writeByteSeq(guid[3]);
+                packet.writeByteSeq(guid[7]);
+                packet.writeByteSeq(guid[4]);
+                packet.writeByteSeq(guid[1]);
+                packet.writeByteSeq(guid[0]);
+                packet.writeByteSeq(guid[2]);
+                packet.writeByteSeq(guid[6]);
+            }
+
             return true;
         }
 

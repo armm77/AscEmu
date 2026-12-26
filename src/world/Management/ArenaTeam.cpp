@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -17,7 +17,7 @@ This file is released under the MIT license. See README-MIT for more information
 
 using namespace AscEmu::Packets;
 
-static const uint32_t TeamCountToId[6] =
+[[maybe_unused]] static const uint32_t TeamCountToId[6] =
 {
     0,                      // 0
     0,                      // 1
@@ -27,7 +27,7 @@ static const uint32_t TeamCountToId[6] =
     ARENA_TEAM_TYPE_5V5,    // 5
 };
 
-static const uint32_t IdToTeamCount[6] =
+[[maybe_unused]] static const uint32_t IdToTeamCount[6] =
 {
     3,
     4,
@@ -110,7 +110,7 @@ void ArenaTeam::saveToDB()
     ss << m_id;
     ss << ";";
 
-    CharacterDatabase.ExecuteNA(ss.str().c_str());
+    CharacterDatabase.executeNA(ss.str().c_str());
 
     ss.rdbuf()->str("");
 
@@ -149,7 +149,7 @@ void ArenaTeam::saveToDB()
     }
 
     ss << ")";
-    CharacterDatabase.Execute(ss.str().c_str());
+    CharacterDatabase.execute(ss.str().c_str());
 }
 
 void ArenaTeam::destroy()
@@ -157,10 +157,8 @@ void ArenaTeam::destroy()
     std::vector<CachedCharacterInfo const*> toDestroyMembers;
     toDestroyMembers.reserve(m_memberCount);
 
-    char buffer[1024];
-    snprintf(buffer, 1024, "The arena team, '%s', disbanded.", m_name.c_str());
-
-    sendPacket(SmsgMessageChat(SystemMessagePacket(buffer)).serialise().get());
+    std::string message = fmt::format("The arena team, '{}', disbanded.", m_name);
+    sendMessagePacket(message);
 
     for (uint32_t i = 0; i < m_memberCount; ++i)
     {
@@ -175,14 +173,17 @@ void ArenaTeam::destroy()
     sObjectMgr.removeArenaTeam(this);
 }
 
-void ArenaTeam::sendPacket(WorldPacket* data) const
+void ArenaTeam::sendMessagePacket(std::string& data) const
 {
     for (uint32_t i = 0; i < m_memberCount; ++i)
     {
         if (m_members[i].Info)
         {
             if (Player* loggedInPlayer = sObjectMgr.getPlayer(m_members[i].Info->guid))
-                loggedInPlayer->getSession()->SendPacket(data);
+            {
+                SmsgMessageChat teamMessage(SystemMessagePacket{data});
+                loggedInPlayer->getSession()->sendManagedPacket(teamMessage);
+            }
         }
     }
 }
@@ -222,10 +223,11 @@ bool ArenaTeam::addMember(CachedCharacterInfo const* cachedCharInfo)
         m_members[m_memberCount++].Info = cachedCharInfo;
         saveToDB();
 
-#if VERSION_STRING != Classic
-        loggedInPlayer->setArenaTeamId(m_type, m_id);
-        loggedInPlayer->setArenaTeamMemberRank(m_type, 1);
-#endif
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        {
+            loggedInPlayer->setArenaTeamId(m_type, m_id);
+            loggedInPlayer->setArenaTeamMemberRank(m_type, 1);
+        }
     }
 
     return true;
@@ -247,13 +249,14 @@ bool ArenaTeam::removeMember(CachedCharacterInfo const* cachedCharInfo)
             --m_memberCount;
             saveToDB();
 
-#if VERSION_STRING != Classic
-            if (Player* loggedInPlayer = sObjectMgr.getPlayer(cachedCharInfo->guid))
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
             {
-                loggedInPlayer->setArenaTeamId(m_type, 0);
-                loggedInPlayer->setArenaTeam(m_type, nullptr);
+                if (Player* loggedInPlayer = sObjectMgr.getPlayer(cachedCharInfo->guid))
+                {
+                    loggedInPlayer->setArenaTeamId(m_type, 0);
+                    loggedInPlayer->setArenaTeam(m_type, nullptr);
+                }
             }
-#endif
 
             return true;
         }
@@ -266,17 +269,17 @@ uint32_t ArenaTeam::getPlayersPerTeam() const
 {
     switch (m_type)
     {
-    case ARENA_TEAM_TYPE_2V2:
-        return 2;
+        case ARENA_TEAM_TYPE_2V2:
+            return 2;
 
-    case ARENA_TEAM_TYPE_3V3:
-        return 3;
+        case ARENA_TEAM_TYPE_3V3:
+            return 3;
 
-    case ARENA_TEAM_TYPE_5V5:
-        return 5;
+        case ARENA_TEAM_TYPE_5V5:
+            return 5;
 
-    default:
-        return 2;
+        default:
+            return 2;
     }
 }
 
@@ -294,29 +297,29 @@ void ArenaTeam::setLeader(CachedCharacterInfo const* cachedCharInfo)
 {
     if (cachedCharInfo)
     {
-        char buffer[1024];
-        snprintf(buffer, 1024, "%s is now the captain of the arena team, '%s'.", cachedCharInfo->name.c_str(), m_name.c_str());
+        std::string message = fmt::format("{} is now the captain of the arena team, '{}'.", cachedCharInfo->name, m_name);
+        sendMessagePacket(message);
 
-        sendPacket(SmsgMessageChat(SystemMessagePacket(buffer)).serialise().get());
-
-        const uint32_t old_leader = m_leader;
         m_leader = cachedCharInfo->guid;
 
-#if VERSION_STRING != Classic
-        for (uint32_t i = 0; i < m_memberCount; ++i)
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
         {
-            if (m_members[i].Info)
+            const uint32_t old_leader = m_leader;
+
+            for (uint32_t i = 0; i < m_memberCount; ++i)
             {
-                if (Player* loggedInPlayer = sObjectMgr.getPlayer(m_members[i].Info->guid))
+                if (m_members[i].Info)
                 {
-                    if (m_members[i].Info == cachedCharInfo)
-                        loggedInPlayer->setArenaTeamMemberRank(m_type, 0);
-                    else if (m_members[i].Info->guid == old_leader)
-                        loggedInPlayer->setArenaTeamMemberRank(m_type, 1);
+                    if (Player* loggedInPlayer = sObjectMgr.getPlayer(m_members[i].Info->guid))
+                    {
+                        if (m_members[i].Info == cachedCharInfo)
+                            loggedInPlayer->setArenaTeamMemberRank(m_type, 0);
+                        else if (m_members[i].Info->guid == old_leader)
+                            loggedInPlayer->setArenaTeamMemberRank(m_type, 1);
+                    }
                 }
             }
         }
-#endif
     }
 }
 

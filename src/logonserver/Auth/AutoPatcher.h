@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -41,7 +41,6 @@ class PatchJob
     uint8_t* m_dataPointer;
 
     public:
-
         PatchJob(Patch* patch, AuthSocket* client, uint32_t skip) : m_patchToSend(patch), m_client(client), m_bytesSent(skip), m_bytesLeft(patch->FileSize - skip), m_dataPointer(patch->Data.get() + skip) {}
         inline AuthSocket* GetClient() { return m_client; }
         bool Update();

@@ -11,10 +11,16 @@
 - [] Server startup.
 - [] Log into world.
 
-<!--
-**Multiversion Ingame Tests Performed:**
+**Ingame Tests Performed (at least one):**
 - [] Classic
 - [] TBC
 - [] WotLK
 - [] Cata
--->
+- [] Mop
+- [] WoD
+- [] Legion
+- [] BfA
+- [] SL
+- [] DF
+- [] TWW
+- [] MN

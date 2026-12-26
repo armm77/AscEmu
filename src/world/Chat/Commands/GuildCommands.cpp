@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -44,7 +44,7 @@ bool ChatCommandHandler::HandleGuildCreateCommand(const char* args, WorldSession
         }
     }
 
-    Charter tempCharter(0, selected_player->getGuidLow(), CHARTER_TYPE_GUILD);
+    Charter tempCharter(0, selected_player->GetNewGUID(), CHARTER_TYPE_GUILD);
     tempCharter.setGuildName(std::string(args));
 
     auto* guild = sGuildMgr.createGuild(selected_player, std::string(args));
@@ -54,8 +54,8 @@ bool ChatCommandHandler::HandleGuildCreateCommand(const char* args, WorldSession
         return true;
     }
 
-    greenSystemMessage(m_session, "Guild created");
-    sGMLog.writefromsession(m_session, "Created guild '%s'", args);
+    greenSystemMessage(m_session, "Created guild '{}'.", args);
+    sGMLog.writefromsession(m_session, "Created guild '{}'.", args);
     return true;
 }
 
@@ -72,15 +72,21 @@ bool ChatCommandHandler::HandleGuildDisbandCommand(const char* /*args*/, WorldSe
         return true;
     }
 
-    greenSystemMessage(m_session, "Disbanded Guild: {}", selected_player->getGuild()->getName());
-    sGMLog.writefromsession(m_session, "Disbanded Guild %s", selected_player->getGuild()->getName().c_str());
+    greenSystemMessage(m_session, "Disbanded guild '{}'.", selected_player->getGuild()->getName());
+    sGMLog.writefromsession(m_session, "Disbanded guild '{}'.", selected_player->getGuild()->getName());
     selected_player->getGuild()->disband();
     return true;
 }
 
-#if VERSION_STRING >= Cata
 bool ChatCommandHandler::HandleGuildInfoCommand(const char* /*args*/, WorldSession* session)
 {
+    // TODO: Check why this command is not available in WotLK and TBC, but is available in Cata and later
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        redSystemMessage(session, "This command is only available in Cataclysm and later.");
+        return true;
+    }
+
     Player* selected_player = GetSelectedPlayer(session, true, true);
     if (selected_player == nullptr)
         return true;
@@ -98,7 +104,6 @@ bool ChatCommandHandler::HandleGuildInfoCommand(const char* /*args*/, WorldSessi
 
     return true;
 }
-#endif
 
 //.guild join
 bool ChatCommandHandler::HandleGuildJoinCommand(const char* args, WorldSession* m_session)
@@ -123,13 +128,18 @@ bool ChatCommandHandler::HandleGuildJoinCommand(const char* args, WorldSession* 
 
         if (worldConfig.guild.maxMembers > 0 && memberCount >= worldConfig.guild.maxMembers)
         {
-            m_session->SystemMessage("That guild is full.");
+            m_session->systemMessage("That guild is full.");
             return true;
         }
 
-        guild->addMember(selected_player->getGuid(), 4);
-        greenSystemMessage(m_session, "You have joined the guild '{}'", guild->getName());
-        sGMLog.writefromsession(m_session, "Force joined guild '%s'", guild->getName().c_str());
+        if (!guild->addMember(selected_player->getGuid(), 4))
+        {
+            redSystemMessage(m_session, "{} could not join guild '{}'.", selected_player->getName(), guild->getName());
+            return true;
+        }
+
+        greenSystemMessage(m_session, "Joined guild '{}'.", guild->getName());
+        sGMLog.writefromsession(m_session, "Joined guild '{}'.", guild->getName());
         return true;
     }
     redSystemMessage(m_session, "Guild {} is not a valid guildname!", args);
@@ -144,7 +154,7 @@ bool ChatCommandHandler::HandleGuildListMembersCommand(const char* /*args*/, Wor
     if (selected_player == nullptr)
         return true;
 
-    if (selected_player->getGuild())
+    if (!selected_player->isInGuild())
     {
         redSystemMessage(m_session, "{} not in a guild.", selected_player->getName());
         return true;
@@ -161,7 +171,7 @@ bool ChatCommandHandler::HandleRenameGuildCommand(const char* args, WorldSession
     if (selected_player == nullptr)
         return true;
 
-    if (selected_player->isInGuild())
+    if (!selected_player->isInGuild())
     {
         redSystemMessage(m_session, "{} not in a guild.", selected_player->getName());
         return true;
@@ -176,9 +186,9 @@ bool ChatCommandHandler::HandleRenameGuildCommand(const char* args, WorldSession
         redSystemMessage(m_session, "Guild name {} is already taken.", args);
         return true;
     }
-    greenSystemMessage(m_session, "Changed guild name of {} to {}. This will take effect next restart.", selected_player->getGuild()->getName(), args);
-    CharacterDatabase.Execute("UPDATE guilds SET `guildName` = \'%s\' WHERE `guildId` = '%u'", CharacterDatabase.EscapeString(std::string(args)).c_str(), selected_player->getGuild()->getId());
-    sGMLog.writefromsession(m_session, "Changed guild name of '%s' to '%s'", selected_player->getGuild()->getName().c_str(), args);
+    greenSystemMessage(m_session, "Renamed guild '{}' to '{}'. This will take effect on next restart.", selected_player->getGuild()->getName(), args);
+    CharacterDatabase.execute("UPDATE guilds SET `guildName` = \'%s\' WHERE `guildId` = '%u'", CharacterDatabase.escapeString(std::string(args)).c_str(), selected_player->getGuild()->getId());
+    sGMLog.writefromsession(m_session, "Renamed guild '{}' to '{}'.", selected_player->getGuild()->getName(), args);
 
     return true;
 }
@@ -190,7 +200,7 @@ bool ChatCommandHandler::HandleGuildRemovePlayerCommand(const char* /*args*/, Wo
     if (selected_player == nullptr)
         return true;
 
-    if (selected_player->getGuild())
+    if (!selected_player->isInGuild())
     {
         redSystemMessage(m_session, "{} not in a guild.", selected_player->getName());
         return true;
@@ -202,10 +212,10 @@ bool ChatCommandHandler::HandleGuildRemovePlayerCommand(const char* /*args*/, Wo
         return true;
     }
 
-    greenSystemMessage(m_session, "Kicked {} from Guild: {}", selected_player->getName(), selected_player->getGuild()->getName());
+    greenSystemMessage(m_session, "Kicked {} from guild '{}'.", selected_player->getName(), selected_player->getGuild()->getName());
 
     if (selected_player != m_session->GetPlayer())
-        sGMLog.writefromsession(m_session, "Kicked %s from Guild %s", selected_player->getName().c_str(), selected_player->getGuild()->getName().c_str());
+        sGMLog.writefromsession(m_session, "Kicked {} from guild '{}'.", selected_player->getName(), selected_player->getGuild()->getName());
 
     selected_player->getGuild()->handleRemoveMember(selected_player->getSession(), selected_player->getGuid());
 

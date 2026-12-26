@@ -1,28 +1,25 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "World.h"
+#include "Server/PacketBroadcast.hpp"
 
-#include "AEVersion.hpp"
 #include "Management/AddonMgr.h"
 #include "Management/AuctionMgr.hpp"
-
-#if VERSION_STRING > TBC
 #include "Management/CalendarMgr.hpp"
-#endif
-
 #include "Management/LFG/LFGMgr.hpp"
+#include "Management/MeetingStone/MeetingStoneMgr.hpp"
 #include "Management/Loot/LootMgr.hpp"
 #include "Management/WordFilter.hpp"
 #include "Management/WeatherMgr.hpp"
 #include "Management/TaxiMgr.hpp"
 #include "Management/ItemInterface.h"
 #include "Chat/ChannelMgr.hpp"
-#include "WorldSocket.h"
+#include "WorldSocket.hpp"
 #include "Storage/MySQLDataStore.hpp"
-#include "Debugging/CrashHandler.h"
+#include "Debugging/CrashHandler.hpp"
 #include "Storage/DayWatcherThread.h"
 #include "BroadcastMgr.h"
 #include "DatabaseDefinition.hpp"
@@ -31,7 +28,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Packets/SmsgPlaySound.h"
 #include "Packets/SmsgAreaTriggerMessage.h"
 #include "Packets/SmsgZoneUnderAttack.h"
-#include "OpcodeTable.hpp"
+#include "Version/VersionRegistry.hpp"
 #include "Chat/ChatCommandHandler.hpp"
 #include "Management/GameEventMgr.hpp"
 #include "Objects/Units/Creatures/CreatureGroups.h"
@@ -59,9 +56,18 @@ This file is released under the MIT license. See README-MIT for more information
 
 #include <exception>
 
-#if VERSION_STRING >= Cata
+#include "Management/Achievements/AchievementTrees.hpp"
+#include "Server/CharacterBuildUpdater.hpp"
+#include "Management/Conditions/PlayerConditions.hpp"
+#include "Management/Conditions/WorldStateExpressions.hpp"
 #include "Management/Guild/GuildFinderMgr.hpp"
-#endif
+#include "Management/BattlePets/BattlePetMgr.hpp"
+#include "Server/ClientProtocol.hpp"
+
+WoW::Expansion WoW::g_serverExpansion = WoW::Expansion::Unknown;
+
+using namespace WoW;
+using namespace AscEmu::Packets;
 
 std::unique_ptr<DayWatcherThread> dw = nullptr;
 
@@ -80,6 +86,9 @@ World& World::getInstance()
 
 void World::initialize()
 {
+    m_protocol.expansion = WoW::Expansion::Unknown;
+    g_serverExpansion = WoW::Expansion::Unknown;
+
     //////////////////////////////////////////////////////////////////////////////////////////
     // Uptime
     mStartTime = 0;
@@ -118,16 +127,20 @@ void World::finalize()
 {
     sLogger.info("WorldLog : ~WorldLog()");
     sWorldPacketLog.finalize();
-#if VERSION_STRING <= Cata  // support MOP
-    sLogger.info("TransportHandler : unload()");
-    sTransportHandler.unload();
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        sLogger.info("TransportHandler : unload()");
+        sTransportHandler.unload();
+    }
 
     sLogger.info("TicketMgr : ~TicketMgr()");
     sTicketMgr.finalize();
 
     sLogger.info("LfgMgr : ~LfgMgr()");
     sLfgMgr.finalize();
+
+    sLogger.info("MeetingStoneQueue : ~MeetingStoneQueue()");
+    sMeetingStoneQueue.finalize();
 
     sLogger.info("ChannelMgr : ~ChannelMgr()");
     sChannelMgr.finalize();
@@ -153,8 +166,8 @@ void World::finalize()
     sLogger.info("MySQLDataStore : ~MySQLDataStore()");
     sMySQLStore.finalize();
 
-    sLogger.info("OpcodeTables : finalize()");
-    sOpcodeTables.finalize();
+    sLogger.info("Version::Registry : finalize()");
+    sVersionRegistry.finalize();
 
     broadcastMgr.reset();
 
@@ -173,8 +186,30 @@ void World::loadWorldConfigValues(bool reload /*false*/)
 {
     settings.loadWorldConfigValues(reload);
 
+    if (!reload)
+        applyConfigExpansion();
+
+    settings.applyExpansionLevelCap();
+
     if (reload)
         sChannelMgr.loadConfigSettings();
+}
+
+void World::applyConfigExpansion()
+{
+    const uint32_t configVersionId = settings.server.clientVersion;
+    Expansion expansion = expansionFromVersionId(configVersionId);
+
+    if (expansion == Expansion::Unknown || !isValidExpansion(expansion))
+    {
+        constexpr Expansion fallbackExpansion = Expansion::_WotLK;
+        sLogger.failure("world.conf ClientVersion {} is not a valid expansion id. Falling back to {} ({}).",
+                        configVersionId, static_cast<uint32_t>(fallbackExpansion), getExpansionName(fallbackExpansion));
+        expansion = fallbackExpansion;
+    }
+
+    g_serverExpansion = expansion;
+    m_protocol.expansion = expansion;
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -197,6 +232,7 @@ void World::incrementPlayerCount(uint32_t team)
     else
         mAlliancePlayersCount++;
 }
+
 void World::decrementPlayerCount(uint32_t team)
 {
     if (team == 1)
@@ -251,10 +287,10 @@ void World::updateAllTrafficTotals()
     for (const auto playerStorage : sObjectMgr.getPlayerStorage())
     {
         WorldSocket* socket = playerStorage.second->getSession()->GetSocket();
-        if (!socket || !socket->IsConnected() || socket->IsDeleted())
+        if (!socket || !socket->isConnected() || socket->isDeleted())
             continue;
 
-        socket->PollTraffic(&sent, &recieved);
+        socket->pollTraffic(&sent, &recieved);
 
         trafficIn += (static_cast<double>(recieved));
         trafficOut += (static_cast<double>(sent));
@@ -281,12 +317,12 @@ void World::setLastTotalTraffic(double* totalin, double* totalout)
 
 float World::getCPUUsage()
 {
-    return perfcounter.GetCurrentCPUUsage();
+    return m_perfcounter.currentCpuUsage();
 }
 
 float World::getRAMUsage()
 {
-    return perfcounter.GetCurrentRAMUsage();
+    return m_perfcounter.currentRamUsage();
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -297,15 +333,17 @@ void World::addSession(std::unique_ptr<WorldSession> sessionHolder)
     {
         std::lock_guard<std::mutex> guard(mSessionLock);
 
-        auto* worldSession = sessionHolder.get();
-        mActiveSessionMapStore[sessionHolder->GetAccountId()] = std::move(sessionHolder);
+        auto* const worldSession = sessionHolder.get();
+        const auto accountId = worldSession->GetAccountId();
+        mActiveSessionMapStore[accountId] = std::move(sessionHolder);
 
-        if (static_cast<uint32_t>(mActiveSessionMapStore.size()) > getPeakSessionCount())
-            setNewPeakSessionCount(static_cast<uint32_t>(mActiveSessionMapStore.size()));
+        const auto activeCount = static_cast<uint32_t>(mActiveSessionMapStore.size());
+        if (activeCount > getPeakSessionCount())
+            setNewPeakSessionCount(activeCount);
 
-#ifndef AE_TBC
-        worldSession->sendAccountDataTimes(GLOBAL_CACHE_MASK);
-#endif
+        // TBC (2.4.3) does not use SMSG_ACCOUNT_DATA_TIMES during login
+        if (worldSession->getClientProtocol().expansion != WoW::Expansion::_TBC)
+            worldSession->sendAccountDataTimes(GLOBAL_CACHE_MASK);
     }
 }
 
@@ -366,19 +404,25 @@ size_t World::getSessionCount()
 
 void World::deleteSession(WorldSession* worldSession)
 {
-    std::lock_guard<std::mutex> guard(mSessionLock);
+    if (!worldSession)
+        return;
 
+    removeGlobalSession(worldSession);
+
+    std::lock_guard<std::mutex> guard(mSessionLock);
     mActiveSessionMapStore.erase(worldSession->GetAccountId());
 }
 
 void World::deleteSessions(std::list<WorldSession*>& slist)
 {
-    std::lock_guard<std::mutex> guard(mSessionLock);
+    for (WorldSession* session : slist)
+        removeGlobalSession(session);
 
-    for (auto sessionList = slist.begin(); sessionList != slist.end(); ++sessionList)
+    std::lock_guard<std::mutex> guard(mSessionLock);
+    for (WorldSession* session : slist)
     {
-        WorldSession* session = *sessionList;
-        mActiveSessionMapStore.erase(session->GetAccountId());
+        if (session)
+            mActiveSessionMapStore.erase(session->GetAccountId());
     }
 }
 
@@ -394,15 +438,16 @@ void World::disconnectSessionByAccountName(const std::string& accountName, World
         if (accountName == session->GetAccountName())
         {
             isUserFound = true;
-            worldSession->SystemMessage("Disconnecting user with account `%s` IP `%s` Player `%s`.", session->GetAccountNameS(),
-                session->GetSocket() ? session->GetSocket()->GetRemoteIP().c_str() : "noip", session->GetPlayer() ? session->GetPlayer()->getName().c_str() : "noplayer");
+            worldSession->systemMessage("Disconnecting user with account `{}` IP `{}` Player `{}`.", 
+                session->GetAccountNameS(), session->GetSocket() ? session->GetSocket()->getRemoteIp() : "noip",
+                session->GetPlayer() ? session->GetPlayer()->getName() : "noplayer");
 
             session->Disconnect();
         }
     }
 
     if (!isUserFound)
-        worldSession->SystemMessage("There is nobody online with account [%s]", accountName.c_str());
+        worldSession->systemMessage("There is nobody online with account [{}].", accountName);
 }
 
 void World::disconnectSessionByIp(const std::string& ipString, WorldSession* worldSession)
@@ -417,19 +462,20 @@ void World::disconnectSessionByIp(const std::string& ipString, WorldSession* wor
         if (!session->GetSocket())
             continue;
 
-        std::string ip2 = session->GetSocket()->GetRemoteIP();
+        std::string ip2 = session->GetSocket()->getRemoteIp();
         if (ipString == ip2)
         {
             isUserFound = true;
-            worldSession->SystemMessage("Disconnecting user with account `%s` IP `%s` Player `%s`.", session->GetAccountNameS(),
-                ip2.c_str(), session->GetPlayer() ? session->GetPlayer()->getName().c_str() : "noplayer");
+
+            worldSession->systemMessage("Disconnecting user with account `{}` IP `{}` Player `{}`.",
+                session->GetAccountNameS(), ip2, session->GetPlayer() ? session->GetPlayer()->getName() : "noplayer");
 
             session->Disconnect();
         }
     }
 
     if (!isUserFound)
-        worldSession->SystemMessage("There is nobody online with ip [%s]", ipString.c_str());
+        worldSession->systemMessage("There is nobody online with IP [{}].", ipString);
 }
 
 void World::disconnectSessionByPlayerName(const std::string& playerName, WorldSession* worldSession)
@@ -447,51 +493,77 @@ void World::disconnectSessionByPlayerName(const std::string& playerName, WorldSe
         if (playerName == session->GetPlayer()->getName())
         {
             isUserFound = true;
-            worldSession->SystemMessage("Disconnecting user with account `%s` IP `%s` Player `%s`.", session->GetAccountNameS(),
-                session->GetSocket() ? session->GetSocket()->GetRemoteIP().c_str() : "noip", session->GetPlayer() ? session->GetPlayer()->getName().c_str() : "noplayer");
+
+            worldSession->systemMessage("Disconnecting user with account `{}` IP `{}` Player `{}`.",
+                session->GetAccountNameS(), session->GetSocket() ? session->GetSocket()->getRemoteIp() : "noip",
+                session->GetPlayer() ? session->GetPlayer()->getName() : "noplayer");
 
             session->Disconnect();
         }
     }
 
     if (!isUserFound)
-        worldSession->SystemMessage("There is no body online with the name [%s]", playerName.c_str());
+        worldSession->systemMessage("There is no body online with the name [{}]", playerName);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // GlobalSession functions - not used?
 void World::addGlobalSession(WorldSession* worldSession)
 {
-    if (worldSession)
-        globalSessionSet.insert(worldSession);
+    if (!worldSession)
+        return;
+
+    std::lock_guard<std::mutex> guard(globalSessionMutex);
+    globalSessionSet.insert(worldSession);
+}
+
+void World::removeGlobalSession(WorldSession* worldSession)
+{
+    if (!worldSession)
+        return;
+
+    std::lock_guard<std::mutex> guard(globalSessionMutex);
+    globalSessionSet.erase(worldSession);
 }
 
 void World::updateGlobalSession(uint32_t /*diff*/)
 {
-    std::list<WorldSession*> ErasableSessions;
-
-    for (SessionSet::iterator itr = globalSessionSet.begin(); itr != globalSessionSet.end();)
+    std::vector<WorldSession*> sessions;
     {
-        WorldSession* session = (*itr);
-        SessionSet::iterator it2 = itr;
-        ++itr;
-        if (!session || session->GetInstance() != 0)
+        std::lock_guard<std::mutex> guard(globalSessionMutex);
+        sessions.assign(globalSessionSet.begin(), globalSessionSet.end());
+    }
+
+    std::list<WorldSession*> erasableSessions;
+
+    for (WorldSession* session : sessions)
+    {
+        if (!session)
+            continue;
+
+        // -1/UINT32_MAX is the only global owner. Instance 0 is a perfectly
+        // valid overworld WorldMap and therefore belongs to its map thread.
+        if (!session->IsGlobalUpdateOwner())
         {
-            globalSessionSet.erase(it2);
+            removeGlobalSession(session);
             continue;
         }
 
-        if (int result = session->Update(0))
-        {
-            if (result == 1)
-                ErasableSessions.push_back(session);
+        const uint8_t result = session->Update(WorldSession::GLOBAL_SESSION_INSTANCE);
 
-            globalSessionSet.erase(it2);
+        // Ownership can change from inside an opcode handler (login/worldport).
+        if (!session->IsGlobalUpdateOwner())
+            removeGlobalSession(session);
+
+        if (result != 0)
+        {
+            removeGlobalSession(session);
+            if (result == 1)
+                erasableSessions.push_back(session);
         }
     }
 
-    deleteSessions(ErasableSessions);
-    ErasableSessions.clear();
+    deleteSessions(erasableSessions);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -516,10 +588,10 @@ void World::updateQueuedSessions(uint32_t diff)
             auto&& sessionHolder = std::move((*iter).second);
             mQueuedSessions.erase(iter);
 
-            if (QueuedSocket->GetSession() && sessionHolder != nullptr)
+            if (QueuedSocket->getSession() && sessionHolder != nullptr)
             {
-                std::lock_guard guard(QueuedSocket->GetSession()->deleteMutex);
-                QueuedSocket->Authenticate(std::move(sessionHolder));
+                std::lock_guard guard(QueuedSocket->getSession()->deleteMutex);
+                QueuedSocket->sendAuthenticated(std::move(sessionHolder));
             }
         }
 
@@ -532,7 +604,7 @@ void World::updateQueuedSessions(uint32_t diff)
         uint32_t queuPosition = 1;
         while (iter != mQueuedSessions.end())
         {
-            (*iter).first->UpdateQueuePosition(queuPosition++);
+            (*iter).first->sendUpdateQueuePosition(queuPosition++);
             if (iter == mQueuedSessions.end())
                 break;
 
@@ -572,25 +644,17 @@ void World::removeQueuedSocket(WorldSocket* socket)
 // Send Messages
 void World::sendMessageToOnlineGms(const std::string& message, WorldSession* sendToSelf /*nullptr*/)
 {
-    const auto data = AscEmu::Packets::SmsgMessageChat(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, 0, message).serialise();
-
-    std::lock_guard<std::mutex> guard(mSessionLock);
-
-    for (auto activeSessions = mActiveSessionMapStore.begin(); activeSessions != mActiveSessionMapStore.end(); ++activeSessions)
+    SmsgMessageChat packet(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, 0, message);
+    PacketBroadcast::sendFromWorldIf(*this, packet, [sendToSelf](WorldSession& session)
     {
-        if (activeSessions->second->GetPlayer() && activeSessions->second->GetPlayer()->IsInWorld() && activeSessions->second.get() != sendToSelf)
-        {
-            if (activeSessions->second->CanUseCommand('u'))
-                activeSessions->second->SendPacket(data.get());
-        }
-    }
+        return &session != sendToSelf && session.CanUseCommand('u');
+    });
 }
 
 void World::sendMessageToAll(const std::string& message, WorldSession* sendToSelf /*nullptr*/)
 {
-    const auto data = AscEmu::Packets::SmsgMessageChat(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, 0, message).serialise();
-
-    sendGlobalMessage(data.get(), sendToSelf);
+    SmsgMessageChat packet(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, 0, message);
+    PacketBroadcast::sendFromWorld(*this, packet, sendToSelf);
 
     if (settings.announce.showAnnounceInConsoleOutput)
     {
@@ -600,7 +664,8 @@ void World::sendMessageToAll(const std::string& message, WorldSession* sendToSel
 
 void World::sendAreaTriggerMessage(const std::string& message, WorldSession* sendToSelf /*nullptr*/)
 {
-    sendGlobalMessage(AscEmu::Packets::SmsgAreaTriggerMessage(0, message.c_str(), 0).serialise().get(), sendToSelf);
+    SmsgAreaTriggerMessage packet(0, message.c_str(), 0);
+    PacketBroadcast::sendFromWorld(*this, packet, sendToSelf);
 }
 
 void World::sendGlobalMessage(WorldPacket* worldPacket, WorldSession* sendToSelf /*nullptr*/, uint32_t team /*3*/)
@@ -653,7 +718,10 @@ void World::sendZoneUnderAttackMessage(uint32_t areaId, uint8_t teamId)
         if (player != nullptr && player->IsInWorld())
         {
             if (player->getTeam() == teamId)
-                activeSessions->second->SendPacket(AscEmu::Packets::SmsgZoneUnderAttack(areaId).serialise().get());
+            {
+                AscEmu::Packets::SmsgZoneUnderAttack managedPacket(areaId);
+                activeSessions->second->sendManagedPacket(managedPacket);
+            }
         }
     }
 }
@@ -666,11 +734,10 @@ void World::sendBroadcastMessageById(uint32_t broadcastId)
     {
         if (activeSessions->second->GetPlayer() && activeSessions->second->GetPlayer()->IsInWorld())
         {
-            const char* text = activeSessions->second->LocalizedBroadCast(broadcastId);
+            const auto text = activeSessions->second->localizedBroadCast(broadcastId);
 
-            const auto data = AscEmu::Packets::SmsgMessageChat(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, 0, text).serialise();
-
-            activeSessions->second->SendPacket(data.get());
+            SmsgMessageChat packet(CHAT_MSG_SYSTEM, LANG_UNIVERSAL, 0, text);
+            activeSessions->second->sendManagedPacket(packet);
         }
     }
 }
@@ -692,16 +759,16 @@ bool World::setInitialWorldSettings()
     if (!loadDbcDb2Stores())
         return false;
 
-#if VERSION_STRING < Cata
-    loadDbcLocaleLanguage();
-    auto localeString = Util::getLanguagesStringFromId(mDbcLocaleId);
-    if (mDbcLocaleId == 0)
-        localeString.append("/enUS");
-    else if (mDbcLocaleId == 10)
-        localeString.append("/ptPT");
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        auto localeString = Util::getLanguagesStringFromId(m_dbcLocaleId);
+        if (m_dbcLocaleId == 0)
+            localeString.append("/enUS");
+        else if (m_dbcLocaleId == 10)
+            localeString.append("/ptPT");
 
-    sLogger.info("World : Using {} DBC locale", localeString);
-#endif
+        sLogger.info("World : Using {} DBC locale", localeString);
+    }
 
     sTaxiMgr.initialize();
     sChatHandler.initialize();
@@ -732,24 +799,39 @@ bool World::setInitialWorldSettings()
     sLootMgr.initialize();
     sLootMgr.loadLoot();
 
+    if (WoW::isServerContentAtLeast(WoW::Expansion::_Mop))
+    {
+        sLogger.info("World : Loading battle pet data...");
+        sBattlePetMgr.initialize();
+    }
+
     loadMySQLTablesByTask();
+
+    // transport templates are needed before the continents spawn their transports
+    sLogger.info("World : Starting Transport System...");
+    sTransportHandler.loadTransportTemplates();
+    // Loads TransportAnimation.dbc/TransportRotation.dbc into the per-entry animation
+    // cache used by legacy (GAMEOBJECT_TYPE_TRANSPORT) transports such as elevators -
+    // without this, GameObject::getTransportPeriod() always sees a null AnimationInfo
+    // and legacy transports never advance their path progress.
+    sTransportHandler.loadTransportAnimationAndRotation();
 
     sMapMgr.initialize();
 
     logEntitySize();
 
     sSpellMgr.loadSpellDataFromDatabase();
-    sSpellMgr.calculateSpellCoefficients();
 
-#if VERSION_STRING > TBC
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        sSpellMgr.calculateSpellCoefficients();
+
     sLogger.info("World : Starting Achievement System...");
-    sObjectMgr.loadAchievementCriteriaList();
-#endif
+    Conditions::initializeWorldStateExpressions();
+    Conditions::initializePlayerConditions();
+    sAchievementTrees.initialize();
 
-#if VERSION_STRING <= Cata // support MOP
-    sLogger.info("World : Starting Transport System...");
-    sTransportHandler.loadTransportTemplates();
-    sTransportHandler.spawnContinentTransports();
+    // the characters last played with an older build, after the achievement trees they convert to
+    sCharacterBuildUpdater.run();
 
     sLogger.info("World : Starting Mail System...");
     sMailSystem.StartMailSystem();
@@ -761,16 +843,23 @@ bool World::setInitialWorldSettings()
     sLogger.info("World : Loading LFG rewards...");
     sLfgMgr.initialize();
     sLfgMgr.LoadRewards();
-#endif
+
+
+    // the meeting stone queue of 2.x, the 1.x queue by group and area is not implemented
+    if (WoW::isServerContent(WoW::Expansion::_TBC))
+    {
+        sMeetingStoneQueue.initialize();
+    }
 
     sGuildMgr.loadGuildDataFromDB();
 
-#if VERSION_STRING >= Cata
-    sGuildMgr.loadGuildXpForLevelFromDB();
-    sGuildMgr.loadGuildRewardsFromDB();
+    if (WoW::isServerContentAtLeast(WoW::Expansion::_Cata))
+    {
+        sGuildMgr.loadGuildXpForLevelFromDB();
+        sGuildMgr.loadGuildRewardsFromDB();
 
-    sGuildFinderMgr.loadGuildFinderDataFromDB();
-#endif
+        sGuildFinderMgr.loadGuildFinderDataFromDB();
+    }
 
     mQueueUpdateTimer = settings.server.queueUpdateInterval;
 
@@ -779,9 +868,9 @@ bool World::setInitialWorldSettings()
     sLogger.info("World : Starting BattlegroundManager...");
     sBattlegroundManager.initialize();
 
-    dw = std::move(std::make_unique<DayWatcherThread>());
+    dw = std::make_unique<DayWatcherThread>();
 
-    broadcastMgr = std::move(std::make_unique<BroadcastMgr>());
+    broadcastMgr = std::make_unique<BroadcastMgr>();
 
     sLogger.info("World: init in {} ms", static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 
@@ -790,8 +879,8 @@ bool World::setInitialWorldSettings()
 
 void World::resetCharacterLoginBannState()
 {
-    CharacterDatabase.WaitExecute("UPDATE characters SET online = 0 WHERE online = 1");
-    CharacterDatabase.WaitExecute("UPDATE characters SET banned= 0,banReason='' WHERE banned > 100 AND banned < %u", UNIXTIME);
+    CharacterDatabase.waitExecute("UPDATE characters SET online = 0 WHERE online = 1");
+    CharacterDatabase.waitExecute("UPDATE characters SET banned= 0,banReason='' WHERE banned > 100 AND banned < %u", UNIXTIME);
 }
 
 bool World::loadDbcDb2Stores()
@@ -806,31 +895,15 @@ bool World::loadDbcDb2Stores()
     return true;
 }
 
-#if VERSION_STRING < Cata
-void World::loadDbcLocaleLanguage()
+uint8_t World::getDbcLocaleLanguageId() const noexcept
 {
-    // Read names from warrior class in ChrClasses DBC file to get used locale language
-    const auto warr = sChrClassesStore.lookupEntry(1);
-#if VERSION_STRING == Classic
-    for (uint8_t i = 0; i < 8; ++i)
-#else
-    for (uint8_t i = 0; i < 16; ++i)
-#endif
+    if (getProtocol().isAtLeast(Expansion::_Cata))
     {
-        std::string name(warr->name[i]);
-        if (!name.empty())
-        {
-            mDbcLocaleId = i;
-            break;
-        }
+        return 0; // Cata and later versions do not use DBC locale language ID
     }
-}
 
-uint8_t World::getDbcLocaleLanguageId() const
-{
-    return mDbcLocaleId;
+    return m_dbcLocaleId;
 }
-#endif
 
 inline void runParallel(const std::vector<std::function<void()>>& tasks)
 {
@@ -868,23 +941,29 @@ void World::loadMySQLStores()
     auto startTime = Util::TimeNow();
 
     sMySQLStore.loadAdditionalTableConfig();
+    sMySQLStore.loadItemRandomPropertiesTables();
+    sMySQLStore.loadSkillLinesTable();
 
-    sMySQLStore.loadItemPagesTable();
-    sMySQLStore.loadItemPropertiesTable();
-    sMySQLStore.loadItemPropertiesSpellsTable();
-    sMySQLStore.loadItemPropertiesStatsTable();
-    sMySQLStore.loadCreaturePropertiesMovementTable();
-    sMySQLStore.loadCreaturePropertiesTable();
-    sMySQLStore.loadGameObjectPropertiesTable();
-    sMySQLStore.loadQuestPropertiesTable();
-    sMySQLStore.loadGameObjectQuestItemBindingTable();
-    sMySQLStore.loadGameObjectQuestPickupBindingTable();
-
+    // stage 1: the item and creature chains, the waypoints and every table without a store dependency
     runParallel({
         []{
+            sMySQLStore.loadItemPagesTable();
+            sMySQLStore.loadItemPropertiesTable();
+            sMySQLStore.loadItemPropertiesDisplayTable();
+            sMySQLStore.loadItemPropertiesSpellsTable();
+            sMySQLStore.loadItemPropertiesStatsTable();
+        },
+        []{
+            sMySQLStore.loadCreaturePropertiesMovementTable();
+            sMySQLStore.loadCreaturePropertiesTable();
+            sMySQLStore.loadCurrencyCreatureOnKillTable();
             sMySQLStore.loadCreatureDifficultyTable();
             sMySQLStore.loadDisplayBoundingBoxesTable();
             sMySQLStore.loadVendorRestrictionsTable();
+        },
+        []{
+            sWaypointMgr->load();
+            sWaypointMgr->loadCustomWaypoints();
         },
         []{
             sMySQLStore.loadNpcTextTable();
@@ -897,18 +976,15 @@ void World::loadMySQLStores()
             sMySQLStore.loadZoneGuardsTable();
             sMySQLStore.loadBattleMastersTable();
             sMySQLStore.loadTotemDisplayIdsTable();
-            sMySQLStore.loadSpellClickSpellsTable();
         },
         []{
             sMySQLStore.loadWorldStringsTable();
             sMySQLStore.loadPointsOfInterestTable();
             sMySQLStore.loadItemSetLinkedSetBonusTable();
-            sMySQLStore.loadCreatureInitialEquipmentTable();
         },
         []{
             sMySQLStore.loadPlayerCreateInfoTable();
             sMySQLStore.loadPlayerCreateInfoBars();
-            sMySQLStore.loadPlayerCreateInfoItems();
             sMySQLStore.loadPlayerCreateInfoSkills();
             sMySQLStore.loadPlayerCreateInfoSpellLearn();
             sMySQLStore.loadPlayerCreateInfoSpellCast();
@@ -918,8 +994,6 @@ void World::loadMySQLStores()
         },
         []{
             sMySQLStore.loadSpellOverrideTable();
-
-            sMySQLStore.loadNpcGossipTextIdTable();
             sMySQLStore.loadPetLevelAbilitiesTable();
             sMySQLStore.loadBroadcastTable();
 
@@ -946,8 +1020,26 @@ void World::loadMySQLStores()
             sMySQLStore.loadProfessionDiscoveriesTable();
         }
         });
+
+    // stage 2: the tables that look up items or creatures
+    runParallel({
+        []{
+            sMySQLStore.loadGameObjectPropertiesTable();
+            sMySQLStore.loadQuestPropertiesTable();
+            sMySQLStore.loadGameObjectQuestItemBindingTable();
+            sMySQLStore.loadGameObjectQuestPickupBindingTable();
+        },
+        []{
+            sMySQLStore.loadCreatureInitialEquipmentTable();
+            sMySQLStore.loadPlayerCreateInfoItems();
+            sMySQLStore.loadSpellClickSpellsTable();
+            sMySQLStore.loadNpcGossipTextIdTable();
+        }
+        });
+
     sMySQLStore.loadTransportDataTable();
     sMySQLStore.loadTransportEntrys();
+    sMySQLStore.loadTransportMaps();
     sMySQLStore.loadGossipMenuItemsTable();
     sMySQLStore.loadRecallTable();
     sMySQLStore.loadCreatureAIScriptsTable();
@@ -956,8 +1048,6 @@ void World::loadMySQLStores()
     sLogger.info("Done. MySQLStore loaded in {} ms.", static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 
     sFormationMgr->loadCreatureFormations();
-    sWaypointMgr->load();
-    sWaypointMgr->loadCustomWaypoints();
     sObjectMgr.loadCreatureMovementOverrides();
 }
 
@@ -980,7 +1070,6 @@ void World::loadMySQLTablesByTask()
             sMySQLStore.loadGameObjectSpawnsOverrideTable();
         },
         []{
-            sMySQLStore.loadCreatureGroupSpawns();
             sMySQLStore.loadCreatureSplineChains();
         },
         []{
@@ -996,16 +1085,19 @@ void World::loadMySQLTablesByTask()
             sObjectMgr.loadReputationModifiers();
             sObjectMgr.loadGroups();
             sObjectMgr.loadGroupInstances();
-            sObjectMgr.loadArenaTeams();
-#ifdef FT_VEHICLES
-            sObjectMgr.loadVehicleAccessories();
-            sObjectMgr.loadVehicleSeatAddon();
-#endif
             sObjectMgr.loadWorldStateTemplates();
 
-#if VERSION_STRING > TBC
-            sObjectMgr.loadAchievementRewards();
-#endif
+            if (WoW::isServerContentAtLeast(WoW::Expansion::_TBC))
+            {
+                sObjectMgr.loadArenaTeams();
+            }
+
+            if (WoW::isServerContentAtLeast(WoW::Expansion::_WotLK))
+            {
+                sObjectMgr.loadVehicleAccessories();
+                sObjectMgr.loadVehicleSeatAddon();
+                sObjectMgr.loadAchievementRewards();
+            }
         },
         []{
             sLootMgr.loadAndGenerateLoot(0);
@@ -1021,12 +1113,20 @@ void World::loadMySQLTablesByTask()
             sWeatherMgr.loadFromDB();
             sAddonMgr.LoadFromDB();
             sGameEventMgr.LoadFromDB();
-#if VERSION_STRING > TBC
-            sCalendarMgr.loadFromDB();
-#endif
+
+            if (WoW::isServerContentAtLeast(WoW::Expansion::_WotLK))
+            {
+                sCalendarMgr.loadFromDB();
+            }
+
             sCommandTableStorage.loadOverridePermission();
         }
     });
+
+    // Spawn group members reference creature spawn IDs and therefore must be
+    // loaded only after loadCreatureSpawns() has completed.
+    sMySQLStore.loadCreatureGroupSpawns();
+
     sLogger.info("WordFilter : Loading...");
 
     g_chatFilter = std::make_unique<WordFilter>();
@@ -1084,7 +1184,10 @@ void World::playSoundToAllPlayers(uint32_t soundId)
     {
         WorldSession* worldSession = itr->second.get();
         if ((worldSession->GetPlayer() != nullptr) && worldSession->GetPlayer()->IsInWorld())
-            worldSession->SendPacket(AscEmu::Packets::SmsgPlaySound(soundId).serialise().get());
+        {
+            AscEmu::Packets::SmsgPlaySound sendPacket(soundId);
+            worldSession->sendManagedPacket(sendPacket);
+        }
     }
 }
 

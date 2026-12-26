@@ -1,13 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -41,13 +41,35 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-#if VERSION_STRING < Mop
-            packet << type << current << max << regen << paused << spellId;
-#else
-            packet << max << spellId << type << regen << current;
-            packet.writeBit(paused);
-            packet.flushBits();
-#endif
+            if (m_protocol.isTheWarWithinOrLater())
+            {
+                // 11.x: timer as byte, value, max value, scale, spell, paused
+                packet << uint8_t(type);
+                packet << int32_t(current) << int32_t(max) << int32_t(regen) << int32_t(spellId);
+                packet.writeBit(paused != 0);
+                packet.flushBits();
+                return true;
+            }
+
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight())
+            {
+                // timer, value, max value, scale, spell, paused
+                packet << int32_t(type) << int32_t(current) << int32_t(max) << int32_t(regen) << int32_t(spellId);
+                packet.writeBit(paused != 0);
+                packet.flushBits();
+                return true;
+            }
+
+            if (m_protocol.expansion < WoW::Expansion::_Mop)
+            {
+                packet << type << current << max << regen << paused << spellId;
+            }
+            else
+            {
+                packet << max << spellId << type << regen << current;
+                packet.writeBit(paused);
+                packet.flushBits();
+            }
             return true;
         }
 

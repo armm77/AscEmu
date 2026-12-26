@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -10,35 +10,32 @@ This file is released under the MIT license. See README-MIT for more information
 #include <vector>
 #include <array>
 #include <set>
-#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <utility>
 #include <sstream>
-#include "AEVersion.hpp"
-#include "CommonDefines.hpp"
-#include "CommonTypes.hpp"
-#include "CommonTime.hpp"
-#include "CommonFilesystem.hpp"
-#include "Config/Config.h"
-#include "WorldPacket.h"
+#include "Platform/SymbolVisibility.hpp"
+#include "Utilities/CommonTime.hpp"
+#include "Utilities/CommonFilesystem.hpp"
+#include "Config/Config.hpp"
+#include "Network/WorldPacket.hpp"
 #include "Logging/Log.hpp"
 #include "Logging/Logger.hpp"
-#include "ByteBuffer.h"
-#include "Config/Config.h"
-#include "LocationVector.h"
+#include "Network/ByteBuffer.hpp"
+#include "Config/Config.hpp"
+#include "Utilities/LocationVector.hpp"
 #include "Utilities/Strings.hpp"
 #include "Utilities/Util.hpp"
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Random.hpp"
-#include "Cryptography/BigNumber.h"
+#include "Cryptography/BigNumber.hpp"
 #include "Cryptography/WowCrypt.hpp"
 #include "VMapManager2.h"
 #include "IVMapManager.h"
 #include "VMapFactory.h"
 #include "GameObjectModel.h"
-#include "Cryptography/LogonCommDefines.h"
+#include "LogonCommDefines.hpp"
 #include "WorldConf.h"
 #include "Chat/Channel.hpp"
 #include "Chat/ChannelDefines.hpp"
@@ -64,9 +61,8 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Management/QuestLogEntry.hpp"
 #include "Map/Area/AreaManagementGlobals.hpp"
 #include "Map/Area/AreaStorage.hpp"
-#include "Map/Cells/CellHandler.hpp"
-#include "Map/Cells/CellHandlerDefines.hpp"
-#include "Map/Cells/TerrainMgr.hpp"
+#include "Map/Visibility/VisibilityTypes.hpp"
+#include "Map/Management/TerrainMgr.hpp"
 #include "Map/Management/MapManagementGlobals.hpp"
 #include "Map/Management/MapMgr.hpp"
 #include "Map/Management/MapMgrDefines.hpp"
@@ -110,7 +106,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/ServerState.h"
 #include "Server/WorldConfig.h"
 #include "Server/WorldSession.h"
-#include "Server/WorldSocket.h"
+#include "Server/WorldSocket.hpp"
 #include "Server/LogonCommClient/LogonCommHandler.h"
 #include "Server/LogonCommClient/LogonCommClient.h"
 #include "Server/Packets/SmsgMessageChat.h"

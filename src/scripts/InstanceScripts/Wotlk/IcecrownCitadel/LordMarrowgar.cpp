@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -15,6 +15,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/SpellInfo.hpp"
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Random.hpp"
+#include "Utilities/MathConstants.hpp"
 
 //////////////////////////////////////////////////////////////////////////////////////////
 /// Boss: Lord Marrowgar
@@ -47,10 +48,10 @@ LordMarrowgarAI::LordMarrowgarAI(Creature* pCreature) : CreatureAIScript(pCreatu
     _setRangedDisabled(true);
 
     // Messages
-    addEmoteForEvent(Event_OnCombatStart, SAY_MARR_AGGRO);     // The Scourge will wash over this world as a swarm of death and destruction!
+    addEmoteForEvent(Event_OnCombatStart, SAY_MARR_AGGRO);      // The Scourge will wash over this world as a swarm of death and destruction!
     addEmoteForEvent(Event_OnTargetDied, SAY_MARR_KILL_1);      // More bones for the offering!
     addEmoteForEvent(Event_OnTargetDied, SAY_MARR_KILL_2);      // Languish in damnation!
-    addEmoteForEvent(Event_OnDied, SAY_MARR_DEATH);            // I see... Only darkness.
+    addEmoteForEvent(Event_OnDied, SAY_MARR_DEATH);             // I see... Only darkness.
 }
 
 CreatureAIScript* LordMarrowgarAI::Create(Creature* pCreature) { return new LordMarrowgarAI(pCreature); }
@@ -235,12 +236,12 @@ void LordMarrowgarAI::SetCreatureData64(uint32_t Type, uint64_t Data)
     {
         case DATA_COLDFLAME_GUID:
         {
-            coldflameTarget = Data;
+            coldflameTarget = WoWGuid(Data);
             break;
         }
         case DATA_SPIKE_IMMUNE:
         {
-            boneSpikeImmune.push_back(Data);
+            boneSpikeImmune.emplace_back(Data);
             break;
         }
         default:
@@ -309,14 +310,14 @@ void ColdflameAI::OnSummon(Unit* summoner)
         if (LordMarrowgarAI* marrowgarAI = static_cast<LordMarrowgarAI*>(static_cast<Creature*>(summoner)->GetScript()))
         {
             LocationVector const* ownerPos = marrowgarAI->GetLastColdflamePosition();
-            float angle = ownerPos->o / M_PI_FLOAT * 180.0f;
+            float angle = ownerPos->o / AscEmu::Math::PiF * 180.0f;
             MoveTeleport(ownerPos->x , ownerPos->y, ownerPos->z, ownerPos->o);
             // Store last Coldflame Position and add 90 degree to create x pattern
             LocationVector nextPos;
             nextPos.x = ownerPos->x;
             nextPos.y = ownerPos->y;
             nextPos.z = ownerPos->z;
-            nextPos.o = angle + 90 * M_PI_FLOAT / 180.0f;
+            nextPos.o = angle + 90 * AscEmu::Math::PiF / 180.0f;
 
             marrowgarAI->SetLastColdflamePosition(nextPos);
         }
@@ -324,7 +325,7 @@ void ColdflameAI::OnSummon(Unit* summoner)
     // Random target Case
     else
     {
-        Unit* target = mInstance->getInstance()->getUnit(static_cast<Creature*>(summoner)->GetScript()->GetCreatureData64(DATA_COLDFLAME_GUID));
+        Unit* target = summoner->getWorldMapUnit(static_cast<Creature*>(summoner)->GetScript()->GetCreatureData64(DATA_COLDFLAME_GUID));
         if (!target)
         {
             getCreature()->Despawn(100, 0);
@@ -332,7 +333,7 @@ void ColdflameAI::OnSummon(Unit* summoner)
         }        
         MoveTeleport(summoner->GetPosition());
 
-        getCreature()->SetOrientation(getCreature()->calcAngle(summoner->GetPositionX(), summoner->GetPositionY(), target->GetPositionX(), target->GetPositionY()) * M_PI_FLOAT / 180.0f);
+        getCreature()->SetOrientation(getCreature()->calcAngle(summoner->GetPositionX(), summoner->GetPositionY(), target->GetPositionX(), target->GetPositionY()) * AscEmu::Math::PiF / 180.0f);
     }        
     MoveTeleport(summoner->GetPositionX(), summoner->GetPositionY(),summoner->GetPositionZ(), getCreature()->GetOrientation());
     scriptEvents.addEvent(EVENT_COLDFLAME_TRIGGER, 500);
@@ -421,8 +422,8 @@ void BoneStorm::onAuraCreate(Aura* aur)
 {
     // set duration here
     int32_t duration = 20000;
-    if (aur->GetUnitCaster()->isCreature())
-        duration = static_cast<Creature*>(aur->GetUnitCaster())->GetScript()->getRaidModeValue(20000, 30000, 20000, 30000);
+    if (aur->getUnitCaster()->isCreature())
+        duration = static_cast<Creature*>(aur->getUnitCaster())->GetScript()->getRaidModeValue(20000, 30000, 20000, 30000);
 
     aur->setNewMaxDuration(duration, false);
 }
@@ -449,13 +450,13 @@ void BoneSpikeGraveyard::onAuraApply(Aura* aur)
 {
     aur->removeAuraEffect(EFF_INDEX_1);
 
-    if (Creature* marrowgar = static_cast<Creature*>(aur->GetUnitCaster()))
+    if (Creature* marrowgar = static_cast<Creature*>(aur->getUnitCaster()))
     {
         CreatureAIScript* marrowgarAI = marrowgar->GetScript();
         if (!marrowgarAI)
             return;
 
-        uint8_t boneSpikeCount = uint8_t(aur->GetUnitCaster()->getWorldMap()->getSpawnMode() & 1 ? 3 : 1);
+        uint8_t boneSpikeCount = uint8_t(aur->getUnitCaster()->getWorldMap()->getSpawnMode() & 1 ? 3 : 1);
         std::list<Unit*> targets;
 
         targets.clear();
@@ -652,7 +653,7 @@ void BoneSlice::filterEffectTargets(Spell* /*spell*/, uint8_t effectIndex, std::
     targetCount = static_cast<uint32_t>(effectTargets->size());
 }
 
-void BoneSlice::afterSpellEffect(Spell* spell, uint8_t effIndex)
+void BoneSlice::afterSpellEffect(Spell* spell, uint8_t effIndex, DamageInfo const& /*damageInfo*/)
 {
     if (effIndex != EFF_INDEX_0)
         return;

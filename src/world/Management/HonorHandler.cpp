@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -36,6 +36,28 @@
 void HonorHandler::AddHonorPointsToPlayer(Player* pPlayer, uint32_t uAmount)
 {
     pPlayer->addHonor(uAmount, true);
+
+    // honor is a currency from cata on
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && pPlayer->getBattleground() != nullptr)
+        pPlayer->modifyCurrency(CURRENCY_TYPE_HONOR_POINTS, static_cast<int32_t>(uAmount));
+}
+
+void HonorHandler::AddBattlegroundObjectiveXp(Player* pPlayer, uint32_t honorableKillEquivalents)
+{
+    if (pPlayer == nullptr || honorableKillEquivalents == 0 || worldConfig.bg.xpPerObjectiveKill == 0)
+        return;
+
+    // only battleground objectives give experience, arenas never do
+    Battleground* battleground = pPlayer->getBattleground();
+    if (battleground == nullptr || battleground->isArena())
+        return;
+
+    // the configured value is the experience for one honorable kill equivalent at level 80, scaled with the player's level
+    const uint64_t xp = static_cast<uint64_t>(honorableKillEquivalents) * worldConfig.bg.xpPerObjectiveKill * pPlayer->getLevel() / 80;
+    if (xp == 0)
+        return;
+
+    pPlayer->giveXp(static_cast<uint32_t>(xp), 0, false);
 }
 
 int32_t HonorHandler::CalculateHonorPointsForKill(uint32_t playerLevel, uint32_t victimLevel)
@@ -129,7 +151,6 @@ void HonorHandler::OnPlayerKilled(Player* pPlayer, Player* pVictim)
         {
             std::set<Player*> contributors;
             // First loop: Get all the people in the attackermap.
-            pVictim->updateInRangeOppositeFactionSet();
             for (const auto& itr : pVictim->getInRangeOppositeFactionSet())
             {
                 if (!itr || !itr->isPlayer())

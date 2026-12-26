@@ -1,21 +1,19 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
-#include "Utilities/utf8String.hpp"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
     class CmsgJoinChannel : public ManagedPacket
     {
     public:
-        utf8_string channelName;
+        std::string channelName;
         std::string password;
         uint32_t dbcId;
         uint16_t unk;
@@ -34,29 +32,55 @@ namespace AscEmu::Packets
         }
 
     protected:
-        size_t expectedSize() const override { return m_minimum_size; }
-
-        bool internalSerialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
-
         bool internalDeserialise(WorldPacket& packet) override
         {
-#if VERSION_STRING < Cata
-            packet >> dbcId >> unk >> channelName >> password;
-#else
-            packet >> dbcId;
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                // channel, voice session and internal bits, name and password
+                packet >> dbcId;
 
-            packet.readBit();       // has voice
-            packet.readBit();       // zone update
+                packet.resetBitPos();
+                packet.readBit();                   // create voice session
+                packet.readBit();                   // internal
+                const uint32_t channelLength = packet.readBits(7);
+                const uint32_t passwordLength = packet.readBits(7);
+                channelName = packet.readString(channelLength);
+                password = packet.readString(passwordLength);
+                return true;
+            }
 
-            const uint32_t channelLength = packet.readBits(8);
-            const uint32_t passwordLength = packet.readBits(8);
+            if (m_protocol.expansion <= WoW::Expansion::_WotLK)
+            {
+                packet >> dbcId >> unk >> channelName >> password;
+            }
+            else if (m_protocol.expansion == WoW::Expansion::_Cata)
+            {
+                packet >> dbcId;
 
-            channelName = packet.ReadString(channelLength);
-            password = packet.ReadString(passwordLength);
-#endif
+                packet.readBit();       // has voice
+                packet.readBit();       // zone update
+
+                const uint32_t channelLength = packet.readBits(8);
+                const uint32_t passwordLength = packet.readBits(8);
+
+                channelName = packet.readString(channelLength);
+                password = packet.readString(passwordLength);
+            }
+            else if (m_protocol.expansion == WoW::Expansion::_Mop)
+            {
+                packet >> dbcId;
+
+                packet.readBit();       // has voice
+
+                const uint32_t channelLength = packet.readBits(7);
+                const uint32_t passwordLength = packet.readBits(7);
+
+                packet.readBit();       // zone update
+
+                channelName = packet.readString(channelLength);
+                password = packet.readString(passwordLength);
+            }
+
             return true;
         }
     };

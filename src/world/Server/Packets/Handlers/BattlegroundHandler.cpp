@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -14,6 +14,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/CmsgAreaSpiritHealerQueue.h"
 #include "Server/Packets/CmsgAreaSpiritHealerQuery.h"
 #include "Server/Packets/SmsgAreaSpiritHealerTime.h"
+#include "Server/Packets/CmsgBattlemasterJoin.h"
 #include "Server/WorldSession.h"
 #include "Objects/Units/Players/Player.hpp"
 #include "Management/Battleground/Battleground.hpp"
@@ -24,12 +25,11 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Units/Creatures/Creature.h"
 #include "Storage/MySQLDataStore.hpp"
 
-#if VERSION_STRING >= Cata
 #include "Server/Packets/CmsgRequestRatedBgInfo.h"
 #include "Server/Packets/SmsgPvpOptionsEnabled.h"
 #include "Server/Packets/SmsgRatedBgInfo.h"
 #include "Server/Packets/SmsgRatedBgStats.h"
-#endif
+#include "Server/Packets/SmsgRequestPvpRewardsResponse.h"
 
 using namespace AscEmu::Packets;
 
@@ -42,45 +42,31 @@ void WorldSession::handlePVPLogDataOpcode(WorldPacket& /*recvPacket*/)
 void WorldSession::handleInspectHonorStatsOpcode(WorldPacket& recvPacket)
 {
     MsgInspectHonorStats srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_INSPECT_HONOR_STATS: {} (guidLow)", srlPacket.guid.getGuidLow());
+    sLogger.debugOpcode("Received CMSG_INSPECT_HONOR_STATS: {} (guidLow).", srlPacket.guid.getLowGuid());
 
-    const auto player = _player->getWorldMap()->getPlayer(srlPacket.guid.getGuidLow());
+    const auto player = _player->getWorldMapPlayer(srlPacket.guid.getRawGuid());
     if (player == nullptr)
         return;
 
-    uint8_t honorCurrency = 0;
-
-#if VERSION_STRING > Classic
-#if VERSION_STRING < Cata
-    honorCurrency = static_cast<uint8_t>(player->getHonorCurrency());
-#endif
-#endif
-
+    // a field the client version lacks reads as 0
+    const auto honorCurrency = static_cast<uint8_t>(player->getHonorCurrency());
     const uint32_t lifetimeKills = player->getLifetimeHonorableKills();
+    const uint32_t kills = player->getFieldKills();
+    const uint32_t todayContrib = player->getContributionToday();
+    const uint32_t yesterdayContrib = player->getContributionYesterday();
 
-    uint32_t kills = 0;
-    uint32_t todayContrib = 0;
-    uint32_t yesterdayContrib = 0;
-
-#if VERSION_STRING != Classic
-    kills = player->getFieldKills();
-#if VERSION_STRING < Cata
-    todayContrib = player->getContributionToday();
-    yesterdayContrib = player->getContributionYesterday();
-#endif
-#endif
-
-    SendPacket(MsgInspectHonorStats(player->getGuid(), honorCurrency, kills, todayContrib, yesterdayContrib, lifetimeKills).serialise().get());
+    MsgInspectHonorStats sendPacket(player->getGuid(), honorCurrency, kills, todayContrib, yesterdayContrib, lifetimeKills);
+    sendManagedPacket(sendPacket);
 }
 
 void WorldSession::handleArenaJoinOpcode(WorldPacket& recvPacket)
 {
     if (_player->getGroup() && _player->getGroup()->m_isqueued)
     {
-        SystemMessage("You are already in a queud group for battlegrounds.");
+        systemMessage("You are already in a queued battleground group.");
         return;
     }
 
@@ -88,12 +74,24 @@ void WorldSession::handleArenaJoinOpcode(WorldPacket& recvPacket)
         sBattlegroundManager.removePlayerFromQueues(_player);
 
     CmsgBattlemasterJoinArena srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     uint32_t battlegroundType;
+    uint8_t slot;
 
-    switch (srlPacket.category)
+    if (_socket->getClientProtocol().expansion >= WoW::Expansion::_Cata)
+    {
+        // Cata+: the opcode is always a group, always-rated join - the client no longer
+        // sends asGroup/ratedMatch at all.
+        slot = srlPacket.arenaSlot;
+    }
+    else
+    {
+        slot = srlPacket.category;
+    }
+
+    switch (slot)
     {
         case 0:
             battlegroundType = BattlegroundDef::TYPE_ARENA_2V2;
@@ -105,19 +103,24 @@ void WorldSession::handleArenaJoinOpcode(WorldPacket& recvPacket)
             battlegroundType = BattlegroundDef::TYPE_ARENA_5V5;
             break;
         default:
-            sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BATTLEMASTER_JOIN_ARENA: with invalid category ({})", srlPacket.category);
+            sLogger.debugOpcode("Received CMSG_BATTLEMASTER_JOIN_ARENA: with invalid slot ({}).", slot);
             battlegroundType = 0;
             break;
     }
 
-    if (battlegroundType != 0)
+    if (battlegroundType == 0)
+        return;
+
+    if (_socket->getClientProtocol().expansion >= WoW::Expansion::_Cata)
+        sBattlegroundManager.handleArenaJoin(this, battlegroundType, 1, 1);
+    else
         sBattlegroundManager.handleArenaJoin(this, battlegroundType, srlPacket.asGroup, srlPacket.ratedMatch);
 }
 
 void WorldSession::handleBattlefieldPortOpcode(WorldPacket& recvPacket)
 {
     CmsgBattlefieldPort srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (srlPacket.action != 0)
@@ -140,29 +143,25 @@ void WorldSession::handleLeaveBattlefieldOpcode(WorldPacket& /*recvPacket*/)
 void WorldSession::handleBattlefieldListOpcode(WorldPacket& recvPacket)
 {
     CmsgBattlefieldList srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BATTLEFIELD_LIST: {} (bgType), {} (fromType)", srlPacket.bgType, srlPacket.fromType);
+    sLogger.debugOpcode("Received CMSG_BATTLEFIELD_LIST: {} (bgType), {} (fromType).", srlPacket.bgType, srlPacket.fromType);
 
-#if VERSION_STRING <= WotLK
-    sBattlegroundManager.handleBattlegroundListPacket(this, srlPacket.bgType, srlPacket.fromType);
- #else
     WoWGuid guid;
     guid.init(uint64_t(0));
-    sBattlegroundManager.handleBattlegroundListPacket(guid, this, srlPacket.bgType);
-#endif
+    sBattlegroundManager.handleBattlegroundListPacket(guid, this, srlPacket.bgType, srlPacket.fromType);
 }
 
 void WorldSession::handleBattleMasterHelloOpcode(WorldPacket& recvPacket)
 {
     CmsgBattlemasterHello srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BATTLEMASTER_HELLO: {} (guidLowPart)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_BATTLEMASTER_HELLO: {} (guidLowPart).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr || !creature->isBattleMaster())
         return;
 
@@ -185,7 +184,8 @@ void WorldSession::handleBattlegroundPlayerPositionsOpcode(WorldPacket& /*recvPa
     if (hordePlayer)
         ++flagHolders;
 
-    SendPacket(MsgBattlegroundPlayerPosition(0, flagHolders, alliancePlayer, hordePlayer).serialise().get());
+    MsgBattlegroundPlayerPosition sendPacket(0, flagHolders, alliancePlayer, hordePlayer);
+    sendManagedPacket(sendPacket);
 }
 
 void WorldSession::handleAreaSpiritHealerQueueOpcode(WorldPacket& recvPacket)
@@ -195,12 +195,12 @@ void WorldSession::handleAreaSpiritHealerQueueOpcode(WorldPacket& recvPacket)
         return;
 
     CmsgAreaSpiritHealerQueue srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AREA_SPIRIT_HEALER_QUEUE: {} (guidLowPart)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_AREA_SPIRIT_HEALER_QUEUE: {} (guidLowPart).", srlPacket.guid.getCounter());
 
-    const auto spiritHealer = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto spiritHealer = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (spiritHealer == nullptr)
         return;
 
@@ -215,12 +215,12 @@ void WorldSession::handleAreaSpiritHealerQueryOpcode(WorldPacket& recvPacket)
         return;
 
     CmsgAreaSpiritHealerQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AREA_SPIRIT_HEALER_QUEUE: {} (guidLowPart)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_AREA_SPIRIT_HEALER_QUEUE: {} (guidLowPart).", srlPacket.guid.getCounter());
 
-    const auto spiritHealer = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto spiritHealer = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (spiritHealer == nullptr)
         return;
 
@@ -230,7 +230,8 @@ void WorldSession::handleAreaSpiritHealerQueryOpcode(WorldPacket& recvPacket)
     else
         restTime = (restTime - static_cast<uint32_t>(UNIXTIME)) * 1000;
 
-    SendPacket(SmsgAreaSpiritHealerTime(srlPacket.guid.getRawGuid(), restTime).serialise().get());
+    SmsgAreaSpiritHealerTime managedPacket(srlPacket.guid.getRawGuid(), restTime);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleBattlefieldStatusOpcode(WorldPacket& /*recvPacket*/)
@@ -238,27 +239,45 @@ void WorldSession::handleBattlefieldStatusOpcode(WorldPacket& /*recvPacket*/)
     const auto pendingBattleground = _player->m_pendingBattleground;
     const auto Battleground = _player->m_bg;
 
+    // 6.x+: a status goes out only for queues the player is in
+    if (_socket->getClientProtocol().expansion >= WoW::Expansion::_WoD && Battleground == nullptr && pendingBattleground == nullptr && !_player->isQueuedForBg())
+        return;
+
     if (Battleground)
         sBattlegroundManager.sendBattlefieldStatus(_player, BattlegroundDef::STATUS_TIME, Battleground->getType(), Battleground->getId(), static_cast<uint32_t>(UNIXTIME) - Battleground->getStartTime(), _player->GetMapId(), Battleground->Rated());
     else if (pendingBattleground)
         sBattlegroundManager.sendBattlefieldStatus(_player, BattlegroundDef::STATUS_READY, pendingBattleground->getType(), pendingBattleground->getId(), 120000, 0, pendingBattleground->Rated());
+    else if (_player->isQueuedForBg())
+        sBattlegroundManager.sendBattlefieldStatus(_player, BattlegroundDef::STATUS_INQUEUE, _player->getBgQueueType(), _player->getQueuedBgInstanceId(), 0, 0, 0);
     else
         sBattlegroundManager.sendBattlefieldStatus(_player, BattlegroundDef::STATUS_NOFLAGS, 0, 0, 0, 0, 0);
 }
 
 void WorldSession::handleBattleMasterJoinOpcode(WorldPacket& recvPacket)
 {
+    CmsgBattlemasterJoin srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    // 8.x+ clients send no group flag, a party joins as a party
+    if (_socket->getClientProtocol().expansion >= WoW::Expansion::_BfA && _player->getGroup() != nullptr)
+        srlPacket.asGroup = 1;
+
+    // 8.3+: the remade Warsong Gulch and Arathi Basin lists, the server runs the classic maps
+    if (srlPacket.bgType == 1014)
+        srlPacket.bgType = BattlegroundDef::TYPE_WARSONG_GULCH;
+    else if (srlPacket.bgType == 1018)
+        srlPacket.bgType = BattlegroundDef::TYPE_ARATHI_BASIN;
+
     if (_player->hasAurasWithId(BattlegroundDef::DESERTER))
     {
-        WorldPacket data(SMSG_GROUP_JOINED_BATTLEGROUND, 4);
-        data << uint32_t(0xFFFFFFFE);
-        _player->getSession()->SendPacket(&data);
+        sBattlegroundManager.sendGroupJoinedBattleground(_player, BattlegroundDef::GROUP_JOIN_STATUS_DESERTERS, srlPacket.bgType);
         return;
     }
 
     if (_player->getGroup() && _player->getGroup()->m_isqueued)
     {
-        SystemMessage("You are already in a group and queued for a battleground or inside a battleground. Leave this first.");
+        systemMessage("You are already in a group queued for a battleground or are currently inside a battleground. Leave it first.");
         return;
     }
 
@@ -266,7 +285,7 @@ void WorldSession::handleBattleMasterJoinOpcode(WorldPacket& recvPacket)
         sBattlegroundManager.removePlayerFromQueues(_player);
 
     if (_player->IsInWorld())
-        sBattlegroundManager.handleBattlegroundJoin(this, recvPacket);
+        sBattlegroundManager.handleBattlegroundJoin(this, srlPacket.bgType, srlPacket.instanceId, srlPacket.asGroup != 0);
 }
 
 void WorldSession::sendBattlegroundList(Creature* creature, uint32_t mapId)
@@ -297,58 +316,46 @@ void WorldSession::sendBattlegroundList(Creature* creature, uint32_t mapId)
         battlegroundType = mapId;
     }
 
-#if VERSION_STRING <= WotLK
-    sBattlegroundManager.handleBattlegroundListPacket(this, battlegroundType);
-#else
     sBattlegroundManager.handleBattlegroundListPacket(guid, this, battlegroundType);
-#endif
 }
 
 void WorldSession::handleRequestRatedBgInfoOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
     CmsgRequestRatedBgInfo srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REQUEST_RATED_BG_INFO received with unk_type = {}", srlPacket.type);
+    sLogger.debugOpcode("Received CMSG_REQUEST_RATED_BG_INFO received with unk_type = {}.", srlPacket.type);
 
-    SendPacket(SmsgRatedBgInfo(0).serialise().get());
-#endif
+    SmsgRatedBgInfo managedPacket(0);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleRequestRatedBgStatsOpcode(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING >= Cata
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REQUEST_RATED_BG_STATS received");
+    sLogger.debugOpcode("Received CMSG_REQUEST_RATED_BG_STATS received.");
 
-    SendPacket(SmsgRatedBgStats(3).serialise().get());
-#endif
+    SmsgRatedBgStats managedPacket(3);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleRequestPvPRewardsOpcode(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING >= Cata
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REQUEST_RATED_BG_STATS received");
+    sLogger.debugOpcode("Received CMSG_REQUEST_RATED_BG_STATS received.");
 
-    WorldPacket packet(SMSG_REQUEST_PVP_REWARDS_RESPONSE, 24);
-    packet << uint32_t(0);    // unknown currency week cap conquest points
-    packet << uint32_t(0);    // unknown currency on week conquest points
-    packet << uint32_t(0);    // unknown currency week cap conquest arena
-    packet << uint32_t(0);    // unknown currency on week conquest random baattleground
-    packet << uint32_t(0);    // unknown currency on week conquest arena
-    packet << uint32_t(0);    // unknown currency week cap conquest points
+    // 8.x+ clients get no answer
+    if (_socket->getClientProtocol().expansion >= WoW::Expansion::_BfA)
+        return;
 
-    SendPacket(&packet);
-#endif
+    SmsgRequestPvpRewardsResponse managedPacket(0, 0, 0, 0, 0, 0);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleRequestPvpOptionsOpcode(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING >= Cata
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REQUEST_RATED_BG_STATS received");
+    sLogger.debugOpcode("Received CMSG_REQUEST_RATED_BG_STATS received.");
 
-    SendPacket(SmsgPvpOptionsEnabled(true, true, true).serialise().get());
-#endif
+    SmsgPvpOptionsEnabled managedPacket(true, true, true);
+    sendManagedPacket(managedPacket);
 }
 

@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -19,6 +19,7 @@
  */
 
 #include "Group.h"
+#include "Management/Achievements/AchievementEvents.hpp"
 
 #include "ItemInterface.h"
 #include "Management/Loot/LootDefines.hpp"
@@ -43,11 +44,20 @@
 #include "Server/Packets/SmsgGroupSetLeader.h"
 #include "Server/Packets/SmsgGroupDestroyed.h"
 #include "Server/Packets/SmsgGroupList.h"
+#include "Server/Packets/SmsgLootList.h"
+#include "Server/Packets/SmsgLootStartRoll.h"
 #include "Server/Packets/SmsgMessageChat.h"
 #include "Server/Packets/SmsgInstanceReset.h"
+#include "Server/Packets/SmsgPartyMemberStats.h"
+#include "Server/PacketBroadcast.hpp"
 #include "Storage/WDB/WDBStores.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Random.hpp"
+#include "Version/ObjectLayout.hpp"
+
+using Version::ObjectField;
+using Version::PlayerField;
+using Version::UnitField;
 
 using namespace AscEmu::Packets;
 
@@ -82,8 +92,8 @@ Group::Group(bool Assign)
     m_disbandOnNoMembers = true;
     memset(m_targetIcons, 0, sizeof(uint64_t) * 8);
     m_isqueued = false;
-    m_difficulty = 0;
-    m_raiddifficulty = 0;
+    m_difficulty = InstanceDifficulty::defaultDungeonDifficulty();
+    m_raiddifficulty = InstanceDifficulty::defaultRaidDifficulty();
     m_assistantLeader = m_mainAssist = m_mainTank = NULL;
     updatecounter = 0;
 }
@@ -132,6 +142,8 @@ bool Group::AddMember(CachedCharacterInfo* info, int32_t subgroupid/* =-1 */)
         std::lock_guard lock(m_groupLock);
 
         Player* pPlayer = sObjectMgr.getPlayer(info->guid);
+        if (pPlayer != nullptr)
+            pPlayer->failAchievementCriteria(Achievements::FailPartyStatus, 0);
 
         if (m_isqueued)
         {
@@ -190,7 +202,10 @@ void Group::SetLeader(Player* pPlayer, bool silent)
         m_dirty = true;
 
         if (silent == false)
-            SendPacketToAll(SmsgGroupSetLeader(pPlayer->getName()).serialise().get());
+        {
+            SmsgGroupSetLeader packet(pPlayer->getName());
+            PacketBroadcast::sendFromGroup(*this, packet);
+        }
     }
 
     Update();
@@ -203,7 +218,7 @@ void Group::Update()
 
     Player* pNewLeader = nullptr;
 
-    if (!m_Leader || m_Leader && sObjectMgr.getPlayer(m_Leader->guid))
+    if (!m_Leader || (m_Leader && sObjectMgr.getPlayer(m_Leader->guid)))
     {
         pNewLeader = FindFirstPlayer();
         if (pNewLeader)
@@ -225,15 +240,20 @@ void Group::Update()
     {
         if (SubGroup* sg1 = m_SubGroups[i].get())
         {
+            uint32_t subGroupPosition = 0;
             for (const auto characterInfo : sg1->getGroupMembers())
             {
                 // skip offline players
                 if (!sObjectMgr.getPlayer(characterInfo->guid))
+                {
+                    ++subGroupPosition;
                     continue;
+                }
 
-                WorldPacket data(SMSG_GROUP_LIST, (50 + (m_MemberCount * 20)));
-                data << uint8_t(m_GroupType);
-                data << uint8_t(characterInfo->subGroup);
+                SmsgGroupList managedPacket(false);
+                managedPacket.groupType = uint8_t(m_GroupType);
+                managedPacket.requesterSubGroup = uint8_t(characterInfo->subGroup);
+                managedPacket.groupPosition = subGroupPosition++;
 
                 uint8_t flags = 0;
                 if (characterInfo == m_assistantLeader)
@@ -242,25 +262,21 @@ void Group::Update()
                     flags |= 2;
                 if (characterInfo == m_mainAssist)
                     flags |= 4;
-                data << uint8_t(flags);
+                managedPacket.requesterFlags = flags;
 
-                if (m_Leader && sObjectMgr.getPlayer(m_Leader->guid) && sObjectMgr.getPlayer(m_Leader->guid)->IsInBg())
-                    data << uint8_t(1);   //if the leader is in a BG, then the group is a BG group
-                else
-                    data << uint8_t(0);
+                //if the leader is in a BG, then the group is a BG group
+                managedPacket.isBattlegroundGroup = (m_Leader && sObjectMgr.getPlayer(m_Leader->guid) && sObjectMgr.getPlayer(m_Leader->guid)->IsInBg());
 
-                if (m_GroupType & GROUP_TYPE_LFD)
+                managedPacket.isLfgGroup = (m_GroupType & GROUP_TYPE_LFD) != 0;
+                if (managedPacket.isLfgGroup)
                 {
-                    data << uint8_t(sLfgMgr.GetState(GetID()) == LFG_STATE_FINISHED_DUNGEON ? 2 : 0);
-                    data << uint32_t(sLfgMgr.GetDungeon(GetID()));
-#if VERSION_STRING >= Cata
-                    data << uint8_t(0); //unk
-#endif
+                    managedPacket.lfgState = uint8_t(sLfgMgr.GetState(GetID()) == LFG_STATE_FINISHED_DUNGEON ? 2 : 0);
+                    managedPacket.lfgDungeon = uint32_t(sLfgMgr.GetDungeon(GetID()));
                 }
 
-                data << uint64_t(GetID());            // Group guid
-                data << uint32_t(updatecounter++);    // 3.3 - increments every time a group list update is being sent to client
-                data << uint32_t(m_MemberCount - 1);  // we don't include self
+                managedPacket.groupGuid = uint64_t(GetID());            // Group guid
+                managedPacket.updateCounter = uint32_t(updatecounter++); // 3.3 - increments every time a group list update is being sent to client
+                managedPacket.memberCount = uint32_t(m_MemberCount - 1); // we don't include self
 
                 for (uint8_t j = 0; j < m_SubGroupCount; j++)
                 {
@@ -276,56 +292,55 @@ void Group::Update()
                                 continue;
 
                             Player* plr = sObjectMgr.getPlayer(characterInfo2->guid);
-                            data << (plr ? plr->getName().c_str() : characterInfo2->name.c_str());
-                            if(plr)
-                                data << plr->getGuid();
-                            else
-                                data << characterInfo2->guid << uint32_t(0); // highguid
 
-                            if (sObjectMgr.getPlayer(characterInfo2->guid))
-                                data << uint8_t(1);
-                            else
-                                data << uint8_t(0);
+                            SmsgGroupListMember member;
+                            member.name = plr ? plr->getName() : characterInfo2->name;
+                            member.guid = plr ? plr->getGuid() : uint64_t(characterInfo2->guid); // highguid 0
+                            member.isOnline = sObjectMgr.getPlayer(characterInfo2->guid) != nullptr;
+                            member.subGroup = uint8_t(characterInfo2->subGroup);
 
-                            data << uint8_t(characterInfo2->subGroup);
-
-                            flags = 0;
-
+                            uint8_t memberFlags = 0;
                             if (characterInfo2 == m_assistantLeader)
-                                flags |= 1;
+                                memberFlags |= 1;
                             if (characterInfo2 == m_mainTank)
-                                flags |= 2;
+                                memberFlags |= 2;
                             if (characterInfo2 == m_mainAssist)
-                                flags |= 4;
+                                memberFlags |= 4;
 
-                            data << uint8_t(flags);
-                            data << uint8_t(plr ? plr->retRoles() : 0);   // Player roles
+                            member.flags = memberFlags;
+                            member.roles = uint8_t(plr ? plr->retRoles() : 0);   // Player roles
+
+                            managedPacket.members.push_back(std::move(member));
                         }
                     }
                 }
 
+                managedPacket.hasLeader = (m_Leader != nullptr);
                 if (m_Leader)
-                    data << m_Leader->guid << uint32_t(0);
-                else
-                    data << uint64_t(0);
+                    managedPacket.leaderGuid = uint64_t(m_Leader->guid);
 
-                data << uint8_t(m_LootMethod);
+                managedPacket.lootMethod = uint8_t(m_LootMethod);
 
+                managedPacket.hasLooter = (m_Looter != nullptr);
                 if (m_Looter)
-                    data << m_Looter->guid << uint32_t(0);
-                else
-                    data << uint64_t(0);
+                    managedPacket.looterGuid = uint64_t(m_Looter->guid);
 
-                data << uint8_t(m_LootThreshold);
-                data << uint8_t(m_difficulty);
-                data << uint8_t(m_raiddifficulty);
-                data << uint8_t(0);   // 3.3 - unk
+                managedPacket.lootThreshold = uint8_t(m_LootThreshold);
+                managedPacket.difficulty = uint8_t(m_difficulty);
+                managedPacket.raidDifficulty = uint8_t(m_raiddifficulty);
 
                 if (Player* loggedInPlayer = sObjectMgr.getPlayer(characterInfo->guid))
+                {
                     if (!loggedInPlayer->IsInWorld())
-                        loggedInPlayer->copyAndSendDelayedPacket(&data);
+                    {
+                        if (auto packet = loggedInPlayer->getSession()->buildPacket(managedPacket))
+                            loggedInPlayer->copyAndSendDelayedPacket(packet.get());
+                    }
                     else
-                        loggedInPlayer->getSession()->SendPacket(&data);
+                    {
+                        loggedInPlayer->getSession()->sendManagedPacket(managedPacket);
+                    }
+                }
             }
         }
     }
@@ -347,7 +362,19 @@ void Group::Disband()
     {
         m_isqueued = false;
 
-        SendPacketToAll(SmsgMessageChat(SystemMessagePacket("A change was made to your group. Removing the arena queue.")).serialise().get());
+        SmsgMessageChat packet(SystemMessagePacket("A change was made to your group. Removing the arena queue."));
+
+        std::lock_guard lock(m_groupLock);
+
+        for (uint8_t i = 0; i < m_SubGroupCount; i++)
+        {
+            for (auto groupMember : m_SubGroups[i]->getGroupMembers())
+            {
+                if (Player* loggedInPlayer = sObjectMgr.getPlayer(groupMember->guid))
+                    if (loggedInPlayer->getSession())
+                        loggedInPlayer->getSession()->sendManagedPacket(packet);
+            }
+        }
 
         sBattlegroundManager.removeGroupFromQueues(m_Id);
     }
@@ -360,8 +387,8 @@ void Group::Disband()
 
     m_groupLock.unlock();
 
-    CharacterDatabase.Execute("DELETE FROM `groups` WHERE `group_id` = %u", m_Id);
-    sObjectMgr.removeGroup(m_Id);    // destroy ourselves
+    CharacterDatabase.execute("DELETE FROM `groups` WHERE `group_id` = %u", m_Id);
+    sObjectMgr.removeGroup(m_Id); // destroy ourselves
 }
 
 void SubGroup::Disband()
@@ -372,27 +399,52 @@ void SubGroup::Disband()
         {
             if (Player* loggedInPlayer = sObjectMgr.getPlayer((*itr)->guid))
             {
-                if (loggedInPlayer->getSession() != nullptr)
+                if (WorldSession* session = loggedInPlayer->getSession())
                 {
-                    loggedInPlayer->getSession()->SendPacket(SmsgPartyCommandResult(2, "", loggedInPlayer->getDungeonDifficulty()).serialise().get());
-                    loggedInPlayer->getSession()->SendPacket(SmsgGroupDestroyed().serialise().get());
-#if VERSION_STRING >= Cata
-                    loggedInPlayer->getSession()->sendEmptyGroupList(loggedInPlayer);
-#else
-                    (*itr)->m_Group->SendNullUpdate(loggedInPlayer);   // cebernic: panel refresh.
-#endif
+                    SmsgPartyCommandResult partyPacket(2, "", loggedInPlayer->getDungeonDifficulty());
+                    session->sendManagedPacket(partyPacket);
+
+                    SmsgGroupDestroyed managedPacket;
+                    session->sendManagedPacket(managedPacket);
+
+                    if (session->getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata))
+                        session->sendEmptyGroupList(loggedInPlayer);
+                    else if (m_Parent != nullptr)
+                        m_Parent->SendNullUpdate(loggedInPlayer); // panel refresh.
                 }
             }
 
             (*itr)->m_Group = nullptr;
             (*itr)->subGroup = -1;
-        }
 
-        --m_Parent->m_MemberCount;
+            if (m_Parent != nullptr)
+                --m_Parent->m_MemberCount;
+        }
         itr = m_GroupMembers.erase(itr);
     }
 
-    m_Parent->m_SubGroups[m_Id] = nullptr;
+    if (m_Parent != nullptr)
+        m_Parent->m_SubGroups[m_Id] = nullptr;
+}
+
+void Group::startCountdown(uint32_t type, uint32_t seconds, uint32_t startTime)
+{
+    if (type >= m_countdowns.size())
+        return;
+
+    m_countdowns[type].start = startTime;
+    m_countdowns[type].end = startTime + seconds;
+}
+
+bool Group::getCountdown(uint32_t type, uint32_t& totalTime, uint32_t& timeLeft) const
+{
+    if (type >= m_countdowns.size() || m_countdowns[type].end == 0)
+        return false;
+
+    const auto now = static_cast<uint32_t>(UNIXTIME);
+    totalTime = m_countdowns[type].end - m_countdowns[type].start;
+    timeLeft = now < m_countdowns[type].end ? m_countdowns[type].end - now : 0;
+    return true;
 }
 
 Player* Group::FindFirstPlayer()
@@ -425,113 +477,98 @@ void Group::RemovePlayer(CachedCharacterInfo* info)
         return;
 
     Player* pPlayer = sObjectMgr.getPlayer(info->guid);
+    if (pPlayer != nullptr)
+        pPlayer->failAchievementCriteria(Achievements::FailPartyStatus, 0);
 
-    m_groupLock.lock();
-
-    if (m_isqueued)
+    uint32_t memberCount = 0;
     {
-        m_isqueued = false;
-        sBattlegroundManager.removeGroupFromQueues(m_Id);
-    }
+        std::scoped_lock lock(m_groupLock);
 
-    SubGroup* sg = nullptr;
-    if (info->subGroup >= 0 && info->subGroup < 8)
-        sg = m_SubGroups[info->subGroup].get();
-
-    if (!sg || sg->m_GroupMembers.find(info) == sg->m_GroupMembers.end())
-    {
-        for (uint8_t i = 0; i < m_SubGroupCount; ++i)
+        if (m_isqueued)
         {
-            if (m_SubGroups[i])
+            m_isqueued = false;
+            sBattlegroundManager.removeGroupFromQueues(m_Id);
+        }
+
+        SubGroup* sg = nullptr;
+        if (info->subGroup >= 0 && info->subGroup < 8)
+            sg = m_SubGroups[info->subGroup].get();
+
+        if (!sg || sg->m_GroupMembers.find(info) == sg->m_GroupMembers.end())
+        {
+            for (uint8_t i = 0; i < m_SubGroupCount; ++i)
             {
-                if (m_SubGroups[i]->m_GroupMembers.find(info) != m_SubGroups[i]->m_GroupMembers.end())
+                if (m_SubGroups[i])
                 {
-                    sg = m_SubGroups[i].get();
-                    break;
+                    if (m_SubGroups[i]->m_GroupMembers.find(info) != m_SubGroups[i]->m_GroupMembers.end())
+                    {
+                        sg = m_SubGroups[i].get();
+                        break;
+                    }
                 }
             }
         }
+
+        info->m_Group = nullptr;
+        info->subGroup = -1;
+
+        if (!sg)
+            return;
+
+
+        m_dirty = true;
+        sg->RemovePlayer(info);
+        memberCount = --m_MemberCount;
     }
 
-    info->m_Group = nullptr;
-    info->subGroup = -1;
-
-    if (!sg)
+    // remove team member from the instance
+    if (pPlayer != nullptr)
     {
-        m_groupLock.unlock();
+        if (WorldSession* session = pPlayer->getSession())
+        {
+            const bool isCataOrNewer = session->getClientProtocol().isMainlineAtLeast(WoW::Expansion::_Cata);
+            if (!isCataOrNewer)
+                SendNullUpdate(pPlayer);
+
+            SmsgGroupDestroyed managedPacket;
+            session->sendManagedPacket(managedPacket);
+
+            SmsgPartyCommandResult partyPacket(2, pPlayer->getName(), ERR_PARTY_NO_ERROR);
+            session->sendManagedPacket(partyPacket);
+
+            if (isCataOrNewer)
+                session->sendEmptyGroupList(pPlayer);
+        }
+    }
+
+    if (memberCount < 2 && m_disbandOnNoMembers)
+    {
+        Disband();
         return;
     }
 
-    m_dirty = true;
-    sg->RemovePlayer(info);
-    --m_MemberCount;
 
-    m_groupLock.unlock();
-
-    // remove team member from the instance
-    if (pPlayer)
     {
-        if (pPlayer->getSession())
+        std::scoped_lock lock(m_groupLock);
+
+        Player* newPlayer = nullptr;
+        if (m_Looter == info)
         {
-#if VERSION_STRING < Cata
-            SendNullUpdate(pPlayer);
-#endif
-
-            pPlayer->getSession()->SendPacket(SmsgGroupDestroyed().serialise().get());
-
-            pPlayer->getSession()->SendPacket(SmsgPartyCommandResult(2, pPlayer->getName(), ERR_PARTY_NO_ERROR).serialise().get());
-#if VERSION_STRING >= Cata
-            pPlayer->getSession()->sendEmptyGroupList(pPlayer);
-#endif
-        }
-
-        //Remove some party auras.
-        for (uint16_t i = AuraSlots::POSITIVE_SLOT_START; i < AuraSlots::POSITIVE_SLOT_END; i++)
-        {
-            auto* const aur = pPlayer->getAuraWithAuraSlot(i);
-            if (aur && aur->m_areaAura)
-            {
-                Object* caster = aur->getCaster();
-                if (caster && pPlayer->getGuid() != caster->getGuid())
-                    aur->removeAura();
-            }
-        }
-    }
-
-    if (m_MemberCount < 2)
-    {
-        if (m_disbandOnNoMembers)
-        {
-            Disband();
-            return;
-        }
-    }
-
-    m_groupLock.lock();
-
-    /* eek! ;P */
-    Player* newPlayer = nullptr;
-    if (m_Looter == info)
-    {
-        newPlayer = FindFirstPlayer();
-        if (newPlayer)
-            m_Looter = newPlayer->getPlayerInfo();
-        else
-            m_Looter = nullptr;
-    }
-
-    if (m_Leader == info)
-    {
-        if (newPlayer == nullptr)
             newPlayer = FindFirstPlayer();
+            m_Looter = newPlayer ? newPlayer->getPlayerInfo() : nullptr;
+        }
 
-        if (newPlayer)
-            SetLeader(newPlayer, false);
-        else
-            m_Leader = nullptr;
+        if (m_Leader == info)
+        {
+            if (newPlayer == nullptr)
+                newPlayer = FindFirstPlayer();
+
+            if (newPlayer)
+                SetLeader(newPlayer, false);
+            else
+                m_Leader = nullptr;
+        }
     }
-
-    m_groupLock.unlock();
 
     Update();
 }
@@ -542,7 +579,19 @@ void Group::ExpandToRaid()
     {
         m_isqueued = false;
 
-        SendPacketToAll(SmsgMessageChat(SystemMessagePacket("A change was made to your group. Removing the arena queue.")).serialise().get());
+        SmsgMessageChat packet(SystemMessagePacket("A change was made to your group. Removing the arena queue."));
+
+        std::lock_guard lock(m_groupLock);
+
+        for (uint8_t i = 0; i < m_SubGroupCount; i++)
+        {
+            for (auto groupMember : m_SubGroups[i]->getGroupMembers())
+            {
+                if (Player* loggedInPlayer = sObjectMgr.getPlayer(groupMember->guid))
+                    if (loggedInPlayer->getSession())
+                        loggedInPlayer->getSession()->sendManagedPacket(packet);
+            }
+        }
 
         sBattlegroundManager.removeGroupFromQueues(m_Id);
     }
@@ -569,6 +618,7 @@ void Group::SetLooter(Player* pPlayer, uint8_t method, uint16_t threshold)
         m_LootThreshold = threshold;
         m_dirty = true;
     }
+
     Update();
 }
 
@@ -602,7 +652,7 @@ void Group::OutPacketToAllButOne(uint16_t op, uint16_t len, const void* data, Pl
     }
 }
 
-bool Group::HasMember(Player* pPlayer)
+bool Group::HasMember(Player const* pPlayer)
 {
     if (!pPlayer)
         return false;
@@ -692,7 +742,8 @@ void Group::MovePlayer(CachedCharacterInfo* info, uint8_t subgroup)
 
 void Group::SendNullUpdate(Player* pPlayer)
 {
-    pPlayer->sendPacket(SmsgGroupList().serialise().get());
+    SmsgGroupList managedPacket;
+    pPlayer->getSession()->sendManagedPacket(managedPacket);
 }
 
 void Group::LoadFromDB(Field* fields)
@@ -712,6 +763,11 @@ void Group::LoadFromDB(Field* fields)
     m_LootThreshold = fields[4].asUint8();
     m_difficulty = fields[5].asUint8();
     m_raiddifficulty = fields[6].asUint8();
+    // a save of another expansion can carry values this one does not know
+    if (!InstanceDifficulty::isSelectableDungeonDifficulty(m_difficulty))
+        m_difficulty = InstanceDifficulty::defaultDungeonDifficulty();
+    if (!InstanceDifficulty::isSelectableRaidDifficulty(m_raiddifficulty))
+        m_raiddifficulty = InstanceDifficulty::defaultRaidDifficulty();
 
     LOAD_ASSISTANT(7, m_assistantLeader);
     LOAD_ASSISTANT(8, m_mainTank);
@@ -755,7 +811,7 @@ void Group::SaveToDB()
     ss << m_Id;
     ss << ";";
 
-    CharacterDatabase.Execute(ss.str().c_str());
+    CharacterDatabase.execute(ss.str().c_str());
 
     ss.rdbuf()->str("");
 
@@ -803,7 +859,7 @@ void Group::SaveToDB()
         uint8_t j = 0;
 
         // For each member in the group, while membercount is less than 5 (guard clause), add their ID to query
-        for (const auto itr : m_SubGroups[i]->getGroupMembers())
+        for (const auto& itr : m_SubGroups[i]->getGroupMembers())
         {
             ss << itr->guid << ",";
             ++j;
@@ -817,8 +873,11 @@ void Group::SaveToDB()
     }
 
     // Fill remaining empty slots
-    for (membersNotFilled; membersNotFilled > 0; --membersNotFilled)
+    while (membersNotFilled > 0)
+    {
         ss << "0,";
+        --membersNotFilled;
+    }
 
     //for (uint32_t i = 0; i < fillers; ++i)
     //    ss << "0, 0, 0, 0, 0,";
@@ -831,185 +890,41 @@ void Group::SaveToDB()
 
     ss << "')";
     /*printf("==%s==\n", ss.str().c_str());*/
-    CharacterDatabase.Execute(ss.str().c_str());
+    CharacterDatabase.execute(ss.str().c_str());
 }
 
-void Group::UpdateOutOfRangePlayer(Player* pPlayer, bool Distribute, WorldPacket* Packet)
+void Group::UpdateOutOfRangePlayer(Player* pPlayer, bool Distribute, Player* singleTarget)
 {
     if (pPlayer == nullptr)
         return;
 
     uint32_t mask = pPlayer->getGroupUpdateFlags();
-    if (mask & GROUP_UPDATE_FLAG_POWER_TYPE)                // if update power type, update current/max power also
+    if (mask & GROUP_UPDATE_FLAG_POWER_TYPE) // if update power type, update current/max power also
         mask |= (GROUP_UPDATE_FLAG_CUR_POWER | GROUP_UPDATE_FLAG_MAX_POWER);
 
-    if (mask & GROUP_UPDATE_FLAG_PET_POWER_TYPE)            // same for pets
+    if (mask & GROUP_UPDATE_FLAG_PET_POWER_TYPE) // same for pets
         mask |= (GROUP_UPDATE_FLAG_PET_CUR_POWER | GROUP_UPDATE_FLAG_PET_MAX_POWER);
-    std::unique_ptr<WorldPacket> dataHolder;
-    WorldPacket* data = Packet;
-    if (!Packet)
-    {
-        dataHolder = std::make_unique<WorldPacket>(SMSG_PARTY_MEMBER_STATS, 500);
-        data = dataHolder.get();
-    }
+
     if (pPlayer->m_isGmInvisible)
         mask = GROUP_UPDATE_FLAG_STATUS;
+
     uint32_t byteCount = 0;
     for (uint8_t i = 1; i < GROUP_UPDATE_FLAGS_COUNT; ++i)
         if (mask & (1 << i))
             byteCount += GroupUpdateLength[i];
-    data->Initialize(SMSG_PARTY_MEMBER_STATS, 8 + 4 + byteCount);
-    *data << pPlayer->GetNewGUID();
-    *data << mask;
 
-    if (mask & GROUP_UPDATE_FLAG_STATUS)
+    SmsgPartyMemberStats statsPacket(pPlayer->GetNewGUID(), mask);
+    statsPacket.playerMember = pPlayer;
+
+    if (!Distribute && singleTarget != nullptr)
     {
-        if (!pPlayer->m_isGmInvisible)
-            *data << uint16_t(pPlayer->getGroupStatus());
-        else
-            *data << uint16_t(MEMBER_STATUS_OFFLINE);
+        singleTarget->getSession()->sendManagedPacket(statsPacket);
+        return;
     }
 
-    if (mask & GROUP_UPDATE_FLAG_CUR_HP)
-        *data << uint32_t(pPlayer->getHealth());
-
-    if (mask & GROUP_UPDATE_FLAG_MAX_HP)
-        *data << uint32_t(pPlayer->getMaxHealth());
-
-    auto powerType = pPlayer->getPowerType();
-    if (mask & GROUP_UPDATE_FLAG_POWER_TYPE)
-        *data << uint8_t(powerType);
-
-    if (mask & GROUP_UPDATE_FLAG_CUR_POWER)
-        *data << uint16_t(pPlayer->getPower(powerType));
-
-    if (mask & GROUP_UPDATE_FLAG_MAX_POWER)
-        *data << uint16_t(pPlayer->getMaxPower(powerType));
-
-    if (mask & GROUP_UPDATE_FLAG_LEVEL)
-        *data << uint16_t(pPlayer->getLevel());
-
-    if (mask & GROUP_UPDATE_FLAG_ZONE)
-        *data << uint16_t(pPlayer->getZoneId());
-
-    if (mask & GROUP_UPDATE_FLAG_POSITION)
-    {
-        *data << uint16_t(pPlayer->GetPositionX());
-        *data << uint16_t(pPlayer->GetPositionY());
-    }
-
-    if (mask & GROUP_UPDATE_FLAG_AURAS)
-    {
-        uint64_t auramask = pPlayer->getAuraUpdateMaskForRaid();
-        *data << uint64_t(auramask);
-        for (uint8_t i = 0; i < 64; ++i)
-        {
-            if (auramask & (uint64_t(1) << i))
-            {
-                Aura * aurApp = pPlayer->getAuraWithVisualSlot(i);
-                *data << uint32_t(aurApp ? aurApp->getSpellId() : 0);
-                *data << uint8_t(1);
-            }
-        }
-    }
-
-    Pet* pet = pPlayer->getPet();
-    if (mask & GROUP_UPDATE_FLAG_PET_GUID)
-    {
-        if (pet)
-            *data << pet->getGuid();
-        else
-            *data << (uint64_t)0;
-    }
-
-    if (mask & GROUP_UPDATE_FLAG_PET_NAME)
-    {
-        if (pet)
-            *data << pet->getName().c_str();
-        else
-            *data << uint8_t(0);
-    }
-
-    if (mask & GROUP_UPDATE_FLAG_PET_MODEL_ID)
-    {
-        if (pet)
-            *data << uint16_t(pet->getDisplayId());
-        else
-            *data << uint16_t(0);
-    }
-
-    if (mask & GROUP_UPDATE_FLAG_PET_CUR_HP)
-    {
-        if (pet)
-            *data << uint32_t(pet->getHealth());
-        else
-            *data << uint32_t(0);
-    }
-
-    if (mask & GROUP_UPDATE_FLAG_PET_MAX_HP)
-    {
-        if (pet)
-            *data << uint32_t(pet->getMaxHealth());
-        else
-            *data << uint32_t(0);
-    }
-
-    if (mask & GROUP_UPDATE_FLAG_PET_POWER_TYPE)
-    {
-        if (pet)
-            *data << uint8_t(pet->getPowerType());
-        else
-            *data << uint8_t(0);
-    }
-
-    if (mask & GROUP_UPDATE_FLAG_PET_CUR_POWER)
-    {
-        if (pet)
-            *data << uint16_t(pet->getPower(pet->getPowerType()));
-        else
-            *data << uint16_t(0);
-    }
-
-    if (mask & GROUP_UPDATE_FLAG_PET_MAX_POWER)
-    {
-        if (pet)
-            *data << uint16_t(pet->getMaxPower(pet->getPowerType()));
-        else
-            *data << uint16_t(0);
-    }
-
-    if (mask & GROUP_UPDATE_FLAG_VEHICLE_SEAT)
-    {
-#if VERSION_STRING < Cata
-#ifdef FT_VEHICLES
-        if (Vehicle* veh = pPlayer->getVehicleKit())
-            *data << uint32_t(veh->getVehicleInfo()->seatID[pPlayer->getMovementInfo()->transport_seat]);
-#endif
-#endif
-    }
-
-    if (mask & GROUP_UPDATE_FLAG_PET_AURAS)
-    {
-        if (pet)
-        {
-            uint64_t auramask = pet->getAuraUpdateMaskForRaid();
-            *data << uint64_t(auramask);
-            for (uint8_t i = 0; i < 64; ++i)
-            {
-                if (auramask & (uint64_t(1) << i))
-                {
-                    Aura * aurApp = pet->getAuraWithVisualSlot(i);
-                    *data << uint32_t(aurApp ? aurApp->getSpellId() : 0);
-                    *data << uint8_t(1);
-                }
-            }
-        }
-        else
-            *data << uint64_t(0);
-    }
     if (Distribute && pPlayer->IsInWorld())
     {
-        float dist = pPlayer->getWorldMap()->getVisibilityRange();
+        const float visibilityDistanceSq = pPlayer->getWorldMap()->getVisibilityDistanceSq();
         m_groupLock.lock();
         for (uint8_t i = 0; i < m_SubGroupCount; ++i)
         {
@@ -1021,8 +936,8 @@ void Group::UpdateOutOfRangePlayer(Player* pPlayer, bool Distribute, WorldPacket
                 Player* plr = sObjectMgr.getPlayer(itr->guid);
                 if (plr && plr != pPlayer)
                 {
-                    if (plr->GetDistance2dSq(pPlayer) > dist)
-                        plr->getSession()->SendPacket(data);
+                    if (plr->GetDistance2dSq(pPlayer) > visibilityDistanceSq)
+                        plr->getSession()->sendManagedPacket(statsPacket);
                 }
             }
         }
@@ -1032,19 +947,46 @@ void Group::UpdateOutOfRangePlayer(Player* pPlayer, bool Distribute, WorldPacket
 
 void Group::UpdateAllOutOfRangePlayersFor(Player* pPlayer)
 {
-    if (m_SubGroupCount > 8)
+    if (pPlayer == nullptr || m_SubGroupCount > 8)
         return;
 
     // tell the other players about us
-    WorldPacket data2(150);
-    UpdateOutOfRangePlayer(pPlayer, true, &data2);
+    UpdateOutOfRangePlayer(pPlayer, true);
 
+    const uint32_t valueCount = Version::layouts().player.valueCount();
     UpdateMask myMask;
-    myMask.SetCount(getSizeOfStructure(WoWPlayer));
+    myMask.SetCount(valueCount);
     UpdateMask hisMask;
-    hisMask.SetCount(getSizeOfStructure(WoWPlayer));
+    hisMask.SetCount(valueCount);
 
-    std::lock_guard lock(m_groupLock);
+    uint16_t questIdOffset = 5;
+    switch (WoW::getServerExpansion())
+    {
+        case WoW::Expansion::_Vanilla:
+        case WoW::Expansion::_Classic_Era:
+        case WoW::Expansion::_WoWForever:
+            questIdOffset = 3;
+            break;
+        case WoW::Expansion::_TBC:
+        case WoW::Expansion::_TBC_Classic:
+            questIdOffset = 4;
+            break;
+        case WoW::Expansion::_WotLK:
+        case WoW::Expansion::_WotLK_Classic:
+        case WoW::Expansion::_Cata:
+        case WoW::Expansion::_Cata_Classic:
+            questIdOffset = 5;
+            break;
+        default:
+            questIdOffset = 15;
+            break;
+    }
+
+    const uint32_t startBit = Version::layouts().player.index(PlayerField::Quests);
+    const uint32_t questFieldCount = Version::fieldCount(PlayerField::Quests);
+
+    WorldPacket data(150);
+    std::scoped_lock lock(m_groupLock);
 
     for (uint8_t i = 0; i < m_SubGroupCount; ++i)
     {
@@ -1053,69 +995,62 @@ void Group::UpdateAllOutOfRangePlayersFor(Player* pPlayer)
 
         for (const auto itr : m_SubGroups[i]->getGroupMembers())
         {
-            WorldPacket data(150);
+            if (itr == nullptr)
+                continue;
+
             Player* plr = sObjectMgr.getPlayer(itr->guid);
             if (!plr || plr == pPlayer)
                 continue;
 
-            if (!plr->isVisibleObject(pPlayer->getGuid()))
+            if (!plr->seesGuid(pPlayer->GetNewGUID()))
             {
-                UpdateOutOfRangePlayer(plr, false, &data);
-                pPlayer->getSession()->SendPacket(&data);
+                UpdateOutOfRangePlayer(plr, false, pPlayer);
+                continue;
             }
-            else
+
+            if (pPlayer->getSubGroupSlot() != plr->getSubGroupSlot())
+                continue;
+
+            // distribute quest fields to other players
+            hisMask.Clear();
+            myMask.Clear();
+
+            bool u1 = false;
+            bool u2 = false;
+
+            for (uint32_t x = 0; x < questFieldCount; ++x)
             {
-                if (pPlayer->getSubGroupSlot() == plr->getSubGroupSlot())
+                const uint32_t fieldStart = startBit + x * questIdOffset;
+
+                if (plr->getQuestLogEntryForSlot(static_cast<uint8_t>(x)))
                 {
-                    // distribute quest fields to other players
-                    hisMask.Clear();
-                    myMask.Clear();
+                    for (uint32_t j = fieldStart; j < fieldStart + questIdOffset; ++j)
+                        hisMask.SetBit(j);
 
-                    bool u1 = false;
-                    bool u2 = false;
-
-#if VERSION_STRING == Classic
-                    uint16_t questIdOffset = 3;
-#elif VERSION_STRING == TBC
-                    uint16_t questIdOffset = 4;
-#else
-                    uint16_t questIdOffset = 5;
-#endif
-
-                    for (uint8_t x = 0; x < WOWPLAYER_QUEST_COUNT; ++x)
-                    {
-                        const uint32_t startBit = getOffsetForStructuredField(WoWPlayer, quests);
-                        if (plr->getQuestLogEntryForSlot(x))
-                        {
-                            for (uint16_t j = startBit * x; j < startBit * x + questIdOffset; ++j)
-                                hisMask.SetBit(j);
-
-                            u1 = true;
-                        }
-
-                        if (pPlayer->getQuestLogEntryForSlot(x))
-                        {
-                            u2 = true;
-
-                            for (uint16_t j = startBit * x; j < startBit * x + questIdOffset; ++j)
-                                myMask.SetBit(j);
-                        }
-                    }
-
-                    if (u1)
-                    {
-                        data.clear();
-                        plr->BuildValuesUpdateBlockForPlayer(&data, &hisMask);
-                        pPlayer->getUpdateMgr().pushUpdateData(&data, 1);
-                    }
-
-                    if (u2)
-                    {
-                        data.clear();
-                        pPlayer->BuildValuesUpdateBlockForPlayer(&data, &myMask);
-                        plr->getUpdateMgr().pushUpdateData(&data, 1);
-                    }
+                    u1 = true;
                 }
+
+                if (pPlayer->getQuestLogEntryForSlot(static_cast<uint8_t>(x)))
+                {
+                    for (uint32_t j = fieldStart; j < fieldStart + questIdOffset; ++j)
+                        myMask.SetBit(j);
+
+                    u2 = true;
+                }
+            }
+
+            if (u1)
+            {
+                data.clear();
+                plr->BuildValuesUpdateBlockForPlayer(&data, &hisMask);
+                pPlayer->getUpdateMgr().pushUpdateData(&data, 1);
+            }
+
+            if (u2)
+            {
+                data.clear();
+                pPlayer->BuildValuesUpdateBlockForPlayer(&data, &myMask);
+                plr->getUpdateMgr().pushUpdateData(&data, 1);
             }
         }
     }
@@ -1156,6 +1091,37 @@ void Group::SetAssistantLeader(CachedCharacterInfo* pMember)
     Update();
 }
 
+void Group::readyCheckStart()
+{
+    m_readyCheckInProgress = true;
+    m_readyCheckResponded.clear();
+}
+
+void Group::readyCheckStop()
+{
+    m_readyCheckInProgress = false;
+    m_readyCheckResponded.clear();
+}
+
+void Group::readyCheckMemberResponded(uint32_t guidLow)
+{
+    m_readyCheckResponded.insert(guidLow);
+}
+
+bool Group::readyCheckAllResponded() const
+{
+    for (uint8_t i = 0; i < m_SubGroupCount; ++i)
+    {
+        for (auto* member : m_SubGroups[i]->getGroupMembers())
+        {
+            if (m_readyCheckResponded.find(member->guid) == m_readyCheckResponded.end())
+                return false;
+        }
+    }
+
+    return true;
+}
+
 void Group::resetInstances(uint8_t method, bool isRaid, Player* SendMsgTo)
 {
     if (isBGGroup() /* || isBFGroup()*/)
@@ -1179,7 +1145,7 @@ void Group::resetInstances(uint8_t method, bool isRaid, Player* SendMsgTo)
         if (method == INSTANCE_RESET_ALL)
         {
             // the "reset all instances" method can only reset normal maps
-            if (entry->map_type == MAP_RAID || diff == InstanceDifficulty::Difficulties::DUNGEON_HEROIC)
+            if (entry->mapType == WDB::Structures::MAP_RAID || InstanceDifficulty::isHeroicDungeonDifficulty(diff))
             {
                 ++itr;
                 continue;
@@ -1197,12 +1163,17 @@ void Group::resetInstances(uint8_t method, bool isRaid, Player* SendMsgTo)
                 isEmpty = !map->getPlayerCount();
         }
 
-        if (SendMsgTo)
+        if (SendMsgTo && SendMsgTo->getSession())
         {
             if (!isEmpty)
+            {
                 SendMsgTo->sendResetInstanceFailed(0, instanceSave->getMapId());
+            }
             else
-                SendMsgTo->sendPacket(SmsgInstanceReset(instanceSave->getMapId()).serialise().get());
+            {
+                SmsgInstanceReset managedPacket(instanceSave->getMapId());
+                SendMsgTo->getSession()->sendManagedPacket(managedPacket);
+            }
         }
 
         if (isEmpty || method == INSTANCE_RESET_GROUP_DISBAND || method == INSTANCE_RESET_CHANGE_DIFFICULTY)
@@ -1214,14 +1185,14 @@ void Group::resetInstances(uint8_t method, bool isRaid, Player* SendMsgTo)
             }
             else
             {
-                CharacterDatabase.Execute("DELETE FROM group_instance WHERE instance = %u", instanceSave->getInstanceId());
+                CharacterDatabase.execute("DELETE FROM group_instance WHERE instance = %u", instanceSave->getInstanceId());
             }
 
-            // i don't know for sure if hash_map iterators
+            // I don't know for sure if hash_map iterators
             m_boundInstances[diff].erase(itr);
             itr = m_boundInstances[diff].begin();
             // this unloads the instance save unless online players are bound to it
-            // (eg. permanent binds or GM solo binds)
+            // (e.g. permanent binds or GM solo binds)
             instanceSave->removeGroup(this);
         }
         else
@@ -1257,15 +1228,16 @@ InstanceGroupBind* Group::getBoundInstance(WDB::Structures::MapEntry const* mapE
 InstanceGroupBind* Group::getBoundInstance(InstanceDifficulty::Difficulties difficulty, uint32_t mapId)
 {
     // some instances only have one difficulty
-#if VERSION_STRING > TBC
-    getDownscaledMapDifficultyData(mapId, difficulty);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        getDownscaledMapDifficultyData(mapId, difficulty);
 
-    BoundInstancesMap::iterator itr = m_boundInstances[difficulty].find(mapId);
-    if (itr != m_boundInstances[difficulty].end())
-        return &itr->second;
-    else
+    if (static_cast<size_t>(difficulty) >= std::size(m_boundInstances))
         return nullptr;
+
+    if (const auto itr = m_boundInstances[difficulty].find(mapId); itr != m_boundInstances[difficulty].end())
+        return &itr->second;
+
+    return nullptr;
 }
 
 Group::BoundInstancesMap& Group::getBoundInstances(InstanceDifficulty::Difficulties difficulty)
@@ -1275,13 +1247,13 @@ Group::BoundInstancesMap& Group::getBoundInstances(InstanceDifficulty::Difficult
 
 InstanceGroupBind* Group::bindToInstance(InstanceSaved* save, bool permanent, bool load)
 {
-    if (!save   || isBGGroup() /*|| isBFGroup()*/)
+    if (!save || isBGGroup() /*|| isBFGroup()*/)
         return nullptr;
 
     InstanceGroupBind& bind = m_boundInstances[save->getDifficulty()][save->getMapId()];
     if (!load && (!bind.save || permanent != bind.perm || save != bind.save))
     {
-        CharacterDatabase.Execute("REPLACE INTO group_instance (guid, instance, permanent) VALUES (%u, %u, %u)", GetID(), save->getInstanceId(), permanent);
+        CharacterDatabase.execute("REPLACE INTO group_instance (guid, instance, permanent) VALUES (%u, %u, %u)", GetID(), save->getInstanceId(), permanent);
     }
 
     if (bind.save != save)
@@ -1304,7 +1276,7 @@ void Group::unbindInstance(uint32_t mapid, uint8_t difficulty, bool unload)
     {
         if (!unload)
         {
-            CharacterDatabase.Execute("DELETE FROM group_instance WHERE guid = %u AND instance = %u", GetID(), itr->second.save->getInstanceId());
+            CharacterDatabase.execute("DELETE FROM group_instance WHERE guid = %u AND instance = %u", GetID(), itr->second.save->getInstanceId());
         }
 
         itr->second.save->removeGroup(this);
@@ -1369,11 +1341,7 @@ void Group::SendLootUpdates(Object* o)
         Flags |= U_DYN_FLAG_LOOTABLE;
         Flags |= U_DYN_FLAG_TAPPED_BY_PLAYER;
 
-#if VERSION_STRING < Mop
-        o->BuildFieldUpdatePacket(&buf, getOffsetForStructuredField(WoWUnit, dynamic_flags), Flags);
-#else
-        o->BuildFieldUpdatePacket(&buf, getOffsetForStructuredField(WoWObject, dynamic_field), Flags);
-#endif
+        o->BuildFieldUpdatePacket(&buf, Version::unitDynamicFlagsIndex(), Flags);
 
         Lock();
 
@@ -1390,7 +1358,7 @@ void Group::SendLootUpdates(Object* o)
                     for (const auto itr2 : sGrp->getGroupMembers())
                     {
                         if (Player* loggedInPlayer = sObjectMgr.getPlayer(itr2->guid))
-                            if (loggedInPlayer->isVisibleObject(o->getGuid()))       // Save updates for non-existent creatures
+                            if (loggedInPlayer->seesGuid(o->GetNewGUID()))       // Save updates for non-existent creatures
                                 loggedInPlayer->getUpdateMgr().pushUpdateData(&buf, 1);
                     }
                 }
@@ -1404,7 +1372,7 @@ void Group::SendLootUpdates(Object* o)
                 if (pLooter == nullptr)
                     pLooter = sObjectMgr.getPlayer(GetLeader()->guid);
 
-                if (pLooter->isVisibleObject(o->getGuid()))
+                if (pLooter->seesGuid(o->GetNewGUID()))
                 {
                     Unit* victim = dynamic_cast<Unit*>(o);
 
@@ -1462,24 +1430,8 @@ void Group::sendGroupLoot(Loot* loot, Object* object, Player* /*plr*/, uint32_t 
             item->roll = std::make_unique<LootRoll>(60000, MemberCount(), object->getGuid(), itemSlot, item->itemproto->ItemId, factor, uint32_t(ipid), object->getWorldMap());
 
             // Send Roll
-            WorldPacket data(32);
-            data.Initialize(SMSG_LOOT_START_ROLL);
-            data << object->getGuid();
-            data << uint32_t(mapId);
-            data << uint32_t(itemSlot);
-            data << uint32_t(item->itemproto->ItemId);
-            data << uint32_t(factor);
-
-            if (item->iRandomProperty)
-                data << uint32_t(item->iRandomProperty->ID);
-            else if (item->iRandomSuffix)
-                data << uint32_t(ipid);
-            else
-                data << uint32_t(0);
-
-            data << uint32_t(item->count);
-            data << uint32_t(60000); // countdown
-            data << uint8_t(7);      // some sort of flags that require research
+            SmsgLootStartRoll lootStartRollPacket(object->getGuid(), mapId, itemSlot, item->itemproto->ItemId,
+                factor, uint32_t(ipid), item->count, 60000, 7 /* some sort of flags that require research */, item->itemproto->DisplayInfoID);
 
             Lock();
             for (uint32_t i = 0; i < GetSubGroupCount(); ++i)
@@ -1493,7 +1445,7 @@ void Group::sendGroupLoot(Loot* loot, Object* object, Player* /*plr*/, uint32_t 
                             if (loggedInPlayer->m_passOnLoot)
                                 item->playerRolled(loggedInPlayer, ROLL_PASS);
                             else
-                                loggedInPlayer->sendPacket(&data);
+                                loggedInPlayer->getSession()->sendManagedPacket(lootStartRollPacket);
                         }
                     }
                 }
@@ -1551,7 +1503,6 @@ Player* Group::GetRandomPlayerInRangeButSkip(Player* plr, float range, Player* p
     return new_plr;
 }
 
-#if VERSION_STRING > TBC
 void Group::UpdateAchievementCriteriaForInrange(Object* o, AchievementCriteriaTypes type, int32_t miscvalue1, int32_t miscvalue2, uint32_t time)
 {
     Lock();
@@ -1562,14 +1513,17 @@ void Group::UpdateAchievementCriteriaForInrange(Object* o, AchievementCriteriaTy
         for (const auto itr2 : sGrp->getGroupMembers())
         {
             if (Player* loggedInPlayer = sObjectMgr.getPlayer(itr2->guid))
-                if (loggedInPlayer->isVisibleObject(o->getGuid()))
-                    loggedInPlayer->updateAchievementCriteria(type, miscvalue1, miscvalue2, time);
+                if (loggedInPlayer->seesGuid(o->GetNewGUID()))
+                {
+                    if (type == ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE)
+                        loggedInPlayer->startAchievementCriteria(Achievements::StartKillCreature, static_cast<uint32_t>(miscvalue1));
+                    loggedInPlayer->updateAchievementCriteria(type, miscvalue1, miscvalue2, time, o->ToUnit());
+                }
         }
     }
 
     Unlock();
 }
-#endif
 
 void Group::teleport(WorldSession* m_session)
 {
@@ -1610,10 +1564,8 @@ void Group::GoOffline(Player* p)
         if (mask & (1 << i))
             byteCount += GroupUpdateLength[i];
 
-    WorldPacket data(SMSG_PARTY_MEMBER_STATS, 8 + 4 + byteCount);
-    data << p->GetNewGUID();
-    data << mask;
-    data << uint16_t(MEMBER_STATUS_OFFLINE);
+    SmsgPartyMemberStats statsPacket(p->GetNewGUID(), mask);
+    statsPacket.playerMember = p;
 
     if (p->IsInWorld())
     {
@@ -1627,8 +1579,8 @@ void Group::GoOffline(Player* p)
             for (const auto itr : m_SubGroups[i]->getGroupMembers())
             {
                 Player* plr = sObjectMgr.getPlayer(itr->guid);
-                if (plr && plr != p)
-                    plr->sendPacket(&data);
+                if (plr && plr != p && plr->getSession())
+                    plr->getSession()->sendManagedPacket(statsPacket);
             }
         }
     }
@@ -1636,16 +1588,16 @@ void Group::GoOffline(Player* p)
 
 void Group::sendLooter(Creature* creature, Player* groupLooter)
 {
-    WorldPacket data(SMSG_LOOT_LIST, (8 + 8));
-    data << uint64_t(creature->getGuid());
-    data << uint8_t(0); // unk1
+    SmsgLootList managedPacket{ creature->GetNewGUID() };
 
     if (groupLooter)
-        data.append(groupLooter->getGuid());
-    else
-        data << uint8_t(0);
+    {
+        managedPacket.hasGroupLooter = true;
+        managedPacket.groupLooterGuid = groupLooter->GetNewGUID();
+        managedPacket.looterGuid = GetLooter()->guid;
+    }
 
-    SendPacketToAll(&data);
+    PacketBroadcast::sendFromGroup(*this, managedPacket);
 }
 
 void Group::updateLooterGuid(Object* pLootedObject)
@@ -1719,20 +1671,18 @@ void Group::updateLooterGuid(Object* pLootedObject)
                 {
                     continue;
                 }
-                else
+
+                if (m_SubGroups[i]->m_GroupMembers.begin() != m_SubGroups[i]->m_GroupMembers.end())
                 {
-                    if (m_SubGroups[i]->m_GroupMembers.begin() != m_SubGroups[i]->m_GroupMembers.end())
-                    {
-                        member = m_SubGroups[i]->m_GroupMembers.begin();
-                        if ((*member))
-                            if (Player const* loggedInPlayer = sObjectMgr.getPlayer((*member)->guid))
-                                pNewLooter = (*member);
-                    }
+                    member = m_SubGroups[i]->m_GroupMembers.begin();
+                    if ((*member))
+                        if (sObjectMgr.getPlayer((*member)->guid))
+                            pNewLooter = (*member);
                 }
             }
         }
 
-        // Get First member on a subGroup it coult be possible that group 1 is empty
+        // Get First member on a subGroup it could be possible that group 1 is empty
         if (!pNewLooter)
         {
             for (uint8_t x = 0; x < m_SubGroupCount; x++)
@@ -1742,7 +1692,7 @@ void Group::updateLooterGuid(Object* pLootedObject)
                     member = m_SubGroups[x]->m_GroupMembers.begin();
                     if ((*member))
                     {
-                        if (Player const* loggedInPlayer = sObjectMgr.getPlayer((*member)->guid))
+                        if (sObjectMgr.getPlayer((*member)->guid))
                         {
                             if ((*member) != oldLooter)
                             {

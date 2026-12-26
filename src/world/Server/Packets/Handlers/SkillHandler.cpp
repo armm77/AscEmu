@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -10,27 +10,58 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/CmsgUnlearnSkill.h"
 #include "Server/Packets/CmsgLearnTalent.h"
 #include "Server/Packets/CmsgLearnTalentMultiple.h"
+#include "Server/Packets/CmsgSetPrimaryTalentTree.h"
+#include "Server/Packets/CmsgTraitsCommitConfig.h"
+#include "Server/Packets/SmsgTraitConfigCommitFailed.h"
 #include "Objects/Units/Players/Player.hpp"
+#include "Objects/Units/Players/PlayerTraits.hpp"
 
 using namespace AscEmu::Packets;
 
 void WorldSession::handleUnlearnSkillOpcode(WorldPacket& recvPacket)
 {
     CmsgUnlearnSkill srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     _player->removeSkillLine(static_cast<uint16_t>(srlPacket.skillLineId));
 }
 
+void WorldSession::handleTraitsCommitConfigOpcode(WorldPacket& recvPacket)
+{
+    CmsgTraitsCommitConfig srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    // 1.60 has no sub trees
+    auto result = AscEmu::Traits::CommitResult::Unknown;
+    if (srlPacket.subTreeCount == 0)
+        result = _player->getTraits().commit(srlPacket.configId, srlPacket.entries);
+
+    if (result != AscEmu::Traits::CommitResult::Ok)
+    {
+        SmsgTraitConfigCommitFailed failed(srlPacket.configId, static_cast<uint8_t>(result));
+        sendManagedPacket(failed);
+    }
+}
+
 void WorldSession::handleLearnTalentOpcode(WorldPacket& recvPacket)
 {
     CmsgLearnTalent srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    _player->learnTalent(srlPacket.talentId, srlPacket.requestedRank);
-    _player->smsg_TalentsInfo(false);
+    if (!srlPacket.talentIds.empty())
+    {
+        for (const auto talentId : srlPacket.talentIds)
+            _player->learnTalent(talentId, 0);
+    }
+    else
+    {
+        _player->learnTalent(srlPacket.talentId, srlPacket.requestedRank);
+    }
+
+    _player->sendTalentsInfo();
 }
 
 void WorldSession::handleUnlearnTalents(WorldPacket& /*recvPacket*/)
@@ -47,10 +78,8 @@ void WorldSession::handleUnlearnTalents(WorldPacket& /*recvPacket*/)
 
 void WorldSession::handleLearnMultipleTalentsOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Cata
-#if VERSION_STRING > TBC
     CmsgLearnTalentMultiple srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     sLogger.debug("Recieved CMSG_LEARN_TALENTS_MULTIPLE");
@@ -58,14 +87,11 @@ void WorldSession::handleLearnMultipleTalentsOpcode(WorldPacket& recvPacket)
     for (auto learnTalent : srlPacket.multipleTalents)
         _player->learnTalent(learnTalent.talentId, learnTalent.talentRank);
 
-    _player->smsg_TalentsInfo(false);
-#endif
-#endif
+    _player->sendTalentsInfo();
 }
 
 void WorldSession::handleLearnPreviewTalentsOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
     int32_t current_tab;
     uint32_t talent_count;
     uint32_t talent_id;
@@ -82,6 +108,14 @@ void WorldSession::handleLearnPreviewTalentsOpcode(WorldPacket& recvPacket)
         _player->learnTalent(talent_id, talent_rank);
     }
 
-    _player->smsg_TalentsInfo(false);
-#endif
+    _player->sendTalentsInfo();
+}
+
+void WorldSession::handleSetPrimaryTalentTreeOpcode(WorldPacket& recvPacket)
+{
+    CmsgSetPrimaryTalentTree srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    _player->setPrimaryTalentSpecialization(srlPacket.specializationTabId);
 }

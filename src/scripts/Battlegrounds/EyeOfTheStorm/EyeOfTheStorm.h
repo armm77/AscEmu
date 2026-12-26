@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -57,7 +57,7 @@ public:
 
 protected:
     int32_t m_CPStatus[EOTS_TOWER_COUNT];
-    uint32_t m_flagHolder;
+    WoWGuid m_flagHolder;
 
     GameObject* m_standFlag;
     GameObject* m_dropFlag;

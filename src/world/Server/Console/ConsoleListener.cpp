@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -23,21 +23,20 @@
 #include <cstdarg>
 #include <sstream>
 
-#include <Network/Network.h>
-#include <Config/Config.h>
+#include <Network/Network.hpp>
+#include <Config/Config.hpp>
 #include "BaseConsole.h"
 #include "ConsoleCommands.h"
 #include "Server/World.h"
 #include "ConsoleSocket.h"
 #include "ConsoleAuthMgr.h"
-#include "Threading/LegacyThreadBase.h"
 
 std::unique_ptr<ListenSocket<ConsoleSocket>> g_pListenSocket = nullptr;
 
 void ConsoleAuthCallback(uint32_t request, uint32_t result)
 {
     ConsoleSocket* consoleSocket = sConsoleAuthMgr.getSocketByRequestId(request);
-    if (consoleSocket == nullptr || consoleSocket->IsConnected() == false)
+    if (consoleSocket == nullptr || consoleSocket->isConnected() == false)
     {
         return;
     }
@@ -84,10 +83,10 @@ bool StartConsoleListener()
     return true;
 }
 
-#ifdef WIN32
-ThreadBase* GetConsoleListener()
+#ifdef _WIN32
+ListenSocket<ConsoleSocket>* GetConsoleListener()
 {
-    return static_cast<ThreadBase*>(g_pListenSocket.get());
+    return g_pListenSocket.get();
 }
 #endif
 
@@ -108,7 +107,7 @@ void RemoteConsole::Write(const char* Format, ...)
     if (*obuf == '\0')
         return;
 
-    m_pSocket->Send((const uint8_t*)obuf, (uint32_t)strlen(obuf));
+    m_pSocket->send((const uint8_t*)obuf, (uint32_t)strlen(obuf));
 }
 
 struct ConsoleCommand

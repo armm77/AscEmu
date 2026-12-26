@@ -1,15 +1,18 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 #include "Management/Loot/LootTemplate.hpp"
 
 #include <map>
+#include <memory>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 struct Loot;
 struct ItemProperties;
@@ -70,10 +73,28 @@ public:
     // return true when Gameobject is Fishable (has Loot in the Tempelate)
     bool isFishable(uint32_t zoneid) const;
 
+    // the rows of a loot group (loot_groups), referenced by the loot tables
+    LootRowSet const* getLootGroup(uint32_t groupId) const;
+
+    // a row of loot_groups or of a loot table: an item (or currency) or a reference into loot_groups, the chance of the
+    // roll, the exclusive group index of the set (0 = independent roll) and the counts
+    struct LootRow
+    {
+        uint8_t difficulty = 0;
+        uint32_t itemId = 0;
+        uint32_t groupId = 0;
+        float chance = 0.0f;
+        uint8_t groupIndex = 0;
+        uint32_t minCount = 1;
+        uint32_t maxCount = 1;
+        bool isCurrency = false;
+    };
+
     // Load Loot Tables
     void loadLoot();
     void loadLootProp();
-    void loadLootTables(std::string const& szTableName, LootTemplateMap* LootTable);
+    void loadLootGroups();
+    void loadLootTables(std::string const& szTableName, LootTemplateMap* lootTable);
     void loadAndGenerateLoot(uint8_t type);
     void addLoot(Loot* loot, uint32_t itemid, std::vector<float> chance, uint32_t mincount, uint32_t maxcount, uint8_t lootDifficulty);
 
@@ -98,6 +119,14 @@ private:
     LootTemplateMap PickpocketingLoot;
 
     bool is_loading = false;
+
+    // the loot groups of the build (loot_groups), referenced by the loot tables
+    std::unordered_map<uint32_t, std::shared_ptr<LootRowSet>> m_lootGroups;
+
+    // a row joins its set as an item, currency or group reference; false for an unknown item
+    bool addLootRow(LootRowSet& set, LootRow const& row, std::string const& tableName) const;
+    // the template of one entry: own rows per difficulty index, the shared rows where there are none
+    void buildLootTemplate(uint32_t entry, std::vector<LootRow> const& rows, LootTemplateMap* lootTable, std::string const& tableName, uint32_t& count) const;
 
     std::map<uint32_t, RandomPropertyVector> _randomprops;
     std::map<uint32_t, RandomSuffixVector> _randomsuffix;

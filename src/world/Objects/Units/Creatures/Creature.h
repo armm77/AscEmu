@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -10,7 +10,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Units/Unit.hpp"
 #include "Objects/Object.hpp"
 #include "Movement/MovementDefines.h"
-#include "Server/UpdateFieldInclude.h"
+#include "Version/LayoutLimits.hpp"
 
 namespace WDB::Structures
 {
@@ -39,21 +39,18 @@ uint8_t get_byte(uint32_t buffer, uint32_t index);
 class SERVER_DECL Creature : public Unit
 {
 public:
-    Creature(uint64_t guid);
-    virtual ~Creature();
+    explicit Creature(uint64_t guid);
+    ~Creature() override;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Essential functions
 
-    virtual void Update(unsigned long time_passed);     // hides function Unit::Update
-    void AddToWorld();                                  // hides virtual function Object::AddToWorld
-    void AddToWorld(WorldMap* pMapMgr);                 // hides virtual function Object::AddToWorld
-    // void PushToWorld(WorldMap*);                     // not used
-    virtual void RemoveFromWorld(bool free_guid);       // hides virtual function Unit::RemoveFromWorld
-    void OnPrePushToWorld() override;                   // overrides virtual function Unit::OnPrePushToWorld
-    virtual void OnPushToWorld() override;              // overrides virtual function Unit::OnPushToWorld
-    // void OnPreRemoveFromWorld();                     // not used
-    // void OnRemoveFromWorld();                        // not used
+    void Update(unsigned long time_passed) override;
+    void onPreAttachToWorld() override;
+    void onAttachToWorld() override;
+
+    void onPreDetachFromWorld() override;
+    void onDetachFromWorld() override;
 
     void OnLoaded();
 
@@ -79,11 +76,9 @@ public:
     bool isAuctioneer() const;
     bool isStableMaster() const;
     bool isArmorer() const;
-#if VERSION_STRING >= Cata
     bool isTransmog() const;
     bool isReforger() const;
     bool isVoidStorage() const;
-#endif
 
     //type helper
     bool isVehicle() const override;
@@ -122,10 +117,10 @@ public:
     float_t getMaxWanderDistance() const;
     void setMaxWanderDistance(float_t dist);
 
-#if VERSION_STRING < WotLK
+    // Used in Classic and TBC
     uint32_t getVirtualItemEntry(uint8_t slot) const;
     void setVirtualItemEntry(uint8_t slot, uint32_t itemId);
-#endif
+
     void toggleDualwield(bool);
 
     std::vector<CreatureItem>* getSellItems();
@@ -139,9 +134,7 @@ public:
 
     virtual void setDeathState(DeathState s);
 
-    void addToInRangeObjects(Object* pObj) override;
     void onRemoveInRangeObject(Object* pObj) override;
-    void clearInRangeSets() override;
 
     void registerDatabaseGossip();
 
@@ -153,7 +146,8 @@ public:
     void signalFormationMovement();
     bool isFormationLeaderMoveAllowed() const;
 
-    uint32_t getSpawnId() { return spawnid; }
+    uint32_t getSpawnId() { return m_spawnId; }
+    void setSpawnId(uint32_t spawnId) { m_spawnId = spawnId; }
 
     void motion_Initialize();
     void immediateMovementFlagsUpdate();
@@ -170,19 +164,15 @@ public:
     bool isDungeonBoss() { return (GetCreatureProperties()->extra_a9_flags & 0x10000000) != 0; }
 
 private:
-#if VERSION_STRING < WotLK
     uint32_t m_virtualItemEntry[TOTAL_WEAPON_DAMAGE_TYPES] = { 0 };
-#endif
 
 public:
  //AGPL Starts
 
         bool teleport(const LocationVector& vec, WorldMap* map);
 
-        bool Load(MySQLStructure::CreatureSpawn* spawn, uint8_t mode, MySQLStructure::MapInfo const* info);
         void Load(CreatureProperties const* c_properties, float x, float y, float z, float o = 0);
-
-        void RemoveFromWorld(bool addrespawnevent, bool free_guid);
+        bool LoadFromDB(MySQLStructure::CreatureSpawn* spawn, WorldMap* map, bool addToWorld);
 
         // remove auras, guardians, scripts
         virtual void PrepareForRemove();
@@ -202,7 +192,7 @@ public:
 
         void SummonExpire()
         {
-            DeleteMe();
+            despawn();
         }
 
         int32_t GetSlotByItemId(uint32_t itemid);
@@ -268,7 +258,6 @@ public:
         uint16_t GetRequiredLootSkill();
 
         // Misc
-        uint32_t GetSQL_id();
         void SetTransportHomePosition(float x, float y, float z, float o) { m_transportHomePosition.x = x, m_transportHomePosition.y = y, m_transportHomePosition.z = z, m_transportHomePosition.o = o; }
         void SetTransportHomePosition(const LocationVector &pos) { m_transportHomePosition = pos; }
         void GetTransportHomePosition(float &x, float &y, float &z, float &ori) { x = m_transportHomePosition.x, y = m_transportHomePosition.y, z = m_transportHomePosition.z, ori = m_transportHomePosition.o; }
@@ -284,15 +273,12 @@ public:
         void DeleteFromDB();
 
         void OnRemoveCorpse();
-        void OnRespawn(WorldMap* m);
+        void OnRespawn();
 
     private:
         // Waypoint path
         uint32_t _waypointPathId = 0;
         std::pair<uint32_t/*nodeId*/, uint32_t/*pathId*/> _currentWaypointNodeInfo = {0, 0};
-
-    protected:
-        virtual void SafeDelete();      // use DeleteMe() instead of SafeDelete() to avoid crashes like InWorld Creatures deleted.
 
     public:
         // Demon
@@ -308,9 +294,9 @@ public:
         void SetEnslaveSpell(uint32_t spellId);
         bool RemoveEnslave();
 
-        int32_t GetDamageDoneMod(uint16_t school) override;
+        int32_t GetDamageDoneMod(uint8_t school) const override;
 
-        float GetDamageDonePctMod(uint16_t school) override;
+        float GetDamageDonePctMod(uint8_t school) const override;
 
         bool IsPickPocketed();
 
@@ -334,20 +320,17 @@ public:
         void ChannelLinkUpGO(uint32_t SqlId);
         void ChannelLinkUpCreature(uint32_t SqlId);
 
-        uint32_t spawnid = 0;
+        uint32_t m_spawnId = 0;
         uint32_t original_emotestate = 0;
 
         MySQLStructure::CreatureSpawn* m_spawn = nullptr;
 
-        virtual void Despawn(uint32_t delay, uint32_t respawntime);
-        virtual void despawn(uint32_t delay);
-        void saveRespawnTime(uint32_t forceDelay = 0);
-        void respawn(bool force = false);
+        void despawn(uint32_t delayMs = 0, uint32_t respawnDelayMs = 0);
+        void Despawn(uint32_t delayMs = 0, uint32_t respawnDelayMs = 0) { despawn(delayMs, respawnDelayMs); }
         void TriggerScriptEvent(int);
 
         AuctionHouse* auctionHouse = nullptr;
 
-        void DeleteMe();
         bool CanAddToWorld();
 
         // scriptdev2
@@ -360,7 +343,6 @@ public:
         static uint32_t GetLineByFamily(WDB::Structures::CreatureFamilyEntry const* family);
         void RemoveLimboState(Unit* healer);
 
-        MapCell* m_respawnCell = nullptr;
         bool m_noRespawn = false;
 
         float GetBaseParry();
@@ -401,7 +383,7 @@ public:
         uint32_t m_enslaveSpell = 0;
 
         bool m_PickPocketed = false;
-        uint32_t _fields[getSizeOfStructure(WoWUnit)];
+        uint32_t _fields[Version::kMaxUnitValues];
         uint32_t m_healthfromspell = 0;
 
         CreatureProperties const* creature_properties = nullptr;

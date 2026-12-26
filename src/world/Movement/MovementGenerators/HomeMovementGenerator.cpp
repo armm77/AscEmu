@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -116,7 +116,10 @@ void HomeMovementGenerator<Creature>::doFinalize(Creature* owner, bool active, b
 {
     addFlag(MOVEMENTGENERATOR_FLAG_FINALIZED);
     if (active)
+    {
         owner->removeUnitStateFlag(UNIT_STATE_ROAMING_MOVE | UNIT_STATE_EVADING);
+        owner->getAIInterface()->requestAwarenessRefresh(UnitAwarenessSignal::ControlStateChanged);
+    }
 
     if (movementInform && hasFlag(MOVEMENTGENERATOR_FLAG_INFORM_ENABLED))
     {

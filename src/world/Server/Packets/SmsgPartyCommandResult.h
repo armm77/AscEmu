@@ -1,13 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include <cstdint>
+#include <string>
 
 namespace AscEmu::Packets
 {
@@ -17,16 +17,18 @@ namespace AscEmu::Packets
         uint32_t unknown;
         std::string memberName;
         uint32_t error;
+        uint32_t val;
 
-        SmsgPartyCommandResult() : SmsgPartyCommandResult(0, "", 0)
+        SmsgPartyCommandResult() : SmsgPartyCommandResult(0, "", 0, 0)
         {
         }
 
-        SmsgPartyCommandResult(uint32_t unknown, std::string memberName, uint32_t error) :
+        SmsgPartyCommandResult(uint32_t unknown, std::string memberName, uint32_t error, uint32_t val = 0) :
             ManagedPacket(SMSG_PARTY_COMMAND_RESULT, 12),
             unknown(unknown),
             memberName(memberName),
-            error(error)
+            error(error),
+            val(val)
         {
         }
 
@@ -43,9 +45,15 @@ namespace AscEmu::Packets
 
             packet << error;
 
-#if VERSION_STRING >= Cata
-            packet << uint64_t(0);
-#endif
+            if (m_protocol.expansion >= WoW::Expansion::_WotLK)
+            {
+                packet << val;
+            }
+
+            if (m_protocol.expansion >= WoW::Expansion::_Cata)
+            {
+                packet << uint64_t(0);
+            }
             return true;
         }
 

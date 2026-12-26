@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -11,11 +11,14 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Management/HonorHandler.h"
 #include "Management/WorldStates.hpp"
 #include "Map/Maps/BattleGroundMap.hpp"
+#include "Map/Management/ObjectFactory.hpp"
+#include "Map/Management/SpawnManager.hpp"
 #include "Map/Maps/WorldMap.hpp"
 #include "Objects/GameObjectProperties.hpp"
 #include "Server/Master.h"
 #include "Server/World.h"
 #include "Server/Packets/SmsgMessageChat.h"
+#include "Server/PacketBroadcast.hpp"
 #include "Storage/MySQLDataStore.hpp"
 #include "Management/Battleground/BattlegroundDefines.hpp"
 #include "Objects/GameObject.h"
@@ -23,12 +26,13 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Units/Creatures/Creature.h"
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/EventMgr.h"
-#include "CommonTime.hpp"
+#include "Utilities/CommonTime.hpp"
 #include <cstdarg>
 
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Random.hpp"
 #include "Utilities/Util.hpp"
+#include <algorithm>
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Fire Locations
@@ -335,14 +339,16 @@ static AVNodeTemplate g_nodeTemplates[AV_NUM_CONTROL_POINTS] =
     WORLDSTATE_AV_SNOWFALL_GRAVE_ALLIANCE_ASSAULTING, WORLDSTATE_AV_SNOWFALL_GRAVE_ALLIANCE_CONTROLLED,
     WORLDSTATE_AV_SNOWFALL_GRAVE_HORDE_ASSAULTING, WORLDSTATE_AV_SNOWFALL_GRAVE_HORDE_CONTROLLED, AV_NODE_STATE_NEUTRAL_CONTROLLED, },
 
+    // sch: mine ownership is changed by killing the neutral mine boss. The bosses are
+    // already database-spawned; do not create another copy here.
     { "Coldtooth Mine", false, true, { 0.0f, 0.0f, 0.0f }, { { 0, 0, 0, 0, 0 }, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
     { { 0, 0, 0, 0, 0 }, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }, { { 0, 0, 0, 0, 0 }, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
-    { 0, 0, 0 }, 0, { 0, 0, 0 }, nullptr, { 0.0f, 0.0f, 0.0f }, 0, WORLDSTATE_AV_COLDTOOTH_MINE_KOBOLD_CONTROLLED, 0,
+    { 0, 0, 0 }, 0, { 0, 0, AV_NPC_TASKMASTER_SNIVVLE }, nullptr, { -875.337f, -116.294f, 65.0083f }, 0, WORLDSTATE_AV_COLDTOOTH_MINE_KOBOLD_CONTROLLED, 0,
     WORLDSTATE_AV_COLDTOOTH_MINE_ALLIANCE_CONTROLLED, 0, WORLDSTATE_AV_COLDTOOTH_MINE_HORDE_CONTROLLED, AV_NODE_STATE_NEUTRAL_CONTROLLED, },
 
     { "Irondeep Mine", false, true, { 0.0f, 0.0f, 0.0f }, { { 0, 0, 0, 0, 0 }, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
     { { 0, 0, 0, 0, 0 }, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }, { { 0, 0, 0, 0, 0 }, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f },
-    { 0, 0, 0 }, 0, { 0, 0, 0 }, nullptr, { 0.0f, 0.0f, 0.0f }, 0, WORLDSTATE_AV_IRONDEEP_MINE_TROGG_CONTROLLED, 0,
+    { 0, 0, 0 }, 0, { 0, 0, AV_NPC_MORLOCH }, nullptr, { 802.0f, -323.101f, 52.365f }, 0, WORLDSTATE_AV_IRONDEEP_MINE_TROGG_CONTROLLED, 0,
     WORLDSTATE_AV_IRONDEEP_MINE_ALLIANCE_CONTROLLED, 0, WORLDSTATE_AV_IRONDEEP_MINE_HORDE_CONTROLLED, AV_NODE_STATE_NEUTRAL_CONTROLLED, },
 
     { "Iceblood Graveyard", true, true, { -531.067627f, -405.459778f, 49.552971f },
@@ -480,17 +486,18 @@ AlteracValley::AVNode::AVNode(AlteracValley* parent, AVNodeTemplate* tmpl, uint3
         CreatureProperties const* cp = sMySQLStore.getCreatureProperties(m_template->m_initialSpawnId);
         if (cp == nullptr)
         {
-            DLLLogDetail("AlteracValley : Invalid creature entry %u!", m_template->m_initialSpawnId);
+            DLLLogDetail("AlteracValley : Invalid creature entry {}!", m_template->m_initialSpawnId);
             return;
         }
         Creature* sp;
-        DLLLogDetail("AlteracValley : spawning guards at bunker %s of %s (%u)", m_template->m_name, cp->Name.c_str(), cp->Id);
+        DLLLogDetail("AlteracValley : spawning guards at bunker {} of {} ({})", m_template->m_name, cp->Name, cp->Id);
 
         while (spi->x != 0.0f)
         {
-            sp = m_bg->getWorldMap()->createCreature(cp->Id);
-            sp->Load(cp, spi->x, spi->y, spi->z, spi->o);
-            sp->PushToWorld(m_bg->getWorldMap());
+            sp = m_bg->getWorldMap()->getSpawnManager().createCreature(
+                cp->Id, LocationVector(spi->x, spi->y, spi->z, spi->o));
+            if (sp != nullptr)
+                sp->PushToWorld(m_bg->getWorldMap());
             ++spi;
         }
     }
@@ -514,14 +521,13 @@ AlteracValley::AVNode::AVNode(AlteracValley* parent, AVNodeTemplate* tmpl, uint3
 
 AlteracValley::AVNode::~AVNode()
 {
-
 }
 
 void AlteracValley::AVNode::Assault(Player* plr)
 {
     // player assaulted the control point.
     // safety check
-    DLLLogDetail("AlteracValley : AVNode::Assault(%s) : entering", m_template->m_name);
+    DLLLogDetail("AlteracValley : AVNode::Assault({}) : entering", m_template->m_name);
     if (plr->isTeamAlliance() && (m_state == AV_NODE_STATE_ALLIANCE_ASSAULTING || m_state == AV_NODE_STATE_ALLIANCE_CONTROLLED))
         return;
 
@@ -562,14 +568,14 @@ void AlteracValley::AVNode::Assault(Player* plr)
     if (m_template->m_isGraveyard)
     {
         // send message
-        m_bg->sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE + plr->getTeam(), 0, "%s claims the %s! If left unchallenged, the %s will control it!", plr->getName().c_str(), m_template->m_name,
-            plr->isTeamHorde() ? "Horde" : "Alliance");
+        const uint8_t chatMsgType = static_cast<uint8_t>(CHAT_MSG_BG_EVENT_ALLIANCE) + static_cast<uint8_t>(plr->getTeam());
+        m_bg->sendChatMessage(chatMsgType, 0, "{} claims the {}! If left unchallenged, the {} will control it!", plr->getName(), m_template->m_name, plr->isTeamHorde() ? "Horde" : "Alliance");
 
         plr->m_bgScore.MiscData[BattlegroundDef::AV_GRAVEYARDS_ASSAULTED]++;
     }
     else
     {
-        m_bg->Herald("%s is under attack! If left unchecked the %s will destroy it!", m_template->m_name, plr->isTeamHorde() ? "Horde" : "Alliance");
+        m_bg->sendChatMessage(CHAT_MSG_MONSTER_YELL, 0, "{} is under attack! If left unchecked the {} will destroy it!", m_template->m_name, plr->isTeamHorde() ? "Horde" : "Alliance");
         plr->m_bgScore.MiscData[BattlegroundDef::AV_TOWERS_ASSAULTED]++;
     }
 }
@@ -577,13 +583,13 @@ void AlteracValley::AVNode::Assault(Player* plr)
 void AlteracValley::AVNode::Spawn()
 {
     // spawn control point (if we should have one)
-    DLLLogDetail("AlteracValley : AVNode::Spawn for %s, state = %u %s, old_state = %u %s", m_template->m_name, m_state, g_stateNames[m_state], m_lastState, g_stateNames[m_lastState]);
+    DLLLogDetail("AlteracValley : AVNode::Spawn for {}, state = {} {}, old_state = {} {}", m_template->m_name, m_state, g_stateNames[m_state], m_lastState, g_stateNames[m_lastState]);
     if (m_template->m_flagLocation.id[m_state] == 0)
     {
         // no flag should be spawned, despawn if one exists
         if (m_flag != nullptr)
         {
-            DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : Despawning main flag", m_template->m_name);
+            DLLLogDetail("AlteracValley : AVNode::Spawn({}) : Despawning main flag", m_template->m_name);
             m_flag->despawn(0, 0);
             m_flag = nullptr;
         }
@@ -592,11 +598,11 @@ void AlteracValley::AVNode::Spawn()
     {
         // spawn the flag.
         const AVGameObject* g = &m_template->m_flagLocation;
-        DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : Spawning main flag", m_template->m_name);
+        DLLLogDetail("AlteracValley : AVNode::Spawn({}) : Spawning main flag", m_template->m_name);
         if (m_flag == nullptr)
         {
             // initial spawn
-            m_flag = m_bg->spawnGameObject(g->id[m_state], LocationVector(g->x, g->y, g->z, g->o), 0, 0, 1.0f);
+            m_flag = m_bg->createGameObject(g->id[m_state], LocationVector(g->x, g->y, g->z, g->o), 0, 0, 1.0f);
             m_flag->SetFaction(g_gameObjectFactions[m_state]);
             m_flag->setAnimationProgress(100);
             m_flag->setDynamicFlags(GO_DYN_FLAG_INTERACTABLE);
@@ -610,7 +616,7 @@ void AlteracValley::AVNode::Spawn()
                 auto gameobject_info = sMySQLStore.getGameObjectProperties(g->id[m_state]);
                 m_flag->RemoveFromWorld(false);
                 m_flag->setEntry(g->id[m_state]);
-                m_flag->SetNewGuid(m_bg->getWorldMap()->generateGameobjectGuid());
+                m_bg->getWorldMap()->getSpawnManager().regenerateGameObjectGuid(m_flag, g->id[m_state]);
                 m_flag->SetGameObjectProperties(gameobject_info);
                 m_flag->setDisplayId(gameobject_info->display_id);
                 m_flag->setGoType(static_cast<uint8_t>(gameobject_info->type));
@@ -628,7 +634,7 @@ void AlteracValley::AVNode::Spawn()
         // no flag should be spawned, despawn if one exists
         if (m_aura != nullptr)
         {
-            DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : Despawning secondary flag", m_template->m_name);
+            DLLLogDetail("AlteracValley : AVNode::Spawn({}) : Despawning secondary flag", m_template->m_name);
             m_aura->despawn(0, 0);
             m_aura = nullptr;
         }
@@ -637,11 +643,11 @@ void AlteracValley::AVNode::Spawn()
     {
         // spawn the flag.
         const AVGameObject* g = &m_template->m_auraLocation;
-        DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : Spawning secondary flag", m_template->m_name);
+        DLLLogDetail("AlteracValley : AVNode::Spawn({}) : Spawning secondary flag", m_template->m_name);
         if (m_aura == nullptr)
         {
             // initial spawn
-            m_aura = m_bg->spawnGameObject(g->id[m_state], LocationVector(g->x, g->y, g->z, g->o), 0, 0, 3.0f);
+            m_aura = m_bg->createGameObject(g->id[m_state], LocationVector(g->x, g->y, g->z, g->o), 0, 0, 3.0f);
             m_aura->SetFaction(g_gameObjectFactions[m_state]);
             m_aura->setAnimationProgress(100);
             m_aura->setFlags(GO_FLAG_NONSELECTABLE);
@@ -656,7 +662,7 @@ void AlteracValley::AVNode::Spawn()
                 auto gameobject_info = sMySQLStore.getGameObjectProperties(g->id[m_state]);
                 m_aura->RemoveFromWorld(false);
                 m_aura->setEntry(g->id[m_state]);
-                m_aura->SetNewGuid(m_bg->getWorldMap()->generateGameobjectGuid());
+                m_bg->getWorldMap()->getSpawnManager().regenerateGameObjectGuid(m_aura, g->id[m_state]);
                 m_aura->SetGameObjectProperties(gameobject_info);
                 m_aura->setDisplayId(gameobject_info->display_id);
                 m_aura->setGoType(static_cast<uint8_t>(gameobject_info->type));
@@ -675,7 +681,7 @@ void AlteracValley::AVNode::Spawn()
         // no flag should be spawned, despawn if one exists
         if (m_glow != nullptr)
         {
-            DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : Despawning glow", m_template->m_name);
+            DLLLogDetail("AlteracValley : AVNode::Spawn({}) : Despawning glow", m_template->m_name);
             m_glow->despawn(0, 0);
             m_glow = nullptr;
         }
@@ -684,11 +690,11 @@ void AlteracValley::AVNode::Spawn()
     {
         // spawn the flag.
         const AVGameObject* g = &m_template->m_glowLocation;
-        DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : Spawning glow", m_template->m_name);
+        DLLLogDetail("AlteracValley : AVNode::Spawn({}) : Spawning glow", m_template->m_name);
         if (m_glow == nullptr)
         {
             // initial spawn
-            m_glow = m_bg->spawnGameObject(g->id[m_state], LocationVector(g->x, g->y, g->z, g->o), 0, 0, 1.0f);
+            m_glow = m_bg->createGameObject(g->id[m_state], LocationVector(g->x, g->y, g->z, g->o), 0, 0, 1.0f);
             m_glow->SetFaction(g_gameObjectFactions[m_state]);
             m_glow->setAnimationProgress(100);
             m_glow->setFlags(GO_FLAG_NONSELECTABLE);
@@ -707,7 +713,7 @@ void AlteracValley::AVNode::Spawn()
                 auto gameobject_info = sMySQLStore.getGameObjectProperties(g->id[m_state]);
                 m_glow->RemoveFromWorld(false);
                 m_glow->setEntry(g->id[m_state]);
-                m_glow->SetNewGuid(m_bg->getWorldMap()->generateGameobjectGuid());
+                m_bg->getWorldMap()->getSpawnManager().regenerateGameObjectGuid(m_glow, g->id[m_state]);
                 m_glow->SetGameObjectProperties(gameobject_info);
                 m_glow->setDisplayId(gameobject_info->display_id);
                 m_glow->setGoType(static_cast<uint8_t>(gameobject_info->type));
@@ -731,32 +737,9 @@ void AlteracValley::AVNode::Spawn()
     if (m_template->m_worldStateFields[m_state] != 0)
         m_bg->setWorldState(m_template->m_worldStateFields[m_state], 1);
 
-    // despawn/spawn guards
-    if (m_state == AV_NODE_STATE_ALLIANCE_CONTROLLED || m_state == AV_NODE_STATE_HORDE_CONTROLLED)
-    {
-        DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : despawning guards", m_template->m_name);
-        for (std::vector<Creature*>::iterator itr = m_guards.begin(); itr != m_guards.end(); ++itr)
-            (*itr)->Despawn(0, 0);
-
-        m_guards.clear();
-
-        // spawn guards if needed
-        const auto t = g_stateToGuardType[m_state];
-        if (t > 0 && t < 3 && m_template->m_guardId[t] != 0)
-        {
-            DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : spawning %u guards of %u", m_template->m_name, m_template->m_guardCount, m_template->m_guardId[t]);
-            for (uint32_t i = 0; i < m_template->m_guardCount; ++i)
-            {
-                float x = Util::getRandomInt(10) * cos(Util::getRandomFloat(6.28f)) + m_template->m_flagLocation.x;
-                float y = Util::getRandomInt(10) * cos(Util::getRandomFloat(6.28f)) + m_template->m_flagLocation.y;
-                float z = m_bg->getWorldMap()->getHeight(LocationVector(x, y, m_template->m_flagLocation.z));
-                m_guards.push_back(m_bg->spawnCreature(m_template->m_guardId[t], x, y, z, 0.0f));
-            }
-        }
-    }
-
+    // sch: spawn/despawn guards according to state (delegated to SpawnGuards)
     if (g_stateToGuardType[m_state] > 0)
-        SpawnGuards(g_stateToGuardType[m_state]);
+        SpawnGuards(static_cast<uint32_t>(g_stateToGuardType[m_state]));
 
     // spirit guides
     if (m_template->m_isGraveyard)
@@ -764,12 +747,12 @@ void AlteracValley::AVNode::Spawn()
         // should one be spawned
         if (m_spiritGuide != nullptr)
         {
-            DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : despawning spirit guide", m_template->m_name);
+            DLLLogDetail("AlteracValley : AVNode::Spawn({}) : despawning spirit guide", m_template->m_name);
             // move everyone in the revive queue to a different node
-            std::map<Creature*, std::set<uint32_t> >::iterator itr = m_bg->m_resurrectMap.find(m_spiritGuide);
+            std::map<Creature*, std::set<WoWGuid>>::iterator itr = m_bg->m_resurrectMap.find(m_spiritGuide);
             if (itr != m_bg->m_resurrectMap.end())
             {
-                for (std::set<uint32_t>::iterator it2 = itr->second.begin(); it2 != itr->second.end(); ++it2)
+                for (std::set<WoWGuid>::iterator it2 = itr->second.begin(); it2 != itr->second.end(); ++it2)
                 {
                     // repop him at a new GY
                     Player* plr_tmp = m_bg->getWorldMap()->getPlayer(*it2);
@@ -788,38 +771,73 @@ void AlteracValley::AVNode::Spawn()
 
         if (m_state == AV_NODE_STATE_ALLIANCE_CONTROLLED)
         {
-            DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : spawning spirit guide", m_template->m_name);
+            DLLLogDetail("AlteracValley : AVNode::Spawn({}) : spawning spirit guide", m_template->m_name);
 
             // spawn new spirit guide
             m_spiritGuide = m_bg->spawnSpiritGuide(m_template->m_graveyardLocation.x, m_template->m_graveyardLocation.y,
-                m_template->m_graveyardLocation.z, m_template->m_graveyardLocation.z, 0);
+                m_template->m_graveyardLocation.z, m_template->m_graveyardLocation.o, 0);
 
             // add
             m_bg->addSpiritGuide(m_spiritGuide);
         }
         else if (m_state == AV_NODE_STATE_HORDE_CONTROLLED)
         {
-            DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : spawning spirit guide", m_template->m_name);
+            DLLLogDetail("AlteracValley : AVNode::Spawn({}) : spawning spirit guide", m_template->m_name);
 
             // spawn new spirit guide
             m_spiritGuide = m_bg->spawnSpiritGuide(m_template->m_graveyardLocation.x, m_template->m_graveyardLocation.y,
-                m_template->m_graveyardLocation.z, m_template->m_graveyardLocation.z, 1);
+                m_template->m_graveyardLocation.z, m_template->m_graveyardLocation.o, 1);
 
             // add
             m_bg->addSpiritGuide(m_spiritGuide);
         }
     }
-    DLLLogDetail("AlteracValley : AVNode::Spawn(%s) : completed for state %u %s", m_template->m_name, m_state, g_stateNames[m_state]);
+    DLLLogDetail("AlteracValley : AVNode::Spawn({}) : completed for state {} {}", m_template->m_name, m_state, g_stateNames[m_state]);
 }
 
-void AlteracValley::AVNode::SpawnGuards(uint32_t /*x*/)
+void AlteracValley::AVNode::SpawnGuards(uint32_t guardType)
 {
-    DLLLogDetail("AlteracValley : AVNode::SpawnGuards(%s) : spawning %u guards", m_template->m_name, m_template->m_guardCount);
+    // sch: guardType is 1 for Alliance and 2 for Horde. Neutral and assault states
+    // must not call this method.
+    if (guardType < 1 || guardType > 2)
+        return;
+
+    // sch: remove guards belonging to the previous owner before creating the new set.
+    DLLLogDetail("AlteracValley : AVNode::SpawnGuards({}) : despawning {} guards", m_template->m_name, m_guards.size());
+    for (Creature* guard : m_guards)
+    {
+        if (guard != nullptr)
+            guard->Despawn(0, 0);
+    }
+    m_guards.clear();
+
+    const uint32_t guardEntry = m_template->m_guardId[guardType];
+    if (guardEntry == 0 || m_template->m_guardCount == 0)
+    {
+        DLLLogDetail("AlteracValley : AVNode::SpawnGuards({}) : no dynamic guards configured for team {}", m_template->m_name, guardType);
+        return;
+    }
+
+    DLLLogDetail("AlteracValley : AVNode::SpawnGuards({}) : spawning {} guards of entry {} for team {}", m_template->m_name, m_template->m_guardCount, guardEntry, guardType);
+
+    for (uint32_t i = 0; i < m_template->m_guardCount; ++i)
+    {
+        // uniform random angle + radius for circular distribution around flag
+        const float angle = Util::getRandomFloat(6.28318530718f); // 2*pi
+        const float radius = Util::getRandomFloat(10.0f); // up to 10 units
+        const float x = m_template->m_flagLocation.x + radius * cos(angle);
+        const float y = m_template->m_flagLocation.y + radius * sin(angle);
+        const float z = m_bg->getWorldMap()->getHeight(LocationVector(x, y, m_template->m_flagLocation.z));
+
+        Creature* guard = m_bg->spawnCreature(guardEntry, x, y, z, 0.0f);
+        if (guard != nullptr)
+            m_guards.push_back(guard);
+    }
 }
 
 void AlteracValley::AVNode::ChangeState(uint32_t new_state)
 {
-    DLLLogDetail("AlteracValley : AVNode::ChangeState(%s) : changing to state %u %s, old state was %u %s", m_template->m_name, new_state, g_stateNames[new_state], m_state, g_stateNames[m_state]);
+    DLLLogDetail("AlteracValley : AVNode::ChangeState({}) : changing to state {} {}, old state was {} {}", m_template->m_name, new_state, g_stateNames[new_state], m_state, g_stateNames[m_state]);
     m_lastState = m_state;
     m_state = new_state;
 
@@ -832,7 +850,7 @@ void AlteracValley::AVNode::Capture()
     if (m_destroyed)
         return;
 
-    DLLLogDetail("AlteracValley : AVNode::Capture(%s) : entering", m_template->m_name);
+    DLLLogDetail("AlteracValley : AVNode::Capture({}) : entering", m_template->m_name);
 
     // sooo easy
     sEventMgr.RemoveEvents(m_bg, EVENT_AV_CAPTURE_CP_0 + m_nodeId);
@@ -850,10 +868,10 @@ void AlteracValley::AVNode::Capture()
             const AVSpawnLocation* spi = g_fireLocations[m_nodeId];
             GameObject* go;
 
-            DLLLogDetail("AlteracValley : spawning fires at bunker %s", m_template->m_name);
+            DLLLogDetail("AlteracValley : spawning fires at bunker {}", m_template->m_name);
             while (spi->x != 0.0f)
             {
-                go = m_bg->spawnGameObject(AV_GAMEOBJECT_FIRE, LocationVector(spi->x, spi->y, spi->z, spi->o), 0, 35, 1.0f);
+                go = m_bg->createGameObject(AV_GAMEOBJECT_FIRE, LocationVector(spi->x, spi->y, spi->z, spi->o), 0, 35, 1.0f);
                 go->PushToWorld(m_bg->getWorldMap());
                 ++spi;
             }
@@ -870,7 +888,7 @@ void AlteracValley::AVNode::Capture()
             m_destroyed = true;
 
             // send message
-            m_bg->Herald("The %s has destroyed the %s.", (m_template->m_defaultState == AV_NODE_STATE_ALLIANCE_CONTROLLED) ? "Horde" : "Alliance", m_template->m_name);
+            m_bg->sendChatMessage(CHAT_MSG_MONSTER_YELL, 0, "The {} has destroyed the {}.", (m_template->m_defaultState == AV_NODE_STATE_ALLIANCE_CONTROLLED) ? "Horde" : "Alliance", m_template->m_name);
 
             if (m_template->m_defaultState == AV_NODE_STATE_ALLIANCE_CONTROLLED)
             {
@@ -880,6 +898,7 @@ void AlteracValley::AVNode::Capture()
                     if (!plr) continue;
 
                     HonorHandler::AddHonorPointsToPlayer(plr, 62);
+                    HonorHandler::AddBattlegroundObjectiveXp(plr, 3);
                 }
             }
             else if (m_template->m_defaultState == AV_NODE_STATE_HORDE_CONTROLLED)
@@ -890,6 +909,7 @@ void AlteracValley::AVNode::Capture()
                     if (!plr) continue;
 
                     HonorHandler::AddHonorPointsToPlayer(plr, 62);
+                    HonorHandler::AddBattlegroundObjectiveXp(plr, 3);
                 }
             }
 
@@ -922,13 +942,13 @@ void AlteracValley::AVNode::Capture()
         else
         {
             // saved the tower
-            m_bg->Herald("The %s has taken the %s.", (m_state == AV_NODE_STATE_ALLIANCE_CONTROLLED) ? "Alliance" : "Horde", m_template->m_name);
+            m_bg->sendChatMessage(CHAT_MSG_MONSTER_YELL, 0, "The {} has taken the {}.", (m_state == AV_NODE_STATE_ALLIANCE_CONTROLLED) ? "Alliance" : "Horde", m_template->m_name);
         }
     }
     else
     {
         // captured message
-        m_bg->Herald("The %s has taken the %s.", (m_state == AV_NODE_STATE_ALLIANCE_CONTROLLED) ? "Alliance" : "Horde", m_template->m_name);
+        m_bg->sendChatMessage(CHAT_MSG_MONSTER_YELL, 0, "The {} has taken the {}.", (m_state == AV_NODE_STATE_ALLIANCE_CONTROLLED) ? "Alliance" : "Horde", m_template->m_name);
     }
 }
 
@@ -974,17 +994,14 @@ bool AlteracValley::HookSlowLockOpen(GameObject* pGo, Player* pPlayer, Spell* /*
 
 void AlteracValley::HookFlagDrop(Player* /*plr*/, GameObject* /*obj*/)
 {
-
 }
 
 void AlteracValley::HookFlagStand(Player* /*plr*/, GameObject* /*obj*/)
 {
-
 }
 
 void AlteracValley::HookOnMount(Player* /*plr*/)
 {
-
 }
 
 void AlteracValley::HookOnAreaTrigger(Player* plr, uint32_t trigger)
@@ -1015,7 +1032,7 @@ void AlteracValley::HookOnAreaTrigger(Player* plr, uint32_t trigger)
             //unmount
             break;
         default:
-            DLLLogDetail("Encountered unhandled areatrigger id %u", trigger);
+            DLLLogDetail("Encountered unhandled areatrigger id {}", trigger);
             break;
     }
 }
@@ -1026,9 +1043,9 @@ bool AlteracValley::HookHandleRepop(Player* plr)
     float dt;
     LocationVector dest_pos;
     if (plr->isTeamHorde())
-        dest_pos.ChangeCoords({ -1433.550903f, -608.329529f, 51.149689f });
+        dest_pos.changeCoords({ -1433.550903f, -608.329529f, 51.149689f });
     else
-        dest_pos.ChangeCoords({ 876.434448f, -489.599579f, 96.517174f });
+        dest_pos.changeCoords({ 876.434448f, -489.599579f, 96.517174f });
 
     if (m_hasStarted)
     {
@@ -1042,11 +1059,11 @@ bool AlteracValley::HookHandleRepop(Player* plr)
             if ((plr->isTeamAlliance() && m_nodes[x]->m_state == AV_NODE_STATE_ALLIANCE_CONTROLLED) ||
                 (plr->isTeamHorde() && m_nodes[x]->m_state == AV_NODE_STATE_HORDE_CONTROLLED))
             {
-                dt = plr->GetPositionNC().Distance2DSq({ m_nodes[x]->m_template->m_graveyardLocation.x, m_nodes[x]->m_template->m_graveyardLocation.y });
+                dt = plr->GetPositionNC().distance2DSq({ m_nodes[x]->m_template->m_graveyardLocation.x, m_nodes[x]->m_template->m_graveyardLocation.y });
                 if (dt < dist)
                 {
                     // new one
-                    dest_pos.ChangeCoords({ m_nodes[x]->m_template->m_graveyardLocation.x, m_nodes[x]->m_template->m_graveyardLocation.y, m_nodes[x]->m_template->m_graveyardLocation.z });
+                    dest_pos.changeCoords({ m_nodes[x]->m_template->m_graveyardLocation.x, m_nodes[x]->m_template->m_graveyardLocation.y, m_nodes[x]->m_template->m_graveyardLocation.z });
                     dist = dt;
                 }
             }
@@ -1066,19 +1083,18 @@ void AlteracValley::HookOnHK(Player* plr)
 
 void AlteracValley::DropFlag(Player* /*plr*/)
 {
-
 }
 
 void AlteracValley::OnCreate()
 {
     // Alliance Gate
-    GameObject* gate = spawnGameObject(AV_GAMEOBJECT_GATE, LocationVector(780.487f, -493.024f, 99.9553f, 3.0976f), 32, 114, 3.000000f);
+    GameObject* gate = createGameObject(AV_GAMEOBJECT_GATE, LocationVector(780.487f, -493.024f, 99.9553f, 3.0976f), 32, 114, 3.000000f);
     gate->setLocalRotation(0.f, 0.f, 0.0129570f, -0.0602880f);
     gate->PushToWorld(m_mapMgr);
     m_gates.push_back(gate);
 
     // Horde gate
-    gate = spawnGameObject(AV_GAMEOBJECT_GATE, LocationVector(-1375.73f, -538.966f, 55.3006f, 0.791198f), 32, 114, 3.000000f);
+    gate = createGameObject(AV_GAMEOBJECT_GATE, LocationVector(-1375.73f, -538.966f, 55.3006f, 0.791198f), 32, 114, 3.000000f);
     gate->setLocalRotation(0.f, 0.f, 0.36f, 0.922766f);
     gate->PushToWorld(m_mapMgr);
     m_gates.push_back(gate);
@@ -1093,6 +1109,189 @@ void AlteracValley::OnCreate()
     // some captains
     spawnCreature(AV_NPC_CAPTAIN_BALINDA_STONEHEARTH, -57.368469f, -286.770966f, 15.564562f, 6.068771f);
     spawnCreature(AV_NPC_CAPTAIN_GALVANGAR, -537.177429f, -168.004944f, 57.008938f, 2.749793f);
+
+    struct AVLegacyCreatureSpawn
+    {
+        uint32_t entry;
+        float x, y, z, o;
+        uint32_t displayId;
+        uint32_t faction;
+    };
+
+    static constexpr AVLegacyCreatureSpawn legacyCreatureSpawns[] =
+    {
+        { 603, -1584.000000f, -402.081000f, 79.561300f, 3.404700f, 10792, 14 },
+        { 2344, -1300.000000f, -1193.690000f, 41.750000f, 3.980000f, 3763, 88 },
+        { 10696, -1232.000000f, -2572.910000f, 27.380000f, 5.220000f, 4137, 11 },
+        { 10981, -1139.000000f, -630.510000f, 60.340000f, 5.140000f, 10278, 1214 },
+        { 12122, -1380.000000f, -211.844000f, 99.370100f, 5.350040f, 10278, 1214 },
+        { 12127, 656.000000f, -22.392600f, 49.561800f, 3.359800f, 13253, 1216 },
+        { 12127, 717.000000f, -0.564321f, 50.621300f, 3.637490f, 13253, 1216 },
+        { 12127, 624.000000f, -232.804000f, 37.472700f, 0.151753f, 13253, 1216 },
+        { 12127, 637.000000f, -230.508000f, 37.508000f, 3.314790f, 13253, 1216 },
+        { 12127, 627.000000f, -272.228000f, 30.133600f, 4.895510f, 13253, 1216 },
+        { 12127, 660.000000f, -36.637900f, 49.548700f, 3.333930f, 13253, 1216 },
+        { 12127, 646.000000f, -102.444000f, 49.582000f, 2.967780f, 13253, 1216 },
+        { 12127, 647.000000f, -108.819000f, 49.575400f, 2.847640f, 13253, 1216 },
+        { 12127, 723.000000f, -21.537100f, 50.621300f, 3.471030f, 13253, 1216 },
+        { 12127, 645.000000f, -270.983000f, 30.132900f, 4.854660f, 13253, 1216 },
+        { 12127, 618.000000f, -191.652000f, 38.715000f, 0.171264f, 13253, 1216 },
+        { 13080, 874.000000f, -347.491000f, 65.300100f, 3.489520f, 13311, 1216 },
+        { 13082, 933.000000f, -361.370000f, 66.145100f, 2.377400f, 4016, 32 },
+        { 13446, -157.000000f, -437.912000f, 33.279600f, 4.656720f, 13662, 1216 },
+        { 14284, 817.000000f, -490.789000f, 100.416000f, 5.150740f, 14322, 1216 },
+        { 14284, 930.000000f, -521.183000f, 93.683400f, 2.803640f, 14322, 1216 },
+        { 14284, 867.000000f, -508.146000f, 96.523500f, 2.815420f, 14322, 1216 },
+        { 14285, -877.000000f, -558.075000f, 57.135700f, 1.697720f, 14320, 1214 },
+        { 14285, -878.000000f, -535.248000f, 55.011700f, 2.675540f, 14320, 1214 },
+        { 14285, -889.000000f, -543.776000f, 55.660400f, 1.843020f, 14320, 1214 },
+        { 14285, -872.000000f, -548.455000f, 57.472200f, 3.001480f, 14320, 1214 },
+        { 22760, -1207.000000f, -253.251000f, 72.636900f, 5.662720f, 13402, 35 },
+        { 13331, 704.394000f, -38.076000f, 50.620100f, 1.888830f, 13258, 1216 },
+        { 14284, 778.840000f, -496.352000f, 100.050000f, 2.887840f, 14322, 1216 },
+        { 14284, 935.655000f, -506.179000f, 93.970500f, 6.007430f, 14324, 1216 },
+        { 14284, 927.280000f, -512.103000f, 93.556200f, 4.627480f, 14324, 1216 },
+        { 10990, 373.362000f, -211.642000f, -27.320900f, 2.963220f, 13340, 1216 },
+        { 13676, 597.492000f, 2.920820f, 41.995500f, 5.130910f, 13340, 32 },
+        { 13676, 592.818000f, 0.386293f, 41.995500f, 5.818140f, 13340, 32 },
+        { 13676, 593.909000f, -5.105330f, 41.995500f, 0.320360f, 13340, 32 },
+        { 13676, 603.449000f, 4.280150f, 41.995500f, 4.180590f, 13340, 32 },
+        { 13576, 659.224000f, -287.451000f, 29.987100f, 2.935740f, 13709, 1216 },
+        { 13576, 660.876000f, -290.322000f, 30.046100f, 2.814000f, 13709, 1216 },
+        { 11604, -875.396000f, -110.514000f, 65.379500f, 6.162960f, 371, 14 },
+        { 14285, -759.694000f, -672.978000f, 52.479700f, 4.004660f, 14321, 1214 },
+        { 13439, -1196.740000f, -316.610000f, 57.127300f, 4.895320f, 13472, 1216 },
+        { 13437, -1305.460000f, -277.686000f, 107.577000f, 0.649455f, 13470, 1216 },
+        { 11605, -877.606000f, -118.166000f, 65.054100f, 0.544185f, 371, 14 },
+        { 13086, -823.941000f, -63.064800f, 72.051400f, 3.194900f, 13298, 1216 },
+        { 11603, -864.691000f, -119.627000f, 64.923000f, 2.663980f, 371, 14 },
+        { 11677, -875.337000f, -116.294000f, 65.008300f, 5.738820f, 371, 14 },
+        { 13419, -224.724000f, -336.261000f, 9.411460f, 2.766090f, 14884, 79 },
+        { 13327, -132.195000f, -339.019000f, 10.876200f, 2.707170f, 13229, 11 },
+        { 13327, -124.359000f, -321.222000f, 11.315800f, 2.715020f, 13229, 11 },
+        { 13327, -133.022000f, -344.395000f, 10.672600f, 2.872100f, 13229, 11 },
+        { 13327, -115.117000f, -334.872000f, 11.023100f, 2.954570f, 13229, 11 },
+        { 13326, -269.568000f, -403.440000f, 18.215200f, 1.678290f, 13263, 1216 },
+        { 13326, -252.892000f, -412.017000f, 17.675400f, 1.894280f, 13263, 1216 },
+        { 13326, -163.655000f, -443.332000f, 40.403400f, 2.411860f, 13262, 1216 },
+        { 13326, -258.208000f, -417.328000f, 17.594400f, 1.944550f, 13262, 1216 },
+        { 13335, 199.835000f, -366.418000f, 56.391500f, 3.154050f, 13270, 32 },
+        { 13335, 202.744000f, -376.652000f, 56.391500f, 3.790220f, 13270, 32 },
+        { 13325, 82.357000f, -401.931000f, 46.859000f, 1.814940f, 13266, 55 },
+        { 13325, 76.453700f, -404.947000f, 46.693100f, 1.983800f, 13266, 55 },
+        { 13325, 79.196800f, -411.959000f, 48.849500f, 1.583250f, 13266, 55 },
+        { 13428, -345.407000f, -223.561000f, 12.031100f, 6.107090f, 13365, 29 },
+        { 13428, -340.612000f, -209.647000f, 11.959100f, 5.773300f, 13365, 29 },
+        { 13428, -349.338000f, -212.912000f, 11.994400f, 5.828270f, 13365, 29 },
+        { 12052, -380.283000f, -350.126000f, 17.561800f, 0.067366f, 12081, 1214 },
+        { 12052, -389.900000f, -338.912000f, 17.516500f, 0.291204f, 12081, 1214 },
+        { 12052, -373.829000f, -338.162000f, 17.912300f, 0.444356f, 12081, 1214 },
+        { 12052, -387.005000f, -356.491000f, 17.575800f, 6.232740f, 12081, 1214 },
+        { 12052, -578.767000f, -269.987000f, 74.945100f, 4.991810f, 12081, 1214 },
+        { 13140, -567.432000f, -267.254000f, 74.977400f, 5.466980f, 13462, 1214 },
+        { 12052, -611.611000f, -393.206000f, 60.844100f, 2.277540f, 12081, 1214 },
+        { 12052, -615.997000f, -399.060000f, 60.457700f, 3.365320f, 12081, 1214 },
+        { 12052, -610.651000f, -402.909000f, 60.374900f, 4.947900f, 12081, 1214 },
+        { 12052, -738.124000f, -384.589000f, 76.486200f, 0.321898f, 12081, 1214 },
+        { 12052, -748.118000f, -395.505000f, 76.629400f, 5.968910f, 12081, 1214 },
+        { 12052, -759.633000f, -357.885000f, 90.872000f, 0.467193f, 12081, 1214 },
+        { 12052, -737.483000f, -318.905000f, 70.053800f, 6.212380f, 12081, 1214 },
+        { 12052, -747.103000f, -322.058000f, 70.020700f, 5.949270f, 12081, 1214 },
+        { 13796, -849.603000f, -92.855300f, 68.506500f, 4.272440f, 1141, 32 },
+        { 13796, 876.882000f, -444.261000f, 54.612200f, 2.540640f, 1141, 32 },
+        { 13778, -160.034000f, -459.994000f, 40.384600f, 1.279290f, 1141, 1216 },
+        { 13778, -574.742000f, -260.625000f, 75.008700f, 5.567580f, 1141, 1214 },
+        { 14029, -1307.270000f, -277.884000f, 107.553000f, 0.769577f, 7804, 32 },
+        { 14030, 574.656000f, -36.096500f, 37.721500f, 4.220610f, 7804, 32 },
+        { 14031, -1196.900000f, -313.479000f, 57.557200f, 4.927470f, 7804, 32 },
+        { 13256, -317.917000f, -209.097000f, 16.859200f, 5.840120f, 13174, 1214 },
+        { 13179, 147.607000f, -328.224000f, 56.387100f, 4.526170f, 13473, 1214 },
+        { 14026, 148.097000f, -326.244000f, 57.308700f, 4.414640f, 7804, 32 },
+        { 14028, 366.901000f, -518.782000f, 71.808100f, 1.510250f, 7804, 32 },
+        { 14027, -1342.070000f, -332.718000f, 91.201500f, 1.086140f, 7804, 32 },
+    };
+
+    for (const auto& spawn : legacyCreatureSpawns)
+    {
+        Creature* creature = spawnCreature(spawn.entry, spawn.x, spawn.y, spawn.z, spawn.o);
+        if (creature == nullptr)
+            continue;
+
+        if (spawn.displayId != 0)
+            creature->setDisplayId(spawn.displayId);
+        if (spawn.faction != 0)
+            creature->setFaction(spawn.faction);
+    }
+
+    struct AVLegacyGameObjectSpawn
+    {
+        uint32_t entry;
+        float x, y, z, o;
+        float rotation0, rotation1, rotation2, rotation3;
+        float scale;
+    };
+
+    static constexpr AVLegacyGameObjectSpawn legacyGameObjectSpawns[] =
+    {
+        { 24746, 649.424000f, -59.096400f, 41.657200f, 3.701610f, 0.000000f, 0.000000f, 0.961053f, -0.276363f, 1.000000f },
+        { 1748, 645.943000f, -57.247300f, 41.761300f, 3.608110f, 0.000000f, 0.000000f, 0.972919f, -0.231147f, 1.000000f },
+        { 1748, -1252.930000f, -317.127000f, 62.611800f, 0.303152f, 0.000000f, 0.000000f, 0.150996f, 0.988534f, 1.000000f },
+        { 34571, -1250.220000f, -310.042000f, 63.052500f, 4.846680f, 0.000000f, 0.000000f, 0.658069f, -0.752957f, 1.000000f },
+        { 32882, -1279.840000f, -219.751000f, 72.584200f, 5.745960f, 0.000000f, 0.000000f, 0.265394f, -0.964140f, 1.000000f },
+        { 110233, -1286.210000f, -184.348000f, 72.068400f, 1.469460f, 0.000000f, 0.000000f, 0.670387f, 0.742011f, 1.000000f },
+        { 110233, -743.145000f, -397.896000f, 76.483400f, 5.655630f, 0.000000f, 0.000000f, 0.308654f, -0.951174f, 1.000000f },
+        { 3817, 30.672700f, -428.376000f, 41.373100f, 4.290620f, 0.000000f, 0.000000f, 0.839456f, -0.543428f, 1.000000f },
+        { 3817, 50.550800f, -421.329000f, 44.708200f, 2.619290f, 0.000000f, 0.000000f, 0.966094f, 0.258192f, 1.000000f },
+        { 178806, 642.578000f, -54.715500f, 41.912400f, 1.295900f, 0.000000f, 0.000000f, 0.603554f, 0.797322f, 1.000000f },
+        { 178806, 643.681000f, -55.015200f, 41.886000f, 1.543300f, 0.000000f, 0.000000f, 0.697320f, 0.716760f, 1.000000f },
+        { 178806, 643.391000f, -55.823000f, 41.727400f, 1.398000f, 0.000000f, 0.000000f, 0.643454f, 0.765485f, 1.000000f },
+        { 178806, 642.127000f, -55.856400f, 41.818400f, 1.416070f, 0.000000f, 0.000000f, 0.650342f, 0.759642f, 1.000000f },
+        { 178806, 642.516000f, -54.735500f, 42.176900f, 1.341460f, 0.000000f, 0.000000f, 0.621556f, 0.783370f, 1.000000f },
+        { 178940, -202.558000f, -112.577000f, 78.489100f, 1.676840f, 0.000000f, 0.000000f, 0.743587f, 0.668639f, 1.000000f },
+        { 178943, -611.907000f, -396.359000f, 60.850800f, 3.521720f, 0.000000f, 0.000000f, 0.981992f, -0.188923f, 1.000000f },
+        { 178909, -1258.700000f, -321.584000f, 62.271600f, 2.164550f, 0.000000f, 0.000000f, 0.883027f, 0.469322f, 1.000000f },
+        { 178909, -1261.080000f, -323.418000f, 62.644500f, 3.829590f, 0.000000f, 0.000000f, 0.941413f, -0.337255f, 1.000000f },
+        { 178909, -1258.720000f, -321.517000f, 63.397200f, 0.676218f, 0.000000f, 0.000000f, 0.331704f, 0.943384f, 1.000000f },
+        { 178909, -1260.560000f, -319.483000f, 62.760500f, 2.254870f, 0.000000f, 0.000000f, 0.903315f, 0.428979f, 1.000000f },
+        { 178909, -1260.940000f, -323.323000f, 63.770200f, 5.239370f, 0.000000f, 0.000000f, 0.498533f, -0.866871f, 1.000000f },
+        { 179024, 50.190400f, -11.486700f, -4.096220f, 1.935860f, 0.000000f, 0.000000f, 0.823714f, 0.567005f, 1.000000f },
+        { 179025, -1552.930000f, -360.928000f, 66.939700f, 3.710860f, 0.000000f, 0.000000f, 0.959765f, -0.280804f, 1.000000f },
+        { 178785, 827.600000f, -323.704000f, 64.039500f, 0.650982f, 0.000000f, 0.000000f, 0.319774f, 0.947494f, 1.000000f },
+        { 178785, 943.377000f, -385.359000f, 64.167400f, 1.188970f, 0.000000f, 0.000000f, 0.560083f, 0.828436f, 1.000000f },
+        { 178785, 929.363000f, -369.254000f, 66.357800f, 2.084330f, 0.000000f, 0.000000f, 0.863498f, 0.504352f, 1.000000f },
+        { 178785, 898.573000f, -473.403000f, 59.143000f, 3.886820f, 0.000000f, 0.000000f, 0.931379f, -0.364052f, 1.000000f },
+        { 178785, 875.341000f, -414.489000f, 52.872400f, 1.644510f, 0.000000f, 0.000000f, 0.732682f, 0.680571f, 1.000000f },
+        { 178785, 854.192000f, -438.814000f, 49.954800f, 3.529470f, 0.000000f, 0.000000f, 0.981253f, -0.192725f, 1.000000f },
+        { 178785, 887.427000f, -441.768000f, 54.667800f, 5.983840f, 0.000000f, 0.000000f, 0.149114f, -0.988820f, 1.000000f },
+        { 178785, 811.868000f, -461.475000f, 48.019000f, 2.162880f, 0.000000f, 0.000000f, 0.882635f, 0.470059f, 1.000000f },
+        { 178785, 859.797000f, -366.986000f, 47.349900f, 0.175818f, 0.000000f, 0.000000f, 0.087796f, 0.996139f, 1.000000f },
+        { 178785, 810.505000f, -325.827000f, 52.542400f, 0.596006f, 0.000000f, 0.000000f, 0.293612f, 0.955925f, 1.000000f },
+        { 178785, 955.496000f, -439.145000f, 55.323400f, 1.008340f, 0.000000f, 0.000000f, 0.483081f, 0.875576f, 1.000000f },
+        { 178784, -943.177000f, -183.263000f, 64.079900f, 0.572443f, 0.000000f, 0.000000f, 0.282329f, 0.959318f, 1.000000f },
+        { 178784, -923.619000f, -126.165000f, 61.250400f, 1.734830f, 0.000000f, 0.000000f, 0.762661f, 0.646798f, 1.000000f },
+        { 178784, -855.476000f, -85.696100f, 68.542900f, 1.247890f, 0.000000f, 0.000000f, 0.584240f, 0.811581f, 1.000000f },
+        { 178784, -850.528000f, -119.829000f, 64.071300f, 5.426210f, 0.000000f, 0.000000f, 0.415498f, -0.909594f, 1.000000f },
+        { 178784, -823.771000f, -67.550000f, 72.643000f, 5.952420f, 0.000000f, 0.000000f, 0.164629f, -0.986356f, 1.000000f },
+        { 178784, -853.288000f, -23.480600f, 70.558300f, 5.767860f, 0.000000f, 0.000000f, 0.254822f, -0.966988f, 1.000000f },
+        { 178784, -932.640000f, -58.001000f, 80.072600f, 3.592300f, 0.000000f, 0.000000f, 0.974715f, -0.223453f, 1.000000f },
+        { 178784, -962.343000f, -168.729000f, 77.651000f, 3.529480f, 0.000000f, 0.000000f, 0.981252f, -0.192731f, 1.000000f },
+        { 178784, -887.882000f, -110.300000f, 76.155300f, 0.164038f, 0.000000f, 0.000000f, 0.081927f, 0.996638f, 1.000000f },
+        { 178784, -916.790000f, -148.447000f, 76.900700f, 3.254580f, 0.000000f, 0.000000f, 0.998405f, -0.056466f, 1.000000f },
+        { 178784, -869.515000f, -19.012100f, 69.240100f, 3.211390f, 0.000000f, 0.000000f, 0.999391f, -0.034890f, 1.000000f },
+        { 178784, -820.736000f, -155.585000f, 61.904000f, 4.593690f, 0.000000f, 0.000000f, 0.747804f, -0.663920f, 1.000000f },
+        { 178664, 497.861000f, -521.355000f, 67.600000f, 3.200430f, 0.000000f, 0.000000f, 0.999567f, -0.029412f, 1.000000f },
+        { 178665, -509.600000f, -359.731000f, 31.800000f, 1.206290f, 0.000000f, 0.000000f, 0.567234f, 0.823557f, 1.000000f },
+    };
+
+    for (const auto& spawn : legacyGameObjectSpawns)
+    {
+        GameObject* gameObject = createGameObject(spawn.entry, LocationVector(spawn.x, spawn.y, spawn.z, spawn.o), 0, 0, spawn.scale);
+        if (gameObject == nullptr)
+            continue;
+
+        gameObject->setLocalRotation(spawn.rotation0, spawn.rotation1, spawn.rotation2, spawn.rotation3);
+        gameObject->PushToWorld(m_mapMgr);
+    }
 
     // home spirit guides
     addSpiritGuide(spawnSpiritGuide(876.434448f, -489.599579f, 96.517174f, 0.0f, 0));
@@ -1160,21 +1359,19 @@ void AlteracValley::HookOnPlayerDeath(Player* plr)
 
 void AlteracValley::AddReinforcements(uint32_t teamId, uint32_t amt)
 {
-    if (((int32_t)(m_reinforcements[teamId] + amt)) > AV_NUM_REINFORCEMENTS)
-        m_reinforcements[teamId] = AV_NUM_REINFORCEMENTS;
-    else
-        m_reinforcements[teamId] += amt;
+    if (teamId > TEAM_HORDE || amt == 0 || hasEnded())
+        return;
 
+    m_reinforcements[teamId] = std::min(m_reinforcements[teamId] + amt, static_cast<uint32_t>(AV_NUM_REINFORCEMENTS));
     setWorldState(WORLDSTATE_AV_ALLIANCE_SCORE + teamId, m_reinforcements[teamId]);
 }
 
 void AlteracValley::RemoveReinforcements(uint32_t teamId, uint32_t amt)
 {
-    if (((int32_t)(m_reinforcements[teamId] - amt)) < 0)
-        m_reinforcements[teamId] = 0;
-    else
-        m_reinforcements[teamId] -= amt;
+    if (teamId > TEAM_HORDE || amt == 0 || hasEnded())
+        return;
 
+    m_reinforcements[teamId] = amt >= m_reinforcements[teamId] ? 0 : m_reinforcements[teamId] - amt;
     setWorldState(WORLDSTATE_AV_ALLIANCE_SCORE + teamId, m_reinforcements[teamId]);
 
     // We've lost. :(
@@ -1193,15 +1390,40 @@ void AlteracValley::HookOnPlayerKill(Player* plr, Player* pVictim)
     }
 }
 
-void AlteracValley::HookOnUnitKill(Player* /*plr*/, Unit* pVictim)
+void AlteracValley::HookOnUnitKill(Player* plr, Unit* pVictim)
 {
-    if (pVictim->isPlayer())
+    if (pVictim == nullptr || pVictim->isPlayer())
         return;
+
+    // Mine bosses are neutral database spawns. Killing one transfers the mine
+    // directly to the killer's faction; mines do not use the four-minute flag timer.
+    if (plr != nullptr)
+    {
+        uint32_t mineNode = AV_NUM_CONTROL_POINTS;
+        if (m_nodes[AV_CONTROL_POINT_COLDTOOTH_MINE] != nullptr &&
+            pVictim->getEntry() == m_nodes[AV_CONTROL_POINT_COLDTOOTH_MINE]->m_template->m_bossId[2])
+            mineNode = AV_CONTROL_POINT_COLDTOOTH_MINE;
+        else if (m_nodes[AV_CONTROL_POINT_IRONDEEP_MINE] != nullptr &&
+            pVictim->getEntry() == m_nodes[AV_CONTROL_POINT_IRONDEEP_MINE]->m_template->m_bossId[2])
+            mineNode = AV_CONTROL_POINT_IRONDEEP_MINE;
+
+        if (mineNode < AV_NUM_CONTROL_POINTS && m_nodes[mineNode] != nullptr)
+        {
+            AVNode* mine = m_nodes[mineNode];
+            const uint32_t newState = plr->isTeamAlliance() ? AV_NODE_STATE_ALLIANCE_CONTROLLED : AV_NODE_STATE_HORDE_CONTROLLED;
+            if (mine->m_state != newState)
+            {
+                mine->ChangeState(newState);
+                sendChatMessage(CHAT_MSG_MONSTER_YELL, 0, "The {} has taken control of {} Mine!",
+                    plr->isTeamAlliance() ? "Alliance" : "Horde", mineNode == AV_CONTROL_POINT_COLDTOOTH_MINE ? "Coldtooth" : "Irondeep");
+            }
+        }
+    }
 
     Player* plr2;
     if (pVictim->getEntry() == AV_NPC_GENERAL_VANNDAR_STORMPIKE)
     {
-        Herald("The Stormpike General is dead!");
+        sendChatMessage(CHAT_MSG_MONSTER_YELL, 0, "The Stormpike General is dead!");
         RemoveReinforcements(0, AV_NUM_REINFORCEMENTS);
 
         for (std::set<Player*>::iterator itx = m_players[1].begin(); itx != m_players[1].end(); ++itx)
@@ -1210,11 +1432,12 @@ void AlteracValley::HookOnUnitKill(Player* /*plr*/, Unit* pVictim)
             if (!plr2) continue;
 
             HonorHandler::AddHonorPointsToPlayer(plr2, 62);
+            HonorHandler::AddBattlegroundObjectiveXp(plr2, 4);
         }
     }
     else if (pVictim->getEntry() == AV_NPC_GENERAL_DREK_THAR)
     {
-        Herald("The Frostwolf General is dead!");
+        sendChatMessage(CHAT_MSG_MONSTER_YELL, 0, "Frostwolf General is dead!");
         RemoveReinforcements(1, AV_NUM_REINFORCEMENTS);
 
         for (std::set<Player*>::iterator itx = m_players[0].begin(); itx != m_players[0].end(); ++itx)
@@ -1223,6 +1446,7 @@ void AlteracValley::HookOnUnitKill(Player* /*plr*/, Unit* pVictim)
             if (!plr2) continue;
 
             HonorHandler::AddHonorPointsToPlayer(plr2, AV_HONOR_ON_KILL_BOSS);
+            HonorHandler::AddBattlegroundObjectiveXp(plr2, 4);
         }
     }
     else if (pVictim->getEntry() == AV_NPC_CAPTAIN_GALVANGAR)
@@ -1234,6 +1458,7 @@ void AlteracValley::HookOnUnitKill(Player* /*plr*/, Unit* pVictim)
             if (!plr2) continue;
 
             HonorHandler::AddHonorPointsToPlayer(plr2, AV_HONOR_ON_KILL_BOSS);
+            HonorHandler::AddBattlegroundObjectiveXp(plr2, 3);
         }
     }
     else if (pVictim->getEntry() == AV_NPC_CAPTAIN_BALINDA_STONEHEARTH)
@@ -1245,6 +1470,7 @@ void AlteracValley::HookOnUnitKill(Player* /*plr*/, Unit* pVictim)
             if (!plr2) continue;
 
             HonorHandler::AddHonorPointsToPlayer(plr2, AV_HONOR_ON_KILL_BOSS);
+            HonorHandler::AddBattlegroundObjectiveXp(plr2, 3);
         }
     }
 }
@@ -1275,19 +1501,19 @@ const static AVLoot g_avLoot[] =
     // Alliance Loot
 
     // Stormpike Soldier's Blood
-    { 17306, 0, 100.0f, 1, 1 },     
+    { 17306, 0, 100.0f, 1, 1 },
     // Stormpike Soldier's Meat
     { 17326, 0, 80.0, 1, 1 },
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Horde Loot
-    
+
     // Crystal Cluster
     { 17423, 1, 50.0f, 1, 1 },
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Global loot
-    
+
     // Armor Scrap
     { 17422, -1, 100.0f, 1, 5 },
     // EOF
@@ -1296,52 +1522,88 @@ const static AVLoot g_avLoot[] =
 
 void AlteracValley::HookGenerateLoot(Player* plr, Object* pCorpse)
 {
-    const AVLoot* loot_ptr = &g_avLoot[0];
-    while (loot_ptr->ItemId != 0)
+    auto* corpse = dynamic_cast<Corpse*>(pCorpse);
+    if (!corpse)
+        return;
+
+    const AVLoot* lootPtr = &g_avLoot[0];
+    while (lootPtr->ItemId != 0)
     {
-        if (loot_ptr->Faction == -1 || loot_ptr->Faction == static_cast<int8_t>(plr->getTeam()))
+        if (lootPtr->Faction == -1 || lootPtr->Faction == static_cast<int8_t>(plr->getTeam()))
         {
-            if (Util::checkChance(loot_ptr->Chance * worldConfig.getFloatRate(RATE_DROP0)))
+            if (Util::checkChance(lootPtr->Chance * worldConfig.getFloatRate(RATE_DROP0)))
             {
-                LootItem li;
-                ItemProperties const* pProto = sMySQLStore.getItemProperties(loot_ptr->ItemId);
-                if (pProto != nullptr)
+                if (const auto* itemProto = sMySQLStore.getItemProperties(lootPtr->ItemId))
                 {
-                    li.is_ffa = 0;
-                    li.itemproto = pProto;
-                    if (loot_ptr->MinCount != loot_ptr->MaxCount)
-                        li.count = Util::getRandomUInt(loot_ptr->MaxCount - loot_ptr->MinCount) + loot_ptr->MinCount;
+                    LootItem lootItem;
+                    lootItem.is_ffa = false;
+                    lootItem.itemproto = itemProto;
+                    if (lootPtr->MinCount != lootPtr->MaxCount)
+                    {
+                        const uint32_t range = lootPtr->MaxCount - lootPtr->MinCount + 1;
+                        lootItem.count = static_cast<decltype(lootItem.count)>(Util::getRandomUInt(range) + lootPtr->MinCount);
+                    }
                     else
-                        li.count = loot_ptr->MinCount;
+                    {
+                        lootItem.count = static_cast<decltype(lootItem.count)>(lootPtr->MinCount);
+                    }
 
-                    li.iRandomProperty = nullptr;
-                    li.iRandomSuffix = nullptr;
-                    li.roll = nullptr;
+                    lootItem.iRandomProperty = nullptr;
+                    lootItem.iRandomSuffix = nullptr;
+                    lootItem.roll = nullptr;
 
-                    // push to vector
-                    static_cast<Corpse*>(pCorpse)->loot.items.push_back(std::move(li));
+                    corpse->loot.items.push_back(std::move(lootItem));
                 }
             }
         }
 
-        ++loot_ptr;
+        ++lootPtr;
     }
 
     // add some money
-    float gold = ((plr->getLevel() / 2.5f) + 1.0f) * 100.0f;            // fix this later
+    float gold = ((plr->getLevel() / 2.5f) + 1.0f) * 100.0f; // TODO: fix this later
     gold *= worldConfig.getFloatRate(RATE_MONEY);
 
     // set it
-    static_cast<Corpse*>(pCorpse)->loot.gold = Util::float2int32(gold);
+    corpse->loot.gold = Util::float2int32(gold);
 }
 
 void AlteracValley::EventUpdateResources()
 {
-    /*    for(uint32_t i = 0; i < 2; i++)
+    if (!m_hasStarted || hasEnded())
+        return;
+
+    // each controlled mine grants reinforcements to its owner once per interval.
+    static constexpr uint32_t mineNodes[] =
+    {
+        AV_CONTROL_POINT_COLDTOOTH_MINE,
+        AV_CONTROL_POINT_IRONDEEP_MINE
+    };
+
+    for (const uint32_t nodeId : mineNodes)
+    {
+        if (m_nodes[nodeId] == nullptr)
+            continue;
+
+        switch (m_nodes[nodeId]->m_state)
         {
-            AddReinforcements( i, m_mineControl[i] );
+            case AV_NODE_STATE_ALLIANCE_CONTROLLED:
+                AddReinforcements(TEAM_ALLIANCE, AV_ADD_POINTS_ON_CONTROLLED_MINE);
+                break;
+            case AV_NODE_STATE_HORDE_CONTROLLED:
+                AddReinforcements(TEAM_HORDE, AV_ADD_POINTS_ON_CONTROLLED_MINE);
+                break;
+            default:
+                break;
         }
-        sEventMgr.AddEvent(this, &AlteracValley::EventUpdateResources, EVENT_BATTLEGROUND_RESOURCEUPDATE, 45000, 0, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);*/
+
+        if (hasEnded())
+            return;
+    }
+
+    // the event is scheduled as a one-shot in OnStart, so schedule the next tick here.
+    if (!hasEnded())
+        sEventMgr.AddEvent(this, &AlteracValley::EventUpdateResources, EVENT_BATTLEGROUND_RESOURCEUPDATE, AV_REINFORCEMENT_ADD_INTERVAL, 0, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
 }
 
 void AlteracValley::EventAssaultControlPoint(uint32_t x)
@@ -1355,18 +1617,6 @@ bool AlteracValley::HandleFinishBattlegroundRewardCalculation(PlayerTeam winning
     castSpellOnTeam(winningTeam, 69160);
     castSpellOnTeam(winningTeam, 69501);
     return true;
-}
-
-void AlteracValley::Herald(const char* format, ...)
-{
-    char msgbuf[100];
-    va_list ap;
-
-    va_start(ap, format);
-    vsnprintf(msgbuf, 100, format, ap);
-    va_end(ap);
-
-    distributePacketToAll(AscEmu::Packets::SmsgMessageChat(CHAT_MSG_MONSTER_YELL, LANG_UNIVERSAL, 0, msgbuf, 0, "Herald").serialise().get());
 }
 
 void AlteracValley::HookOnFlagDrop(Player* /*plr*/)

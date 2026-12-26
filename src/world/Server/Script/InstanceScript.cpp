@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -20,9 +20,13 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/EventMgr.h"
 #include "Server/World.h"
+#include "Server/Packets/SmsgPlayMusic.h"
 #include "Server/Packets/SmsgUpdateInstanceEncounterUnit.h"
+#include "Server/PacketBroadcast.hpp"
 #include "Storage/MySQLDataStore.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
+
+using namespace AscEmu::Packets;
 
 InstanceScript::InstanceScript(WorldMap* pMapMgr) : mInstance(pMapMgr)
 {
@@ -30,7 +34,11 @@ InstanceScript::InstanceScript(WorldMap* pMapMgr) : mInstance(pMapMgr)
     registerUpdateEvent();
 }
 
-#if VERSION_STRING > TBC
+bool InstanceScript::arePhasesLinked(Object const* objectA, Object const* objectB) const
+{
+    return (objectA->GetPhase() & objectB->GetPhase()) != 0;
+}
+
 // Update Achievement Criteria for all players in instance
 void InstanceScript::updateAchievementCriteria(AchievementCriteriaTypes type, uint32_t miscValue1 /*= 0*/, uint32_t miscValue2 /*= 0*/, Unit* unit /*= nullptr*/)
 {
@@ -41,13 +49,11 @@ void InstanceScript::updateAchievementCriteria(AchievementCriteriaTypes type, ui
         if (Player* player = itr.second)
             player->updateAchievementCriteria(type, miscValue1, miscValue2, 0, unit);
 }
-#endif
 
 void InstanceScript::setZoneMusic(uint32_t zoneId, uint32_t musicId)
 {
-    WorldPacket data(SMSG_PLAY_MUSIC, 4);
-    data << uint32_t(musicId);
-    sWorld.sendZoneMessage(&data, zoneId);
+    SmsgPlayMusic managedPacket(musicId);
+    PacketBroadcast::sendFromZone(sWorld, managedPacket, zoneId);
 }
 
 WorldMap* InstanceScript::getWorldMap() { return mInstance; }
@@ -97,6 +103,7 @@ void InstanceScript::setupObjectData(ObjectData const* data, ObjectInfoMap& obje
         ++data;
     }
 }
+
 void InstanceScript::addObject(Object* obj)
 {
     WoWGuid guid = obj->getGuid();
@@ -105,13 +112,13 @@ void InstanceScript::addObject(Object* obj)
     {
         ObjectInfoMap::const_iterator j = _creatureInfo.find(obj->getEntry());
         if (j != _creatureInfo.end())
-            _objectGuids[j->second] = guid.getGuidLowPart();
+            _objectGuids[j->second] = guid;
     }
     else if (obj->isGameObject())
     {
         ObjectInfoMap::const_iterator j = _gameObjectInfo.find(obj->getEntry());
         if (j != _gameObjectInfo.end())
-            _objectGuids[j->second] = guid.getGuidLowPart();
+            _objectGuids[j->second] = guid;
     }
 }
 
@@ -125,7 +132,7 @@ void InstanceScript::removeObject(Object* obj)
         if (j != _creatureInfo.end())
         {
             ObjectGuidMap::iterator i = _objectGuids.find(j->second);
-            if (i != _objectGuids.end() && i->second == guid.getGuidLowPart())
+            if (i != _objectGuids.end() && i->second == guid)
                 _objectGuids.erase(i);
         }
     }
@@ -135,29 +142,29 @@ void InstanceScript::removeObject(Object* obj)
         if (j != _gameObjectInfo.end())
         {
             ObjectGuidMap::iterator i = _objectGuids.find(j->second);
-            if (i != _objectGuids.end() && i->second == guid.getGuidLowPart())
+            if (i != _objectGuids.end() && i->second == guid)
                 _objectGuids.erase(i);
         }
     }
 }
 
-uint32_t InstanceScript::getGuidFromData(uint32_t type)
+WoWGuid InstanceScript::getGuidFromData(uint32_t type)
 {
     ObjectGuidMap::const_iterator i = _objectGuids.find(type);
     if (i != _objectGuids.end())
         return i->second;
 
-    return 0;
+    return WoWGuid{};
 }
 
 Creature* InstanceScript::getCreatureFromData(uint32_t type)
 {
-    return GetCreatureByGuid(getGuidFromData(type));
+    return getCreatureByGuid(getGuidFromData(type));
 }
 
 GameObject* InstanceScript::getGameObjectFromData(uint32_t type)
 {
-    return GetGameObjectByGuid(getGuidFromData(type));
+    return getGameObjectByGuid(getGuidFromData(type));
 }
 
 
@@ -168,7 +175,8 @@ void InstanceScript::generateBossDataState()
     const auto* encounters = sObjectMgr.getDungeonEncounterList(getWorldMap()->getBaseMap()->getMapId(), getWorldMap()->getDifficulty());
     uint32_t i = 0;
 
-    for (DungeonEncounterList::const_iterator itr = encounters->begin(); itr != encounters->end(); ++itr, ++i)
+    // a map may have more encounter rows than its script has boss slots
+    for (DungeonEncounterList::const_iterator itr = encounters->begin(); itr != encounters->end() && i < bosses.size(); ++itr, ++i)
     {
         const auto encounter = itr->get();
 
@@ -215,9 +223,21 @@ bool InstanceScript::setBossState(uint32_t id, EncounterStates state)
     }
     return false;
 }
+
 std::vector<BossInfo> InstanceScript::getBosses() { return bosses; }
 
 EncounterStates InstanceScript::getBossState(uint32_t id) const { return id < bosses.size() ? bosses[id].state : InvalidState; }
+
+EncounterStates InstanceScript::getBossStateByEntry(uint32_t entry) const
+{
+    for (auto const& boss : bosses)
+    {
+        if (boss.entry == entry)
+            return boss.state;
+    }
+
+    return InvalidState;
+}
 
 uint32_t InstanceScript::getEncounterCount() const { return static_cast<uint32_t>(bosses.size()); }
 
@@ -227,7 +247,7 @@ void InstanceScript::saveToDB()
     if (data.empty())
         return;
 
-    CharacterDatabase.Execute("UPDATE instance SET completedEncounters=%u, data=\'%s\' WHERE id=%u", getCompletedEncounterMask(), data.c_str(), mInstance->getInstanceId());
+    CharacterDatabase.execute("UPDATE instance SET completedEncounters=%u, data=\'%s\' WHERE id=%u", getCompletedEncounterMask(), data.c_str(), mInstance->getInstanceId());
 }
 
 void InstanceScript::loadSavedInstanceData(char const* data)
@@ -251,7 +271,7 @@ void InstanceScript::readSaveDataBossStates(std::istringstream& data)
     const auto* encounters = sObjectMgr.getDungeonEncounterList(getWorldMap()->getBaseMap()->getMapId(), getWorldMap()->getDifficulty());
     size_t i = 0;
 
-    for (DungeonEncounterList::const_iterator itr = encounters->begin(); itr != encounters->end(); ++itr, ++i)
+    for (DungeonEncounterList::const_iterator itr = encounters->begin(); itr != encounters->end() && i < bosses.size(); ++itr, ++i)
     {
         const auto encounter = itr->get();
 
@@ -290,9 +310,11 @@ std::string InstanceScript::getSaveData()
     return saveStream.str();
 }
 
-#if VERSION_STRING >= WotLK
 void InstanceScript::updateEncounterState(EncounterCreditType type, uint32_t creditEntry)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return;
+
     DungeonEncounterList const* encounters = sObjectMgr.getDungeonEncounterList(mInstance->getBaseMap()->getMapId(), mInstance->getDifficulty());
     if (!encounters)
         return;
@@ -366,32 +388,32 @@ void InstanceScript::updateEncountersStateForSpell(uint32_t creditEntry, uint8_t
 {
     updateEncounterState(ENCOUNTER_CREDIT_CAST_SPELL, creditEntry);
 }
-#endif
 
 void InstanceScript::sendUnitEncounter(uint32_t type, Unit* unit, uint8_t value_a, uint8_t value_b)
 {
     WorldMap* instance = getInstance();
-    instance->sendPacketToAllPlayers(AscEmu::Packets::SmsgUpdateInstanceEncounterUnit(type, unit ? unit->GetNewGUID() : WoWGuid(), value_a, value_b).serialise().get());
+    SmsgUpdateInstanceEncounterUnit packet(type, unit ? unit->GetNewGUID() : WoWGuid(), value_a, value_b);
+    PacketBroadcast::sendFromMap(*instance, packet);
 }
 
 void InstanceScript::displayDataStateList(Player* player)
 {
-    player->broadcastMessage("=== DataState for instance %s ===", mInstance->getBaseMap()->getMapInfo()->name.c_str());
+    player->broadcastMessage("=== DataState for instance {} ===", mInstance->getBaseMap()->getMapInfo()->name);
 
     for (const auto& encounters : bosses)
     {
         CreatureProperties const* creature = sMySQLStore.getCreatureProperties(encounters.entry);
         if (creature != nullptr)
         {
-            player->broadcastMessage("  Boss '%s' (%u) - %s", creature->Name.c_str(), encounters.entry, getDataStateString(encounters.state).c_str());
+            player->broadcastMessage("  Boss '{}' ({}) - {}", creature->Name, encounters.entry, getDataStateString(encounters.state));
         }
         else
         {
             GameObjectProperties const* gameobject = sMySQLStore.getGameObjectProperties(encounters.entry);
             if (gameobject != nullptr)
-                player->broadcastMessage("  Object '%s' (%u) - %s", gameobject->name.c_str(), encounters.entry, getDataStateString(encounters.state).c_str());
+                player->broadcastMessage("  Object '{}' ({}) - {}", gameobject->name, encounters.entry, getDataStateString(encounters.state));
             else
-                player->broadcastMessage("  MiscData %u - %s", encounters.entry, getDataStateString(encounters.state).c_str());
+                player->broadcastMessage("  MiscData {} - {}", encounters.entry, getDataStateString(encounters.state));
         }
     }
 }
@@ -474,7 +496,7 @@ void InstanceScript::updateTimers()
 
 void InstanceScript::displayTimerList(Player* player)
 {
-    player->broadcastMessage("=== Timers for instance %s ===", mInstance->getBaseMap()->getMapInfo()->name.c_str());
+    player->broadcastMessage("=== Timers for instance {} ===", mInstance->getBaseMap()->getMapInfo()->name);
 
     if (mTimers.empty())
     {
@@ -483,7 +505,7 @@ void InstanceScript::displayTimerList(Player* player)
     else
     {
         for (const auto& intTimer : mTimers)
-            player->broadcastMessage("  TimerId (%u)  %u ms left", intTimer.first, intTimer.second);
+            player->broadcastMessage("  TimerId ({})  {} ms left", intTimer.first, intTimer.second);
     }
 }
 
@@ -512,40 +534,6 @@ void InstanceScript::removeUpdateEvent()
 //////////////////////////////////////////////////////////////////////////////////////////
 // misc
 
-void InstanceScript::setCellForcedStates(float xMin, float xMax, float yMin, float yMax, bool forceActive /*true*/)
-{
-    if (xMin == xMax || yMin == yMax)
-        return;
-
-    float Y = yMin;
-    while (xMin < xMax)
-    {
-        while (yMin < yMax)
-        {
-            MapCell* CurrentCell = mInstance->getCellByCoords(xMin, yMin);
-            if (forceActive && CurrentCell == nullptr)
-            {
-                CurrentCell = mInstance->createByCoords(xMin, yMin);
-                if (CurrentCell != nullptr)
-                    CurrentCell->init(mInstance->getPosX(xMin), mInstance->getPosY(yMin), mInstance);
-            }
-
-            if (CurrentCell != nullptr)
-            {
-                if (forceActive)
-                    mInstance->addForcedCell(CurrentCell);
-                else
-                    mInstance->removeForcedCell(CurrentCell);
-            }
-
-            yMin += 40.0f;
-        }
-
-        yMin = Y;
-        xMin += 40.0f;
-    }
-}
-
 Creature* InstanceScript::spawnCreature(uint32_t entry, float posX, float posY, float posZ, float posO, uint32_t factionId /* = 0*/)
 {
     CreatureProperties const* creatureProperties = sMySQLStore.getCreatureProperties(entry);
@@ -555,7 +543,8 @@ Creature* InstanceScript::spawnCreature(uint32_t entry, float posX, float posY, 
         return nullptr;
     }
 
-    Creature* creature = mInstance->getInterface()->spawnCreature(entry, LocationVector(posX, posY, posZ, posO), true, true, 0, 0);
+    auto& spawnManager = mInstance->getSpawnManager();
+    Creature* creature = spawnManager.createCreature(entry, LocationVector(posX, posY, posZ, posO));
     if (creature == nullptr)
         return nullptr;
 
@@ -564,7 +553,7 @@ Creature* InstanceScript::spawnCreature(uint32_t entry, float posX, float posY, 
     else
         creature->setFaction(creatureProperties->Faction);
 
-    return creature;
+    return spawnManager.pushToWorld(creature) ? creature : nullptr;
 }
 
 Creature* InstanceScript::getCreatureBySpawnId(uint32_t entry)
@@ -572,12 +561,13 @@ Creature* InstanceScript::getCreatureBySpawnId(uint32_t entry)
     return mInstance->getSqlIdCreature(entry);
 }
 
-Creature* InstanceScript::GetCreatureByGuid(uint32_t guid)
+Creature* InstanceScript::getCreatureByGuid(const WoWGuid& guid)
 {
     return mInstance->getCreature(guid);
 }
 
-CreatureSet InstanceScript::getCreatureSetForEntry(uint32_t entry, bool debug /*= false*/, Player* player /*= nullptr*/)
+
+InstanceScript::CreatureSet InstanceScript::getCreatureSetForEntry(uint32_t entry, bool debug /*= false*/, Player* player /*= nullptr*/)
 {
     CreatureSet creatureSet;
     uint32_t countCreatures = 0;
@@ -585,7 +575,6 @@ CreatureSet InstanceScript::getCreatureSetForEntry(uint32_t entry, bool debug /*
     {
         if (creature != nullptr)
         {
-
             if (creature->getEntry() == entry)
             {
                 creatureSet.insert(creature);
@@ -597,13 +586,13 @@ CreatureSet InstanceScript::getCreatureSetForEntry(uint32_t entry, bool debug /*
     if (debug == true)
     {
         if (player != nullptr)
-            player->broadcastMessage("%u Creatures with entry %u found.", countCreatures, entry);
+            player->broadcastMessage("{} Creatures with entry {} found.", countCreatures, entry);
     }
 
     return creatureSet;
 }
 
-CreatureSet InstanceScript::getCreatureSetForEntries(std::vector<uint32_t> entryVector)
+InstanceScript::CreatureSet InstanceScript::getCreatureSetForEntries(std::vector<uint32_t> entryVector)
 {
     CreatureSet creatureSet;
     for (auto creature : mInstance->getCreatures())
@@ -627,9 +616,9 @@ Creature* InstanceScript::findNearestCreature(Object* pObject, uint32_t entry, f
     return pCreature;
 }
 
-GameObject* InstanceScript::spawnGameObject(uint32_t entry, float posX, float posY, float posZ, float posO, bool addToWorld /*= true*/, uint32_t misc1 /*= 0*/, uint32_t phase /*= 0*/)
+GameObject* InstanceScript::spawnGameObject(uint32_t entry, float posX, float posY, float posZ, float posO, uint32_t phase /*= 0*/)
 {
-    GameObject* spawnedGameObject = mInstance->getInterface()->spawnGameObject(entry, LocationVector(posX, posY, posZ, posO), addToWorld, misc1, phase);
+    GameObject* spawnedGameObject = mInstance->getInterface()->spawnGameObject(entry, LocationVector(posX, posY, posZ, posO), phase);
     return spawnedGameObject;
 }
 
@@ -638,10 +627,11 @@ GameObject* InstanceScript::getGameObjectBySpawnId(uint32_t entry)
     return mInstance->getSqlIdGameObject(entry);
 }
 
-GameObject* InstanceScript::GetGameObjectByGuid(uint32_t guid)
+GameObject* InstanceScript::getGameObjectByGuid(const WoWGuid& guid)
 {
     return mInstance->getGameObject(guid);
 }
+
 
 GameObject* InstanceScript::getClosestGameObjectForPosition(uint32_t entry, float posX, float posY, float posZ)
 {

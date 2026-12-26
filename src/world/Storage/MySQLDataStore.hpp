@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -10,6 +10,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "MySQLStructures.h"
 #include "Macros/MapsMacros.hpp"
 #include "Movement/Spline/SplineChain.h"
+#include "Map/SpawnGroups.hpp"
 #include "Objects/GameObjectProperties.hpp"
 #include "Management/QuestProperties.hpp"
 #include "Management/ItemProperties.hpp"
@@ -76,6 +77,8 @@ public:
 
     typedef std::unordered_map<uint32_t, GameObjectProperties> GameObjectPropertiesContainer;
     typedef std::unordered_map<uint32_t, QuestProperties> QuestPropertiesContainer;
+    typedef std::unordered_map<uint32_t, MySQLStructure::QuestPropertiesCurrencyReward> QuestPropertiesCurrenciesContainer;
+    typedef std::unordered_map<uint32_t, std::vector<MySQLStructure::CurrencyCreatureOnKill>> CurrencyCreatureOnKillContainer;
 
     typedef std::unordered_map<uint32_t, MySQLStructure::GameObjectSpawnExtra> GameObjectSpawnExtraContainer;
     typedef std::unordered_map<uint32_t, MySQLStructure::GameObjectSpawnOverrides> GameObjectSpawnOverrideContainer;
@@ -251,7 +254,7 @@ public:
 
     SpawnGroupTemplateData* getSpawnGroupDataBySpawn(uint32_t spawnId);
     SpawnGroupTemplateData* getSpawnGroupDataByGroup(uint32_t groupId);
-    std::vector<Creature*> const getSpawnGroupDataByBoss(uint32_t bossId);
+    std::vector<uint32_t> const getSpawnGroupDataByBoss(uint32_t bossId);
 
     std::vector<SplineChainLink> const* getSplineChain(uint32_t entry, uint16_t chainId) const;
     std::vector<SplineChainLink> const* getSplineChain(Creature const* pCreature, uint16_t id) const;
@@ -278,7 +281,7 @@ public:
     std::string getLocaleGossipTitleOrElse(uint32_t entry, uint32_t sessionLocale);
 
     //std::set<SpellInfo const*>* getDefaultPetSpellsByEntry(uint32_t entry);     Zyres 2017/07/16 not used
-    
+
     GossipMenuInitMap const* getGossipMenuInitTextId() { return &_gossipMenuInitStore; }
 
     RecallMap const& getRecallStore() const { return _recallStore; }
@@ -300,9 +303,12 @@ public:
     std::unique_ptr<QueryResult> getWorldDBQuery(const char* query, ...);
 
     // loads
+    void loadItemRandomPropertiesTables();
+    void loadSkillLinesTable();
     void loadItemPagesTable();
     void addItemPage(uint32_t _entry, std::string _text, uint32_t _nextPage = 0);
     void loadItemPropertiesTable();
+    void loadItemPropertiesDisplayTable();
     void loadItemPropertiesSpellsTable();
     void loadItemPropertiesStatsTable();
 
@@ -314,6 +320,9 @@ public:
     void loadGameObjectSpawnsOverrideTable();
 
     void loadQuestPropertiesTable();
+    void loadQuestPropertiesCurrenciesTable();
+    void loadCurrencyCreatureOnKillTable();
+    std::vector<MySQLStructure::CurrencyCreatureOnKill> const* getCurrencyCreatureOnKill(uint32_t creatureId) const;
     void loadGameObjectQuestItemBindingTable();
     void loadGameObjectQuestPickupBindingTable();
 
@@ -351,6 +360,7 @@ public:
     void loadPlayerCreateInfoBars();
     void loadPlayerCreateInfoItems();
     void loadPlayerCreateInfoSkills();
+    void loadPlayerCreateInfoSkillsFromClientData();
     void loadPlayerCreateInfoSpellLearn();
     void loadPlayerCreateInfoSpellCast();
     void loadPlayerCreateInfoLevelstats();
@@ -406,6 +416,8 @@ public:
     CreaturePropertiesMovementContainer _creaturePropertiesMovementStore;
     GameObjectPropertiesContainer _gameobjectPropertiesStore;
     QuestPropertiesContainer _questPropertiesStore;
+    QuestPropertiesCurrenciesContainer _questPropertiesCurrenciesStore;
+    CurrencyCreatureOnKillContainer _currencyCreatureOnKillStore;
 
     GameObjectSpawnExtraContainer _gameObjectSpawnExtraStore;
     GameObjectSpawnOverrideContainer _gameObjectSpawnOverrideStore;
@@ -440,7 +452,7 @@ public:
 
     ItemSetDefinedSetBonusContainer _definedItemSetBonusStore;
 
-    std::array<std::array<std::unique_ptr<PlayerCreateInfo>, MAX_PLAYER_CLASSES>, DBC_NUM_RACES> _playerCreateInfoStoreNew = {{ nullptr }};
+    std::array<std::array<std::unique_ptr<PlayerCreateInfo>, MAX_PLAYER_CLASSES>, DBC_NUM_RACES> _playerCreateInfoStoreNew = {{nullptr}};
     std::array<CreateInfo_ClassLevelStatsVector, MAX_PLAYER_CLASSES> _playerClassLevelStatsStore;
     PlayerXPperLevel _playerXPperLevelStore;
 

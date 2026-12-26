@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -39,7 +39,7 @@ SpellScriptCheckDummy SpellScript::onDummyOrScriptedEffect(Spell* /*spell*/, uin
     return SpellScriptCheckDummy::DUMMY_NOT_HANDLED;
 }
 
-void SpellScript::afterSpellEffect(Spell* /*spell*/, uint8_t /*effectIndex*/) {}
+void SpellScript::afterSpellEffect(Spell* /*spell*/, uint8_t /*effectIndex*/, DamageInfo const& /*damageInfo*/) {}
 
 // Aura hooks
 
@@ -62,6 +62,11 @@ SpellScriptCheckDummy SpellScript::onAuraDummyEffect(Aura* /*aur*/, AuraEffectMo
 }
 
 SpellScriptExecuteState SpellScript::onAuraPeriodicTick(Aura* /*aur*/, AuraEffectModifier* /*aurEff*/, float_t* /*damage*/)
+{
+    return SpellScriptExecuteState::EXECUTE_NOT_HANDLED;
+}
+
+SpellScriptExecuteState SpellScript::onAuraAbsorb(Aura* /*aur*/, AuraEffectModifier* /*aurEff*/, uint32_t* /*absorbed*/, uint32_t* /*dmg*/, bool /*initialCheck*/)
 {
     return SpellScriptExecuteState::EXECUTE_NOT_HANDLED;
 }

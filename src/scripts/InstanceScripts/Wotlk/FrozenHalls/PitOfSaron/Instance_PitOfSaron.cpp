@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -97,8 +97,8 @@ public:
             else
                 getCreature()->castSpell(getCreature(), SPELL_FROZEBLADE, false);
 
-            getCreature()->setVirtualItemSlotId(MELEE, EQUIP_ID_SWORD);
-            getCreature()->setVirtualItemSlotId(OFFHAND, 0);
+            getCreature()->setVirtualItemSlotOrDisplayId(MELEE, EQUIP_ID_SWORD);
+            getCreature()->setVirtualItemSlotOrDisplayId(OFFHAND, 0);
             setScriptPhase(2);
         }
 
@@ -117,7 +117,7 @@ public:
             else
                 getCreature()->castSpell(getCreature(), SPELL_FROZEMACE, false);
             
-            getCreature()->setVirtualItemSlotId(MELEE, EQUIP_ID_MACE);
+            getCreature()->setVirtualItemSlotOrDisplayId(MELEE, EQUIP_ID_MACE);
             setScriptPhase(3);
         }
     }

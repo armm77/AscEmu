@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -25,6 +25,8 @@
 #include "Management/QuestLogEntry.hpp"
 #include "Management/WorldStates.hpp"
 #include "Map/Maps/BattleGroundMap.hpp"
+#include "Map/Management/SpawnManager.hpp"
+#include "Map/Management/ObjectFactory.hpp"
 #include "Map/Maps/WorldMap.hpp"
 #include "Objects/GameObjectProperties.hpp"
 #include "Server/Master.h"
@@ -37,7 +39,7 @@
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/EventMgr.h"
 #include "Spell/Spell.hpp"
-#include "CommonTime.hpp"
+#include "Utilities/CommonTime.hpp"
 #include "Utilities/Random.hpp"
 #include "Utilities/Util.hpp"
 
@@ -175,7 +177,7 @@ void ArathiBasin::SpawnBuff(uint32_t x)
 
     if (m_buffs[x] == nullptr)
     {
-        m_buffs[x] = spawnGameObject(chosen_buffid, LocationVector(BuffCoordinates[x][0], BuffCoordinates[x][1], BuffCoordinates[x][2],
+        m_buffs[x] = createGameObject(chosen_buffid, LocationVector(BuffCoordinates[x][0], BuffCoordinates[x][1], BuffCoordinates[x][2],
             BuffCoordinates[x][3]), 0, 114, 1);
 
         m_buffs[x]->setLocalRotation(0.f, 0.f, BuffRotations[x][0], BuffRotations[x][1]);
@@ -192,7 +194,7 @@ void ArathiBasin::SpawnBuff(uint32_t x)
 
         if (chosen_buffid != m_buffs[x]->getEntry())
         {
-            m_buffs[x]->SetNewGuid(m_mapMgr->generateGameobjectGuid());
+            m_mapMgr->getSpawnManager().regenerateGameObjectGuid(m_buffs[x], chosen_buffid);
             m_buffs[x]->setEntry(chosen_buffid);
             m_buffs[x]->SetGameObjectProperties(gameobject_info);
         }
@@ -211,7 +213,7 @@ void ArathiBasin::SpawnControlPoint(uint32_t Id, uint32_t Type)
 
     if (m_controlPoints[Id] == nullptr)
     {
-        m_controlPoints[Id] = spawnGameObject(gameobject_info->entry, LocationVector(ControlPointCoordinates[Id][0], ControlPointCoordinates[Id][1],
+        m_controlPoints[Id] = createGameObject(gameobject_info->entry, LocationVector(ControlPointCoordinates[Id][0], ControlPointCoordinates[Id][1],
             ControlPointCoordinates[Id][2], ControlPointCoordinates[Id][3]), 0, 35, 1.0f);
 
         m_controlPoints[Id]->setLocalRotation(0.f, 0.f, ControlPointRotations[Id][0], ControlPointRotations[Id][1]);
@@ -246,7 +248,7 @@ void ArathiBasin::SpawnControlPoint(uint32_t Id, uint32_t Type)
             m_controlPoints[Id]->RemoveFromWorld(false);
 
         // assign it a new guid (client needs this to see the entry change?)
-        m_controlPoints[Id]->SetNewGuid(m_mapMgr->generateGameobjectGuid());
+        m_mapMgr->getSpawnManager().regenerateGameObjectGuid(m_controlPoints[Id], gameobject_info->entry);
         m_controlPoints[Id]->setEntry(gameobject_info->entry);
         m_controlPoints[Id]->setDisplayId(gameobject_info->display_id);
         m_controlPoints[Id]->setGoType(static_cast<uint8_t>(gameobject_info->type));
@@ -283,7 +285,7 @@ void ArathiBasin::SpawnControlPoint(uint32_t Id, uint32_t Type)
 
     if (m_controlPointAuras[Id] == nullptr)
     {
-        m_controlPointAuras[Id] = spawnGameObject(gi_aura->entry, LocationVector(ControlPointCoordinates[Id][0], ControlPointCoordinates[Id][1],
+        m_controlPointAuras[Id] = createGameObject(gi_aura->entry, LocationVector(ControlPointCoordinates[Id][0], ControlPointCoordinates[Id][1],
             ControlPointCoordinates[Id][2], ControlPointCoordinates[Id][3]), 0, 35, 1.0f);
 
         m_controlPointAuras[Id]->setLocalRotation(0.f, 0.f, ControlPointRotations[Id][0], ControlPointRotations[Id][1]);
@@ -298,7 +300,7 @@ void ArathiBasin::SpawnControlPoint(uint32_t Id, uint32_t Type)
             m_controlPointAuras[Id]->RemoveFromWorld(false);
 
         // re-spawn the aura
-        m_controlPointAuras[Id]->SetNewGuid(m_mapMgr->generateGameobjectGuid());
+        m_mapMgr->getSpawnManager().regenerateGameObjectGuid(m_controlPointAuras[Id], gi_aura->entry);
         m_controlPointAuras[Id]->setEntry(gi_aura->entry);
         m_controlPointAuras[Id]->setDisplayId(gi_aura->display_id);
         m_controlPointAuras[Id]->SetGameObjectProperties(gi_aura);
@@ -308,14 +310,14 @@ void ArathiBasin::SpawnControlPoint(uint32_t Id, uint32_t Type)
 
 void ArathiBasin::OnCreate()
 {
-    // Alliance Gate
-    GameObject* gate = spawnGameObject(180255, LocationVector(1284.597290f, 1281.166626f, -15.977916f, 0.76f), 32, 114, 1.5799990f);
+    // Alliance Gate, the gates are tilted and need their full rotation
+    GameObject* gate = createGameObject(180255, LocationVector(1284.597290f, 1281.166626f, -15.977916f, 0.7068594f), QuaternionData(0.012957f, -0.060288f, 0.344959f, 0.93659f), 32, 114, 1.5799990f);
     gate->setAnimationProgress(100);
     gate->PushToWorld(m_mapMgr);
     m_gates.push_back(gate);
 
     // horde gate
-    gate = spawnGameObject(180256, LocationVector(708.0902710f, 708.4479370f, -17.3898964f, 3.92f), 32, 114, 1.5699990f);
+    gate = createGameObject(180256, LocationVector(708.0902710f, 708.4479370f, -17.8342f, -2.391099f), QuaternionData(0.050291f, 0.015127f, 0.929217f, -0.365784f), 32, 114, 1.5699990f);
     gate->setAnimationProgress(100);
     gate->PushToWorld(m_mapMgr);
     m_gates.push_back(gate);
@@ -509,6 +511,7 @@ void ArathiBasin::EventUpdateResources(uint32_t Team)
         {
             (*itr)->m_bgScore.BonusHonor += honorToAdd;
             HonorHandler::AddHonorPointsToPlayer((*itr), honorToAdd);
+            HonorHandler::AddBattlegroundObjectiveXp((*itr), 1);
         }
 
         updatePvPData();
@@ -521,7 +524,7 @@ void ArathiBasin::EventUpdateResources(uint32_t Team)
     if (current_resources >= RESOURCES_WARNING_THRESHOLD && !m_nearingVictory[Team])
     {
         m_nearingVictory[Team] = true;
-        sendChatMessage(Team ? CHAT_MSG_BG_EVENT_HORDE : CHAT_MSG_BG_EVENT_ALLIANCE, static_cast<uint64_t>(0), "The %s has gathered %u resources and is nearing victory!", Team ? "Horde" : "Alliance", current_resources);
+        sendChatMessage(Team ? CHAT_MSG_BG_EVENT_HORDE : CHAT_MSG_BG_EVENT_ALLIANCE, static_cast<uint64_t>(0), "The {} has gathered {} resources and is nearing victory!", Team ? "Horde" : "Alliance", current_resources);
         uint32_t sound = BattlegroundDef::ALLIANCE_BGALMOSTEND - Team;
         playSoundToAll(sound);
     }
@@ -637,7 +640,7 @@ void ArathiBasin::HookOnAreaTrigger(Player* plr, uint32_t trigger)
         case 4021:            // Defiler's Den
             return;
         default:
-            DLLLogDetail("Encountered unhandled areatrigger id %u", trigger);
+            DLLLogDetail("Encountered unhandled areatrigger id {}", trigger);
             return;
     }
 
@@ -678,15 +681,15 @@ bool ArathiBasin::HookHandleRepop(Player* plr)
     {
         if (m_basesOwnedBy[2] == static_cast<int32_t>(plr->getBgTeam()))
         {
-            dest.ChangeCoords({ GraveyardLocations[2][0], GraveyardLocations[2][1], GraveyardLocations[2][2] });
+            dest.changeCoords({ GraveyardLocations[2][0], GraveyardLocations[2][1], GraveyardLocations[2][2] });
         }
         else if (m_basesOwnedBy[i] == static_cast<int32_t>(plr->getBgTeam()))
         {
-            dist = plr->GetPositionV()->Distance2DSq({ GraveyardLocations[i][0], GraveyardLocations[i][1] });
+            dist = plr->GetPositionV()->distance2DSq({ GraveyardLocations[i][0], GraveyardLocations[i][1] });
             if (dist < current_distance)
             {
                 current_distance = dist;
-                dest.ChangeCoords({ GraveyardLocations[i][0], GraveyardLocations[i][1], GraveyardLocations[i][2] });
+                dest.changeCoords({ GraveyardLocations[i][0], GraveyardLocations[i][1], GraveyardLocations[i][2] });
             }
         }
     }
@@ -726,7 +729,7 @@ void ArathiBasin::CaptureControlPoint(uint32_t Id, uint32_t Team)
 
     // send the chat message/sounds out
     playSoundToAll(Team ? BattlegroundDef::HORDE_CAPTURE : BattlegroundDef::ALLIANCE_CAPTURE);
-    sendChatMessage(Team ? CHAT_MSG_BG_EVENT_HORDE : CHAT_MSG_BG_EVENT_ALLIANCE, 0, "The %s has taken the %s!", Team ? "Horde" : "Alliance", ControlPointNames[Id]);
+    sendChatMessage(Team ? CHAT_MSG_BG_EVENT_HORDE : CHAT_MSG_BG_EVENT_ALLIANCE, 0, "The {} has taken the {}!", Team ? "Horde" : "Alliance", ControlPointNames[Id]);
     DefFlag[Id][0] = false;
     DefFlag[Id][1] = false;
 
@@ -782,8 +785,8 @@ void ArathiBasin::AssaultControlPoint(Player* pPlayer, uint32_t Id)
 {
     if (!m_hasStarted)
     {
-        Anticheat_Log->writefromsession(pPlayer->getSession(), "%s tried to assault control point in arathi basin before battleground (ID %u) started.", pPlayer->getName().c_str(), this->m_id);
-        sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, pPlayer->getGuid(), "%s will be removed from the game for cheating.", pPlayer->getName().c_str());
+        sCheatLog.writefromsession(pPlayer->getSession(), "{} attempted to assault an Arathi Basin control point before the battleground started (battleground ID: {}).", pPlayer->getName(), this->m_id);
+        sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, pPlayer->getGuid(), "{} attempted to assault an Arathi Basin control point before the battleground started and will be removed for cheating.", pPlayer->getName());
         // Remove player from battleground.
         removePlayer(pPlayer, false);
         // Kick player from server.
@@ -813,10 +816,10 @@ void ArathiBasin::AssaultControlPoint(Player* pPlayer, uint32_t Id)
         // this control point just got taken over by someone! oh noes!
         if (m_spiritGuides[Id] != nullptr)
         {
-            std::map<Creature*, std::set<uint32_t> >::iterator itr = m_resurrectMap.find(m_spiritGuides[Id]);
+            std::map<Creature*, std::set<WoWGuid>>::iterator itr = m_resurrectMap.find(m_spiritGuides[Id]);
             if (itr != m_resurrectMap.end())
             {
-                for (std::set<uint32_t>::iterator it2 = itr->second.begin(); it2 != itr->second.end(); ++it2)
+                for (std::set<WoWGuid>::iterator it2 = itr->second.begin(); it2 != itr->second.end(); ++it2)
                 {
                     Player* r_plr = m_mapMgr->getPlayer(*it2);
                     if (r_plr != nullptr && r_plr->isDead())
@@ -875,7 +878,7 @@ void ArathiBasin::AssaultControlPoint(Player* pPlayer, uint32_t Id)
     if (DefFlag[Id][0] && !DefFlag[Id][1])
     {
         DefFlag[Id][0] = false;
-        sendChatMessage(Team ? CHAT_MSG_BG_EVENT_HORDE : CHAT_MSG_BG_EVENT_ALLIANCE, pPlayer->getGuid(), "%s defend %s", pPlayer->getName().c_str(), ControlPointNames[Id]);
+        sendChatMessage(Team ? CHAT_MSG_BG_EVENT_HORDE : CHAT_MSG_BG_EVENT_ALLIANCE, pPlayer->getGuid(), "{} defend {}", pPlayer->getName(), ControlPointNames[Id]);
         sEventMgr.AddEvent(this, &ArathiBasin::CaptureControlPoint, Id, Team, EVENT_AB_CAPTURE_CP_1 + Id, 1000, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
         pPlayer->m_bgScore.MiscData[BattlegroundDef::AB_BASES_CAPTURED]++;
         updatePvPData();
@@ -883,7 +886,7 @@ void ArathiBasin::AssaultControlPoint(Player* pPlayer, uint32_t Id)
     else if (!DefFlag[Id][0] && !DefFlag[Id][1])
     {
         DefFlag[Id][0] = true;
-        sendChatMessage(Team ? CHAT_MSG_BG_EVENT_HORDE : CHAT_MSG_BG_EVENT_ALLIANCE, pPlayer->getGuid(), "%s assault %s !", pPlayer->getName().c_str(), ControlPointNames[Id]);
+        sendChatMessage(Team ? CHAT_MSG_BG_EVENT_HORDE : CHAT_MSG_BG_EVENT_ALLIANCE, pPlayer->getGuid(), "{} assault {}!", pPlayer->getName(), ControlPointNames[Id]);
         playSoundToAll(Team ? 8212 : 8174);
         if (Team)
         {
@@ -940,8 +943,8 @@ void ArathiBasin::AssaultControlPoint(Player* pPlayer, uint32_t Id)
     else
     {
         DefFlag[Id][0] = true;
-        sendChatMessage(Team ? CHAT_MSG_BG_EVENT_HORDE : CHAT_MSG_BG_EVENT_ALLIANCE, pPlayer->getGuid(), "%s claims the %s! If left unchallenged, the %s will control it in 1 minute!", 
-                                                                                                          pPlayer->getName().c_str(), ControlPointNames[Id], Team ? "Horde" : "Alliance");
+        sendChatMessage(Team ? CHAT_MSG_BG_EVENT_HORDE : CHAT_MSG_BG_EVENT_ALLIANCE, pPlayer->getGuid(), "{} claims the {}! If left unchallenged, the {} will control it in 1 minute!", 
+                                                                                                          pPlayer->getName(), ControlPointNames[Id], Team ? "Horde" : "Alliance");
         playSoundToAll(8192);
         sEventMgr.AddEvent(this, &ArathiBasin::CaptureControlPoint, Id, Team, EVENT_AB_CAPTURE_CP_1 + Id, TimeVarsMs::Minute, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
     }

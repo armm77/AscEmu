@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -42,8 +42,8 @@ struct CreatureProperties;
 class GameObject;
 class Spell;
 
-typedef void(Spell::*pSpellEffect)(uint8_t effectIndex);
-typedef void(Spell::*pSpellTarget)(uint32_t i, uint32_t j);
+typedef void (Spell::*pSpellEffect)(uint8_t effectIndex);
+typedef void (Spell::*pSpellTarget)(uint32_t i, uint32_t j);
 
 #define GO_FISHING_BOBBER 35591
 
@@ -53,7 +53,7 @@ class SERVER_DECL Spell
 {
 public:
     Spell(Object* _caster, SpellInfo const* _spellInfo, bool _triggered, Aura* _aura);
-    ~Spell();
+    virtual ~Spell();
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Main control flow
@@ -63,11 +63,11 @@ public:
     // Casts the spell
     void castMe(const bool doReCheck);
     void handleHittedTarget(const uint64_t targetGuid, uint8_t effIndex);
-    void handleHittedEffect(const uint64_t targetGuid, uint8_t effIndex, int32_t effDamage, bool reCheckTarget = false);
+    void handleHittedEffect(const uint64_t targetGuid, uint8_t effIndex, DamageInfo const& damageInfo, bool reCheckTarget = false);
     // Handles missed targets and effects
     void handleMissedTarget(SpellTargetMod const missedTarget);
     void handleMissedEffect(SpellTargetMod const missedTarget, bool reCheckTarget = false);
-    // Finishes the casted spell
+    // Finishes the cast spell
     void finish(bool successful = true);
 
     // Update spell state based on time difference
@@ -89,9 +89,7 @@ private:
     SpellCastResult checkItems(uint32_t* parameter1, uint32_t* parameter2) const;
     SpellCastResult checkCasterState() const;
     SpellCastResult checkRange(const bool secondCheck);
-#if VERSION_STRING >= WotLK
     SpellCastResult checkRunes(bool takeRunes);
-#endif
     SpellCastResult checkShapeshift(SpellInfo const* spellInfo, const uint32_t shapeshiftForm) const;
 
 public:
@@ -102,6 +100,12 @@ public:
     // This allows for last periodic tick to happen
     void sendChannelUpdate(const uint32_t time, const uint32_t diff = 0);
 
+    struct ProjectileData
+    {
+        uint32_t displayInfo;
+        uint32_t inventoryType;
+    };
+
 private:
     // Spell cast bar packet
     void sendSpellStart();
@@ -111,8 +115,7 @@ private:
 
     void sendCastResult(Player* caster, uint8_t castCount, SpellCastResult result, uint32_t parameter1, uint32_t parameter2);
 
-    void writeProjectileDataToPacket(WorldPacket* data);
-    void writeSpellMissedTargets(WorldPacket* data);
+    void addProjectileDataToPacket(ProjectileData& data);
 
 public:
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -149,7 +152,15 @@ public:
 
     void setItemCaster(Item* itemCaster);
 
+    // Returns player owner for summon, gameobject and item casters
+    Player* getAffectingPlayerCaster() const;
+
+    Unit* getOriginalCaster() const;
+    void setOriginalCasterGuid(uint64_t guid);
+
+    void setCastedInDuel(bool set);
     bool wasCastedinDuel() const;
+    bool isDuelSpellValidForTarget(bool checkEffectTarget) const;
 
 protected:
     float_t m_castPositionX = 0.0f;
@@ -157,13 +168,19 @@ protected:
     float_t m_castPositionZ = 0.0f;
     float_t m_castPositionO = 0.0f;
 
-    bool duelSpell = false;
-
     Object* m_caster = nullptr;
     Unit* u_caster = nullptr;
     Player* p_caster = nullptr;
     GameObject* g_caster = nullptr;
     Item* i_caster = nullptr;
+
+    // Some spells are casted via another caster
+    Unit* m_originalCaster = nullptr;
+    uint64_t m_originalCasterGuid = 0;
+
+    bool m_castedInDuel = false;
+    // Save duel target guid in case duel ends before effects are handled
+    uint64_t m_duelTargetGuid = 0;
 
 public:
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -244,6 +261,7 @@ public:
     // Some spells inherit base points from the mother spell
     std::shared_ptr<SpellForcedBasePoints> forced_basepoints;
 
+    void setTriggeredByAura(Aura* aur);
     Aura* getTriggeredByAura() const;
 
     // Returns how many combo points this spell used
@@ -260,12 +278,15 @@ public:
     int32_t getDuration();
     float_t getEffectRadius(uint8_t effectIndex);
 
+    bool isEffectDamageStatic(uint8_t effectIndex) const;
+    float_t getEffectPctModifier(uint8_t effectIndex) const;
+
 private:
     struct HitSpellEffect
     {
         uint32_t travelTime = 0;
         uint8_t effIndex = 0;
-        int32_t damage = 0;
+        DamageInfo damageInfo;
     };
 
     struct HitAuraEffect
@@ -285,9 +306,7 @@ private:
     // Removes used item and/or item charges
     void removeCastItem();
     void removeReagents();
-#if VERSION_STRING < Cata
     void removeAmmo();
-#endif
 
     void _updateCasterPointers(Object* caster);
     void _updateTargetPointers(const uint64_t targetGuid);
@@ -305,8 +324,8 @@ private:
     int32_t m_duration = 0;
     bool isDurationSet = false;
 
-    float_t m_effectRadius[MAX_SPELL_EFFECTS] = { 0.0f };
-    bool m_isEffectRadiusSet[MAX_SPELL_EFFECTS] = { false };
+    float_t m_effectRadius[MAX_SPELL_EFFECTS] = {0.0f};
+    bool m_isEffectRadiusSet[MAX_SPELL_EFFECTS] = {false};
 
     // Spell proc
     DamageInfo m_casterDamageInfo = DamageInfo();
@@ -327,13 +346,13 @@ private:
     std::map<uint64_t, MissSpellEffect> m_missEffects;
     std::vector<uint64_t> m_critTargets;
 
-    bool isForcedCrit = false;
-    bool isEffectDamageStatic[MAX_SPELL_EFFECTS];
-    float_t effectPctModifier[MAX_SPELL_EFFECTS];
+    bool m_isEffectDamageStatic[MAX_SPELL_EFFECTS];
+    float_t m_effectPctModifier[MAX_SPELL_EFFECTS];
 
     std::map<AuraEffectModifier const*, bool> m_usedModifiers;
 
     SpellState m_spellState = SPELL_STATE_NULL;
+    bool m_executingEffects = false; // castMe is applying the effects to the targets
     SpellCastResult cancastresult = SPELL_CAST_SUCCESS;
 
     bool m_triggeredSpell = false;
@@ -348,134 +367,131 @@ public:
     // Used with effects that are not used or are handled elsewhere
     void spellEffectNotUsed(uint8_t effectIndex);
 
-    void spellEffectInstantKill(uint8_t effectIndex);
-    void spellEffectSchoolDMG(uint8_t effectIndex);
+    //void spellEffectInstantKill(uint8_t effectIndex);
+    //void spellEffectSchoolDMG(uint8_t effectIndex);
     void spellEffectDummy(uint8_t effectIndex);
-    void spellEffectTeleportUnits(uint8_t effectIndex);
-    void spellEffectApplyAura(uint8_t effectIndex);
-    void spellEffectEnvironmentalDamage(uint8_t effectIndex);
-    void spellEffectPowerDrain(uint8_t effectIndex);
+    //void spellEffectTeleportUnits(uint8_t effectIndex);
+    //void spellEffectApplyAura(uint8_t effectIndex);
+    //void spellEffectEnvironmentalDamage(uint8_t effectIndex);
+    //void spellEffectPowerDrain(uint8_t effectIndex);
     void spellEffectHealthLeech(uint8_t effectIndex);
-    void spellEffectHeal(uint8_t effectIndex);
-    void spellEffectBind(uint8_t effectIndex);
-    void spellEffectQuestComplete(uint8_t effectIndex);
-    void spellEffectWeapondamageNoschool(uint8_t effectIndex);
-    void spellEffectResurrect(uint8_t effectIndex);
-    void spellEffectAddExtraAttacks(uint8_t effectIndex);
-    void spellEffectDodge(uint8_t effectIndex);
-    void spellEffectParry(uint8_t effectIndex);
-    void spellEffectBlock(uint8_t effectIndex);
-    void spellEffectCreateItem(uint8_t effectIndex);
+    //void spellEffectHeal(uint8_t effectIndex);
+    //void spellEffectBind(uint8_t effectIndex);
+    //void spellEffectQuestComplete(uint8_t effectIndex);
+    //void spellEffectWeapondamageNoschool(uint8_t effectIndex);
+    //void spellEffectResurrect(uint8_t effectIndex);
+    //void spellEffectAddExtraAttacks(uint8_t effectIndex);
+    //void spellEffectDodge(uint8_t effectIndex);
+    //void spellEffectParry(uint8_t effectIndex);
+    //void spellEffectBlock(uint8_t effectIndex);
+    //void spellEffectCreateItem(uint8_t effectIndex);
     void spellEffectWeapon(uint8_t effectIndex);
     void spellEffectDefense(uint8_t effectIndex);
-    void spellEffectPersistentAA(uint8_t effectIndex);
-    void spellEffectSummon(uint8_t effectIndex);
-    void spellEffectSummonWild(uint8_t effectIndex);
-    void spellEffectSummonGuardian(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties_, LocationVector& v);
-    void spellEffectSummonTemporaryPet(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties_, LocationVector& v);
+    //void spellEffectPersistentAA(uint8_t effectIndex);
+    //void spellEffectSummon(uint8_t effectIndex);
+    //void spellEffectSummonWild(uint8_t effectIndex);
+    //void spellEffectSummonGuardian(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties_, LocationVector& v);
+    //void spellEffectSummonTemporaryPet(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties_, LocationVector& v);
     void spellEffectSummonTotem(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties, LocationVector& v);
-    void spellEffectSummonPossessed(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties_, LocationVector& v);
-    void spellEffectSummonCompanion(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties_, LocationVector& v);
-    void spellEffectSummonVehicle(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties_, LocationVector& v);
-    void spellEffectLeap(uint8_t effectIndex);
-    void spellEffectEnergize(uint8_t effectIndex);
-    void spellEffectWeaponDmgPerc(uint8_t effectIndex);
-    void spellEffectTriggerMissile(uint8_t effectIndex);
-    void spellEffectOpenLock(uint8_t effectIndex);
-    void spellEffectTransformItem(uint8_t effectIndex);
-    void spellEffectApplyGroupAA(uint8_t effectIndex);
-    void spellEffectLearnSpell(uint8_t effectIndex);
-    void spellEffectSpellDefense(uint8_t effectIndex);
-    void spellEffectDispel(uint8_t effectIndex);
+    //void spellEffectSummonPossessed(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties_, LocationVector& v);
+    //void spellEffectSummonCompanion(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties_, LocationVector& v);
+    //void spellEffectSummonVehicle(uint8_t effectIndex, WDB::Structures::SummonPropertiesEntry const* spe, CreatureProperties const* properties_, LocationVector& v);
+    //void spellEffectLeap(uint8_t effectIndex);
+    //void spellEffectEnergize(uint8_t effectIndex);
+    //void spellEffectWeaponDmgPerc(uint8_t effectIndex);
+    //void spellEffectTriggerMissile(uint8_t effectIndex);
+    //void spellEffectOpenLock(uint8_t effectIndex);
+    //void spellEffectTransformItem(uint8_t effectIndex);
+    void spellEffectApplyAreaAura(uint8_t effectIndex);
+    //void spellEffectLearnSpell(uint8_t effectIndex);
+    //void spellEffectSpellDefense(uint8_t effectIndex);
+    //void spellEffectDispel(uint8_t effectIndex);
     void spellEffectDualWield(uint8_t effectIndex);
     void spellEffectSkillStep(uint8_t effectIndex);
-    void spellEffectAddHonor(uint8_t effectIndex);
-    void spellEffectSpawn(uint8_t effectIndex);
-    void spellEffectSummonObject(uint8_t effectIndex);
-    void spellEffectEnchantItem(uint8_t effectIndex);
-    void spellEffectEnchantItemTemporary(uint8_t effectIndex);
-    void spellEffectTameCreature(uint8_t effectIndex);
-    void spellEffectSummonPet(uint8_t effectIndex);
-    void spellEffectLearnPetSpell(uint8_t effectIndex);
-    void spellEffectWeapondamage(uint8_t effectIndex);
-    void spellEffectOpenLockItem(uint8_t effectIndex);
+    //void spellEffectAddHonor(uint8_t effectIndex);
+    //void spellEffectSpawn(uint8_t effectIndex);
+    //void spellEffectSummonObject(uint8_t effectIndex);
+    //void spellEffectEnchantItem(uint8_t effectIndex);
+    //void spellEffectEnchantItemTemporary(uint8_t effectIndex);
+    //void spellEffectTameCreature(uint8_t effectIndex);
+    //void spellEffectSummonPet(uint8_t effectIndex);
+    //void spellEffectLearnPetSpell(uint8_t effectIndex);
+    //void spellEffectWeapondamage(uint8_t effectIndex);
+    //void spellEffectOpenLockItem(uint8_t effectIndex);
     void spellEffectProficiency(uint8_t effectIndex);
-    void spellEffectSendEvent(uint8_t effectIndex);
-    void spellEffectPowerBurn(uint8_t effectIndex);
-    void spellEffectThreat(uint8_t effectIndex);
-    void spellEffectClearQuest(uint8_t effectIndex);
+    //void spellEffectSendEvent(uint8_t effectIndex);
+    //void spellEffectPowerBurn(uint8_t effectIndex);
+    //void spellEffectThreat(uint8_t effectIndex);
+    //void spellEffectClearQuest(uint8_t effectIndex);
     void spellEffectForceCast(uint8_t effectIndex);
     void spellEffectTriggerSpell(uint8_t effectIndex);
-    void spellEffectApplyRaidAA(uint8_t effectIndex);
-    void spellEffectPowerFunnel(uint8_t effectIndex);
-    void spellEffectHealMaxHealth(uint8_t effectIndex);
-    void spellEffectInterruptCast(uint8_t effectIndex);
-    void spellEffectDistract(uint8_t effectIndex);
-    void spellEffectPickpocket(uint8_t effectIndex);
-    void spellEffectAddFarsight(uint8_t effectIndex);
-    void spellEffectUseGlyph(uint8_t effectIndex);
-    void spellEffectHealMechanical(uint8_t effectIndex);
-    void spellEffectSummonObjectWild(uint8_t effectIndex);
+    //void spellEffectPowerFunnel(uint8_t effectIndex);
+    //void spellEffectHealMaxHealth(uint8_t effectIndex);
+    //void spellEffectInterruptCast(uint8_t effectIndex);
+    //void spellEffectDistract(uint8_t effectIndex);
+    //void spellEffectPickpocket(uint8_t effectIndex);
+    //void spellEffectAddFarsight(uint8_t effectIndex);
+    //void spellEffectUseGlyph(uint8_t effectIndex);
+    //void spellEffectHealMechanical(uint8_t effectIndex);
+    //void spellEffectSummonObjectWild(uint8_t effectIndex);
     void spellEffectScriptEffect(uint8_t effectIndex);
-    void spellEffectSanctuary(uint8_t effectIndex);
-    void spellEffectAddComboPoints(uint8_t effectIndex);
-    void spellEffectCreateHouse(uint8_t effectIndex);
-    void spellEffectDuel(uint8_t effectIndex);
-    void spellEffectStuck(uint8_t effectIndex);
-    void spellEffectSummonPlayer(uint8_t effectIndex);
-    void spellEffectActivateObject(uint8_t effectIndex);
-    void spellEffectBuildingDamage(uint8_t effectIndex);
-    void spellEffectEnchantHeldItem(uint8_t effectIndex);
-    void spellEffectSetMirrorName(uint8_t effectIndex);
-    void spellEffectSelfResurrect(uint8_t effectIndex);
-    void spellEffectSkinning(uint8_t effectIndex);
-    void spellEffectCharge(uint8_t effectIndex);
-    void spellEffectKnockBack(uint8_t effectIndex);
-    void spellEffectKnockBack2(uint8_t effectIndex);
-    void spellEffectDisenchant(uint8_t effectIndex);
-    void spellEffectInebriate(uint8_t effectIndex);
-    void spellEffectFeedPet(uint8_t effectIndex);
-    void spellEffectDismissPet(uint8_t effectIndex);
-    void spellEffectReputation(uint8_t effectIndex);
-    void spellEffectSummonObjectSlot(uint8_t effectIndex);
-    void spellEffectDispelMechanic(uint8_t effectIndex);
-    void spellEffectSummonDeadPet(uint8_t effectIndex);
-    void spellEffectDestroyAllTotems(uint8_t effectIndex);
-    void spellEffectDurabilityDamage(uint8_t effectIndex);
-    void spellEffectDurabilityDamagePCT(uint8_t effectIndex);
-    void spellEffectResurrectNew(uint8_t effectIndex);
-    void spellEffectAttackMe(uint8_t effectIndex);
-    void spellEffectSkinPlayerCorpse(uint8_t effectIndex);
+    //void spellEffectSanctuary(uint8_t effectIndex);
+    //void spellEffectAddComboPoints(uint8_t effectIndex);
+    //void spellEffectCreateHouse(uint8_t effectIndex);
+    //void spellEffectDuel(uint8_t effectIndex);
+    //void spellEffectStuck(uint8_t effectIndex);
+    //void spellEffectSummonPlayer(uint8_t effectIndex);
+    //void spellEffectActivateObject(uint8_t effectIndex);
+    //void spellEffectBuildingDamage(uint8_t effectIndex);
+    //void spellEffectEnchantHeldItem(uint8_t effectIndex);
+    //void spellEffectSetMirrorName(uint8_t effectIndex);
+    //void spellEffectSelfResurrect(uint8_t effectIndex);
+    //void spellEffectSkinning(uint8_t effectIndex);
+    //void spellEffectCharge(uint8_t effectIndex);
+    //void spellEffectKnockBack(uint8_t effectIndex);
+    //void spellEffectKnockBack2(uint8_t effectIndex);
+    //void spellEffectDisenchant(uint8_t effectIndex);
+    //void spellEffectInebriate(uint8_t effectIndex);
+    //void spellEffectFeedPet(uint8_t effectIndex);
+    //void spellEffectDismissPet(uint8_t effectIndex);
+    //void spellEffectReputation(uint8_t effectIndex);
+    //void spellEffectSummonObjectSlot(uint8_t effectIndex);
+    //void spellEffectDispelMechanic(uint8_t effectIndex);
+    //void spellEffectSummonDeadPet(uint8_t effectIndex);
+    //void spellEffectDestroyAllTotems(uint8_t effectIndex);
+    //void spellEffectDurabilityDamage(uint8_t effectIndex);
+    //void spellEffectDurabilityDamagePCT(uint8_t effectIndex);
+    //void spellEffectResurrectNew(uint8_t effectIndex);
+    //void spellEffectAttackMe(uint8_t effectIndex);
+    //void spellEffectSkinPlayerCorpse(uint8_t effectIndex);
     void spellEffectSkill(uint8_t effectIndex);
-    void spellEffectApplyPetAA(uint8_t effectIndex);
-    void spellEffectDummyMelee(uint8_t effectIndex);
-    void spellEffectStartTaxi(uint8_t effectIndex);
-    void spellEffectPlayerPull(uint8_t effectIndex);
-    void spellEffectReduceThreatPercent(uint8_t effectIndex);
-    void spellEffectSpellSteal(uint8_t effectIndex);
-    void spellEffectProspecting(uint8_t effectIndex);
-    void spellEffectApplyFriendAA(uint8_t effectIndex);
-    void spellEffectApplyEnemyAA(uint8_t effectIndex);
-    void spellEffectRedirectThreat(uint8_t effectIndex);
-    void spellEffectPlayMusic(uint8_t effectIndex);
-    void spellEffectForgetSpecialization(uint8_t effectIndex);
-    void spellEffectKillCredit(uint8_t effectIndex);
-    void spellEffectRestorePowerPct(uint8_t effectIndex);
-    void spellEffectTriggerSpellWithValue(uint8_t effectIndex);
-    void spellEffectApplyOwnerAA(uint8_t effectIndex);
-    void spellEffectCreatePet(uint8_t effectIndex);
-    void spellEffectTeachTaxiPath(uint8_t effectIndex);
-    void spellEffectDualWield2H(uint8_t effectIndex);
-    void spellEffectEnchantItemPrismatic(uint8_t effectIndex);
-    void spellEffectCreateItem2(uint8_t effectIndex);
-    void spellEffectMilling(uint8_t effectIndex);
-    void spellEffectRenamePet(uint8_t effectIndex);
-    void spellEffectRestoreHealthPct(uint8_t effectIndex);
-    void spellEffectLearnSpec(uint8_t effectIndex);
-    void spellEffectActivateSpec(uint8_t effectIndex);
-    void spellEffectActivateRunes(uint8_t effectIndex);
-    void spellEffectJumpTarget(uint8_t effectIndex);
-    void spellEffectJumpBehindTarget(uint8_t effectIndex);
+    //void spellEffectDummyMelee(uint8_t effectIndex);
+    //void spellEffectStartTaxi(uint8_t effectIndex);
+    //void spellEffectPlayerPull(uint8_t effectIndex);
+    //void spellEffectReduceThreatPercent(uint8_t effectIndex);
+    //void spellEffectSpellSteal(uint8_t effectIndex);
+    //void spellEffectProspecting(uint8_t effectIndex);
+    //void spellEffectRedirectThreat(uint8_t effectIndex);
+    //void spellEffectPlayMusic(uint8_t effectIndex);
+    //void spellEffectForgetSpecialization(uint8_t effectIndex);
+    //void spellEffectKillCredit(uint8_t effectIndex);
+    //void spellEffectRestorePowerPct(uint8_t effectIndex);
+    //void spellEffectTriggerSpellWithValue(uint8_t effectIndex);
+    //void spellEffectCreatePet(uint8_t effectIndex);
+    //void spellEffectTeachTaxiPath(uint8_t effectIndex);
+    //void spellEffectDualWield2H(uint8_t effectIndex);
+    //void spellEffectEnchantItemPrismatic(uint8_t effectIndex);
+    //void spellEffectCreateItem2(uint8_t effectIndex);
+    //void spellEffectMilling(uint8_t effectIndex);
+    //void spellEffectRenamePet(uint8_t effectIndex);
+    //void spellEffectRestoreHealthPct(uint8_t effectIndex);
+    //void spellEffectLearnSpec(uint8_t effectIndex);
+    //void spellEffectActivateSpec(uint8_t effectIndex);
+    //void spellEffectActivateRunes(uint8_t effectIndex);
+    //void spellEffectJumpTarget(uint8_t effectIndex);
+    //void spellEffectJumpBehindTarget(uint8_t effectIndex);
+    void spellEffectQuestStart(uint8_t effectIndex);
+    void spellEffectDestroyItem(uint8_t effectIndex);
 
 public:
     friend class DummySpellHandler;
@@ -512,7 +528,7 @@ public:
     //void TriggerSpell();
 
     // Checks the caster is ready for cast
-    uint8_t CanCast(bool);
+    uint16_t CanCast(bool);
 
     // Handles Teleport function
     void HandleTeleport(LocationVector position, uint32_t mapid, Unit* Target);
@@ -522,6 +538,7 @@ public:
     void AddTime(uint32_t type);
 
     uint32_t getState() const;
+    bool isExecutingEffects() const { return m_executingEffects; }
 
     // Send Packet functions
     void SendLogExecute(uint32_t damage, uint64_t& targetGuid);
@@ -537,8 +554,6 @@ public:
     void CreateItem(uint32_t itemId);
 
     // Effect Handlers for effectIndex
-    void ApplyAreaAura(uint8_t effectIndex);
-
     void SpellEffectInstantKill(uint8_t effectIndex);
     void SpellEffectSchoolDMG(uint8_t effectIndex);
     void SpellEffectTeleportUnits(uint8_t effectIndex);
@@ -570,7 +585,6 @@ public:
     void SpellEffectTriggerMissile(uint8_t effectIndex);
     void SpellEffectOpenLock(uint8_t effectIndex);
     void SpellEffectTransformItem(uint8_t effectIndex);
-    void SpellEffectApplyGroupAA(uint8_t effectIndex);
     void SpellEffectLearnSpell(uint8_t effectIndex);
     void SpellEffectSpellDefense(uint8_t effectIndex);
     void SpellEffectDispel(uint8_t effectIndex);
@@ -588,7 +602,6 @@ public:
     void SpellEffectPowerBurn(uint8_t effectIndex);
     void SpellEffectThreat(uint8_t effectIndex);
     void SpellEffectClearQuest(uint8_t effectIndex);
-    void SpellEffectApplyRaidAA(uint8_t effectIndex);
     void SpellEffectPowerFunnel(uint8_t effectIndex);
     void SpellEffectHealMaxHealth(uint8_t effectIndex);
     void SpellEffectInterruptCast(uint8_t effectIndex);
@@ -628,22 +641,18 @@ public:
     void SpellEffectResurrectNew(uint8_t effectIndex);
     void SpellEffectAttackMe(uint8_t effectIndex);
     void SpellEffectSkinPlayerCorpse(uint8_t effectIndex);
-    void SpellEffectApplyPetAA(uint8_t effectIndex);
     void SpellEffectDummyMelee(uint8_t effectIndex);
     void SpellEffectStartTaxi(uint8_t effectIndex);
     void SpellEffectPlayerPull(uint8_t effectIndex);
     void SpellEffectReduceThreatPercent(uint8_t effectIndex);
     void SpellEffectSpellSteal(uint8_t effectIndex);
     void SpellEffectProspecting(uint8_t effectIndex);
-    void SpellEffectApplyFriendAA(uint8_t effectIndex);
-    void SpellEffectApplyEnemyAA(uint8_t effectIndex);
     void SpellEffectRedirectThreat(uint8_t effectIndex);
     void SpellEffectPlayMusic(uint8_t effectIndex);
     void SpellEffectForgetSpecialization(uint8_t effectIndex);
     void SpellEffectKillCredit(uint8_t effectIndex);
     void SpellEffectRestorePowerPct(uint8_t effectIndex);
     void SpellEffectTriggerSpellWithValue(uint8_t effectIndex);
-    void SpellEffectApplyOwnerAA(uint8_t effectIndex);
     void SpellEffectCreatePet(uint8_t effectIndex);
     void SpellEffectTeachTaxiPath(uint8_t effectIndex);
     void SpellEffectDualWield2H(uint8_t effectIndex);
@@ -684,15 +693,6 @@ public:
     uint32_t castedItemId;
     uint8_t extra_cast_number;
     uint32_t m_glyphslot;
-
-    //////////////////////////////////////////////////////////////////////////////////////////
-    ///bool DuelSpellNoMoreValid()
-    /// Tells if the Spell was being casted while dueling but now the duel is over
-    ///
-    /// \return true if Spell is now invalid because the duel is over false if Spell is valid.
-    ///
-    //////////////////////////////////////////////////////////////////////////////////////////
-    bool DuelSpellNoMoreValid() const;
 
     /// Spell state's
     /// Spell failed

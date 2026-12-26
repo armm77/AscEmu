@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -20,11 +20,13 @@
  */
 
 #include "Pet.h"
+#include "Macros/PetMacros.hpp"
 #include "Creature.h"
 #include "Logging/Logger.hpp"
 #include "Management/Group.h"
 #include "Objects/Units/Unit.hpp"
 #include "Objects/DynamicObject.hpp"
+#include "Objects/Transporter.hpp"
 #include "Management/HonorHandler.h"
 #include "Management/ObjectMgr.hpp"
 #include "Objects/Units/Stats.h"
@@ -37,6 +39,7 @@
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/EventMgr.h"
+#include "Server/Packets/SmsgUpdateTalentData.h"
 #include "Server/World.h"
 #include "Server/WorldSession.h"
 #include "Spell/SpellAura.hpp"
@@ -56,13 +59,12 @@
 #include "Spell/Definitions/SpellEffects.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Random.hpp"
-
-#if VERSION_STRING < Cata
-#include "Server/World.h"
-#endif
+#include "Server/ClientProtocol.hpp"
 
 #include <algorithm>
 #include <ranges>
+
+using namespace AscEmu::Packets;
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // MIT START
@@ -75,8 +77,6 @@ Pet::Pet(uint64_t guid, WDB::Structures::SummonPropertiesEntry const* properties
 
 Pet::~Pet()
 {
-    for (uint8_t i = 0; i < AUTOCAST_EVENT_COUNT; ++i)
-        m_autoCastSpells[i].clear();
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -86,9 +86,8 @@ void Pet::Update(unsigned long time_passed)
 {
     Summon::Update(time_passed);
 
-#if VERSION_STRING < Cata
-    // Update happiness
-    if (isAlive() && m_petType == PET_TYPE_HUNTER)
+    // Update happiness, hunter pets have it up to 3.x
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && isAlive() && m_petType == PET_TYPE_HUNTER)
     {
         if (m_happinessTimer == 0)
         {
@@ -110,16 +109,6 @@ void Pet::Update(unsigned long time_passed)
                 m_happinessTimer -= static_cast<uint16_t>(time_passed);
         }
     }
-#endif
-}
-
-void Pet::OnPushToWorld()
-{
-    Summon::OnPushToWorld();
-
-    // Cast pet related spells
-    if (auto* plrOwner = getPlayerOwner())
-        plrOwner->eventSummonPet(this);
 }
 
 void Pet::PrepareForRemove()
@@ -127,9 +116,6 @@ void Pet::PrepareForRemove()
     Summon::PrepareForRemove();
 
     auto* const plrOwner = getPlayerOwner();
-    if (plrOwner != nullptr)
-        plrOwner->eventDismissPet();
-
     if (!m_petExpires)
     {
         // Remove dead minions from pet cache map
@@ -151,18 +137,33 @@ void Pet::PrepareForRemove()
     m_isScheduledForDeletion = false;
     m_isScheduledForTemporaryUnsummon = false;
 
-    if (IsInWorld() && IsActive())
+    if (IsInWorld() && isActive())
         deactivate(m_WorldMap);
 }
 
-void Pet::SafeDelete()
+void Pet::onAttachToWorld()
+{
+    // Cast pet related spells
+    if (auto* plrOwner = getPlayerOwner())
+        plrOwner->eventSummonPet(this);
+
+    Summon::onAttachToWorld();
+}
+
+void Pet::onPreDetachFromWorld()
 {
     sEventMgr.RemoveEvents(this);
 
+    // Temporary unsummon during a map transfer must also remove the pet from
+    // the transport passenger set. Otherwise the transporter keeps a stale
+    // Pet* while the owner changes maps.
+    if (auto* transport = GetTransport())
+        transport->RemovePassenger(this);
+
     if (m_unitOwner != nullptr)
         m_unitOwner->addGarbagePet(this);
-    else
-        delete this;
+
+    Summon::onPreDetachFromWorld();
 }
 
 void Pet::sendSpellsToController(Unit* controller, uint32_t duration)
@@ -172,7 +173,7 @@ void Pet::sendSpellsToController(Unit* controller, uint32_t duration)
 
     // TODO: find out values for this
     const uint16_t petFlags = 0;
-    const auto familyId = static_cast<uint16_t>(myFamily != nullptr ? myFamily->ID : 0);
+    const auto familyId = static_cast<uint16_t>(myFamily != nullptr ? myFamily->id : 0);
 
     // Action bar
     AscEmu::Packets::SmsgPetActionsArray petActions{};
@@ -187,8 +188,15 @@ void Pet::sendSpellsToController(Unit* controller, uint32_t duration)
             petSpells.emplace_back(AscEmu::Packets::packPetActionButtonData(spell.first, spell.second));
     }
 
-    controller->sendPacket(AscEmu::Packets::SmsgPetSpells(getGuid(), familyId, duration, getAIInterface()->getReactState(),
-        m_petAction, petFlags, std::move(petActions), std::move(petSpells)).serialise().get());
+    if (controller->isPlayer())
+    {
+        if (auto player = controller->ToPlayer())
+        {
+            AscEmu::Packets::SmsgPetSpells managedPacket(getGuid(), familyId, duration, getAIInterface()->getReactState(),
+                m_petAction, petFlags, std::move(petActions), std::move(petSpells));
+            player->getSession()->sendManagedPacket(managedPacket);
+        }
+    }
 }
 
 void Pet::setDeathState(DeathState s)
@@ -256,11 +264,7 @@ bool Pet::createAsSummon(CreatureProperties const* creatureProperties, Creature*
         m_petName = "Pet";
         if (myFamily != nullptr)
         {
-#if VERSION_STRING < Cata
-            m_petName.assign(myFamily->name[sWorld.getDbcLocaleLanguageId()]);
-#else
-            m_petName.assign(myFamily->name[0]);
-#endif
+            m_petName.assign(myFamily->name);
         }
     }
     else
@@ -313,10 +317,11 @@ bool Pet::loadFromDB(Player* owner, PetCache const* petCache)
     m_petId = petCache->number;
     m_petName.assign(petCache->name);
 
-#if VERSION_STRING < Mop
-    m_talentResetTime = petCache->reset_time;
-    m_talentResetCost = petCache->reset_cost;
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        m_talentResetTime = petCache->reset_time;
+        m_talentResetCost = petCache->reset_cost;
+    }
 
     // _preparePetForPush will validate level
     setLevel(petCache->level);
@@ -366,32 +371,30 @@ void Pet::updatePetInfo(bool setPetOffline) const
     }
 
     petCache->actionbar = ss.str();
-#if VERSION_STRING < Mop
-    petCache->reset_cost = m_talentResetCost;
-    petCache->reset_time = m_talentResetTime;
-#else
-    petCache->reset_cost = 0;
-    petCache->reset_time = 0;
-#endif
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        petCache->reset_cost = m_talentResetCost;
+        petCache->reset_time = m_talentResetTime;
+    }
+    else
+    {
+        petCache->reset_cost = 0;
+        petCache->reset_time = 0;
+    }
+
+    // only 3.x and 4.x have the talent point field, it reads 0 elsewhere
     petCache->talentpoints = getPetTalentPoints();
-#else
-    petCache->talentpoints = 0;
-#endif
     petCache->petstate = getAIInterface()->getReactState();
     petCache->alive = isAlive();
     petCache->current_power = getPower(getPowerType());
     petCache->current_hp = getHealth();
-#if VERSION_STRING < Cata
-    petCache->current_happiness = getPower(POWER_TYPE_HAPPINESS);
-#else
-    petCache->current_happiness = 0;
-#endif
-#if VERSION_STRING == Classic
-    petCache->renamable = hasUnitFlags(UNIT_FLAG_PET_CAN_BE_RENAMED);
-#else
-    petCache->renamable = getPetFlags() & PET_FLAG_CAN_BE_RENAMED ? true : false;
-#endif
+    petCache->current_happiness = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) ? 0 : getPower(POWER_TYPE_HAPPINESS);
+
+    // 1.x keeps the pet flags in the unit flags
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        petCache->renamable = hasUnitFlags(UNIT_FLAG_PET_CAN_BE_RENAMED);
+    else
+        petCache->renamable = getPetFlags() & PET_FLAG_CAN_BE_RENAMED ? true : false;
 }
 
 void Pet::abandonPet()
@@ -428,7 +431,11 @@ void Pet::unSummon()
     {
         plrOwner->addGroupUpdateFlag(GROUP_UPDATE_PET);
 
-        if (const auto battleground = plrOwner->getBattleground())
+        // Avoid double aura remove if unsummoned on death
+        if (isAlive())
+            plrOwner->removePetAuraSpells();
+
+        if (plrOwner->getBattleground() != nullptr)
         {
             // If owner is in battleground, save pet id or spell so it will be spawned on resurrect
             // Do not reset on temporary pet so previous permanent pet can be summoned
@@ -461,7 +468,7 @@ void Pet::rename(utf8_string const& newName)
     // Save summoned pet's new name to db (.pet renamepet)
     if (m_petType == PET_TYPE_SUMMON && !m_petExpires && m_unitOwner != nullptr)
     {
-        CharacterDatabase.Execute("UPDATE `playersummons` SET `name`='%s' WHERE `ownerguid`=%u AND `entry`=%u",
+        CharacterDatabase.execute("UPDATE `playersummons` SET `name`='%s' WHERE `ownerguid`=%u AND `entry`=%u",
             m_petName.data(), m_unitOwner->getGuidLow(), getEntry());
     }
 
@@ -511,14 +518,10 @@ void Pet::giveXp(uint32_t xp)
     if (levelUp)
     {
         setLevel(petLevel);
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
         setPetTalentPoints(getTotalTalentPoints() - getSpentTalentPoints());
-#endif
         applyStatsForLevel();
         updateSpellList();
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
         SendTalentsToOwner();
-#endif
     }
 
     setPetExperience(newXP);
@@ -536,13 +539,12 @@ bool Pet::canGainXp() const
 uint32_t Pet::getNextLevelXp(uint32_t level) const
 {
     const auto nextLevelXP = sMySQLStore.getPlayerXPForLevel(level);
-#if VERSION_STRING < WotLK
     // Pets need only 25% of XP to level up compared to players
-    return static_cast<uint32_t>(std::round(nextLevelXP * 0.25f));
-#else
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return static_cast<uint32_t>(std::round(nextLevelXP * 0.25f));
+
     // Pets need only 5% of XP to level up compared to players
     return static_cast<uint32_t>(std::round(nextLevelXP * 0.05f));
-#endif
 }
 
 void Pet::applyStatsForLevel()
@@ -554,23 +556,23 @@ void Pet::applyStatsForLevel()
 
     // Apply scale for this hunter pet family
     // Size scaling is affected by level of the pet
-    if (m_petType == PET_TYPE_HUNTER && m_unitOwner->isPlayer() && myFamily != nullptr && myFamily->minsize > 0.0f)
+    if (m_petType == PET_TYPE_HUNTER && m_unitOwner->isPlayer() && myFamily != nullptr && myFamily->minSize > 0.0f)
     {
         float_t scaleValue = 0.0f;
         const auto petLevel = getLevel();
-        if (petLevel >= myFamily->maxlevel)
+        if (petLevel >= myFamily->maxLevel)
         {
-            scaleValue = myFamily->maxsize;
+            scaleValue = myFamily->maxSize;
         }
-        else if (petLevel < myFamily->minlevel)
+        else if (petLevel < myFamily->minLevel)
         {
-            scaleValue = myFamily->minsize;
+            scaleValue = myFamily->minSize;
         }
         else
         {
-            const float_t levelDiff = static_cast<float_t>(petLevel - myFamily->minlevel) / myFamily->maxlevel;
-            const auto scaleDiff = static_cast<float_t>(myFamily->maxsize - myFamily->minsize);
-            scaleValue = scaleDiff * levelDiff + myFamily->minsize;
+            const float_t levelDiff = static_cast<float_t>(petLevel - myFamily->minLevel) / myFamily->maxLevel;
+            const auto scaleDiff = static_cast<float_t>(myFamily->maxSize - myFamily->minSize);
+            scaleValue = scaleDiff * levelDiff + myFamily->minSize;
         }
 
         setScale(scaleValue);
@@ -595,7 +597,6 @@ PetCommands Pet::getPetAction() const
     return m_petAction;
 }
 
-#if VERSION_STRING < Cata
 HappinessStates Pet::getHappinessState() const
 {
     const auto happinessPoints = getPower(POWER_TYPE_HAPPINESS);
@@ -612,7 +613,6 @@ float_t Pet::getHappinessDamageMod() const
 {
     return 0.25f * static_cast<float_t>(getHappinessState()) + 0.5f;
 }
-#endif
 
 uint8_t Pet::getPetDiet() const
 {
@@ -631,24 +631,28 @@ bool Pet::_preparePetForPush(PetCache const* petCache)
         const auto ownerLevel = m_unitOwner->getLevel();
         // Pet level should never be higher
         auto petLevel = std::min(getLevel(), ownerLevel);
-#if VERSION_STRING == WotLK
-        // Hunter pets should be max 5 levels below owner in wotlk
-        if (m_petType == PET_TYPE_HUNTER)
-            petLevel = ownerLevel > 5 && petLevel < (ownerLevel - 5) ? ownerLevel - 5 : petLevel;
-#elif VERSION_STRING >= Cata
-        // todo: confirm this
-        petLevel = ownerLevel;
-#endif
+        if (WoW::isServerExpansion(WoW::Expansion::_WotLK))
+        {
+            // Hunter pets should be max 5 levels below owner in wotlk
+            if (m_petType == PET_TYPE_HUNTER)
+                petLevel = ownerLevel > 5 && petLevel < (ownerLevel - 5) ? ownerLevel - 5 : petLevel;
+        }
+        else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        {
+            // todo: confirm this
+            petLevel = ownerLevel;
+        }
         setLevel(petLevel);
     }
 
     if (m_petType == PET_TYPE_HUNTER)
     {
         setClass(WARRIOR);
-#if VERSION_STRING < Cata
-        setMaxPower(POWER_TYPE_HAPPINESS, 1000000);
-        setPower(POWER_TYPE_HAPPINESS, PET_HAPPINESS_UPDATE_VALUE / 2);
-#endif
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        {
+            setMaxPower(POWER_TYPE_HAPPINESS, 1000000);
+            setPower(POWER_TYPE_HAPPINESS, PET_HAPPINESS_UPDATE_VALUE / 2);
+        }
         setMaxPower(POWER_TYPE_FOCUS, 100);
         setPower(POWER_TYPE_FOCUS, 100);
         setPowerType(POWER_TYPE_FOCUS);
@@ -656,31 +660,35 @@ bool Pet::_preparePetForPush(PetCache const* petCache)
         setPetExperience(isNewSummon ? 0 : petCache->xp);
         setPetNextLevelExperience(getNextLevelXp(getLevel()));
 
-#if VERSION_STRING >= TBC
         // Since TBC all hunter pets have same base attack speed
-        setBaseAttackTime(MELEE, 2000);
-        setBaseAttackTime(OFFHAND, 2000);
-        setBaseAttackTime(RANGED, 2000);
-#endif
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        {
+            setBaseAttackTime(MELEE, 2000);
+            setBaseAttackTime(OFFHAND, 2000);
+            setBaseAttackTime(RANGED, 2000);
+        }
     }
     else
     {
         setClass(MAGE);
         setPowerType(POWER_TYPE_MANA);
 
-#if VERSION_STRING >= TBC
         // todo: should warlock minions also use properties?
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        {
+            setBaseAttackTime(MELEE, creature_properties->AttackTime);
+            setBaseAttackTime(OFFHAND, creature_properties->AttackTime);
+            setBaseAttackTime(RANGED, creature_properties->RangedAttackTime);
+        }
+    }
+
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+    {
         setBaseAttackTime(MELEE, creature_properties->AttackTime);
         setBaseAttackTime(OFFHAND, creature_properties->AttackTime);
         setBaseAttackTime(RANGED, creature_properties->RangedAttackTime);
-#endif
     }
 
-#if VERSION_STRING == Classic
-    setBaseAttackTime(MELEE, creature_properties->AttackTime);
-    setBaseAttackTime(OFFHAND, creature_properties->AttackTime);
-    setBaseAttackTime(RANGED, creature_properties->RangedAttackTime);
-#endif
     setAttackPower(0);
     setAttackPowerMods(0);
     setModCastSpeed(1.0f);
@@ -706,36 +714,35 @@ bool Pet::_preparePetForPush(PetCache const* petCache)
 
         if (m_petType == PET_TYPE_HUNTER)
         {
-#if VERSION_STRING < Cata
-            setPower(POWER_TYPE_HAPPINESS, petCache->current_happiness);
-#endif
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
-            setPetTalentPoints(petCache->talentpoints);
-#endif
+            if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                setPower(POWER_TYPE_HAPPINESS, petCache->current_happiness);
 
-#if VERSION_STRING == Classic
-            if (!petCache->renamable)
-                addUnitFlags(UNIT_FLAG_PET_CAN_BE_ABANDONED);
+            setPetTalentPoints(static_cast<uint8_t>(petCache->talentpoints));
+
+            if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+            {
+                if (!petCache->renamable)
+                    addUnitFlags(UNIT_FLAG_PET_CAN_BE_ABANDONED);
+                else
+                    addUnitFlags(UNIT_FLAG_PET_CAN_BE_ABANDONED | UNIT_FLAG_PET_CAN_BE_RENAMED);
+            }
             else
-                addUnitFlags(UNIT_FLAG_PET_CAN_BE_ABANDONED | UNIT_FLAG_PET_CAN_BE_RENAMED);
-#else
-            if (!petCache->renamable)
-                setPetFlags(PET_FLAG_CAN_BE_ABANDONED);
-            else
-                setPetFlags(PET_FLAG_CAN_BE_ABANDONED | PET_FLAG_CAN_BE_RENAMED);
-#endif
+            {
+                if (!petCache->renamable)
+                    setPetFlags(PET_FLAG_CAN_BE_ABANDONED);
+                else
+                    setPetFlags(PET_FLAG_CAN_BE_ABANDONED | PET_FLAG_CAN_BE_RENAMED);
+            }
         }
     }
     else if (isNewSummon && m_petType == PET_TYPE_HUNTER && m_unitOwner->isPlayer())
     {
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
         setPetTalentPoints(getTotalTalentPoints());
-#endif
-#if VERSION_STRING == Classic
-        addUnitFlags(UNIT_FLAG_PET_CAN_BE_ABANDONED | UNIT_FLAG_PET_CAN_BE_RENAMED);
-#else
-        setPetFlags(PET_FLAG_CAN_BE_ABANDONED | PET_FLAG_CAN_BE_RENAMED);
-#endif
+
+        if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+            addUnitFlags(UNIT_FLAG_PET_CAN_BE_ABANDONED | UNIT_FLAG_PET_CAN_BE_RENAMED);
+        else
+            setPetFlags(PET_FLAG_CAN_BE_ABANDONED | PET_FLAG_CAN_BE_RENAMED);
     }
 
     // loadFromDB() (called by Player::spawnPet()) now always revives the Pet if it was dead.
@@ -799,14 +806,14 @@ bool Pet::_preparePetForPush(PetCache const* petCache)
     // Summon spells are loaded in updateSpellList
     if (!isNewSummon && m_petType == PET_TYPE_HUNTER)
     {
-        auto query = CharacterDatabase.Query("SELECT * FROM playerpetspells WHERE ownerguid = %u AND petnumber = %u", m_unitOwner->getGuidLow(), m_petId);
+        auto query = CharacterDatabase.query("SELECT * FROM playerpetspells WHERE ownerguid = %u AND petnumber = %u", m_unitOwner->getGuidLow(), m_petId);
         if (query != nullptr)
         {
             do
             {
-                auto* field = query->Fetch();
+                auto* field = query->fetch();
                 _addSpell(sSpellMgr.getSpellInfo(field[2].asUint32()), false, field[3].asUint8());
-            } while (query->NextRow());
+            } while (query->nextRow());
         }
     }
 
@@ -826,7 +833,7 @@ bool Pet::_preparePetForPush(PetCache const* petCache)
         } break;
         case PET_FELGUARD:
         {
-            setVirtualItemSlotId(MELEE, 12784);
+            setVirtualItemSlotOrDisplayId(MELEE, 12784);
         } break;
         default:
             break;
@@ -882,7 +889,11 @@ bool Pet::_preparePetForPush(PetCache const* petCache)
         }
     }
 
-    PushToWorld(m_unitOwner->getWorldMap());
+    if (m_unitOwner->getWorldMap())
+    {
+        m_unitOwner->getWorldMap()->getObjectFactory().attachToWorld(this);
+    }
+
     if (!IsInWorld())
     {
         sLogger.failure("Pet::_preparePetForPush : Pet was pushed to world but it is not in world, aborting");
@@ -902,12 +913,12 @@ bool Pet::_preparePetForPush(PetCache const* petCache)
 
     if (plrOwner != nullptr)
     {
+        plrOwner->castPetAuraSpells();
+
         // SendSpellsToOwner();
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
         // Send pet talents
         if (m_petType == PET_TYPE_HUNTER)
             SendTalentsToOwner();
-#endif
 
         // Update player pet data for permanent pets
         if (!m_petExpires)
@@ -915,10 +926,6 @@ bool Pet::_preparePetForPush(PetCache const* petCache)
 
         plrOwner->addGroupUpdateFlag(GROUP_UPDATE_PET);
     }
-
-    // TODO: this is not good, fix it -Appled
-    sEventMgr.AddEvent(this, &Pet::HandleAutoCastEvent, AUTOCAST_EVENT_ON_SPAWN, EVENT_UNK, 1000, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
-    sEventMgr.AddEvent(this, &Pet::HandleAutoCastEvent, AUTOCAST_EVENT_LEAVE_COMBAT, EVENT_UNK, 1000, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
 
     return true;
 }
@@ -929,12 +936,11 @@ void Pet::_setNameForEntry(uint32_t entry, SpellInfo const* createdBySpell)
     if (!m_unitOwner->isPlayer() || !isCreatedBySummonPetSpell)
     {
         // TODO: fix localization for cata+
-#if VERSION_STRING < Cata
         // Pets that are owned by creatures or are not from summon pet spell should use default name
-        if (const auto localizedCreature = sMySQLStore.getLocalizedCreature(creature_properties->Id, sWorld.getDbcLocaleLanguageId()))
+        const auto localizedCreature = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) ? nullptr : sMySQLStore.getLocalizedCreature(creature_properties->Id, sWorld.getDbcLocaleLanguageId());
+        if (localizedCreature != nullptr)
             m_petName.assign(localizedCreature->name);
         else
-#endif
             m_petName.assign(creature_properties->Name);
 
         return;
@@ -948,28 +954,27 @@ void Pet::_setNameForEntry(uint32_t entry, SpellInfo const* createdBySpell)
         case PET_FELHUNTER:
         case PET_FELGUARD:
         {
-            auto result = CharacterDatabase.Query("SELECT `name` FROM `playersummons` WHERE `ownerguid`=%u AND `entry`=%d", m_unitOwner->getGuidLow(), entry);
+            auto result = CharacterDatabase.query("SELECT `name` FROM `playersummons` WHERE `ownerguid`=%u AND `entry`=%d", m_unitOwner->getGuidLow(), entry);
             if (result != nullptr)
             {
-                m_petName.assign(result->Fetch()->asCString());
+                m_petName.assign(result->fetch()->asCString());
             }
             else
             {
                 // Pet name is not found, generate new name and save it
                 m_petName.assign(generateName());
-                CharacterDatabase.Execute("INSERT INTO playersummons VALUES(%u, %u, '%s')", m_unitOwner->getGuidLow(), entry, m_petName.data());
+                CharacterDatabase.execute("INSERT INTO playersummons VALUES(%u, %u, '%s')", m_unitOwner->getGuidLow(), entry, m_petName.data());
             }
         } break;
         case PET_GHOUL:
         {
             // TODO: fix localization for cata+
-#if VERSION_STRING < Cata
             // TODO: name should be randomized but name gen data not in dbcs?
             // Use creature name for now
-            if (const auto localizedCreature = sMySQLStore.getLocalizedCreature(creature_properties->Id, sWorld.getDbcLocaleLanguageId()))
-                m_petName.assign(localizedCreature->name);
+            const auto localizedGhoul = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) ? nullptr : sMySQLStore.getLocalizedCreature(creature_properties->Id, sWorld.getDbcLocaleLanguageId());
+            if (localizedGhoul != nullptr)
+                m_petName.assign(localizedGhoul->name);
             else
-#endif
                 m_petName.assign(creature_properties->Name);
         } break;
         default:
@@ -981,7 +986,7 @@ void Pet::_setNameForEntry(uint32_t entry, SpellInfo const* createdBySpell)
 
 void Pet::_setPetDiet()
 {
-    m_petDiet = myFamily != nullptr ? static_cast<uint8_t>(myFamily->petdietflags) : 0;
+    m_petDiet = myFamily != nullptr ? static_cast<uint8_t>(myFamily->petDietFlags) : 0;
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -999,7 +1004,11 @@ bool Pet::hasSpell(uint32_t spellId) const
 
 void Pet::addSpell(SpellInfo const* spellInfo, bool silently/* = false*/)
 {
-    _addSpell(spellInfo, silently, PET_SPELL_STATE_DEFAULT);
+    // A newly learned, non-passive pet spell defaults to autocast enabled (real Blizzard behavior -
+    // Pet::addSpell only leaves a spell on manual-cast when the caller explicitly says so, e.g. the
+    // player toggling it off later via the pet action bar). _addSpell already downgrades this to
+    // PET_SPELL_STATE_PASSIVE for passive spells regardless of what's passed here.
+    _addSpell(spellInfo, silently, PET_SPELL_STATE_AUTOCAST);
 }
 
 bool Pet::removeSpell(uint32_t spellId, bool silently/* = false*/)
@@ -1023,7 +1032,7 @@ void Pet::updateSpellList(bool onSummon/* = false*/)
     {
         if (const auto spellData = sCreatureSpellDataStore.lookupEntry(creature_properties->spelldataid))
         {
-            for (const auto& spellId : spellData->Spells)
+            for (const auto& spellId : spellData->spells)
             {
                 if (spellId == 0)
                     continue;
@@ -1077,7 +1086,7 @@ void Pet::updateSpellList(bool onSummon/* = false*/)
     // Get creature family spells
     if (myFamily != nullptr)
     {
-        learnNewSkillSpells(myFamily->skilline);
+        learnNewSkillSpells(myFamily->skillLine);
         learnNewSkillSpells(myFamily->tameable);
     }
 }
@@ -1126,7 +1135,6 @@ void Pet::setActionBarSlot(uint8_t slot, uint32_t spellId, uint8_t state)
     m_actionBar[slot] = PetActionButtonData{ .parts {.spellId = spellId, .state = state } };
 }
 
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
 uint8_t Pet::getTotalTalentPoints() const
 {
     const auto level = getLevel();
@@ -1138,9 +1146,7 @@ uint8_t Pet::getSpentTalentPoints() const
 {
     return getTotalTalentPoints() - getPetTalentPoints();
 }
-#endif
 
-#if VERSION_STRING < Mop
 uint32_t Pet::getUntrainCost()
 {
     // Get days since last reset
@@ -1160,9 +1166,8 @@ uint32_t Pet::getUntrainCost()
 
     return m_talentResetCost;
 }
-#endif
 
-void Pet::_addSpell(SpellInfo const* spellInfo, bool silently, uint8_t spellState)
+void Pet::_addSpell(SpellInfo const* spellInfo, [[maybe_unused]] bool silently, uint8_t spellState)
 {
     if (spellInfo == nullptr)
         return;
@@ -1215,6 +1220,11 @@ void Pet::_addSpell(SpellInfo const* spellInfo, bool silently, uint8_t spellStat
 
     if (spellInfo->isPassive())
         spellState = PET_SPELL_STATE_PASSIVE;
+    // SpellDefines.hpp already carries this exact bit under the
+    // name ATTRIBUTESEX_REMAIN_OOC (used elsewhere only for an unrelated cooldown check), so reuse
+    // it here instead of introducing a duplicate flag for the same underlying attribute.
+    else if (spellState == PET_SPELL_STATE_AUTOCAST && (spellInfo->getAttributesEx() & ATTRIBUTESEX_REMAIN_OOC))
+        spellState = PET_SPELL_STATE_DEFAULT;
 
     mSpells.try_emplace(spellInfo->getId(), spellState);
 
@@ -1249,13 +1259,14 @@ void Pet::_addSpell(SpellInfo const* spellInfo, bool silently, uint8_t spellStat
     if (!IsInWorld())
         return;
 
-#if VERSION_STRING >= WotLK
     if (!silently && !(spellInfo->getAttributes() & ATTRIBUTES_NO_CAST))
     {
         if (auto* const plrOwner = getPlayerOwner())
-            plrOwner->sendPacket(AscEmu::Packets::SmsgPetLearnedSpell(spellInfo->getId()).serialise().get());
+        {
+            AscEmu::Packets::SmsgPetLearnedSpell managedPacket(spellInfo->getId());
+            plrOwner->getSession()->sendManagedPacket(managedPacket);
+        }
     }
-#endif
 
     // Cast talents and auto castable spells with learn spell effect
     if ((spellInfo->isTalent() || spellInfo->getAttributesEx() & ATTRIBUTESEX_AUTOCASTED_AT_SPELL_LEARN) && spellInfo->hasEffect(SPELL_EFFECT_LEARN_SPELL))
@@ -1276,7 +1287,7 @@ std::tuple<bool, uint8_t> Pet::_removeSpell(uint32_t spellId, [[maybe_unused]]bo
     const auto spellState = itr->second;
 
     mSpells.erase(itr);
-    removeAllAurasByIdForGuid(spellId, getGuid());
+    removeAllAurasById(spellId, getGuid());
 
     const auto* const spellInfo = sSpellMgr.getSpellInfo(spellId);
     for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
@@ -1290,23 +1301,24 @@ std::tuple<bool, uint8_t> Pet::_removeSpell(uint32_t spellId, [[maybe_unused]]bo
                 break;
             case SPELL_EFFECT_TRIGGER_SPELL:
                 if (const auto triggerSpellId = spellInfo->getEffectTriggerSpell(i))
-                    removeAllAurasByIdForGuid(triggerSpellId, getGuid());
+                    removeAllAurasById(triggerSpellId, getGuid());
                 break;
             default:
                 break;
         }
     }
 
-#if VERSION_STRING >= WotLK
     if (!silently)
     {
         if (auto* const plrOwner = getPlayerOwner())
         {
             if (plrOwner->IsInWorld())
-                plrOwner->sendPacket(AscEmu::Packets::SmsgPetUnlearnedSpell(spellId).serialise().get());
+            {
+                AscEmu::Packets::SmsgPetUnlearnedSpell managedPacket(spellId);
+                plrOwner->getSession()->sendManagedPacket(managedPacket);
+            }
         }
     }
-#endif
 
     if (!removingPreviousRanks)
     {
@@ -1465,321 +1477,39 @@ void Pet::sendActionFeedback(PetActionFeedback feedback)
     if (plrOwner == nullptr)
         return;
 
-    plrOwner->sendPacket(AscEmu::Packets::SmsgPetActionFeedback(feedback).serialise().get());
+    AscEmu::Packets::SmsgPetActionFeedback managedPacket(feedback);
+    plrOwner->getSession()->sendManagedPacket(managedPacket);
 }
 
-void Pet::sendPetCastFailed(uint32_t spellId, uint8_t reason)
+void Pet::sendPetCastFailed(uint32_t spellId, uint16_t reason)
 {
     auto* const plrOwner = getPlayerOwner();
     if (plrOwner == nullptr)
         return;
 
-    plrOwner->sendPacket(AscEmu::Packets::SmsgPetCastFailed(spellId, reason).serialise().get());
+    AscEmu::Packets::SmsgPetCastFailed managedPacket(spellId, reason);
+    plrOwner->getSession()->sendManagedPacket(managedPacket);
 }
 
 // MIT END
 //////////////////////////////////////////////////////////////////////////////////////////
 
-uint32_t Pet::GetAutoCastTypeForSpell(SpellInfo const* ent)
-{
-    switch (ent->getId())
-    {
-        //////////////////////////////////////////////////////////////////////////////////////////
-        // Warlock Pet Spells
-
-        // SPELL_HASH_BLOOD_PACT
-        case 6307:
-        case 7804:
-        case 7805:
-        case 11766:
-        case 11767:
-        case 27268:
-        case 47982:
-        // SPELL_HASH_FEL_INTELLIGENCE
-        case 54424:
-        case 57564:
-        case 57565:
-        case 57566:
-        case 57567:
-        // SPELL_HASH_AVOIDANCE
-        case 32233:
-        case 32234:
-        case 32600:
-        case 62137:
-        case 63623:
-        case 65220:
-        // SPELL_HASH_PARANOIA
-        case 19481:
-        case 20435:
-        case 41002:
-            return AUTOCAST_EVENT_ON_SPAWN;
-            break;
-
-        // SPELL_HASH_FIRE_SHIELD
-        case 134:
-        case 2947:
-        case 2949:
-        case 8316:
-        case 8317:
-        case 8318:
-        case 8319:
-        case 11350:
-        case 11351:
-        case 11770:
-        case 11771:
-        case 11772:
-        case 11773:
-        case 11968:
-        case 13376:
-        case 18968:
-        case 19627:
-        case 20322:
-        case 20323:
-        case 20324:
-        case 20326:
-        case 20327:
-        case 27269:
-        case 27486:
-        case 27489:
-        case 30513:
-        case 30514:
-        case 32749:
-        case 32751:
-        case 35265:
-        case 35266:
-        case 36907:
-        case 37282:
-        case 37283:
-        case 37318:
-        case 37434:
-        case 38732:
-        case 38733:
-        case 38855:
-        case 38893:
-        case 38901:
-        case 38902:
-        case 38933:
-        case 38934:
-        case 47983:
-        case 47998:
-        case 61144:
-        case 63778:
-        case 63779:
-        case 71514:
-        case 71515:
-            return AUTOCAST_EVENT_OWNER_ATTACKED;
-            break;
-
-        // SPELL_HASH_PHASE_SHIFT           // Phase Shift
-        case 4511:
-        case 4630:
-        case 8611:
-        case 8612:
-        case 20329:
-        case 29309:
-        case 29315:
-        // SPELL_HASH_CONSUME_SHADOWS
-        case 17767:
-        case 17776:
-        case 17850:
-        case 17851:
-        case 17852:
-        case 17853:
-        case 17854:
-        case 17855:
-        case 17856:
-        case 17857:
-        case 17859:
-        case 17860:
-        case 20387:
-        case 20388:
-        case 20389:
-        case 20390:
-        case 20391:
-        case 20392:
-        case 27272:
-        case 27491:
-        case 36472:
-        case 47987:
-        case 47988:
-        case 48003:
-        case 48004:
-        case 49739:
-        case 54501:
-        //SPELL_HASH_LESSER_INVISIBILITY
-        case 3680:
-        case 7870:
-        case 7880:
-        case 12845:
-        case 20408:
-            return AUTOCAST_EVENT_LEAVE_COMBAT;
-            break;
-
-        // SPELL_HASH_WAR_STOMP             // Doomguard spell
-        case 45:
-        case 11876:
-        case 15593:
-        case 16727:
-        case 16740:
-        case 19482:
-        case 20549:
-        case 24375:
-        case 25188:
-        case 27758:
-        case 28125:
-        case 28725:
-        case 31408:
-        case 31480:
-        case 31755:
-        case 33707:
-        case 35238:
-        case 36835:
-        case 38682:
-        case 38750:
-        case 38911:
-        case 39313:
-        case 40936:
-        case 41534:
-        case 46026:
-        case 56427:
-        case 59705:
-        case 60960:
-        case 61065:
-        //SPELL_HASH_SACRIFICE              // We don't want auto sacrifice :P
-        case 1050:
-        case 7812:
-        case 7885:
-        case 19438:
-        case 19439:
-        case 19440:
-        case 19441:
-        case 19442:
-        case 19443:
-        case 19444:
-        case 19445:
-        case 19446:
-        case 19447:
-        case 20381:
-        case 20382:
-        case 20383:
-        case 20384:
-        case 20385:
-        case 20386:
-        case 22651:
-        case 27273:
-        case 27492:
-        case 30115:
-        case 33587:
-        case 34661:
-        case 47985:
-        case 47986:
-        case 48001:
-        case 48002:
-
-        //////////////////////////////////////////////////////////////////////////////////////////
-        // Hunter Pet Spells
-
-        // SPELL_HASH_PROWL
-        case 5215:
-        case 6783:
-        case 8152:
-        case 9913:
-        case 24450:
-        case 24451:
-        case 24452:
-        case 24453:
-        case 24454:
-        case 24455:
-        case 42932:
-        // SPELL_HASH_THUNDERSTOMP          // Thunderstomp
-        case 26094:
-        case 26189:
-        case 26190:
-        case 27366:
-        case 34388:
-        case 61580:
-        case 63900:
-        // SPELL_HASH_FURIOUS_HOWL          // Furious Howl
-        case 3149:
-        case 24604:
-        case 30636:
-        case 35942:
-        case 50728:
-        case 59274:
-        case 64491:
-        case 64492:
-        case 64493:
-        case 64494:
-        case 64495:
-        // SPELL_HASH_DASH                  // Dash
-        case 1850:
-        case 9821:
-        case 33357:
-        case 36589:
-        case 43317:
-        case 44029:
-        case 44531:
-        case 61684:
-        // SPELL_HASH_DIVE                  // Dive
-        case 23145:
-        case 23146:
-        case 23149:
-        case 23150:
-        case 29903:
-        case 37156:
-        case 37588:
-        case 40279:
-        case 43187:
-        // SPELL_HASH_SHELL_SHIELD          // Shell Shield
-        case 26064:
-        case 26065:
-        case 40087:
-        case 46327:
-            return AUTOCAST_EVENT_NONE;
-            break;
-
-        // SPELL_HASH_SPIRIT_HUNT // Shaman Pet Spells
-        case 58877:
-        case 58879:
-            return AUTOCAST_EVENT_ON_SPAWN;
-            break;
-        // SPELL_HASH_WATERBOLT // Mage Pet Spells
-        case 31707:
-        case 72898:
-        //SPELL_HASH_TWIN_HOWL // Shaman Pet Spells
-        case 58857:
-        // SPELL_HASH_BASH
-        case 5211:
-        case 6798:
-        case 8983:
-        case 25515:
-        // case 43612: Zyres already defined on line 145 (AUTOCAST_EVENT_ON_SPAWN) @appled
-        case 57094:
-        case 58861:
-            return AUTOCAST_EVENT_ATTACK;
-            break;
-    }
-    return AUTOCAST_EVENT_ATTACK;
-}
-
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
 void Pet::SendTalentsToOwner()
 {
-    auto* plrOwner = getPlayerOwner();
-    if (plrOwner == nullptr)
+    // pet talents exist in 3.x and 4.x
+    if (!WoW::isServerExpansionBetween(WoW::Expansion::_WotLK, WoW::Expansion::_Cata))
         return;
 
-    WorldPacket data(SMSG_UPDATE_TALENT_DATA, 50);
-    data << uint8_t(1);                               // Pet talent packet identificator
-    data << uint32_t(getPetTalentPoints());           // Unspent talent points
-
-    uint8_t count = 0;
-    size_t pos = data.wpos();
-    data << uint8_t(0);                               // Amount of known talents (will be filled later)
+    auto* plrOwner = getPlayerOwner();
+    if (plrOwner == nullptr || plrOwner->getSession() == nullptr)
+        return;
 
     WDB::Structures::CreatureFamilyEntry const* cfe = sCreatureFamilyStore.lookupEntry(GetCreatureProperties()->Family);
-    if (!cfe || static_cast<int32_t>(cfe->talenttree) < 0)
+    if (!cfe || static_cast<int32_t>(cfe->talentTree) < 0)
         return;
+
+    PetTalentData petTalents;
+    petTalents.unspentPoints = getPetTalentPoints();
 
     // go through talent trees
     for (uint32_t tte_id = PET_TALENT_TREE_START; tte_id <= PET_TALENT_TREE_END; tte_id++)
@@ -1789,60 +1519,46 @@ void Pet::SendTalentsToOwner()
             continue;
 
         // check if we match talent tab
-        if (!(talent_tab->PetTalentMask & (1 << cfe->talenttree)))
+        if (!(talent_tab->PetTalentMask & (1 << cfe->talentTree)))
             continue;
 
-        for (uint32_t t_id = 1; t_id < sTalentStore.getNumRows(); t_id++)
+        for (auto const& [talentId, talent] : sTalentStore)
         {
             // get talent entries for our talent tree
-            auto talent = sTalentStore.lookupEntry(t_id);
-            if (talent == nullptr)
-                continue;
-
-            if (talent->TalentTree != tte_id)
+            if (talentId == 0 || talent.talentTree != tte_id)
                 continue;
 
             // check our spells
             for (uint8_t j = 0; j < 5; j++)
-                if (talent->RankID[j] > 0 && hasSpell(talent->RankID[j]))
-                {
-                    // if we have the spell, include it in packet
-                    data << talent->TalentID;       // Talent ID
-                    data << j;                      // Rank
-                    ++count;
-                }
+                if (talent.rankId[j] > 0 && hasSpell(talent.rankId[j]))
+                    petTalents.talents.emplace_back(talentId, j);
         }
+        // the rows have no order, the talents are sent in id order
+        std::sort(petTalents.talents.begin(), petTalents.talents.end());
         // tab loaded, we can exit
         break;
     }
-    // fill count of talents
-    data.put< uint8_t >(pos, count);
 
-    // send the packet to owner
-    if (plrOwner->getSession() != NULL)
-        plrOwner->getSession()->SendPacket(&data);
+    SmsgUpdateTalentData managedPacket(std::move(petTalents));
+    plrOwner->getSession()->sendManagedPacket(managedPacket);
 }
-#endif
 
 void Pet::WipeTalents()
 {
-#if VERSION_STRING < Mop
-    for (uint32_t i = 0; i < sTalentStore.getNumRows(); i++)
-    {
-        auto talent = sTalentStore.lookupEntry(i);
-        if (talent == nullptr)
-            continue;
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        return;
 
-        if (talent->TalentTree < PET_TALENT_TREE_START || talent->TalentTree > PET_TALENT_TREE_END)   // 409-Tenacity, 410-Ferocity, 411-Cunning
+    for (auto const& talent : sTalentStore | std::views::values)
+    {
+        if (talent.talentTree < PET_TALENT_TREE_START || talent.talentTree > PET_TALENT_TREE_END) // 409-Tenacity, 410-Ferocity, 411-Cunning
             continue;
 
         for (uint8_t j = 0; j < 5; j++)
-            if (talent->RankID[j] != 0)
-                removeSpell(talent->RankID[j]);
+            if (talent.rankId[j] != 0)
+                removeSpell(talent.rankId[j]);
     }
 
     sendSpellsToController(m_unitOwner, m_duration);
-#endif
 }
 
 void Pet::ApplySummonLevelAbilities()
@@ -2002,15 +1718,15 @@ void Pet::ApplyPetLevelAbilities()
     };
 
     if (pet_family < 47)
-        removeAllAurasById(family_aura[pet_family]);  //If the pet gained a level, we need to remove the auras to re-calculate everything.
+        removeAllAurasById(family_aura[pet_family]); // If the pet gained a level, we need to remove the auras to re-calculate everything.
 
-    LoadPetAuras(-1);//These too
+    LoadPetAuras(-1); // These too
 
     MySQLStructure::PetLevelAbilities const* pet_abilities = sMySQLStore.getPetLevelAbilities(level);
     if (pet_abilities == nullptr)
     {
         sLogger.failure("No abilities for level {} in table pet_level_abilities! Auto apply abilities of level 80!", level);
-        pet_abilities = sMySQLStore.getPetLevelAbilities(DBC_PLAYER_LEVEL_CAP);
+        pet_abilities = sMySQLStore.getPetLevelAbilities(WoW::getExpansionMaxLevel(WoW::getServerExpansion()));
     }
 
     m_baseResistance[0] = pet_abilities->armor;
@@ -2025,7 +1741,7 @@ void Pet::ApplyPetLevelAbilities()
 
     // Family Aura
     if (pet_family > 46)
-        sLogger.failure("PetStat : Creature family {} [{}] has missing data.", pet_family, fmt::ptr(myFamily->name));
+        sLogger.failure("PetStat : Creature family {} [{}] has missing data.", pet_family, myFamily->name);
     else if (family_aura[pet_family] != 0)
         this->castSpell(this, family_aura[pet_family], true);
 
@@ -2086,118 +1802,11 @@ void Pet::UpdateAP()
     setAttackPower(AP);
 }
 
-AI_Spell* Pet::HandleAutoCastEvent()
-{
-    bool chance = true;
-
-    for (std::list<AI_Spell*>::iterator itr2 = m_autoCastSpells[AUTOCAST_EVENT_ATTACK].begin(); itr2 != m_autoCastSpells[AUTOCAST_EVENT_ATTACK].end();)
-    {
-        std::list<AI_Spell*>::iterator itr = itr2;
-        ++itr2;
-        uint32_t size = (uint32_t)m_autoCastSpells[AUTOCAST_EVENT_ATTACK].size();
-        if (size > 1)
-            chance = Util::checkChance(100.0f / size);
-
-        if ((*itr)->autocast_type == AUTOCAST_EVENT_ATTACK)
-        {
-            // spells still spammed, I think the cooldowntime is being set incorrectly somewhere else
-            if (chance && (*itr)->spell &&Util::getMSTime() >= (*itr)->cooldowntime && getPower((*itr)->spell->getPowerType()) >= (*itr)->spell->getManaCost())
-            {
-                return *itr;
-            }
-        }
-        else    // bad pointers somehow end up here :S
-        {
-            sLogger.failure("Bad AI_Spell detected in AutoCastEvent!");
-            m_autoCastSpells[AUTOCAST_EVENT_ATTACK].erase(itr);
-        }
-    }
-
-    return NULL;
-}
-
-void Pet::HandleAutoCastEvent(AutoCastEvents Type)
-{
-    std::list<AI_Spell*>::iterator itr, it2;
-    AI_Spell* sp;
-    if (m_unitOwner == NULL)
-        return;
-
-    if (Type == AUTOCAST_EVENT_ATTACK)
-    {
-        if (m_autoCastSpells[AUTOCAST_EVENT_ATTACK].size() > 1)
-        {
-            for (itr = m_autoCastSpells[AUTOCAST_EVENT_ATTACK].begin(); itr != m_autoCastSpells[AUTOCAST_EVENT_ATTACK].end(); ++itr)
-            {
-                if (itr == m_autoCastSpells[AUTOCAST_EVENT_ATTACK].end())
-                {
-                    if (Util::getMSTime() >= (*itr)->cooldowntime)
-                        m_aiInterface->setNextSpell((*itr)->spell->getId());
-                    else
-                        return;
-                    break;
-                }
-                else
-                {
-                    if ((*itr)->cooldowntime >Util::getMSTime())
-                        continue;
-                    m_aiInterface->setNextSpell((*itr)->spell->getId());
-                }
-            }
-        }
-        else if (m_autoCastSpells[AUTOCAST_EVENT_ATTACK].size())
-        {
-            sp = *m_autoCastSpells[AUTOCAST_EVENT_ATTACK].begin();
-            if (sp->cooldown &&Util::getMSTime() < sp->cooldowntime)
-                return;
-            m_aiInterface->setNextSpell(sp->spell->getId());
-        }
-
-        return;
-    }
-
-    for (itr = m_autoCastSpells[Type].begin(); itr != m_autoCastSpells[Type].end();)
-    {
-        it2 = itr++;
-        sp = *it2;
-
-        if (sp->spell == NULL)
-        {
-            sLogger.failure("Found corrupted spell at m_autoCastSpells, skipping");
-            continue;
-        }
-        else if (sp->autocast_type != static_cast<uint32_t>(Type))
-        {
-            sLogger.failure("Found corrupted spell ({}) at m_autoCastSpells, skipping", sp->entryId);
-            continue;
-        }
-
-        if (sp->spelltargetType == TTYPE_OWNER)
-        {
-            if (!m_unitOwner->hasAurasWithId(sp->spell->getId()))
-                castSpell(m_unitOwner, sp->spell, false);
-        }
-        else
-        {
-            // modified by Zack: Spell targeting will be generated in the castspell function now.You cannot force to target self all the time
-            castSpell(static_cast<Unit*>(NULL), sp->spell, false);
-        }
-    }
-}
-
-void Pet::die(Unit* pAttacker, uint32_t /*damage*/, uint32_t spellid)
+void Pet::die(Unit* pAttacker, uint32_t /*damage*/, [[maybe_unused]] uint32_t spellid)
 {
     // general hook for die
     if (pAttacker != nullptr && !sHookInterface.OnPreUnitDie(pAttacker, this))
         return;
-
-    // on die and an target die proc
-    {
-        SpellInfo const* killerspell;
-        if (spellid)
-            killerspell = sSpellMgr.getSpellInfo(spellid);
-        else killerspell = NULL;
-    }
 
     setDeathState(JUST_DIED);
     getAIInterface()->enterEvadeMode();
@@ -2213,7 +1822,7 @@ void Pet::die(Unit* pAttacker, uint32_t /*damage*/, uint32_t spellid)
                 if (spl->getSpellInfo()->getEffect(i) == SPELL_EFFECT_PERSISTENT_AREA_AURA)
                 {
                     uint64_t guid = getChannelObjectGuid();
-                    DynamicObject* dObj = getWorldMap()->getDynamicObject(WoWGuid::getGuidLowPartFromUInt64(guid));
+                    DynamicObject* dObj = getWorldMapDynamicObject(guid);
                     if (!dObj)
                         return;
 
@@ -2259,20 +1868,22 @@ void Pet::die(Unit* pAttacker, uint32_t /*damage*/, uint32_t spellid)
 
     getCombatHandler().clearCombat();
 
-    if (m_unitOwner->isPlayer())
+    if (auto* const plrOwner = m_unitOwner->ToPlayer())
     {
         //////////////////////////////////////////////////////////////////////////////////////////
         // Pet death handling
+
+        // Remove pet aura spells instantly on death
+        plrOwner->removePetAuraSpells();
+
         Pet* pPet = this;
 
-#if VERSION_STRING < Cata
         // dying pet looses 1 happiness level (not in BG)
-        if (m_petType == PET_TYPE_HUNTER && !pPet->IsInBg())
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && m_petType == PET_TYPE_HUNTER && !pPet->IsInBg())
         {
             pPet->modPower(POWER_TYPE_HAPPINESS, -PET_HAPPINESS_UPDATE_VALUE);
         }
-#endif
-    }   //////////////////////////////////////////////////////////////////////////////////////////
+    } //////////////////////////////////////////////////////////////////////////////////////////
 
     // Clear health batch on death
     clearHealthBatch();

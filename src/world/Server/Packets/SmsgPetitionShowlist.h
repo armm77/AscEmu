@@ -1,16 +1,16 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
 #include "Macros/GuildMacros.hpp"
 #include "Management/Guild/GuildDefinitions.hpp"
 #include "Server/World.h"
+
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -36,6 +36,14 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                // 6.x and later sell guild charters only: the unit and the price
+                packet << guid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << uint32_t(worldConfig.guild.charterCost);
+                return true;
+            }
+
             packet << guid.getRawGuid();
 
 

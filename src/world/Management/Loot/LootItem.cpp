@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -12,7 +12,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Utilities/Random.hpp"
 #include "Utilities/Util.hpp"
 
-LootStoreItem::LootStoreItem(ItemProperties const* _itemproto, std::vector<float> _chance, uint32_t _mincount, uint32_t _maxcount) :
+LootStoreItem::LootStoreItem(ItemProperties const* _itemproto, float _chance, uint32_t _mincount, uint32_t _maxcount) :
     itemId(_itemproto->ItemId), itemproto(_itemproto), chance(_chance), mincount(_mincount), maxcount(_maxcount)
 {
     starts_quest = itemproto->QuestId != 0;
@@ -21,22 +21,27 @@ LootStoreItem::LootStoreItem(ItemProperties const* _itemproto, std::vector<float
     needs_quest = itemproto->Class == ITEM_CLASS_QUEST;
 }
 
-bool LootStoreItem::roll(uint8_t difficulty) const
+LootStoreItem::LootStoreItem(uint32_t _currencyId, float _chance, uint32_t _mincount, uint32_t _maxcount) :
+    itemId(_currencyId), chance(_chance), mincount(_mincount), maxcount(_maxcount), isCurrency(true)
 {
-    if (chance[difficulty] >= 100.0f)
+}
+
+bool LootStoreItem::roll() const
+{
+    if (chance >= 100.0f)
         return true;
 
     if (itemproto != nullptr)
-        return Util::checkChance(chance[difficulty] * worldConfig.getFloatRate(RATE_DROP0 + itemproto->Quality));
+        return Util::checkChance(chance * worldConfig.getFloatRate(RATE_DROP0 + itemproto->Quality));
 
-    return Util::checkChance(chance[difficulty]);
+    return Util::checkChance(chance);
 }
 
 LootItem::LootItem(LootStoreItem const& li)
 {
     itemId = li.itemId;
     itemproto = li.itemproto;
-    count = Util::getRandomUInt(li.mincount, li.maxcount);
+    count = static_cast<uint8_t>(Util::getRandomUInt(li.mincount, li.maxcount));
     is_ffa = itemproto != nullptr && itemproto->HasFlag(ITEM_FLAG_FREE_FOR_ALL);
 
     iRandomProperty = sLootMgr.getRandomProperties(itemproto);

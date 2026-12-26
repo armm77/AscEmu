@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -23,8 +23,8 @@ ErekemAI::ErekemAI(Creature* pCreature) : CreatureAIScript(pCreature)
     addAISpell(Erekem::SPELL_LIGHTNING_BOLT, 44.0f, TARGET_RANDOM_SINGLE, 0, 2);
     addAISpell(Erekem::SPELL_EARTH_SHOCK, 44.0f, TARGET_RANDOM_SINGLE, 0, 8);
 
-    // Only Casted When hes Guards are Dead so make Chance 0 and Handle in Update
-    if (windfury = addAISpell(Erekem::SPELL_WINDFURY, 0.0f, TARGET_ATTACKING))
+    // Only caste when his guards are dead so make chance 0 and handle in update
+    if ((windfury = addAISpell(Erekem::SPELL_WINDFURY, 0.0f, TARGET_ATTACKING)))
     {
         windfury->mIsTriggered = true;
         windfury->setAvailableForScriptPhase({ 1 });
@@ -63,7 +63,7 @@ void ErekemAI::AIUpdate(unsigned long /*time_passed*/)
     {
         for (uint32_t i = DATA_EREKEM_GUARD_1; i <= DATA_EREKEM_GUARD_2; ++i)
         {
-            Creature* guard = mInstance->GetCreatureByGuid(mInstance->getLocalData(i));
+            Creature* guard = mInstance->getCreatureByGuid(mInstance->getLocalGuidData(i));
 
             if (guard && guard->isAlive() && checkGuardAuras(guard))
             {
@@ -86,7 +86,7 @@ bool ErekemAI::checkGuardsAlive()
     {
         for (uint32_t i = DATA_EREKEM_GUARD_1; i <= DATA_EREKEM_GUARD_2; ++i)
         {
-            if (Creature* guard = mInstance->GetCreatureByGuid(mInstance->getLocalData(i)))
+            if (Creature* guard = mInstance->getCreatureByGuid(mInstance->getLocalGuidData(i)))
                 if (guard->isAlive())
                     return true;
         }

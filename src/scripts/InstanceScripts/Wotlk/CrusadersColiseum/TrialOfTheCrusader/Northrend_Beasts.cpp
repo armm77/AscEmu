@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -14,7 +14,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/Spell.hpp"
 #include "Spell/SpellAura.hpp"
 #include "Spell/SpellInfo.hpp"
-#include "CommonTime.hpp"
+#include "Utilities/CommonTime.hpp"
 #include "Utilities/Random.hpp"
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -53,7 +53,7 @@ void CombatStalkerAI::DoAction(int32_t action)
     }
 }
 
-void CombatStalkerAI::Berserk(CreatureAIFunc pThis)
+void CombatStalkerAI::Berserk(CreatureAIFunc /*pThis*/)
 {
     CombatStalkerAI* script = static_cast<CombatStalkerAI*>(this);
     if (script && script->getInstanceScript())
@@ -72,7 +72,7 @@ void CombatStalkerAI::Berserk(CreatureAIFunc pThis)
     }
 }
 
-void CombatStalkerAI::StartJormungars(CreatureAIFunc pThis)
+void CombatStalkerAI::StartJormungars(CreatureAIFunc /*pThis*/)
 {
     CombatStalkerAI* script = static_cast<CombatStalkerAI*>(this);
     if (script && script->getInstanceScript())
@@ -82,7 +82,7 @@ void CombatStalkerAI::StartJormungars(CreatureAIFunc pThis)
     }
 }
 
-void CombatStalkerAI::StartIcehowl(CreatureAIFunc pThis)
+void CombatStalkerAI::StartIcehowl(CreatureAIFunc /*pThis*/)
 {
     CombatStalkerAI* script = static_cast<CombatStalkerAI*>(this);
     if (script && script->getInstanceScript())
@@ -112,7 +112,7 @@ void NorthrendBeastsAI::InitOrReset()
     addAIFunction(&NorthrendBeastsAI::initialMove, DoOnceScheduler(1s));
 }
 
-void NorthrendBeastsAI::OnCombatStart(Unit* _target)
+void NorthrendBeastsAI::OnCombatStart(Unit* /*_target*/)
 {
     getInstanceScript()->sendUnitEncounter(EncounterFrameEngage, getCreature());
     handleEncounterProgress();
@@ -121,7 +121,7 @@ void NorthrendBeastsAI::OnCombatStart(Unit* _target)
         handleWithHeroicEvents();
 }
 
-void NorthrendBeastsAI::OnCombatStop(Unit* _target)
+void NorthrendBeastsAI::OnCombatStop(Unit* /*_target*/)
 {
     getInstanceScript()->setLocalData(DATA_DESPAWN_SNOBOLDS, 0);
     getInstanceScript()->sendUnitEncounter(EncounterFrameDisengaged, getCreature());
@@ -199,7 +199,7 @@ void NorthrendBeastsAI::handleWithHeroicEvents()
     }
 }
 
-void NorthrendBeastsAI::initialMove(CreatureAIFunc pThis)
+void NorthrendBeastsAI::initialMove(CreatureAIFunc /*pThis*/)
 {
     NorthrendBeastsAI* script = static_cast<NorthrendBeastsAI*>(this);
     if (script && script->getInstanceScript())
@@ -284,7 +284,7 @@ void GormokAI::Throw(CreatureAIFunc pThis)
     {
         for (uint8_t i = 0; i < Beasts::MAX_SNOBOLDS; ++i)
         {
-            Unit* snobold = getCreature()->getVehicleKit()->getPassenger(i);
+            Unit* snobold = getCreature()->getVehiclePassenger(i);
             if (snobold && snobold->ToCreature())
             {
                 snobold->exitVehicle();
@@ -330,12 +330,12 @@ void SnoboldAI::SetCreatureData64(uint32_t type, uint64_t data)
 {
     if (type == Beasts::DATA_NEW_TARGET)
     {
-        if (Unit* target = getInstanceScript()->getInstance()->getUnit(data))
+        if (Unit* target = getCreature()->getWorldMapUnit(data))
         {
             attackStart(target);
             moveChase(target);
 
-            targetGUID = data;
+            targetGUID = WoWGuid(data);
 
             func_Snowballed = addAISpell(SpellDesc(Beasts::Gormok::SPELL_SNOBOLLED, FilterArgs(TargetFilter(TargetFilter_AOE | TargetFilter_Player)), true), DoOnceScheduler(500ms));
             func_Batter = addAIFunction(&SnoboldAI::Batter, DoOnceScheduler(5s, 50.0f));
@@ -384,7 +384,7 @@ void SnoboldAI::mountOnBoss()
 
         for (uint8_t i = 0; i < Beasts::MAX_SNOBOLDS; i++)
         {
-            if (!gormok->getVehicleKit()->getPassenger(i))
+            if (!gormok->getVehiclePassenger(i))
             {
                 getCreature()->callEnterVehicle(gormok, i);
                 DoAction(Beasts::ACTION_ENABLE_FIRE_BOMB);
@@ -419,12 +419,12 @@ void SnoboldAI::mountOnBoss()
 
 void SnoboldAI::CheckMount(CreatureAIFunc pThis)
 {
-    SnoboldAI* script = static_cast<SnoboldAI*>(this);
-    if (script && script->getInstanceScript())
+    if (getInstanceScript())
     {
-        auto base = getCreature()->getVehicleBase();
-        if (!getCreature()->getVehicleBase())
-            mountOnBoss();        
+        if (auto* base = getCreature()->getVehicleBase(); !base)
+        {
+            mountOnBoss();
+        }
 
         repeatFunctionFromScheduler(pThis, 3s);
     }
@@ -471,10 +471,10 @@ CreatureAIScript* FireBombAI::Create(Creature* pCreature) { return new FireBombA
 void FireBombAI::InitOrReset()
 {
     // for whatever reason we cannot cast spells directly when spawned
-    addAIFunction([this](CreatureAIFunc pThis)
-        {
-            castSpellAOE(Beasts::Gormok::SPELL_FIRE_BOMB_AURA);
-        }, DoOnceScheduler(500ms, 100.0f));
+    addAIFunction([this](CreatureAIFunc /*pThis*/)
+    {
+        castSpellAOE(Beasts::Gormok::SPELL_FIRE_BOMB_AURA);
+    }, DoOnceScheduler(500ms, 100.0f));
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -499,7 +499,7 @@ void DreadscaleAI::OnCombatStart(Unit* _target)
     addTasks();
 }
 
-void DreadscaleAI::OnDied(Unit* _killer)
+void DreadscaleAI::OnDied(Unit* /*_killer*/)
 {
     if (CreatureAIScript* otherWorm = getLinkedCreatureAIScript())
     {
@@ -613,7 +613,7 @@ void DreadscaleAI::Engage(CreatureAIFunc)
     }
 }
 
-void DreadscaleAI::submerge(CreatureAIFunc pThis)
+void DreadscaleAI::submerge(CreatureAIFunc /*pThis*/)
 {
     DreadscaleAI* script = static_cast<DreadscaleAI*>(this);
     if (script && script->getInstanceScript())
@@ -629,7 +629,7 @@ void DreadscaleAI::submerge(CreatureAIFunc pThis)
             castSpellOnSelf(Beasts::Dreadscale_Acidmaw::SPELL_GROUND_VISUAL_0, true);
 
             setScriptPhase(Beasts::PHASE_SUBMERGED);
-            
+
             func_Emerge = addAIFunction(&DreadscaleAI::emerge, DoOnceScheduler(5s));
             setUnitFlags(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
         }
@@ -722,7 +722,7 @@ void AcidmawAI::OnCombatStart(Unit* _target)
     addTasks();
 }
 
-void AcidmawAI::OnDied(Unit* _killer)
+void AcidmawAI::OnDied(Unit* /*_killer*/)
 {
     if (CreatureAIScript* otherWorm = getLinkedCreatureAIScript())
     {
@@ -819,7 +819,7 @@ void AcidmawAI::Engage(CreatureAIFunc)
     }
 }
 
-void AcidmawAI::submerge(CreatureAIFunc pThis)
+void AcidmawAI::submerge(CreatureAIFunc /*pThis*/)
 {
     AcidmawAI* script = static_cast<AcidmawAI*>(this);
     if (script && script->getInstanceScript())
@@ -912,7 +912,7 @@ void SlimePoolAI::OnLoad()
     addAIFunction(&SlimePoolAI::slimeEffect, DoOnceScheduler(1s));
 }
 
-void SlimePoolAI::slimeEffect(CreatureAIFunc pThis)
+void SlimePoolAI::slimeEffect(CreatureAIFunc /*pThis*/)
 {
     castSpellOnSelf(Beasts::Dreadscale_Acidmaw::SPELL_SLIME_POOL_EFFECT, true);
     castSpellOnSelf(Beasts::Dreadscale_Acidmaw::SPELL_PACIFY_SELF, true);
@@ -1002,7 +1002,7 @@ void IcehowlAI::addTasks()
     addAIFunction(&IcehowlAI::Crash, crashScheduler);
 }
 
-void IcehowlAI::Engage(CreatureAIFunc pThis)
+void IcehowlAI::Engage(CreatureAIFunc /*pThis*/)
 {
     getInstanceScript()->DoAction(ACTION_CLOSE_GATE);
     setIgnorePlayerCombat(false);
@@ -1011,20 +1011,20 @@ void IcehowlAI::Engage(CreatureAIFunc pThis)
     setZoneWideCombat();
 }
 
-void IcehowlAI::Charge(CreatureAIFunc pThis)
+void IcehowlAI::Charge(CreatureAIFunc /*pThis*/)
 {
     if (Unit* target = selectUnitTarget(FilterArgs(TargetFilter_Player)))
     {
         // Spell is not in dbcs so hackfix it until we support custom spells
         //castSpell(target, Beasts::Icehowl::SPELL_FURIOUS_CHARGE_SUMMON, true);
         summonCreature(NPC_FURIOUS_CHARGE_STALKER, target->GetPosition(), CreatureSummonDespawnType::TIMED_DESPAWN, 18 * TimeVarsMs::Second);
-        
+
         addMessage(Message(Beasts::Icehowl::EMOTE_TRAMPLE_ROAR, target), DoOnceScheduler());
         addAIFunction(&IcehowlAI::Roar, DoOnceScheduler(1s));
     }
 }
 
-void IcehowlAI::Roar(CreatureAIFunc pThis)
+void IcehowlAI::Roar(CreatureAIFunc /*pThis*/)
 {
     if (Creature* stalker = getInstanceScript()->getCreatureFromData(DATA_FURIOUS_CHARGE))
         castSpell(stalker, Beasts::Icehowl::SPELL_ROAR);
@@ -1035,7 +1035,7 @@ void IcehowlAI::Roar(CreatureAIFunc pThis)
     addAIFunction(&IcehowlAI::JumpBack, mSchedulerArgs);
 }
 
-void IcehowlAI::JumpBack(CreatureAIFunc pThis)
+void IcehowlAI::JumpBack(CreatureAIFunc /*pThis*/)
 {
     if (Creature* stalker = getInstanceScript()->getCreatureFromData(DATA_FURIOUS_CHARGE))
         castSpell(stalker, Beasts::Icehowl::SPELL_JUMP_BACK);
@@ -1046,7 +1046,7 @@ void IcehowlAI::JumpBack(CreatureAIFunc pThis)
     addAIFunction(&IcehowlAI::Trample, mSchedulerArgs);
 }
 
-void IcehowlAI::Crash(CreatureAIFunc pThis)
+void IcehowlAI::Crash(CreatureAIFunc /*pThis*/)
 {
     setReactState(REACT_PASSIVE);
     attackStop();
@@ -1054,7 +1054,7 @@ void IcehowlAI::Crash(CreatureAIFunc pThis)
     moveJump(ToCCommonLoc[1], 20.0f, 20.0f, POINT_MIDDLE);
 }
 
-void IcehowlAI::Trample(CreatureAIFunc pThis)
+void IcehowlAI::Trample(CreatureAIFunc /*pThis*/)
 {
     if (Creature* stalker = getInstanceScript()->getCreatureFromData(DATA_FURIOUS_CHARGE))
         moveCharge(stalker->GetPosition(), 42.0f, Beasts::POINT_ICEHOWL_CHARGE);
@@ -1064,14 +1064,14 @@ void IcehowlAI::Trample(CreatureAIFunc pThis)
 /// Spell Ride Player
 void RidePlayer::onAuraCreate(Aura* aur)
 {
-    Unit* target = aur->GetPlayerTarget();
+    Unit* target = aur->getPlayerOwner();
     if (!target->isPlayer() || !target->IsInWorld())
         return;
 
     if (!target->createVehicleKit(PLAYER_VEHICLE_ID, 0))
         return;
 
-    if (Unit* caster = aur->GetUnitCaster())
+    if (Unit* caster = aur->getUnitCaster())
     {
         if (caster->ToCreature() && caster->ToCreature()->GetScript())
             caster->ToCreature()->GetScript()->SetCreatureData64(Beasts::DATA_NEW_TARGET, target->getGuid());
@@ -1080,23 +1080,20 @@ void RidePlayer::onAuraCreate(Aura* aur)
 
 //////////////////////////////////////////////////////////////////////////////////////////
 /// Spell Snobolled
-SpellScriptExecuteState Snobolled::onAuraPeriodicTick(Aura* aur, AuraEffectModifier* aurEff, float_t* damage)
+SpellScriptExecuteState Snobolled::onAuraPeriodicTick(Aura* aur, AuraEffectModifier* /*aurEff*/, float_t* /*damage*/)
 {
-    if (!aur->GetUnitTarget()->hasAurasWithId(Beasts::Gormok::SPELL_RIDE_PLAYER))
+    if (!aur->getOwner()->hasAurasWithId(Beasts::Gormok::SPELL_RIDE_PLAYER))
         aur->removeAura();
 
-    if (Vehicle* vehicle = aur->GetUnitTarget()->getVehicleKit())
-    {
-        if (!vehicle->getPassenger(0))
-            aur->removeAura();
-    }
+    if (aur->getOwner()->getVehicleKit() && !aur->getOwner()->getVehiclePassenger(0))
+        aur->removeAura();
 
     return SpellScriptExecuteState::EXECUTE_PREVENT;
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 /// Spell Firebomb
-SpellScriptExecuteState Firebomb::beforeSpellEffect(Spell* spell, uint8_t effIndex)
+SpellScriptExecuteState Firebomb::beforeSpellEffect(Spell* spell, uint8_t /*effIndex*/)
 {
     //if (effIndex == EFF_INDEX_1)
     {
@@ -1125,18 +1122,18 @@ void ParalyticToxin::onAuraApply(Aura* aur)
 {
     counter = -10;
 
-    Unit* caster = aur->GetUnitCaster();
+    Unit* caster = aur->getUnitCaster();
     if (caster && caster->getEntry() == NPC_ACIDMAW)
         if (Creature* acidmaw = caster->ToCreature())
-            acidmaw->GetScript()->sendDBChatMessageByIndex(Beasts::Dreadscale_Acidmaw::SAY_SPECIAL, aur->GetUnitTarget());
+            acidmaw->GetScript()->sendDBChatMessageByIndex(Beasts::Dreadscale_Acidmaw::SAY_SPECIAL, aur->getOwner());
 }
 
-void ParalyticToxin::onAuraRemove(Aura* aur, AuraRemoveMode mode)
+void ParalyticToxin::onAuraRemove(Aura* aur, AuraRemoveMode /*mode*/)
 {
-    aur->GetUnitTarget()->removeAllAurasById(Beasts::Dreadscale_Acidmaw::SPELL_PARALYSIS);
+    aur->getOwner()->removeAllAurasById(Beasts::Dreadscale_Acidmaw::SPELL_PARALYSIS);
 }
 
-void ParalyticToxin::onAuraRefreshOrGainNewStack(Aura* aur, uint32_t newStackCount, uint32_t oldStackCount)
+void ParalyticToxin::onAuraRefreshOrGainNewStack(Aura* aur, uint32_t /*newStackCount*/, uint32_t /*oldStackCount*/)
 {
     if (auto slowEff = aur->getAuraEffect(EFF_INDEX_0))
     {
@@ -1146,8 +1143,8 @@ void ParalyticToxin::onAuraRefreshOrGainNewStack(Aura* aur, uint32_t newStackCou
 
         counter = newAmount;
 
-        if (newAmount == -100 && !aur->GetUnitTarget()->hasAurasWithId(Beasts::Dreadscale_Acidmaw::SPELL_PARALYSIS))
-            aur->GetUnitTarget()->castSpell(aur->GetUnitTarget(), Beasts::Dreadscale_Acidmaw::SPELL_PARALYSIS);
+        if (newAmount == -100 && !aur->getOwner()->hasAurasWithId(Beasts::Dreadscale_Acidmaw::SPELL_PARALYSIS))
+            aur->getOwner()->castSpell(aur->getOwner(), Beasts::Dreadscale_Acidmaw::SPELL_PARALYSIS);
     }
 }
 
@@ -1175,17 +1172,18 @@ SpellScriptExecuteState BurningBile::beforeSpellEffect(Spell* spell, uint8_t eff
 
 //////////////////////////////////////////////////////////////////////////////////////////
 /// Spell Slime Pool
-SpellScriptExecuteState SlimePool::onAuraPeriodicTick(Aura* aur, AuraEffectModifier* aurEff, float_t* damage)
+SpellScriptExecuteState SlimePool::onAuraPeriodicTick(Aura* aur, AuraEffectModifier* aurEff, float_t* /*damage*/)
 {
     if (aurEff->getEffectIndex() != EFF_INDEX_0)
         return SpellScriptExecuteState::EXECUTE_OK;
 
     ++stackCounter;
-    int32_t const radius = static_cast<int32_t>(((stackCounter / 60.f) * 0.9f + 0.1f) * 10000.f * 2.f / 3.f);
+    // Mark as [[maybe_unused]] so the compiler silences /W4, preserving the formula for the future TODO
+    [[maybe_unused]] int32_t const radius = static_cast<int32_t>(((stackCounter / 60.f) * 0.9f + 0.1f) * 10000.f * 2.f / 3.f);
 
     SpellInfo const* spellInfo = sSpellMgr.getSpellInfo(aur->getSpellInfo()->getEffectTriggerSpell(aurEff->getEffectIndex()));
-    Unit* caster = aur->GetUnitTarget();
-    
+    Unit* caster = aur->getOwner();
+
     // Cast Spell
     // todo spellradius should change...
     caster->castSpell(nullptr, spellInfo, true);
@@ -1196,7 +1194,7 @@ SpellScriptExecuteState SlimePool::onAuraPeriodicTick(Aura* aur, AuraEffectModif
 /// Spell paralysis
 void Paralysis::onAuraApply(Aura* aur)
 {
-    if (Unit* caster = aur->GetUnitCaster())
+    if (Unit* caster = aur->getUnitCaster())
     {
         if (caster->IsInWorld())
         {

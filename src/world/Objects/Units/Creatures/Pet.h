@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -28,10 +28,9 @@
 
 // MIT START
 
-struct AI_Spell;
 class CreatureAISpells;
 struct PetCache;
-enum SpellCastResult : uint8_t;
+enum SpellCastResult : uint16_t;
 
 namespace WDB::Structures
 {
@@ -44,28 +43,24 @@ class SERVER_DECL Pet : public Summon
 {
 public:
     Pet(uint64_t guid, WDB::Structures::SummonPropertiesEntry const* properties);
-    ~Pet();
+    ~Pet() override;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Essential functions
 
-    void Update(unsigned long /*time_passed*/) override;    // overrides function Summon::Update
-    // void AddToWorld();                                   // not used
-    // void AddToWorld(WorldMap* pMapMgr);                  // not used
-    // void PushToWorld(WorldMap*);                         // not used
-    // void RemoveFromWorld(bool free_guid);                // not used
-    // void OnPrePushToWorld();                             // not used
-    void OnPushToWorld() override;                          // overrides function Summon::OnPushToWorld
-    // void OnPreRemoveFromWorld();                         // not used
-    // void OnRemoveFromWorld();                            // not used
+    void Update(unsigned long /*time_passed*/) override;
+
+    //virtual void onPreAttachToWorld() override;
+    void onAttachToWorld() override;
+
+    void onPreDetachFromWorld() override;
+    //virtual void onDetachFromWorld() override;
 
     // Override superclass method that returns false
     bool isPet() const override { return true; }
 
     // Override from Creature class
     void PrepareForRemove() override;
-    // Override from Creature class
-    void SafeDelete() override;
 
     // Override from Creature class
     void sendSpellsToController(Unit* controller, uint32_t duration) override;
@@ -115,10 +110,8 @@ public:
     PetCommands getPetAction() const;
 
     // Hunter pet related
-#if VERSION_STRING < Cata
     HappinessStates getHappinessState() const;
     float_t getHappinessDamageMod() const;
-#endif
     uint8_t getPetDiet() const;
 
 private:
@@ -140,9 +133,7 @@ private:
     bool m_isScheduledForTemporaryUnsummon = false;
 
     // Hunter pet related
-#if VERSION_STRING < Cata
     uint16_t m_happinessTimer = PET_HAPPINESS_UPDATE_TIMER;
-#endif
     uint8_t m_petDiet = PET_FOOD_NONE;
 
 public:
@@ -163,16 +154,12 @@ public:
 
     void setActionBarSlot(uint8_t slot, uint32_t spellId, uint8_t state);
 
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
     uint8_t getTotalTalentPoints() const;
     uint8_t getSpentTalentPoints() const;
-#endif
 
-#if VERSION_STRING < Mop
     // Talent reset cost in wotlk and cata
     // Beast training reset cost in classic and tbc
     uint32_t getUntrainCost();
-#endif
 
 private:
     PetSpellMap mSpells;
@@ -185,44 +172,32 @@ private:
     void _removeAISpell(uint32_t spellId);
 
     void _setDefaultActionBar();
-    std::array<PetActionButtonData, PET_MAX_ACTION_BAR_SLOT> m_actionBar = { 0 };
+    std::array<PetActionButtonData, PET_MAX_ACTION_BAR_SLOT> m_actionBar = {{}};
 
-#if VERSION_STRING < Mop
     time_t m_talentResetTime = 0;
     uint32_t m_talentResetCost = 0;
-#endif
 
 public:
     //////////////////////////////////////////////////////////////////////////////////////////
     // Packets
 
     void sendActionFeedback(PetActionFeedback feedback);
-    void sendPetCastFailed(uint32_t spellId, uint8_t reason);
+    void sendPetCastFailed(uint32_t spellId, uint16_t reason);
 
 public:
     // MIT END
 
-        void ApplySummonLevelAbilities();
-        void ApplyPetLevelAbilities();
-        void UpdateAP();
-        void LoadPetAuras(int32_t id);
+    void ApplySummonLevelAbilities();
+    void ApplyPetLevelAbilities();
+    void UpdateAP();
+    void LoadPetAuras(int32_t id);
 
-        void WipeTalents();
+    void WipeTalents();
 
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
-        // talents
-        void SendTalentsToOwner();                                                                              // Send talentpoints and talent spells to owner
-#endif
+    // talents
+    void SendTalentsToOwner(); // Send talentpoints and talent spells to owner
 
-        void HandleAutoCastEvent(AutoCastEvents Type);
-        AI_Spell* HandleAutoCastEvent();
-
-        void die(Unit* pAttacker, uint32_t damage, uint32_t spellid);
-
-    protected:
-        uint32_t GetAutoCastTypeForSpell(SpellInfo const* ent);
-
-    std::list<AI_Spell*> m_autoCastSpells[AUTOCAST_EVENT_COUNT];
+    void die(Unit* pAttacker, uint32_t damage, uint32_t spellid) override;
 };
 
 #endif // _PET_H

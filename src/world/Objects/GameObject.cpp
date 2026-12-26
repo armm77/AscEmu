@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -20,18 +20,19 @@
  */
 
 #include "GameObject.h"
+#include "Server/ClientProtocol.hpp"
 #include "GameObjectModel.h"
-#include "Data/WoWGameObject.hpp"
 
 #include "Management/GameEvent.hpp"
 #include "Storage/MySQLDataStore.hpp"
+#include <algorithm>
+#include <limits>
 #include <G3D/Quat.h>
 #include "Management/Loot/LootMgr.hpp"
 #include "GameObjectProperties.hpp"
 #include "Data/Flags.hpp"
 #include "Logging/Logger.hpp"
 #include "Management/ObjectMgr.hpp"
-#include "Map/Cells/MapCell.hpp"
 #include "Spell/SpellMgr.hpp"
 #include "Management/Battleground/Battleground.hpp"
 #include "Server/Packets/SmsgGameobjectCustomAnim.h"
@@ -63,6 +64,10 @@
 #include "Units/Players/Player.hpp"
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Random.hpp"
+#include "Server/PacketBroadcast.hpp"
+#include "Version/ObjectLayout.hpp"
+
+using Version::GameObjectField;
 
 // MIT
 
@@ -86,35 +91,22 @@ QuaternionData QuaternionData::fromEulerAnglesZYX(float Z, float Y, float X)
 
 GameObject::GameObject(uint64_t guid)
 {
-    //////////////////////////////////////////////////////////////////////////
-    m_objectType |= TYPE_GAMEOBJECT;
-    m_objectTypeId = TYPEID_GAMEOBJECT;
-    m_valuesCount = getSizeOfStructure(WoWGameObject);
-    //////////////////////////////////////////////////////////////////////////
+    m_updateFlag = UPDATEFLAG_LEGACY_GUID | UPDATEFLAG_HAS_POSITION;
+    if (WoW::isServerExpansion(WoW::Expansion::_WotLK))
+        m_updateFlag |= UPDATEFLAG_POSITION;
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        m_updateFlag |= UPDATEFLAG_ROTATION;
 
-#if VERSION_STRING == Classic
-    m_updateFlag = (UPDATEFLAG_ALL | UPDATEFLAG_HAS_POSITION);
-#endif
-#if VERSION_STRING == TBC
-    m_updateFlag = (UPDATEFLAG_LOWGUID | UPDATEFLAG_HIGHGUID | UPDATEFLAG_HAS_POSITION);
-#endif
-#if VERSION_STRING == WotLK
-    m_updateFlag = (UPDATEFLAG_LOWGUID | UPDATEFLAG_HAS_POSITION | UPDATEFLAG_POSITION | UPDATEFLAG_ROTATION);
-#endif
-#if VERSION_STRING == Cata
-    m_updateFlag = (UPDATEFLAG_HAS_POSITION | UPDATEFLAG_ROTATION);
-#endif
-#if VERSION_STRING == Mop
-    m_updateFlag = (UPDATEFLAG_HAS_POSITION | UPDATEFLAG_ROTATION);
-#endif
+    const uint16_t valueCount = Version::layouts().gameObject.valueCount();
+    m_valuesCount = valueCount;
 
-    //\todo Why is there a pointer to the same thing in a derived class? ToDo: sort this out..
+    // Point base class value storage to embedded derived array
     m_uint32Values = _fields;
 
-    std::fill(m_uint32Values, &m_uint32Values[getSizeOfStructure(WoWGameObject)], 0);
-    m_updateMask.SetCount(getSizeOfStructure(WoWGameObject));
+    std::fill(m_uint32Values, &m_uint32Values[valueCount], 0);
+    m_updateMask.SetCount(valueCount);
 
-    setOType(TYPE_GAMEOBJECT | TYPE_OBJECT);
+    setObjectType(TYPEID_GAMEOBJECT);
     setGuid(guid);
 
     setAnimationProgress(100);
@@ -131,147 +123,268 @@ GameObject::~GameObject()
         myScript = nullptr;
     }
 
-    if (m_respawnCell)
-        m_respawnCell->_respawnObjects.erase(this);
+    delete m_spawn;
+    m_spawn = nullptr;
+}
+
+void GameObject::onAttachToWorld()
+{
+    m_deleted = false;
+
+    if (m_model)
+    {
+        // The GameObject may have been moved, rotated or scaled while detached.
+        // Always refresh the collision model before inserting it back into the dynamic map.
+        m_model->UpdatePosition();
+
+        if (Transporter* trans = ToTransport())
+            trans->setDelayedAddModelToMap();
+        else
+            getWorldMap()->insertGameObjectModel(*m_model);
+    }
+
+    if (mEvent != nullptr)
+    {
+        if (mEvent->mEventScript != nullptr)
+        {
+            mEvent->mEventScript->OnGameObjectPushToWorld(mEvent, this);
+        }
+    }
+
+    if (GetScript())
+    {
+        if (!m_scriptCreated)
+        {
+            GetScript()->OnCreate();
+            m_scriptCreated = true;
+        }
+
+        GetScript()->OnSpawn();
+    }
+
+    if (m_WorldMap && m_WorldMap->getScript())
+    {
+        m_WorldMap->getScript()->OnGameObjectPushToWorld(this);
+    }
+
+    Object::onAttachToWorld();
+}
+
+void GameObject::onPreDetachFromWorld()
+{
+    if (m_model)
+    {
+        if (getWorldMap()->containsGameObjectModel(*m_model))
+            getWorldMap()->removeGameObjectModel(*m_model);
+    }
+}
+
+void GameObject::onDetachFromWorld()
+{
+    if (m_deleted)
+        return;
+
+    m_deleted = true;
+
+    setLootState(GO_NOT_READY);
+    sendGameobjectDespawnAnim();
+
+    setState(GO_STATE_CLOSED);
+
+    if (IsInWorld())
+    {
+        if (m_model)
+            if (getWorldMap()->containsGameObjectModel(*m_model))
+                getWorldMap()->removeGameObjectModel(*m_model);
+
+        sEventMgr.RemoveEvents(this);
+    }
+
+    Object::onDetachFromWorld();
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // WoWData
 
-uint64_t GameObject::getCreatedByGuid() const { return gameObjectData()->object_field_created_by.guid; }
-void GameObject::setCreatedByGuid(uint64_t guid) { write(gameObjectData()->object_field_created_by.guid, guid); }
+uint64_t GameObject::getCreatedByGuid() const { return getField<uint64_t>(GameObjectField::ObjectFieldCreatedBy); }
+void GameObject::setCreatedByGuid(uint64_t guid) { setField<uint64_t>(GameObjectField::ObjectFieldCreatedBy, guid); }
 
-uint32_t GameObject::getDisplayId() const { return gameObjectData()->display_id; }
+uint32_t GameObject::getDisplayId() const { return getField<uint32_t>(GameObjectField::DisplayId); }
 void GameObject::setDisplayId(uint32_t id)
 {
-    write(gameObjectData()->display_id, id);
+    setField<uint32_t>(GameObjectField::DisplayId, id);
     updateModel();
 }
 
-uint32_t GameObject::getFlags() const { return gameObjectData()->flags; }
-void GameObject::setFlags(uint32_t flags) { write(gameObjectData()->flags, flags); }
+uint32_t GameObject::getFlags() const { return getField<uint32_t>(GameObjectField::Flags); }
+void GameObject::setFlags(uint32_t flags) { setField<uint32_t>(GameObjectField::Flags, flags); }
 void GameObject::addFlags(uint32_t flags) { setFlags(getFlags() | flags); }
 void GameObject::removeFlags(uint32_t flags) { setFlags(getFlags() & ~flags); }
 bool GameObject::hasFlags(uint32_t flags) const { return (getFlags() & flags) != 0; }
 
-float GameObject::getParentRotation(uint8_t type) const { return gameObjectData()->rotation[type]; }
+float GameObject::getParentRotation(uint8_t type) const { return getField<float>(GameObjectField::Rotation, type); }
+
 void GameObject::setParentRotation(QuaternionData const& rotation)
 {
-    write(gameObjectData()->rotation[0], rotation.x);
-    write(gameObjectData()->rotation[1], rotation.y);
-    write(gameObjectData()->rotation[2], rotation.z);
-    write(gameObjectData()->rotation[3], rotation.w);
+    setField<float>(GameObjectField::Rotation, rotation.x, 0);
+    setField<float>(GameObjectField::Rotation, rotation.y, 1);
+    setField<float>(GameObjectField::Rotation, rotation.z, 2);
+    setField<float>(GameObjectField::Rotation, rotation.w, 3);
 }
 
 QuaternionData const& GameObject::getLocalRotation() const { return m_localRotation; }
 int64_t GameObject::getPackedLocalRotation() const { return m_packedRotation; }
 
-#if VERSION_STRING < WotLK
-uint32_t GameObject::getDynamicFlags() const { return gameObjectData()->dynamic; }
-void GameObject::setDynamicFlags(uint32_t dynamicFlags) { write(gameObjectData()->dynamic, dynamicFlags); }
-#elif VERSION_STRING < Mop
-uint16_t GameObject::getDynamicFlags() const { return gameObjectData()->dynamic.dynamic_field_parts.dyn_flag; }
-int16_t GameObject::getDynamicPathProgress() const { return gameObjectData()->dynamic.dynamic_field_parts.path_progress; }
-void GameObject::setDynamicFlags(uint16_t dynamicFlags) { write(gameObjectData()->dynamic.dynamic_field_parts.dyn_flag, dynamicFlags); }
-void GameObject::setDynamicPathProgress(int16_t pathProgress) { write(gameObjectData()->dynamic.dynamic_field_parts.path_progress, pathProgress); }
-#endif
+uint32_t GameObject::getDynamicFlags() const
+{
+    // a uint32 field before WotLK, the flag half of the dynamic field until Cata, the object data field since Mop
+    if (hasField(GameObjectField::DynamicDynFlag))
+        return getField<uint16_t>(GameObjectField::DynamicDynFlag);
 
-uint32_t GameObject::getFactionTemplate() const { return gameObjectData()->faction_template; }
-void GameObject::setFactionTemplate(uint32_t id) { write(gameObjectData()->faction_template, id); }
+    if (hasField(GameObjectField::Dynamic))
+        return getField<uint32_t>(GameObjectField::Dynamic);
 
-uint32_t GameObject::getLevel() const { return gameObjectData()->level; }
-void GameObject::setLevel(uint32_t level) { write(gameObjectData()->level, level); }
+    return Object::getDynamicFlags();
+}
+
+void GameObject::setDynamicFlags(uint32_t dynamicFlags)
+{
+    if (hasField(GameObjectField::DynamicDynFlag))
+    {
+        setField<uint16_t>(GameObjectField::DynamicDynFlag, static_cast<uint16_t>(dynamicFlags));
+        return;
+    }
+
+    if (hasField(GameObjectField::Dynamic))
+    {
+        setField<uint32_t>(GameObjectField::Dynamic, dynamicFlags);
+        return;
+    }
+
+    Object::setDynamicFlags(static_cast<uint16_t>(dynamicFlags));
+}
+
+int16_t GameObject::getDynamicPathProgress() const
+{
+    if (hasField(GameObjectField::DynamicPathProgress))
+        return getField<int16_t>(GameObjectField::DynamicPathProgress);
+
+    return Object::getDynamicPathProgress();
+}
+
+void GameObject::setDynamicPathProgress(int16_t pathProgress)
+{
+    if (hasField(GameObjectField::DynamicPathProgress))
+    {
+        setField<int16_t>(GameObjectField::DynamicPathProgress, pathProgress);
+        return;
+    }
+
+    Object::setDynamicPathProgress(pathProgress);
+}
+
+uint32_t GameObject::getFactionTemplate() const { return getField<uint32_t>(GameObjectField::FactionTemplate); }
+void GameObject::setFactionTemplate(uint32_t id) { setField<uint32_t>(GameObjectField::FactionTemplate, id); }
+
+uint32_t GameObject::getLevel() const { return getField<uint32_t>(GameObjectField::Level); }
+void GameObject::setLevel(uint32_t level) { setField<uint32_t>(GameObjectField::Level, level); }
 
 //bytes1
 uint8_t GameObject::getState() const
 {
-#if VERSION_STRING <= TBC
-    return gameObjectData()->state;
-#elif VERSION_STRING >= WotLK
-    return gameObjectData()->bytes_1.bytes_1_gameobject.state;
-#endif
+    // a uint32 field before WotLK, a byte of bytes_1 since
+    if (hasField(GameObjectField::Bytes1State))
+        return getField<uint8_t>(GameObjectField::Bytes1State);
+
+    return static_cast<uint8_t>(getField<uint32_t>(GameObjectField::State));
 }
+
 void GameObject::setState(uint8_t state)
 {
-#if VERSION_STRING <= TBC
-    write(gameObjectData()->state, static_cast<uint32_t>(state));
-#elif VERSION_STRING >= WotLK
-    write(gameObjectData()->bytes_1.bytes_1_gameobject.state, state);
-#endif
+    if (hasField(GameObjectField::Bytes1State))
+    {
+        setField<uint8_t>(GameObjectField::Bytes1State, state);
+        return;
+    }
+
+    setField<uint32_t>(GameObjectField::State, static_cast<uint32_t>(state));
 }
 
 uint8_t GameObject::getGoType() const
 {
-#if VERSION_STRING <= TBC
-    return gameObjectData()->type;
-#elif VERSION_STRING >= WotLK
-    return gameObjectData()->bytes_1.bytes_1_gameobject.type;
-#endif
+    if (hasField(GameObjectField::Bytes1Type))
+        return getField<uint8_t>(GameObjectField::Bytes1Type);
+
+    return static_cast<uint8_t>(getField<uint32_t>(GameObjectField::Type));
 }
+
 void GameObject::setGoType(uint8_t type)
 {
-#if VERSION_STRING <= TBC
-    write(gameObjectData()->type, static_cast<uint32_t>(type));
-#elif VERSION_STRING >= WotLK
-    write(gameObjectData()->bytes_1.bytes_1_gameobject.type, type);
-#endif
+    if (hasField(GameObjectField::Bytes1Type))
+    {
+        setField<uint8_t>(GameObjectField::Bytes1Type, type);
+        return;
+    }
+
+    setField<uint32_t>(GameObjectField::Type, static_cast<uint32_t>(type));
 }
 
-#if VERSION_STRING < Mop
 uint8_t GameObject::getArtKit() const
 {
-#if VERSION_STRING <= TBC
-    return gameObjectData()->art_kit;
-#elif VERSION_STRING >= WotLK
-    return gameObjectData()->bytes_1.bytes_1_gameobject.art_kit;
-#endif
-}
-void GameObject::setArtKit(uint8_t artkit)
-{
-#if VERSION_STRING <= TBC
-    write(gameObjectData()->art_kit, static_cast<uint32_t>(artkit));
-#elif VERSION_STRING >= WotLK
-    write(gameObjectData()->bytes_1.bytes_1_gameobject.art_kit, artkit);
-#endif
-}
-#else
-uint8_t GameObject::getArtKit() const
-{
-    return gameObjectData()->bytes_2.bytes_2_gameobject.art_kit;
-}
-void GameObject::setArtKit(uint8_t artkit)
-{
-    write(gameObjectData()->bytes_2.bytes_2_gameobject.art_kit, artkit);
-}
-#endif
+    // a uint32 field before WotLK, a byte of bytes_1 until Cata, a byte of bytes_2 since Mop
+    if (hasField(GameObjectField::Bytes2ArtKit))
+        return getField<uint8_t>(GameObjectField::Bytes2ArtKit);
 
-#if VERSION_STRING < Mop
+    if (hasField(GameObjectField::Bytes1ArtKit))
+        return getField<uint8_t>(GameObjectField::Bytes1ArtKit);
+
+    return static_cast<uint8_t>(getField<uint32_t>(GameObjectField::ArtKit));
+}
+
+void GameObject::setArtKit(uint8_t artkit)
+{
+    if (hasField(GameObjectField::Bytes2ArtKit))
+    {
+        setField<uint8_t>(GameObjectField::Bytes2ArtKit, artkit);
+        return;
+    }
+
+    if (hasField(GameObjectField::Bytes1ArtKit))
+    {
+        setField<uint8_t>(GameObjectField::Bytes1ArtKit, artkit);
+        return;
+    }
+
+    setField<uint32_t>(GameObjectField::ArtKit, static_cast<uint32_t>(artkit));
+}
+
 uint8_t GameObject::getAnimationProgress() const
 {
-#if VERSION_STRING <= TBC
-    return gameObjectData()->animation_progress;
-#elif VERSION_STRING >= WotLK
-    return gameObjectData()->bytes_1.bytes_1_gameobject.animation_progress;
-#endif
+    if (hasField(GameObjectField::Bytes2AnimationProgress))
+        return getField<uint8_t>(GameObjectField::Bytes2AnimationProgress);
+
+    if (hasField(GameObjectField::Bytes1AnimationProgress))
+        return getField<uint8_t>(GameObjectField::Bytes1AnimationProgress);
+
+    return static_cast<uint8_t>(getField<uint32_t>(GameObjectField::AnimationProgress));
 }
+
 void GameObject::setAnimationProgress(uint8_t progress)
 {
-#if VERSION_STRING <= TBC
-    write(gameObjectData()->animation_progress, static_cast<uint32_t>(progress));
-#elif VERSION_STRING >= WotLK
-    write(gameObjectData()->bytes_1.bytes_1_gameobject.animation_progress, progress);
-#endif
+    if (hasField(GameObjectField::Bytes2AnimationProgress))
+    {
+        setField<uint8_t>(GameObjectField::Bytes2AnimationProgress, progress);
+        return;
+    }
+
+    if (hasField(GameObjectField::Bytes1AnimationProgress))
+    {
+        setField<uint8_t>(GameObjectField::Bytes1AnimationProgress, progress);
+        return;
+    }
+
+    setField<uint32_t>(GameObjectField::AnimationProgress, static_cast<uint32_t>(progress));
 }
-#else
-uint8_t GameObject::getAnimationProgress() const
-{
-    return gameObjectData()->bytes_2.bytes_2_gameobject.animation_progress;
-}
-void GameObject::setAnimationProgress(uint8_t progress)
-{
-    write(gameObjectData()->bytes_2.bytes_2_gameobject.animation_progress, progress);
-}
-#endif
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Type helper
@@ -311,8 +424,14 @@ Player const* GameObject::getPlayerOwner() const
     return nullptr;
 }
 
-bool GameObject::loadFromDB(MySQLStructure::GameobjectSpawn* spawn, WorldMap* map, bool addToWorld)
+bool GameObject::loadFromDB(MySQLStructure::GameobjectSpawn* spawn, WorldMap* map, bool /*addToWorld*/)
 {
+    if (IsInWorld())
+    {
+        sLogger.failure("GameObject::loadFromDB: refusing to reinitialize attached gameobject guid={} entry={}", getGuid(), getEntry());
+        return false;
+    }
+
     if (!spawn)
     {
         sLogger.failure("Gameobject (spawnId: {}) not found in table gameobject_spawns, cant load.");
@@ -331,33 +450,27 @@ bool GameObject::loadFromDB(MySQLStructure::GameobjectSpawn* spawn, WorldMap* ma
     if (!create(entry, map, spawn->phase, spawn->spawnPoint, spawn->rotation, spawn->state))
         return false;
 
-    m_spawnedByDefault = true;
-
     if (!GetGameObjectProperties()->getDespawnPossibility() && !GetGameObjectProperties()->isDespawnAtAction())
     {
-        setFlags(GO_FLAG_NEVER_DESPAWN);
+        addFlags(GO_FLAG_NEVER_DESPAWN);
         m_respawnDelayTime = 0;
         m_respawnTime = 0;
     }
     else
     {
         m_respawnDelayTime = spawn->spawntimesecs;
-        m_respawnTime = map->getGORespawnTime(spawn->id);
+        m_respawnTime = map->getSpawnManager().getGORespawnTime(spawn->id);
 
         // ready to respawn
         if (m_respawnTime && m_respawnTime <= Util::getTimeNow())
         {
             m_respawnTime = 0;
-            map->removeRespawnTime(SPAWN_TYPE_GAMEOBJECT, spawn->id);
+            map->getSpawnManager().deleteRespawnFromDB(SPAWN_TYPE_GAMEOBJECT, spawn->id);
         }
     }
 
-    m_spawn = spawn;
-
-    // add to insert Pool
-    if (addToWorld)
-        map->AddObject(this);
-
+    delete m_spawn;
+    m_spawn = new MySQLStructure::GameobjectSpawn(*spawn);
     return true;
 }
 
@@ -369,9 +482,9 @@ void GameObject::deleteFromDB()
         std::string tableExtra = tableOrigine + "_extra";
         std::string tableOverrides = tableOrigine + "_overrides";
 
-        WorldDatabase.Execute("DELETE FROM %s WHERE id = %u AND min_build <= %u AND max_build >= %u ", tableOrigine.c_str(), m_spawn->id, VERSION_STRING, VERSION_STRING);
-        WorldDatabase.Execute("DELETE FROM %s WHERE id = %u AND min_build <= %u AND max_build >= %u ", tableExtra.c_str(), m_spawn->id, VERSION_STRING, VERSION_STRING);
-        WorldDatabase.Execute("DELETE FROM %s WHERE id = %u AND min_build <= %u AND max_build >= %u ", tableOverrides.c_str(), m_spawn->id, VERSION_STRING, VERSION_STRING);
+        WorldDatabase.execute("DELETE FROM %s WHERE id = %u AND min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 ", tableOrigine.c_str(), m_spawn->id, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
+        WorldDatabase.execute("DELETE FROM %s WHERE id = %u AND min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 ", tableExtra.c_str(), m_spawn->id, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
+        WorldDatabase.execute("DELETE FROM %s WHERE id = %u AND min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 ", tableOverrides.c_str(), m_spawn->id, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     }
 }
 
@@ -379,17 +492,43 @@ void GameObject::saveToDB(bool newSpawn)
 {
     if (m_spawn == nullptr)
     {
-        sLogger.failure("Saving to Database failed for GameObject with entry {} spawnId {}, no SpawnData available", getEntry(), getSpawnId());
-        return;
+        m_spawn = new MySQLStructure::GameobjectSpawn;
+        m_spawn->id = (m_spawnId && !SpawnManager::isEphemeralSpawnId(m_spawnId))
+            ? m_spawnId
+            : sObjectMgr.generateGameObjectSpawnId();
+        m_spawnId = m_spawn->id;
+        m_spawn->origine = "gameobject_spawns";
     }
+    else if (SpawnManager::isEphemeralSpawnId(m_spawn->id))
+    {
+        m_spawn->id = sObjectMgr.generateGameObjectSpawnId();
+        m_spawnId = m_spawn->id;
+        m_spawn->origine = "gameobject_spawns";
+    }
+
+    if (m_spawn->origine.empty())
+        m_spawn->origine = "gameobject_spawns";
+
+    m_spawn->entry = getEntry();
+    m_spawn->map = GetMapId();
+    m_spawn->phase = GetPhase();
+    m_spawn->spawnPoint = LocationVector(GetPositionX(), GetPositionY(), GetPositionZ(), GetOrientation());
+    m_spawn->rotation = QuaternionData(getParentRotation(0), getParentRotation(1), getParentRotation(2), getParentRotation(3));
+    m_spawn->spawntimesecs = static_cast<uint32_t>(m_respawnDelayTime);
+    m_spawn->state = GameObjectState(getState());
+
     std::stringstream ss;
+    const QuaternionData& localRotation = getLocalRotation();
 
     if (newSpawn)
     {
+        // rotation0-3 is the spawn's own local rotation, not getParentRotation() - that reads
+        // gameobject_spawns_extra's parent_rotation instead, which defaults to the identity
+        // quaternion (0,0,0,1) for the vast majority of gameobjects that have no _extra row.
         ss << "INSERT INTO " << m_spawn->origine << " VALUES("
            << m_spawn->id << ","
-           << VERSION_STRING << ","
-           << VERSION_STRING << ","
+           << WoW::getConfigTimelineExpansion() << ","
+           << WoW::getConfigTimelineExpansion() << ","
            << getEntry() << ","
            << GetMapId() << ","
            << GetPhase() << ","
@@ -397,13 +536,14 @@ void GameObject::saveToDB(bool newSpawn)
            << GetPositionY() << ","
            << GetPositionZ() << ","
            << GetOrientation() << ","
-           << getParentRotation(0) << ","
-           << getParentRotation(1) << ","
-           << getParentRotation(2) << ","
-           << getParentRotation(3) << ","
+           << localRotation.x << ","
+           << localRotation.y << ","
+           << localRotation.z << ","
+           << localRotation.w << ","
            << int32_t(m_respawnDelayTime) << ","
            << int32_t(getState()) << ","
-           << "0)";           // event
+           << "0,"            // event
+           << WoW::getConfigTimelineMask() << ")";
     }
     else
     {
@@ -419,13 +559,13 @@ void GameObject::saveToDB(bool newSpawn)
             << "orientation = "
             << GetOrientation() << ","
             << "rotation0 = "
-            << getParentRotation(0) << ","
+            << localRotation.x << ","
             << "rotation1 = "
-            << getParentRotation(1) << ","
+            << localRotation.y << ","
             << "rotation2 = "
-            << getParentRotation(2) << ","
+            << localRotation.z << ","
             << "rotation3 = "
-            << getParentRotation(3) << ","
+            << localRotation.w << ","
             << "spawntimesecs = "
             << int32_t(m_respawnDelayTime) << ","
             << "state = "
@@ -434,16 +574,68 @@ void GameObject::saveToDB(bool newSpawn)
             << "0 " // event
             << "WHERE id = "
             << m_spawn->id << " AND "
-            << "min_build <= "
-            << VERSION_STRING << " AND "
-            << "max_build >= "
-            << VERSION_STRING;
+            << "min_expansion <= "
+            << WoW::getConfigTimelineExpansion() << " AND "
+            << "max_expansion >= "
+            << WoW::getConfigTimelineExpansion() << " AND (timeline_mask & "
+            << WoW::getConfigTimelineMask() << ") <> 0";
     }
 
-    WorldDatabase.Execute(ss.str().c_str());
+    // Persist first, then update the SpawnManager's single authoritative definition.
+    WorldDatabase.execute(ss.str().c_str());
+
+    if (getWorldMap())
+        getWorldMap()->getSpawnManager().registerPersistentGameObject(this, *m_spawn);
+
+    // gameobject_spawns_extra/gameobject_spawns_overrides are sparse tables - a row only exists
+    // when this spawn actually deviates from the "no override" defaults (getGameObjectExtra/
+    // getGameObjectOverride return nullptr otherwise). Keep them in sync with the live object:
+    // write a row when a deviation is present, and remove any stale row when it no longer is
+    // (e.g. a GM command reset the scale/faction/flags back to default since the last save).
+    const std::string tableExtra = m_spawn->origine + "_extra";
+    const bool hasParentRotation = getParentRotation(0) != 0.0f || getParentRotation(1) != 0.0f ||
+        getParentRotation(2) != 0.0f || getParentRotation(3) != 1.0f;
+    if (hasParentRotation)
+    {
+        std::stringstream extraSs;
+        extraSs << "REPLACE INTO " << tableExtra << " VALUES("
+            << m_spawn->id << ","
+            << WoW::getConfigTimelineExpansion() << ","
+            << WoW::getConfigTimelineExpansion() << ","
+            << getParentRotation(0) << ","
+            << getParentRotation(1) << ","
+            << getParentRotation(2) << ","
+            << getParentRotation(3) << ","
+            << WoW::getConfigTimelineMask() << ")";
+        WorldDatabase.execute(extraSs.str().c_str());
+    }
+    else
+    {
+        WorldDatabase.execute("DELETE FROM %s WHERE id = %u AND min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", tableExtra.c_str(), m_spawn->id, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
+    }
+
+    const std::string tableOverrides = m_spawn->origine + "_overrides";
+    const bool hasOverride = getScale() != GetGameObjectProperties()->size || getFactionTemplate() != 0 || getFlags() != 0;
+    if (hasOverride)
+    {
+        std::stringstream overrideSs;
+        overrideSs << "REPLACE INTO " << tableOverrides << " VALUES("
+            << m_spawn->id << ","
+            << WoW::getConfigTimelineExpansion() << ","
+            << WoW::getConfigTimelineExpansion() << ","
+            << getScale() << ","
+            << getFactionTemplate() << ","
+            << getFlags() << ","
+            << WoW::getConfigTimelineMask() << ")";
+        WorldDatabase.execute(overrideSs.str().c_str());
+    }
+    else
+    {
+        WorldDatabase.execute("DELETE FROM %s WHERE id = %u AND min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", tableOverrides.c_str(), m_spawn->id, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
+    }
 }
 
-bool GameObject::create(uint32_t entry, WorldMap* map, uint32_t phase, LocationVector const& position, QuaternionData const& rotation, GameObject_State state, uint32_t spawnId)
+bool GameObject::create(uint32_t entry, WorldMap* map, uint32_t phase, LocationVector const& position, QuaternionData const& rotation, GameObjectState state, uint32_t spawnId)
 {
     gameobject_properties = sMySQLStore.getGameObjectProperties(entry);
     if (gameobject_properties == nullptr)
@@ -466,33 +658,35 @@ bool GameObject::create(uint32_t entry, WorldMap* map, uint32_t phase, LocationV
 
     setLocalRotation(rotation.x, rotation.y, rotation.z, rotation.w);
 
-#if VERSION_STRING > TBC
-    MySQLStructure::GameObjectSpawnExtra const* gameObjectAddon = sMySQLStore.getGameObjectExtra(getSpawnId());
-
-    // For most of gameobjects is (0, 0, 0, 1) quaternion, there are only some transports with not standard rotation
-    QuaternionData parentRotation;
-    if (gameObjectAddon)
-        parentRotation = gameObjectAddon->parentRotation;
-
-    setParentRotation(parentRotation);
-#else
-    write(gameObjectData()->rotation[0], rotation.x);
-    write(gameObjectData()->rotation[1], rotation.y);
-
-    write(gameObjectData()->o, position.o);
-
-    float rotationZ = rotation.z;
-    float rotationW = rotation.w;
-    if (rotationZ == 0.0f && rotationW == 0.0f)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        rotationZ = sin(position.o / 2);
-        rotationW = cos(position.o / 2);
+        MySQLStructure::GameObjectSpawnExtra const* gameObjectAddon = sMySQLStore.getGameObjectExtra(getSpawnId());
+
+        // For most of gameobjects is (0, 0, 0, 1) quaternion, there are only some transports with not standard rotation
+        QuaternionData parentRotation;
+        if (gameObjectAddon)
+            parentRotation = gameObjectAddon->parentRotation;
+
+        setParentRotation(parentRotation);
     }
+    else
+    {
+        setField<float>(GameObjectField::Rotation, rotation.x, 0);
+        setField<float>(GameObjectField::Rotation, rotation.y, 1);
 
-    write(gameObjectData()->rotation[2], rotationZ);
-    write(gameObjectData()->rotation[3], rotationW);
+        setField<float>(GameObjectField::O, position.o);
 
-#endif
+        float rotationZ = rotation.z;
+        float rotationW = rotation.w;
+        if (rotationZ == 0.0f && rotationW == 0.0f)
+        {
+            rotationZ = sin(position.o / 2);
+            rotationW = cos(position.o / 2);
+        }
+
+        setField<float>(GameObjectField::Rotation, rotationZ, 2);
+        setField<float>(GameObjectField::Rotation, rotationW, 3);
+    }
 
     setScale(gameobject_properties->size);
     SetFaction(0);
@@ -509,10 +703,10 @@ bool GameObject::create(uint32_t entry, WorldMap* map, uint32_t phase, LocationV
     m_model = createModel();
 
     setGoType(static_cast<uint8_t>(gameobject_properties->type));
+
     m_prevGoState = state;
     setState(state);
     setArtKit(0);
-
     switch (gameobject_properties->type)
     {
         case GAMEOBJECT_TYPE_FISHINGHOLE:
@@ -531,21 +725,7 @@ bool GameObject::create(uint32_t entry, WorldMap* map, uint32_t phase, LocationV
         {
             m_overrides = GAMEOBJECT_INFVIS | GAMEOBJECT_ONMOVEWIDE; //Make it forever visible on the same map;
 
-            #if VERSION_STRING == Classic
-                    m_updateFlag = (m_updateFlag | UPDATEFLAG_TRANSPORT);
-            #endif
-            #if VERSION_STRING == TBC
-                    m_updateFlag = (m_updateFlag | UPDATEFLAG_TRANSPORT);
-            #endif
-            #if VERSION_STRING == WotLK
-                    m_updateFlag = (m_updateFlag | UPDATEFLAG_TRANSPORT) & ~UPDATEFLAG_POSITION;
-            #endif
-            #if VERSION_STRING == Cata
-                    m_updateFlag = (m_updateFlag | UPDATEFLAG_TRANSPORT) & ~UPDATEFLAG_POSITION;
-            #endif
-            #if VERSION_STRING == Mop
-                    m_updateFlag = (m_updateFlag | UPDATEFLAG_TRANSPORT) & ~UPDATEFLAG_POSITION;
-            #endif
+            m_updateFlag = (m_updateFlag | UPDATEFLAG_TRANSPORT) & ~UPDATEFLAG_POSITION;
 
             setLevel(gameobject_properties->transport.pause);
             setState(gameobject_properties->transport.startOpen ? GO_STATE_OPEN : GO_STATE_CLOSED);
@@ -563,6 +743,7 @@ bool GameObject::create(uint32_t entry, WorldMap* map, uint32_t phase, LocationV
             break;
     }
 
+
     InitAI();
 
     if (spawnId)
@@ -570,69 +751,24 @@ bool GameObject::create(uint32_t entry, WorldMap* map, uint32_t phase, LocationV
 
     if (uint32_t linkedEntry = gameobject_properties->getLinkedGameObjectEntry())
     {
-        GameObject* linkedGO = map->createGameObject(linkedEntry);
+        GameObject* linkedGO = map->getSpawnManager().summonGameObject(linkedEntry, position, rotation);
         if (linkedGO)
         {
-            if (linkedGO->create(linkedEntry, map, phase, position, rotation, GO_STATE_CLOSED))
-            {
-                setLinkedTrap(linkedGO);
-                linkedGO->PushToWorld(map);
-            }
-            else
-            {
-                delete linkedGO;
-            }
+            linkedGO->m_phase = phase;
+            setLinkedTrap(linkedGO);
         }
     }
-
-    // Check if GameObject is Large
-    if (gameobject_properties->isLargeGameObject())
-        m_overrides = GAMEOBJECT_AREAWIDE;  // not implemented yet
-
-    // Check if GameObject is Infinite
-    if (gameobject_properties->isInfiniteGameObject())
-        m_overrides = GAMEOBJECT_MAPWIDE;
 
     return true;
 }
 
-void GameObject::setRespawnTime(int32_t respawn)
-{
-    m_respawnTime = respawn > 0 ? Util::getTimeNow() + respawn : 0;
-    m_respawnDelayTime = respawn > 0 ? respawn : 0;
-}
-
-void GameObject::respawn()
-{
-    if (m_spawnedByDefault && m_respawnTime > 0)
-    {
-        m_respawnTime = Util::getTimeNow();
-
-        if (getSpawnId())
-        {
-            MapCell* pCell = getWorldMap()->getCellByCoords(GetSpawnX(), GetSpawnY());
-            if (pCell == nullptr)
-                pCell = GetMapCell();
-
-            getWorldMap()->doRespawn(SPAWN_TYPE_GAMEOBJECT, this, getSpawnId(), pCell->getPositionX(), pCell->getPositionY());
-        }
-    }
-}
 
 void GameObject::setLocalRotation(float qx, float qy, float qz, float qw)
 {
-#if VERSION_STRING > TBC
-    G3D::Quat rotation(qx, qy, qz, qw);
-    rotation.unitize();
-    m_localRotation.x = rotation.x;
-    m_localRotation.y = rotation.y;
-    m_localRotation.z = rotation.z;
-    m_localRotation.w = rotation.w;
-    updatePackedRotation();
-#else
     G3D::Quat rotation(qx, qy, qz, qw);
 
-    if (qz == 0 && qw == 0)
+    // before 3.x an empty rotation follows the orientation
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && qz == 0 && qw == 0)
         rotation = G3D::Quat::fromAxisAngleRotation(G3D::Vector3::unitZ(), GetOrientation());
 
     rotation.unitize();
@@ -641,7 +777,6 @@ void GameObject::setLocalRotation(float qx, float qy, float qz, float qw)
     m_localRotation.z = rotation.z;
     m_localRotation.w = rotation.w;
     updatePackedRotation();
-#endif
 }
 
 void GameObject::setLocalRotationAngles(float z_rot, float y_rot, float x_rot)
@@ -667,6 +802,48 @@ QuaternionData GameObject::getWorldRotation() const
     return localRotation;
 }
 
+void GameObject::setCreateBits(UpdateMask* updateMask, Player* target) const
+{
+    Object::setCreateBits(updateMask, target);
+
+    updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::ObjectFieldCreatedBy));
+    updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::ObjectFieldCreatedBy) + 1);
+    updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::DisplayId));
+    updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Flags));
+
+    for (uint8_t i = 0; i < Version::fieldCount(GameObjectField::Rotation); ++i)
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Rotation) + i);
+
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::State));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::X));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Y));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Z));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::O));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Dynamic));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::FactionTemplate));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Type));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Level));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::ArtKit));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::AnimationProgress));
+    }
+    else if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Dynamic));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::FactionTemplate));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Level));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Bytes1));
+    }
+    else
+    {
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::FactionTemplate));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Level));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Bytes1));
+        updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Bytes2));
+    }
+}
+
 void GameObject::updatePackedRotation()
 {
     static const int32_t PACK_YZ = 1 << 20;
@@ -681,12 +858,14 @@ void GameObject::updatePackedRotation()
     int64_t z = int32_t(m_localRotation.z * PACK_YZ) * w_sign & PACK_YZ_MASK;
     m_packedRotation = z | (y << 21) | (x << 42);
 
-#if VERSION_STRING <= TBC
-    write(gameObjectData()->rotation[0], m_localRotation.x);
-    write(gameObjectData()->rotation[1], m_localRotation.y);
-    write(gameObjectData()->rotation[2], m_localRotation.z);
-    write(gameObjectData()->rotation[3], m_localRotation.w);
-#endif
+    // before 3.x the rotation field holds the local rotation
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        setField<float>(GameObjectField::Rotation, m_localRotation.x, 0);
+        setField<float>(GameObjectField::Rotation, m_localRotation.y, 1);
+        setField<float>(GameObjectField::Rotation, m_localRotation.z, 2);
+        setField<float>(GameObjectField::Rotation, m_localRotation.w, 3);
+    }
 }
 
 void GameObject::setLootState(LootState state, Unit* unit)
@@ -739,10 +918,67 @@ uint32_t GameObject::getTransportPeriod() const
     if (getGOValue()->AnimationInfo)
         return getGOValue()->AnimationInfo->TotalTime;
 
-    return 0;
+    // from 4.x on a transport without animation data uses the pause value kept in the level field
+    return WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) ? getLevel() : 0;
 }
 
-class GameObjectModelOwnerImpl : public GameObjectModelOwnerBase
+std::vector<uint32_t> GameObject::getTransportStopFrames() const
+{
+    std::vector<uint32_t> stopFrames;
+    if (getGoType() != GAMEOBJECT_TYPE_TRANSPORT || gameobject_properties == nullptr)
+        return stopFrames;
+
+    // the time to the 2nd floor, then the time to every further floor while it is set
+    const uint32_t floorTimes[] =
+    {
+        gameobject_properties->raw.parameter_0, static_cast<uint32_t>(gameobject_properties->raw.parameter_6),
+        gameobject_properties->raw.parameter_8, gameobject_properties->raw.parameter_10, gameobject_properties->raw.parameter_12,
+        gameobject_properties->raw.parameter_14, gameobject_properties->raw.parameter_16, gameobject_properties->raw.parameter_18,
+        gameobject_properties->raw.parameter_20
+    };
+
+    for (const uint32_t floorTime : floorTimes)
+    {
+        if (floorTime == 0)
+            break;
+
+        stopFrames.push_back(floorTime);
+    }
+
+    return stopFrames;
+}
+
+uint32_t GameObject::getClientFlags() const
+{
+    uint32_t flags = getFlags();
+    const bool mapObject = m_model != nullptr ? m_model->isMapObject() : GameObjectModel::isMapObjectDisplay(getDisplayId());
+    if (mapObject)
+        flags |= GO_FLAG_MAP_OBJECT;
+
+    // an elevator carries its passengers like a moving transport: the client needs the transport flag to attach a
+    // player standing on it. The world data sets 0x28 for elevators only up to the Cata build, the later builds have
+    // no override rows for them.
+    if (getGoType() == GAMEOBJECT_TYPE_TRANSPORT)
+        flags |= GO_FLAG_TRANSPORT | GO_FLAG_NEVER_DESPAWN;
+
+    return flags;
+}
+
+uint8_t GameObject::getClientState() const
+{
+    if (getGoType() != GAMEOBJECT_TYPE_TRANSPORT)
+        return getState();
+
+    // without stop frames the elevator runs its animation, with them an open elevator waits at the first floor
+    constexpr uint8_t transportActive = 24;
+    constexpr uint8_t transportStopped = 25;
+    if (getState() == GO_STATE_OPEN && !getTransportStopFrames().empty())
+        return transportStopped;
+
+    return transportActive;
+}
+
+class GameObjectModelOwnerImpl final : public GameObjectModelOwnerBase
 {
 public:
     explicit GameObjectModelOwnerImpl(GameObject const* owner) : _owner(owner) { }
@@ -753,7 +989,7 @@ public:
     G3D::Vector3 GetPosition() const override { return G3D::Vector3(_owner->GetPositionX(), _owner->GetPositionY(), _owner->GetPositionZ()); }
     float GetOrientation() const override { return _owner->GetOrientation(); }
     float GetScale() const override { return _owner->getScale(); }
-    void DebugVisualizeCorner(G3D::Vector3 const& corner) const override { const_cast<GameObject*>(_owner)->getWorldMap()->createAndSpawnCreature(1, LocationVector(corner.x, corner.y, corner.z, 0)); }
+    void DebugVisualizeCorner(G3D::Vector3 const& corner) const override { const_cast<GameObject*>(_owner)->getWorldMap()->getSpawnManager().summonCreature(1, LocationVector(corner.x, corner.y, corner.z, 0)); }
 
 private:
     GameObject const* _owner;
@@ -825,6 +1061,7 @@ void GameObject::Update(unsigned long time_passed)
         {
             m_despawnDelay = 0;
             despawn(0, m_despawnRespawnTime);
+            return;
         }
     }
 
@@ -842,39 +1079,6 @@ void GameObject::Update(unsigned long time_passed)
         } [[fallthrough]];
         case GO_READY:
         {
-            if (!m_loadedFromDB)
-            {
-                if (m_respawnTime > 0) // timer on
-                {
-                    time_t now = Util::getTimeNow();
-                    if (m_respawnTime <= now) // timer expired
-                    {
-                        m_respawnTime = 0;
-                        m_usetimes = 0;
-
-                        _internalUpdateOnState(time_passed);
-
-                        if (m_lootState == GO_JUST_DEACTIVATED)
-                            return;
-
-                        // Despawn timer
-                        if (!m_spawnedByDefault)
-                        {
-                            // Can be despawned or destroyed
-                            setLootState(GO_JUST_DEACTIVATED);
-                            return;
-                        }
-
-                        // Respawn timer
-                        getWorldMap()->AddObject(this);
-                    }
-                }
-            }
-
-            // Set respawn timer
-            if (m_loadedFromDB && m_respawnTime > 0)
-                saveRespawnTime();
-
             if (isSpawned())
             {
                 GameObjectProperties const* goInfo = GetGameObjectProperties();
@@ -933,14 +1137,13 @@ void GameObject::Update(unsigned long time_passed)
 
                     if (target)
                         setLootState(GO_ACTIVATED, target);
-
                 }
                 else if (uint32_t max_charges = goInfo->getCharges())
                 {
                     if (m_usetimes >= max_charges)
                     {
                         m_usetimes = 0;
-                        setLootState(GO_JUST_DEACTIVATED);      // can be despawned or destroyed
+                        setLootState(GO_JUST_DEACTIVATED); // can be despawned or destroyed
                     }
                 }
             }
@@ -957,9 +1160,11 @@ void GameObject::Update(unsigned long time_passed)
 
             _internalUpdateOnState(time_passed);
 
-            // Do not delete chests or goobers that are not consumed on loot, while still allowing them to despawn when they expire if summoned
-            bool isSummonedAndExpired = (getUnitOwner() || getSpellId()) && m_respawnTime == 0;
-            if ((getGoType() == GAMEOBJECT_TYPE_CHEST || getGoType() == GAMEOBJECT_TYPE_GOOBER) && !GetGameObjectProperties()->isDespawnAtAction() && !isSummonedAndExpired)
+            // Non-consumable chests/goobers reset after use. Summoned objects may do
+            // the same while their explicit lifetime (m_despawnDelay) is still active.
+            const bool isSummon = m_noRespawn || getUnitOwner() || getSpellId();
+            const bool summonLifetimeExpired = isSummon && m_despawnDelay == 0;
+            if ((getGoType() == GAMEOBJECT_TYPE_CHEST || getGoType() == GAMEOBJECT_TYPE_GOOBER) && !GetGameObjectProperties()->isDespawnAtAction() && !summonLifetimeExpired)
             {
                 if (getGoType() == GAMEOBJECT_TYPE_CHEST && GetGameObjectProperties()->chest.restock_time > 0)
                 {
@@ -974,10 +1179,9 @@ void GameObject::Update(unsigned long time_passed)
 
                 return;
             }
-            else if (getCreatedByGuid() || getSpellId())
+            else if (isSummon)
             {
-                setRespawnTime(0);
-                Delete();
+                despawn(0, 0);
                 return;
             }
 
@@ -995,107 +1199,63 @@ void GameObject::Update(unsigned long time_passed)
             if (!m_respawnDelayTime)
                 return;
 
-            if (!m_spawnedByDefault)
+            if (m_noRespawn)
             {
-                m_respawnTime = 0;
-
-                if (m_spawnId)
-                    despawn(0, 0);
-                else
-                    Delete();
-
+                despawn(0, 0);
                 return;
             }
 
-            uint32_t respawnDelay = m_respawnDelayTime;
-            m_respawnTime = Util::getTimeNow() + respawnDelay;
-
-            // if option not set then object will be saved at grid unload
-            // Otherwise just save respawn time to map object memory
-            despawn(0, 0);
+            const uint64_t respawnDelayMs = static_cast<uint64_t>(m_respawnDelayTime) * IN_MILLISECONDS;
+            despawn(0, static_cast<uint32_t>(std::min<uint64_t>(respawnDelayMs, std::numeric_limits<uint32_t>::max())));
         } break;
     }
 }
 
-void GameObject::despawn(uint32_t delay, uint32_t forceRespawntime)
+void GameObject::despawn(uint32_t delayMs, uint32_t respawnDelayMs)
 {
-    if (delay > 0)
+    if (delayMs > 0)
     {
-        if (!m_despawnDelay || m_despawnDelay > delay)
+        if (!m_despawnDelay || m_despawnDelay > delayMs)
         {
-            m_despawnDelay = delay;
-            m_despawnRespawnTime = forceRespawntime;
+            m_despawnDelay = delayMs;
+            m_despawnRespawnTime = respawnDelayMs;
         }
+        return;
+    }
+
+    if (!IsInWorld())
+        return;
+
+    if (GetScript())
+        GetScript()->OnDespawn();
+
+    if (m_noRespawn)
+        respawnDelayMs = 0;
+
+    if (respawnDelayMs > 0)
+    {
+        const time_t delaySeconds = static_cast<time_t>((static_cast<uint64_t>(respawnDelayMs) + IN_MILLISECONDS - 1) / IN_MILLISECONDS);
+        m_respawnTime = Util::getTimeNow() + delaySeconds;
     }
     else
     {
-        if (!IsInWorld())
-            return;
-
-        if (GetScript())
-            GetScript()->OnDespawn();
-
-        if (m_spawn && m_loadedFromDB)
-        {
-            uint32_t const respawnDelay = (forceRespawntime > 0) ? forceRespawntime : m_spawn->spawntimesecs;
-            saveRespawnTime(respawnDelay);
-        }
-        else if (!m_loadedFromDB) // Respawning for non Database Loaded Objects
-        {
-            /* Get our originating mapcell */
-            if (MapCell* pCell = GetMapCell())
-            {
-                pCell->_respawnObjects.insert(this);
-                sEventMgr.RemoveEvents(this);
-
-                m_respawnCell = pCell;
-                uint32_t const respawnDelay = (forceRespawntime > 0) ? forceRespawntime : 0;
-                saveRespawnTime(respawnDelay);
-                RemoveFromWorld(false);
-            }
-            else
-            {
-                sLogger.failure("GameObject::Despawn tries to respawn go {} without a valid MapCell, return!", this->getEntry());
-            }
-            return;
-        }
-
-        RemoveFromWorld(true);
-        expireAndDelete();
+        m_respawnTime = 0;
     }
+
+    // the owner no longer holds a summoned object that despawns
+    if (Player* owner = getPlayerOwner(); owner != nullptr && owner->getSummonedObject() == this)
+        owner->setSummonedObject(nullptr);
+
+    getWorldMap()->getSpawnManager().despawn(getGuid(), respawnDelayMs);
 }
 
-void GameObject::saveRespawnTime(uint32_t forceDelay)
+void GameObject::onRespawn()
 {
-    if (m_spawn && (forceDelay || m_respawnTime > Util::getTimeNow()) && m_spawnedByDefault)
-    {
-        // for Gameobjects not Loaded from Database
-        if (!m_loadedFromDB)
-        {
-            RespawnInfo ri;
-            ri.type = SPAWN_TYPE_GAMEOBJECT;
-            ri.spawnId = getSpawnId();
-            ri.entry = getEntry();
-            ri.time = m_respawnTime;
-            ri.obj = this;
-            ri.cellX = m_spawnLocation.x;
-            ri.cellY = m_spawnLocation.y;
-
-            bool success = getWorldMap()->addRespawn(ri);
-            if (success)
-                getWorldMap()->saveRespawnDB(ri);
-            return;
-        }
-
-        /* Get our originating mapcell */
-        if (MapCell* pCell = GetMapCell())
-        {
-            m_respawnCell = pCell;
-
-            time_t thisRespawnTime = forceDelay ? Util::getTimeNow() + forceDelay : m_respawnTime;
-            getWorldMap()->saveRespawnTime(SPAWN_TYPE_GAMEOBJECT, m_spawnId, getEntry(), thisRespawnTime, m_spawnLocation.x, m_spawnLocation.y);
-        }
-    }
+    m_respawnTime = 0;
+    m_despawnDelay = 0;
+    m_despawnRespawnTime = 0;
+    m_usetimes = 0;
+    m_deleted = false;
 }
 
 void GameObject::resetDoorOrButton()
@@ -1156,7 +1316,7 @@ void GameObject::useDoorOrButton(uint32_t time_to_restore, bool alternative /* =
 void GameObject::switchDoorOrButton(bool activate, bool alternative /* = false */)
 {
     if (activate)
-        setFlags(GO_FLAG_NONSELECTABLE);
+        addFlags(GO_FLAG_NONSELECTABLE);
     else
         removeFlags(GO_FLAG_NONSELECTABLE);
 
@@ -1186,7 +1346,8 @@ void GameObject::setOwnerGuid(uint64_t owner)
     if (owner && getCreatedByGuid() && getCreatedByGuid() != owner)
         return;
 
-    m_spawnedByDefault = false; // all object with owner is despawned after delay
+    if (owner)
+        m_noRespawn = true;
     setCreatedByGuid(owner);
 }
 
@@ -1203,48 +1364,6 @@ void GameObject::addUniqueUse(Player* player)
     m_unique_users.insert(player->getGuid());
 }
 
-//////////////////////////////////////////////////////////////////////////////////////////
-// Summoned Go's
-//////////////////////////////////////////////////////////////////////////////////////////
-
-void GameObject::expireAndDelete()
-{
-    if (m_deleted)
-        return;
-
-    m_deleted = true;
-
-    setLootState(GO_NOT_READY);
-    sendGameobjectDespawnAnim();
-
-    setState(GO_STATE_CLOSED);
-
-    // remove any events
-    sEventMgr.RemoveEvents(this);
-    if (IsInWorld())
-    {
-        RemoveFromWorld(true);
-        delete this;
-    }
-    else
-    {
-        delete this;
-    }
-}
-
-void GameObject::RemoveFromWorld(bool free_guid)
-{
-    if (IsInWorld())
-    {
-        if (m_model)
-            if (getWorldMap()->containsGameObjectModel(*m_model))
-                getWorldMap()->removeGameObjectModel(*m_model);
-
-        sEventMgr.RemoveEvents(this);
-        Object::RemoveFromWorld(free_guid);
-    }
-}
-
 // MIT End
 
 GameObjectProperties const* GameObject::GetGameObjectProperties() const
@@ -1252,43 +1371,64 @@ GameObjectProperties const* GameObject::GetGameObjectProperties() const
     return gameobject_properties;
 }
 
+uint32_t GameObject::getLockId() const
+{
+    return gameobject_properties ? gameobject_properties->getLockId() : 0;
+}
+
 void GameObject::SetGameObjectProperties(GameObjectProperties const* go_prop) { gameobject_properties = go_prop; }
 
-void GameObject::SaveToFile(std::stringstream & name)
+void GameObject::SaveToFile(std::stringstream& name)
 {
-
     std::stringstream ss;
 
-    ss << "INSERT INTO gameobject_spawns VALUES("
-        << ((m_spawn == NULL) ? 0 : m_spawn->id) << ","
-        << VERSION_STRING << ","
-        << VERSION_STRING << ","
+    const uint32_t spawnId = (m_spawn == NULL) ? 0 : m_spawn->id;
+    const QuaternionData& localRotation = getLocalRotation();
+
+    ss << "INSERT INTO gameobject_spawns (id, min_expansion, max_expansion, entry, map, phase, position_x, position_y, position_z, orientation, rotation0, rotation1, rotation2, rotation3, spawntimesecs, state, event_entry, timeline_mask) VALUES("
+        << spawnId << ","
+        << WoW::getConfigTimelineExpansion() << ","
+        << WoW::getConfigTimelineExpansion() << ","
         << getEntry() << ","
         << GetMapId() << ","
+        << GetPhase() << ","
         << GetPositionX() << ","
         << GetPositionY() << ","
         << GetPositionZ() << ","
         << GetOrientation() << ","
+        << localRotation.x << ","
+        << localRotation.y << ","
+        << localRotation.z << ","
+        << localRotation.w << ","
+        << int32_t(m_respawnDelayTime) << ","
+        << uint32_t(getState()) << ","
+        << "0," << WoW::getConfigTimelineMask() << ");\n"; // event_entry
+
+    ss << "INSERT INTO gameobject_spawns_extra (id, min_expansion, max_expansion, parent_rotation0, parent_rotation1, parent_rotation2, parent_rotation3, timeline_mask) VALUES("
+        << spawnId << ","
+        << WoW::getConfigTimelineExpansion() << ","
+        << WoW::getConfigTimelineExpansion() << ","
         << getParentRotation(0) << ","
         << getParentRotation(1) << ","
         << getParentRotation(2) << ","
-        << getParentRotation(3) << ","
-        << uint32_t(getState()) << ","
-        << getFlags() << ","
-        << getFactionTemplate() << ","
+        << getParentRotation(3) << "," << WoW::getConfigTimelineMask() << ");\n";
+
+    ss << "INSERT INTO gameobject_spawns_overrides (id, min_expansion, max_expansion, scale, faction, flags, timeline_mask) VALUES("
+        << spawnId << ","
+        << WoW::getConfigTimelineExpansion() << ","
+        << WoW::getConfigTimelineExpansion() << ","
         << getScale() << ","
-        << "0,"             // respawnNpcLink
-        << m_phase << ","
-        << m_overrides << ","
-        << "0)";            // event
+        << getFactionTemplate() << ","
+        << getFlags() << "," << WoW::getConfigTimelineMask() << ");\n";
 
     FILE* OutFile;
 
     OutFile = fopen(name.str().c_str(), "wb");
-    if (!OutFile) return;
+    if (!OutFile)
+        return;
+
     fwrite(ss.str().c_str(), 1, ss.str().size(), OutFile);
     fclose(OutFile);
-
 }
 
 void GameObject::InitAI()
@@ -1307,49 +1447,23 @@ void GameObject::CallScriptUpdate()
 
 GameObjectAIScript* GameObject::GetScript() { return myScript; }
 
-void GameObject::OnPushToWorld()
-{
-    if (m_model)
-    {
-        if (Transporter* trans = ToTransport())
-            trans->setDelayedAddModelToMap();
-        else
-            getWorldMap()->insertGameObjectModel(*m_model);
-    }
-
-    Object::OnPushToWorld();
-    if (mEvent != nullptr)
-    {
-        if (mEvent->mEventScript != nullptr)
-        {
-            mEvent->mEventScript->OnGameObjectPushToWorld(mEvent, this);
-        }
-    }
-
-    if (GetScript())
-    {
-        GetScript()->OnCreate();
-        GetScript()->OnSpawn();
-    }
-
-    if (m_WorldMap && m_WorldMap->getScript())
-    {
-        m_WorldMap->getScript()->OnGameObjectPushToWorld(this);
-        m_WorldMap->getScript()->addObject(this);
-    }
-}
-
 void GameObject::onRemoveInRangeObject(Object* pObj)
 {
     Object::onRemoveInRangeObject(pObj);
+
     auto* const owner = getUnitOwner();
+    if (!owner || !pObj)
+        return;
+
     if (m_summonedGo && owner == pObj)
     {
         for (uint8_t i = 0; i < 4; i++)
-            if (owner->m_objectSlots[i] == getGuidLow())
-                owner->m_objectSlots[i] = 0;
+        {
+            if (owner->m_objectSlots[i] == GetNewGUID())
+                owner->m_objectSlots[i].clear();
+        }
 
-        expireAndDelete();
+        destroy();
     }
 }
 
@@ -1395,7 +1509,8 @@ void GameObject::CastSpell(uint64_t TargetGUID, uint32_t SpellID)
 //MIT
 void GameObject::sendGameobjectCustomAnim(uint32_t anim)
 {
-    sendMessageToSet(SmsgGameobjectCustomAnim(getGuid(), anim).serialise().get(), false, false);
+    SmsgGameobjectCustomAnim sendPacket(getGuid(), anim);
+    PacketBroadcast::sendToSet(*this, sendPacket);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -1420,7 +1535,7 @@ void GameObject_Lootable::getFishLoot(Player* loot_owner, bool getJunk/* = false
     uint32_t defaultzone = 1;
     m_WorldMap->getZoneAndAreaId(GetPhase(), zone, subzone, GetPosition());
 
-    const uint8_t lootMode = getJunk ? LOOT_MODE_JUNK_FISH : 0;
+    const uint8_t lootMode = getJunk ? static_cast<uint8_t>(LOOT_MODE_JUNK_FISH) : static_cast<uint8_t>(0);
 
     // if subzone loot exist use it
     loot.fillLoot(subzone, sLootMgr.getFishingLoot(), loot_owner, true, lootMode);
@@ -1882,11 +1997,6 @@ GameObject_SpellFocus::GameObject_SpellFocus(uint64_t GUID) : GameObject(GUID)
 GameObject_SpellFocus::~GameObject_SpellFocus()
 { }
 
-void GameObject_SpellFocus::OnPushToWorld()
-{
-    GameObject::OnPushToWorld();
-}
-
 //////////////////////////////////////////////////////////////////////////////////////////
 // Class functions for GameObject_Goober
 GameObject_Goober::GameObject_Goober(uint64_t GUID) : GameObject(GUID)
@@ -1923,7 +2033,8 @@ void GameObject_Goober::onUse(Player* player)
 
     if (info->goober.page_id)    // show page...
     {
-        player->sendPacket(SmsgGameobjectPagetext(getGuid()).serialise().get());
+        SmsgGameobjectPagetext managedPacket(getGuid());
+        player->getSession()->sendManagedPacket(managedPacket);
     }
 
     // possible quest objective for active quests
@@ -1940,7 +2051,7 @@ void GameObject_Goober::onUse(Player* player)
     if (uint32_t trapEntry = info->goober.linked_trap_id)
         triggerLinkedGameObject(trapEntry, player);
 
-    setFlags(GO_FLAG_NONSELECTABLE);
+    addFlags(GO_FLAG_NONSELECTABLE);
     setLootState(GO_ACTIVATED, player);
 
     if (info->goober.custom_anim)
@@ -1999,13 +2110,29 @@ void GameObject_Transport::_internalUpdateOnState(unsigned long timeDiff)
     switch (m_lootState)
     {
         case GO_NOT_READY:
-            if (!m_goValue.AnimationInfo)
-                break;
-
-            if (getState() == GO_STATE_CLOSED)
+        {
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
             {
-                m_goValue.PathProgress += timeDiff;
+                // the elapsed time wraps into the period of the path, stops on the path are not held yet
+                const uint32_t period = getTransportPeriod();
+                if (period == 0)
+                    break;
+
+                m_goValue.PathProgress = Util::getMSTime() % period;
+
+                // the progress field keeps the clients in step, 11.x clients animate from the create block themselves
+                if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_TheWarWithin))
+                    setDynamicPathProgress(static_cast<int16_t>((static_cast<uint64_t>(m_goValue.PathProgress) * 32767) / period));
             }
+            else
+            {
+                if (!m_goValue.AnimationInfo)
+                    break;
+
+                if (getState() == GO_STATE_CLOSED)
+                    m_goValue.PathProgress += timeDiff;
+            }
+        }
             break;
         default:
             break;
@@ -2022,7 +2149,10 @@ void GameObject_Camera::onUse(Player* player)
         return;
 
     if (gameobject_properties->camera.cinematic_id != 0)
-        player->getSession()->SendPacket(SmsgTriggerCinematic(gameobject_properties->camera.cinematic_id).serialise().get());
+    {
+        SmsgTriggerCinematic managedPacket(gameobject_properties->camera.cinematic_id);
+        player->getSession()->sendManagedPacket(managedPacket);
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -2048,6 +2178,8 @@ void GameObject_FishingNode::onUse(Player* player)
     {
         case GO_READY: // ready for loot
         {
+            m_despawnDelay = 0;                     // the bobber waits for the loot release
+
             uint32_t zone, subzone;
             m_WorldMap->getZoneAndAreaId(GetPhase(), zone, subzone, GetPosition());
 
@@ -2110,7 +2242,8 @@ void GameObject_FishingNode::onUse(Player* player)
         default:
         {
             setLootState(GO_JUST_DEACTIVATED);
-            player->sendPacket(SmsgFishNotHooked().serialise().get());
+            SmsgFishNotHooked managedPacket;
+            player->getSession()->sendManagedPacket(managedPacket);
             break;
         }
     }
@@ -2138,14 +2271,15 @@ void GameObject_FishingNode::_internalUpdateOnState(unsigned long /*timeDiff*/)
     {
         case GO_NOT_READY:
         {
-            // fishing code (bobber ready)
-            if (Util::getTimeNow() > m_respawnTime - 5)
+            // Fishing bobbers are timed summons. Become ready during the last
+            // five seconds of their active lifetime; respawn state is unrelated.
+            if (m_despawnDelay > 0 && m_despawnDelay <= 5 * IN_MILLISECONDS)
             {
                 // splash bobber (bobber ready now)
                 auto* const caster = getPlayerOwner();
                 if (caster)
                 {
-                    setFlags(GO_FLAG_NEVER_DESPAWN);
+                    addFlags(GO_FLAG_NEVER_DESPAWN);
                     sendGameobjectCustomAnim();
                 }
 
@@ -2158,7 +2292,8 @@ void GameObject_FishingNode::_internalUpdateOnState(unsigned long /*timeDiff*/)
             if (caster)
             {
                 caster->removeGameObject(this, false);
-                caster->sendPacket(SmsgFishEscaped().serialise().get());
+                SmsgFishEscaped managedPacket;
+                caster->getSession()->sendManagedPacket(managedPacket);
 
                 // Fishing is channeled spell
                 auto channelledSpell = caster->getCurrentSpell(CURRENT_CHANNELED_SPELL);
@@ -2231,7 +2366,7 @@ void GameObject_Ritual::onUse(Player* player)
         unsigned long MaxMembers = GetRitual()->GetMaxMembers();
         for (unsigned long i = 0; i < MaxMembers; i++)
         {
-            plr = player->getWorldMap()->getPlayer(GetRitual()->GetMemberGUIDBySlot(i));
+            plr = player->getWorldMapPlayer(GetRitual()->GetMemberGUIDBySlot(i));
             if (plr != nullptr)
             {
                 plr->setChannelObjectGuid(0);
@@ -2239,9 +2374,9 @@ void GameObject_Ritual::onUse(Player* player)
             }
         }
 
-        if (gameobject_properties->entry == 36727 || gameobject_properties->entry == 194108)   // summon portal
+        if (gameobject_properties->entry == 36727 || gameobject_properties->entry == 194108) // summon portal
         {
-            if (!GetRitual()->GetTargetGUID() == 0)
+            if (GetRitual()->GetTargetGUID() == 0)
                 return;
 
             SpellInfo const* info = sSpellMgr.getSpellInfo(gameobject_properties->summoning_ritual.spell_id);
@@ -2252,17 +2387,17 @@ void GameObject_Ritual::onUse(Player* player)
             if (target == nullptr || !target->IsInWorld())
                 return;
 
-            spell = sSpellMgr.newSpell(player->getWorldMap()->getPlayer(GetRitual()->GetCasterGUID()), info, true, nullptr);
+            spell = sSpellMgr.newSpell(player->getWorldMapPlayer(GetRitual()->GetCasterGUID()), info, true, nullptr);
             targets.setUnitTarget(target->getGuid());
             spell->prepare(&targets);
         }
-        else if (gameobject_properties->entry == 177193)    // doom portal
+        else if (gameobject_properties->entry == 177193) // doom portal
         {
             uint32_t victimid = Util::getRandomUInt(GetRitual()->GetMaxMembers() - 1);
 
             // kill the sacrifice player
-            Player* psacrifice = player->getWorldMap()->getPlayer(GetRitual()->GetMemberGUIDBySlot(victimid));
-            Player* pCaster = getWorldMap()->getPlayer(GetRitual()->GetCasterGUID());
+            Player* psacrifice = player->getWorldMapPlayer(GetRitual()->GetMemberGUIDBySlot(victimid));
+            Player* pCaster = getWorldMapPlayer(GetRitual()->GetCasterGUID());
             if (!psacrifice || !pCaster)
                 return;
 
@@ -2281,13 +2416,13 @@ void GameObject_Ritual::onUse(Player* player)
             SpellCastTargets targets2(pCaster->getGuid());
             spell->prepare(&targets2);
         }
-        else if (gameobject_properties->entry == 179944)    // Summoning portal for meeting stones
+        else if (gameobject_properties->entry == 179944) // Summoning portal for meeting stones
         {
-            plr = player->getWorldMap()->getPlayer(GetRitual()->GetTargetGUID());
+            plr = player->getWorldMapPlayer(GetRitual()->GetTargetGUID());
             if (!plr)
                 return;
 
-            Player* pleader = player->getWorldMap()->getPlayer(GetRitual()->GetCasterGUID());
+            Player* pleader = player->getWorldMapPlayer(GetRitual()->GetCasterGUID());
             if (!pleader)
                 return;
 
@@ -2297,18 +2432,18 @@ void GameObject_Ritual::onUse(Player* player)
             spell->prepare(&targets2);
 
             // expire the gameobject
-            expireAndDelete();
+            destroy();
         }
         else if (gameobject_properties->entry == 186811 || gameobject_properties->entry == 181622)
         {
             SpellInfo const* info = sSpellMgr.getSpellInfo(gameobject_properties->summoning_ritual.spell_id);
-            if (info == NULL)
+            if (info == nullptr)
                 return;
 
-            spell = sSpellMgr.newSpell(player->getWorldMap()->getPlayer(GetRitual()->GetCasterGUID()), info, true, nullptr);
+            spell = sSpellMgr.newSpell(player->getWorldMapPlayer(GetRitual()->GetCasterGUID()), info, true, nullptr);
             SpellCastTargets targets2(GetRitual()->GetCasterGUID());
             spell->prepare(&targets2);
-            expireAndDelete();
+            destroy();
         }
     }
 }
@@ -2360,7 +2495,7 @@ void GameObject_SpellCaster::onUse(Player* player)
     addUse();
 
     if (getUseCount() == 0)
-        expireAndDelete();
+        destroy();
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -2389,18 +2524,15 @@ void GameObject_Meetingstone::onUse(Player* player)
     if (pPlayer->getGuid() == player->getGuid())
         return;
 
+    QuaternionData rot = QuaternionData::fromEulerAnglesZYX(player->GetOrientation(), 0.f, 0.f);
+
     // Create the summoning portal
-    GameObject* pGo = player->getWorldMap()->createGameObject(179944);
+    GameObject* pGo = player->getWorldMap()->getSpawnManager().summonGameObject(179944, player->GetPosition(), rot);
     if (pGo == nullptr)
         return;
 
     GameObject_Ritual* rGo = static_cast<GameObject_Ritual*>(pGo);
-
-    QuaternionData rot = QuaternionData::fromEulerAnglesZYX(player->GetOrientation(), 0.f, 0.f);
-
-    rGo->create(179944, player->getWorldMap(), player->GetPhase(), player->GetPosition(), rot, GO_STATE_CLOSED);
     rGo->GetRitual()->Setup(player->getGuidLow(), pPlayer->getGuidLow(), 18540);
-    rGo->PushToWorld(player->getWorldMap());
 
     player->setChannelObjectGuid(rGo->getGuid());
     player->setChannelSpellId(rGo->GetRitual()->GetSpellID());
@@ -2426,7 +2558,6 @@ void GameObject_FlagStand::onUse(Player* player)
 // Class functions for GameObject_FishingHole
 GameObject_FishingHole::GameObject_FishingHole(uint64_t GUID) : GameObject_Lootable(GUID)
 {
-
 }
 
 GameObject_FishingHole::~GameObject_FishingHole()
@@ -2434,7 +2565,6 @@ GameObject_FishingHole::~GameObject_FishingHole()
 
 void GameObject_FishingHole::InitAI()
 {
-
 }
 
 void GameObject_FishingHole::onUse(Player* player)
@@ -2498,16 +2628,19 @@ void GameObject_BarberChair::onUse(Player* player)
     if (!isUseable())
         return;
 
-#if VERSION_STRING > TBC
+    // the barber shop starts with 3.x
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return;
+
     //parameter_0 defines the height!
     player->safeTeleport(player->GetMapId(), player->GetInstanceID(), GetPositionNC());
     player->updateSpeed();
 
     //send barber shop menu to player
-    player->sendPacket(SmsgEnableBarberShop().serialise().get());
+    SmsgEnableBarberShop managedPacket;
+    player->getSession()->sendManagedPacket(managedPacket);
 
     player->setStandState(STANDSTATE_SIT_HIGH_CHAIR);
-#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -2556,7 +2689,7 @@ void GameObject_Destructible::Damage(uint32_t damage, uint64_t AttackerGUID, uin
 
     // Send Packet
     SendDamagePacket(damage, AttackerGUID, ControllerGUID, SpellID);
-    
+
     GameObjectDestructibleState newState = GetDestructibleState();
 
     if (!hitpoints)
@@ -2575,9 +2708,12 @@ void GameObject_Destructible::Damage(uint32_t damage, uint64_t AttackerGUID, uin
 
 void GameObject_Destructible::SendDamagePacket(uint32_t damage, uint64_t AttackerGUID, uint64_t ControllerGUID, uint32_t SpellID)
 {
-#if VERSION_STRING > TBC
-    sendMessageToSet(SmsgDestructibleBuildingDamage(GetNewGUID(), AttackerGUID, ControllerGUID, damage, SpellID).serialise().get(), false, false);
-#endif
+    // destructible buildings start with 3.x
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return;
+
+    SmsgDestructibleBuildingDamage sendPacket(GetNewGUID(), AttackerGUID, ControllerGUID, damage, SpellID);
+    PacketBroadcast::sendToSet(*this, sendPacket);
 }
 
 void GameObject_Destructible::Rebuild()

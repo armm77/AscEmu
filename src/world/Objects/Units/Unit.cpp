@@ -1,11 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "Unit.hpp"
 
 #include "Creatures/Corpse.hpp"
+#include "Creatures/CreatureLevelTuning.hpp"
 #include "Storage/WDB/WDBStores.hpp"
 #include "Management/Battleground/Battleground.hpp"
 #include "Management/HonorHandler.h"
@@ -20,6 +21,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgEnvironmentalDamageLog.h"
 #include "Server/Packets/SmsgPeriodicAuraLog.h"
 #include "Server/Packets/SmsgPlaySpellVisual.h"
+#include "Server/Packets/SmsgPlaySpellVisualTargeted.h"
 #include "Server/Packets/SmsgPowerUpdate.h"
 #include "Server/Packets/SmsgSpellHealLog.h"
 #include "Server/Packets/SmsgSpellOrDamageImmune.h"
@@ -44,15 +46,30 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/SpellTarget.h"
 #include "Storage/MySQLDataStore.hpp"
 #include "Objects/Units/Creatures/Pet.h"
+#include "Objects/Units/Creatures/AIInterface.h"
 #include "Objects/Units/Creatures/Summons/SummonHandler.hpp"
 #include "Objects/Units/Creatures/Vehicle.hpp"
 #include "Objects/Units/Players/Player.hpp"
+#include "Management/Achievements/AchievementEvents.hpp"
 #include "Movement/Spline/MoveSpline.h"
 #include "Movement/Spline/MoveSplineInit.h"
 #include "Server/Packets/SmsgAttackStart.h"
 #include "Server/Packets/SmsgAttackStop.h"
 #include "Server/Packets/SmsgMessageChat.h"
 #include "Server/Packets/SmsgMoveKnockBack.h"
+#include "Server/Packets/SmsgMonsterMove.h"
+#include "Server/Packets/SmsgPlayerMove.h"
+#include "Server/Packets/MsgMovementInfo.h"
+#include "Server/Packets/SmsgSplineMoveRoot.h"
+#include "Server/Packets/SmsgSplineMoveUnroot.h"
+#include "Server/Packets/SmsgFlightSplineSync.h"
+#include "Server/Packets/SmsgSpellnonmeleedamagelog.h"
+#include "Server/Packets/SmsgAttackerstateupdate.h"
+#include "Server/Packets/SmsgSetExtraAuraInfoNeedUpdate.h"
+#include "Server/Packets/SmsgMoveSetCollisionHgt.h"
+#include "Server/Packets/SmsgMoveUpdateCollisionHeight.h"
+#include "Server/Packets/SmsgDismount.h"
+#include "Server/PacketBroadcast.hpp"
 #include "Server/Script/ScriptMgr.hpp"
 #include "Creatures/CreatureGroups.h"
 #include "Management/AchievementMgr.h"
@@ -74,62 +91,44 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Transporter.hpp"
 #include "Server/EventMgr.h"
 #include "Server/World.h"
+#include "Map/Maps/WorldMap.hpp"
 #include "Server/Script/HookInterface.hpp"
 #include "Spell/Spell.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Random.hpp"
 
-#if VERSION_STRING <= TBC
 #include "Server/Packets/SmsgUpdateAuraDuration.h"
 #include "Server/Packets/SmsgSetExtraAuraInfo.h"
-#endif
-#include <Server/Packets/MsgMoveSetWalkSpeed.h>
-#include <Server/Packets/MsgMoveSetRunSpeed.h>
-#include <Server/Packets/MsgMoveSetRunBackSpeed.h>
-#include <Server/Packets/MsgMoveSetSwimSpeed.h>
-#include <Server/Packets/MsgMoveSetSwimBackSpeed.h>
-#include <Server/Packets/MsgMoveSetTurnRate.h>
-#include <Server/Packets/MsgMoveSetFlightSpeed.h>
-#include <Server/Packets/MsgMoveSetFlightBackSpeed.h>
-#include <Server/Packets/MsgMoveSetPitchRate.h>
-#include <Server/Packets/SmsgForceWalkSpeedChange.h>
-#include <Server/Packets/SmsgForceRunSpeedChange.h>
-#include <Server/Packets/SmsgForceRunBackSpeedChange.h>
-#include <Server/Packets/SmsgForceSwimSpeedChange.h>
-#include <Server/Packets/SmsgForceSwimBackSpeedChange.h>
-#include <Server/Packets/SmsgForceTurnRateChange.h>
-#include <Server/Packets/SmsgForceFlightSpeedChange.h>
-#include <Server/Packets/SmsgForceFlightBackSpeedChange.h>
-#include <Server/Packets/SmsgForcePitchRateChange.h>
-#include <Server/Packets/SmsgMoveSetUnset.h>
-#include <Server/Packets/SmsgSplineMoveSetUnset.h>
-#include <Server/Packets/SmsgSplineSetSpeed.h>
+
+#include "Server/PacketBroadcast.hpp"
+
+#include <algorithm>
+#include "Version/ObjectLayout.hpp"
+
+using Version::UnitField;
 
 using namespace AscEmu::Packets;
 
 Unit::Unit() :
+    m_combatHandler(this),
     movespline(std::make_unique<MovementMgr::MoveSpline>()),
     i_movementManager(std::make_unique<MovementManager>(this)),
-    m_summonInterface(std::make_unique<SummonHandler>(this)),
-    m_combatHandler(this),
     m_aiInterface(std::make_unique<AIInterface>()),
-#ifdef FT_VEHICLES
+    m_summonInterface(std::make_unique<SummonHandler>(this)),
     m_vehicleKit(nullptr),
-#endif
     m_damageSplitTarget(nullptr)
 {
     m_objectType |= TYPE_UNIT;
 
-#if VERSION_STRING < Cata
-    m_updateFlag = (UPDATEFLAG_LIVING | UPDATEFLAG_HAS_POSITION);
-#else
     m_updateFlag = UPDATEFLAG_LIVING;
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        m_updateFlag |= UPDATEFLAG_HAS_POSITION;
 
     m_lastAiInterfaceUpdateTime = Util::getMSTime();
 
-    std::fill(m_auraList.begin(), m_auraList.end(), nullptr);
+    m_auraList.resize(AuraSlots::getTotalSlotEnd());
+    m_auraVisualList.resize(AuraSlots::getNegativeVisualSlotEnd(), 0);
 
     m_aiInterface->Init(this);
     getThreatManager().initialize();
@@ -230,24 +229,20 @@ void Unit::Update(unsigned long time_passed)
                 m_healthRegenerationInterruptTime -= time_passed;
         }
 
-#if VERSION_STRING < Cata
-        if (m_powerRegenerationInterruptTime > 0)
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && m_powerRegenerationInterruptTime > 0)
         {
             if (time_passed >= m_powerRegenerationInterruptTime)
             {
                 m_powerRegenerationInterruptTime = 0;
 
-#if VERSION_STRING > TBC
-                if (isPlayer())
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && isPlayer())
                     setUnitFlags2(UNIT_FLAG2_ENABLE_POWER_REGEN);
-#endif
             }
             else
             {
                 m_powerRegenerationInterruptTime -= time_passed;
             }
         }
-#endif
 
         if (m_aiInterface != nullptr)
         {
@@ -306,39 +301,70 @@ void Unit::Update(unsigned long time_passed)
     getMovementManager()->update(time_passed);
 }
 
-void Unit::RemoveFromWorld(bool free_guid)
+void Unit::onAttachToWorld()
 {
-#ifdef FT_VEHICLES
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        if (isVehicle() && getVehicleKit())
+        {
+            getVehicleKit()->initialize();
+            getVehicleKit()->loadAllAccessories(false);
+        }
+
+        m_zAxisPosition = 0.0f;
+    }
+
+    getMovementManager()->addToWorld();
+
+    Object::onAttachToWorld();
+}
+
+void Unit::onPreDetachFromWorld()
+{
+    if (!IsInWorld())
+        return;
+
     if (isVehicle())
         removeVehicleKit();
-#endif
+
+    // a passenger leaving the world leaves its vehicle, otherwise the vehicle keeps a passenger without a map
+    exitVehicle();
     removeAllFollowers();
 
     getCombatHandler().onRemoveFromWorld();
 
-#if VERSION_STRING > TBC
     if (getCritterGuid() != 0)
     {
         setCritterGuid(0);
 
-        if (Unit* unit = m_WorldMap->getUnit(getCritterGuid()))
-            unit->Delete();
+        if (Unit* unit = getWorldMapUnit(getCritterGuid()))
+            unit->destroy();
     }
-#endif
 
     m_summonInterface->removeAllSummons();
 
     if (m_dynamicObject != nullptr)
         m_dynamicObject->remove();
 
-    for (unsigned int& m_ObjectSlot : m_objectSlots)
+    if (!m_dynamicObjectTargets.empty())
     {
-        if (m_ObjectSlot != 0)
+        const std::vector<uint64_t> dynamicTargets(m_dynamicObjectTargets.begin(), m_dynamicObjectTargets.end());
+        for (uint64_t dynamicGuid : dynamicTargets)
         {
-            if (GameObject* game_object = m_WorldMap->getGameObject(m_ObjectSlot))
-                game_object->expireAndDelete();
+            if (DynamicObject* dynamicObject = getWorldMap()->getDynamicObject(WoWGuid(dynamicGuid)))
+                dynamicObject->removeTarget(this);
+        }
+        m_dynamicObjectTargets.clear();
+    }
 
-            m_ObjectSlot = 0;
+    for (auto& objectSlot : m_objectSlots)
+    {
+        if (objectSlot)
+        {
+            if (GameObject* game_object = getWorldMapGameObject(objectSlot.getRawGuid()))
+                game_object->destroy();
+
+            objectSlot.clear();
         }
     }
 
@@ -354,42 +380,9 @@ void Unit::RemoveFromWorld(bool free_guid)
         dynamic_cast<Unit*>(object)->clearCasterFromHealthBatch(this);
     }
 
-    Object::RemoveFromWorld(free_guid);
-
-    for (uint16_t x = AuraSlots::TOTAL_SLOT_START; x < AuraSlots::TOTAL_SLOT_END; ++x)
-    {
-        if (auto* const aura = getAuraWithAuraSlot(x))
-        {
-            if (aura->m_deleted)
-            {
-                m_auraList[x] = nullptr;
-                continue;
-            }
-            aura->RelocateEvents();
-        }
-    }
     getThreatManager().removeMeFromThreatLists();
-}
 
-void Unit::OnPushToWorld()
-{
-    for (const auto& aura : getAuraList())
-    {
-        if (aura != nullptr)
-            aura->RelocateEvents();
-    }
-
-#if VERSION_STRING >= WotLK
-    if (isVehicle() && getVehicleKit())
-    {
-        getVehicleKit()->initialize();
-        getVehicleKit()->loadAllAccessories(false);
-    }
-
-    m_zAxisPosition = 0.0f;
-#endif
-
-    getMovementManager()->addToWorld();
+    Object::onPreDetachFromWorld();
 }
 
 void Unit::die(Unit* /*pAttacker*/, uint32_t /*damage*/, uint32_t /*spellid*/)
@@ -398,38 +391,36 @@ void Unit::die(Unit* /*pAttacker*/, uint32_t /*damage*/, uint32_t /*spellid*/)
 //////////////////////////////////////////////////////////////////////////////////////////
 // WoWData
 
-uint64_t Unit::getCharmGuid() const { return unitData()->charm_guid.guid; };
-void Unit::setCharmGuid(uint64_t guid) { write(unitData()->charm_guid.guid, guid); }
+uint64_t Unit::getCharmGuid() const { return getField<uint64_t>(UnitField::CharmGuid); };
+void Unit::setCharmGuid(uint64_t guid) { setField<uint64_t>(UnitField::CharmGuid, guid); }
 
-uint64_t Unit::getSummonGuid() const { return unitData()->summon_guid.guid; };
-void Unit::setSummonGuid(uint64_t guid) { write(unitData()->summon_guid.guid, guid); }
+uint64_t Unit::getSummonGuid() const { return getField<uint64_t>(UnitField::SummonGuid); };
+void Unit::setSummonGuid(uint64_t guid) { setField<uint64_t>(UnitField::SummonGuid, guid); }
 
-#if VERSION_STRING > TBC
-uint64_t Unit::getCritterGuid() const { return unitData()->critter_guid.guid; };
-void Unit::setCritterGuid(uint64_t guid) { write(unitData()->critter_guid.guid, guid); }
-#endif
+uint64_t Unit::getCritterGuid() const { return getField<uint64_t>(UnitField::CritterGuid); };
+void Unit::setCritterGuid(uint64_t guid) { setField<uint64_t>(UnitField::CritterGuid, guid); }
 
-uint64_t Unit::getCharmedByGuid() const { return unitData()->charmed_by_guid.guid; };
-void Unit::setCharmedByGuid(uint64_t guid) { write(unitData()->charmed_by_guid.guid, guid); }
+uint64_t Unit::getCharmedByGuid() const { return getField<uint64_t>(UnitField::CharmedByGuid); };
+void Unit::setCharmedByGuid(uint64_t guid) { setField<uint64_t>(UnitField::CharmedByGuid, guid); }
 
-uint64_t Unit::getSummonedByGuid() const { return unitData()->summoned_by_guid.guid; };
-void Unit::setSummonedByGuid(uint64_t guid) { write(unitData()->summoned_by_guid.guid, guid); }
+uint64_t Unit::getSummonedByGuid() const { return getField<uint64_t>(UnitField::SummonedByGuid); };
+void Unit::setSummonedByGuid(uint64_t guid) { setField<uint64_t>(UnitField::SummonedByGuid, guid); }
 
-uint64_t Unit::getCreatedByGuid() const { return unitData()->created_by_guid.guid; };
-void Unit::setCreatedByGuid(uint64_t guid) { write(unitData()->created_by_guid.guid, guid); }
+uint64_t Unit::getCreatedByGuid() const { return getField<uint64_t>(UnitField::CreatedByGuid); };
+void Unit::setCreatedByGuid(uint64_t guid) { setField<uint64_t>(UnitField::CreatedByGuid, guid); }
 
-uint64_t Unit::getTargetGuid() const { return unitData()->target_guid.guid; };
-void Unit::setTargetGuid(uint64_t guid) { write(unitData()->target_guid.guid, guid); }
+uint64_t Unit::getTargetGuid() const { return getField<uint64_t>(UnitField::TargetGuid); };
+void Unit::setTargetGuid(uint64_t guid) { setField<uint64_t>(UnitField::TargetGuid, guid); }
 
-uint64_t Unit::getChannelObjectGuid() const { return unitData()->channel_object_guid.guid; };
-void Unit::setChannelObjectGuid(uint64_t guid) { write(unitData()->channel_object_guid.guid, guid); }
+uint64_t Unit::getChannelObjectGuid() const { return getField<uint64_t>(UnitField::ChannelObjectGuid); };
+void Unit::setChannelObjectGuid(uint64_t guid) { setField<uint64_t>(UnitField::ChannelObjectGuid, guid); }
 
-uint32_t Unit::getChannelSpellId() const { return unitData()->channel_spell; };
-void Unit::setChannelSpellId(uint32_t spell_id) { write(unitData()->channel_spell, spell_id); }
+uint32_t Unit::getChannelSpellId() const { return getField<uint32_t>(UnitField::ChannelSpell); };
+void Unit::setChannelSpellId(uint32_t spell_id) { setField<uint32_t>(UnitField::ChannelSpell, spell_id); }
 
 //bytes_0 begin
-uint32_t Unit::getBytes0() const { return unitData()->field_bytes_0.raw; }
-void Unit::setBytes0(uint32_t bytes) { write(unitData()->field_bytes_0.raw, bytes); }
+uint32_t Unit::getBytes0() const { return getField<uint32_t>(UnitField::FieldBytes0); }
+void Unit::setBytes0(uint32_t bytes) { setField<uint32_t>(UnitField::FieldBytes0, bytes); }
 
 uint8_t Unit::getBytes0ByOffset(uint32_t offset) const
 {
@@ -471,24 +462,35 @@ void Unit::setBytes0ForOffset(uint32_t offset, uint8_t value)
     }
 }
 
-uint8_t Unit::getRace() const { return unitData()->field_bytes_0.s.race; }
-void Unit::setRace(uint8_t race) { write(unitData()->field_bytes_0.s.race, race); }
+uint8_t Unit::getRace() const { return getField<uint8_t>(UnitField::FieldBytes0Race); }
+void Unit::setRace(uint8_t race) { setField<uint8_t>(UnitField::FieldBytes0Race, race); }
 
-uint8_t Unit::getClass() const { return unitData()->field_bytes_0.s.unit_class; }
-void Unit::setClass(uint8_t class_) { write(unitData()->field_bytes_0.s.unit_class, class_); }
+uint8_t Unit::getClass() const { return getField<uint8_t>(UnitField::FieldBytes0UnitClass); }
+void Unit::setClass(uint8_t class_) { setField<uint8_t>(UnitField::FieldBytes0UnitClass, class_); }
 
-uint8_t Unit::getGender() const { return unitData()->field_bytes_0.s.gender; }
-void Unit::setGender(uint8_t gender) { write(unitData()->field_bytes_0.s.gender, gender); }
+uint8_t Unit::getGender() const { return getField<uint8_t>(UnitField::FieldBytes0Gender); }
+void Unit::setGender(uint8_t gender) { setField<uint8_t>(UnitField::FieldBytes0Gender, gender); }
 
-PowerType Unit::getPowerType() const { return static_cast<PowerType>(unitData()->field_bytes_0.s.power_type); }
+PowerType Unit::getPowerType() const
+{
+    // 5.x+: an own field
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        return static_cast<PowerType>(getField<uint32_t>(UnitField::DisplayPower));
+
+    return static_cast<PowerType>(getField<uint8_t>(UnitField::FieldBytes0PowerType));
+}
 void Unit::setPowerType(uint8_t powerType)
 {
-    write(unitData()->field_bytes_0.s.power_type, powerType);
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        setField<uint32_t>(UnitField::DisplayPower, static_cast<uint32_t>(powerType));
+    else
+        setField<uint8_t>(UnitField::FieldBytes0PowerType, powerType);
 
-#if VERSION_STRING == TBC
-    // TODO Fix this later
-    return;
-#endif
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+    {
+        // TODO Fix this later
+        return;
+    }
 
     // Update power type also to group
     const auto plr = getPlayerOwnerOrSelf();
@@ -499,19 +501,19 @@ void Unit::setPowerType(uint8_t powerType)
 }
 //bytes_0 end
 
-uint32_t Unit::getHealth() const { return unitData()->health; }
+uint32_t Unit::getHealth() const { return getField<uint32_t>(UnitField::Health); }
 void Unit::setHealth(uint32_t health)
 {
     const auto maxHealth = getMaxHealth();
-    if (health > maxHealth)
-        health = maxHealth;
+    health = std::min(health, maxHealth);
 
-    write(unitData()->health, health);
+    setField<uint32_t>(UnitField::Health, health);
 
-#if VERSION_STRING == TBC
-    // TODO Fix this later
-    return;
-#endif
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+    {
+        // TODO Fix this later
+        return;
+    }
 
     // Update health also to group
     const auto plr = getPlayerOwnerOrSelf();
@@ -525,8 +527,7 @@ void Unit::modHealth(int32_t health)
     int32_t newHealth = getHealth();
     newHealth += health;
 
-    if (newHealth < 0)
-        newHealth = 0;
+    newHealth = std::max(newHealth, 0);
 
     setHealth(newHealth);
 }
@@ -545,27 +546,26 @@ uint32_t Unit::getPower(PowerType type) const
     switch (powerIndex)
     {
         case POWER_FIELD_INDEX_1:
-            return unitData()->power_1;
+            return getField<uint32_t>(UnitField::Power1);
         case POWER_FIELD_INDEX_2:
-            return unitData()->power_2;
+            return getField<uint32_t>(UnitField::Power2);
         case POWER_FIELD_INDEX_3:
-            return unitData()->power_3;
+            return getField<uint32_t>(UnitField::Power3);
         case POWER_FIELD_INDEX_4:
-            return unitData()->power_4;
+            return getField<uint32_t>(UnitField::Power4);
         case POWER_FIELD_INDEX_5:
-            return unitData()->power_5;
-#if VERSION_STRING == WotLK
+            return getField<uint32_t>(UnitField::Power5);
+        // only 3.x uses the sixth and seventh power field
         case POWER_FIELD_INDEX_6:
-            return unitData()->power_6;
+            return WoW::isServerExpansion(WoW::Expansion::_WotLK) ? getField<uint32_t>(UnitField::Power6) : 0;
         case POWER_FIELD_INDEX_7:
-            return unitData()->power_7;
-#endif
+            return WoW::isServerExpansion(WoW::Expansion::_WotLK) ? getField<uint32_t>(UnitField::Power7) : 0;
         default:
             return 0;
     }
 }
 
-void Unit::setPower(PowerType type, uint32_t value, bool sendPacket/* = true*/, bool skipObjectUpdate/* = false*/)
+void Unit::setPower(PowerType type, uint32_t value, [[maybe_unused]] bool sendPacket/* = true*/, bool skipObjectUpdate/* = false*/)
 {
     if (type == POWER_TYPE_HEALTH)
     {
@@ -574,8 +574,7 @@ void Unit::setPower(PowerType type, uint32_t value, bool sendPacket/* = true*/, 
     }
 
     const auto maxPower = getMaxPower(type);
-    if (value > maxPower)
-        value = maxPower;
+    value = std::min(value, maxPower);
 
     if (getPower(type) == value)
         return;
@@ -586,28 +585,31 @@ void Unit::setPower(PowerType type, uint32_t value, bool sendPacket/* = true*/, 
     switch (powerIndex)
     {
         case POWER_FIELD_INDEX_1:
-            write(unitData()->power_1, value, skipObjectUpdate);
+            setField<uint32_t>(UnitField::Power1, value, 0, 0, skipObjectUpdate);
             break;
         case POWER_FIELD_INDEX_2:
-            write(unitData()->power_2, value, skipObjectUpdate);
+            setField<uint32_t>(UnitField::Power2, value, 0, 0, skipObjectUpdate);
             break;
         case POWER_FIELD_INDEX_3:
-            write(unitData()->power_3, value, skipObjectUpdate);
+            setField<uint32_t>(UnitField::Power3, value, 0, 0, skipObjectUpdate);
             break;
         case POWER_FIELD_INDEX_4:
-            write(unitData()->power_4, value, skipObjectUpdate);
+            setField<uint32_t>(UnitField::Power4, value, 0, 0, skipObjectUpdate);
             break;
         case POWER_FIELD_INDEX_5:
-            write(unitData()->power_5, value, skipObjectUpdate);
+            setField<uint32_t>(UnitField::Power5, value, 0, 0, skipObjectUpdate);
             break;
-#if VERSION_STRING == WotLK
+        // only 3.x uses the sixth and seventh power field
         case POWER_FIELD_INDEX_6:
-            write(unitData()->power_6, value, skipObjectUpdate);
+            if (!WoW::isServerExpansion(WoW::Expansion::_WotLK))
+                return;
+            setField<uint32_t>(UnitField::Power6, value, 0, 0, skipObjectUpdate);
             break;
         case POWER_FIELD_INDEX_7:
-            write(unitData()->power_7, value, skipObjectUpdate);
+            if (!WoW::isServerExpansion(WoW::Expansion::_WotLK))
+                return;
+            setField<uint32_t>(UnitField::Power7, value, 0, 0, skipObjectUpdate);
             break;
-#endif
         default:
             return;
     }
@@ -615,10 +617,11 @@ void Unit::setPower(PowerType type, uint32_t value, bool sendPacket/* = true*/, 
     if (skipObjectUpdate)
         return;
 
-#if VERSION_STRING == TBC
-    // TODO Fix this later
-    return;
-#endif
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+    {
+        // TODO Fix this later
+        return;
+    }
 
     // Send power update to client
     if (sendPacket)
@@ -637,21 +640,21 @@ void Unit::modPower(PowerType type, int32_t value)
     int32_t newPower = getPower(type);
     newPower += value;
 
-    if (newPower < 0)
-        newPower = 0;
+    newPower = std::max(newPower, 0);
 
     setPower(type, newPower);
 }
 
-uint32_t Unit::getMaxHealth() const { return unitData()->max_health; }
+uint32_t Unit::getMaxHealth() const { return getField<uint32_t>(UnitField::MaxHealth); }
 void Unit::setMaxHealth(uint32_t maxHealth)
 {
-    write(unitData()->max_health, maxHealth);
+    setField<uint32_t>(UnitField::MaxHealth, maxHealth);
 
-#if VERSION_STRING == TBC
-    // TODO Fix this later
-    return;
-#endif
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+    {
+        // TODO Fix this later
+        return;
+    }
 
     // Update health also to group
     const auto plr = getPlayerOwnerOrSelf();
@@ -661,13 +664,13 @@ void Unit::setMaxHealth(uint32_t maxHealth)
     if (maxHealth < getHealth())
         setHealth(maxHealth);
 }
+
 void Unit::modMaxHealth(int32_t maxHealth)
 {
     int32_t newMaxHealth = getMaxHealth();
     newMaxHealth += maxHealth;
 
-    if (newMaxHealth < 0)
-        newMaxHealth = 0;
+    newMaxHealth = std::max(newMaxHealth, 0);
 
     setMaxHealth(newMaxHealth);
 }
@@ -683,21 +686,20 @@ uint32_t Unit::getMaxPower(PowerType type) const
     switch (powerIndex)
     {
         case POWER_FIELD_INDEX_1:
-            return unitData()->max_power_1;
+            return getField<uint32_t>(UnitField::MaxPower1);
         case POWER_FIELD_INDEX_2:
-            return unitData()->max_power_2;
+            return getField<uint32_t>(UnitField::MaxPower2);
         case POWER_FIELD_INDEX_3:
-            return unitData()->max_power_3;
+            return getField<uint32_t>(UnitField::MaxPower3);
         case POWER_FIELD_INDEX_4:
-            return unitData()->max_power_4;
+            return getField<uint32_t>(UnitField::MaxPower4);
         case POWER_FIELD_INDEX_5:
-            return unitData()->max_power_5;
-#if VERSION_STRING == WotLK
+            return getField<uint32_t>(UnitField::MaxPower5);
+        // only 3.x uses the sixth and seventh power field
         case POWER_FIELD_INDEX_6:
-            return unitData()->max_power_6;
+            return WoW::isServerExpansion(WoW::Expansion::_WotLK) ? getField<uint32_t>(UnitField::MaxPower6) : 0;
         case POWER_FIELD_INDEX_7:
-            return unitData()->max_power_7;
-#endif
+            return WoW::isServerExpansion(WoW::Expansion::_WotLK) ? getField<uint32_t>(UnitField::MaxPower7) : 0;
         default:
             return 0;
     }
@@ -717,36 +719,37 @@ void Unit::setMaxPower(PowerType type, uint32_t value)
     switch (powerIndex)
     {
         case POWER_FIELD_INDEX_1:
-            write(unitData()->max_power_1, value);
+            setField<uint32_t>(UnitField::MaxPower1, value);
             break;
         case POWER_FIELD_INDEX_2:
-            write(unitData()->max_power_2, value);
+            setField<uint32_t>(UnitField::MaxPower2, value);
             break;
         case POWER_FIELD_INDEX_3:
-            write(unitData()->max_power_3, value);
+            setField<uint32_t>(UnitField::MaxPower3, value);
             break;
         case POWER_FIELD_INDEX_4:
-            write(unitData()->max_power_4, value);
+            setField<uint32_t>(UnitField::MaxPower4, value);
             break;
         case POWER_FIELD_INDEX_5:
-            write(unitData()->max_power_5, value);
+            setField<uint32_t>(UnitField::MaxPower5, value);
             break;
-#if VERSION_STRING == WotLK
         case POWER_FIELD_INDEX_6:
-            write(unitData()->max_power_6, value);
+            if (WoW::getServerExpansion() == WoW::Expansion::_WotLK)
+                setField<uint32_t>(UnitField::MaxPower6, value);
             break;
         case POWER_FIELD_INDEX_7:
-            write(unitData()->max_power_7, value);
+            if (WoW::getServerExpansion() == WoW::Expansion::_WotLK)
+                setField<uint32_t>(UnitField::MaxPower7, value);
             break;
-#endif
         default:
             return;
     }
 
-#if VERSION_STRING == TBC
-    // TODO Fix this later
-    return;
-#endif
+    if (WoW::getServerExpansion() == WoW::Expansion::_TBC)
+    {
+        // TODO Fix this later
+        return;
+    }
 
     // Update power also to group
     const auto plr = getPlayerOwnerOrSelf();
@@ -762,209 +765,219 @@ void Unit::modMaxPower(PowerType type, int32_t value)
     int32_t newValue = getMaxPower(type);
     newValue += value;
 
-    if (newValue < 0)
-        newValue = 0;
+    newValue = std::max(newValue, 0);
 
     setMaxPower(type, newValue);
 }
 
 float Unit::getPowerRegeneration(PowerType type) const
 {
-#if VERSION_STRING < WotLK
-    switch (type)
+    // 1.x and 2.x hold the values on the server
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        case POWER_TYPE_MANA:
-#if VERSION_STRING == TBC
-            if (isPlayer())
-                return dynamic_cast<Player const*>(this)->getManaRegeneration();
-            else
-#endif
+        switch (type)
+        {
+            case POWER_TYPE_MANA:
+                if (isPlayer() && WoW::isServerExpansion(WoW::Expansion::_TBC))
+                    return dynamic_cast<Player const*>(this)->getManaRegeneration();
                 return m_manaRegeneration;
-        case POWER_TYPE_RAGE:
-            return m_rageRegeneration;
-        case POWER_TYPE_FOCUS:
-            return m_focusRegeneration;
-        case POWER_TYPE_ENERGY:
-            return m_energyRegeneration;
-        default:
-            return 0.0f;
+            case POWER_TYPE_RAGE:
+                return m_rageRegeneration;
+            case POWER_TYPE_FOCUS:
+                return m_focusRegeneration;
+            case POWER_TYPE_ENERGY:
+                return m_energyRegeneration;
+            default:
+                return 0.0f;
+        }
     }
-#else
+
     if (type == POWER_TYPE_HEALTH)
         return 0.0f;
 
     const auto powerIndex = getPowerIndexFromDBC(type);
     switch (powerIndex)
     {
+        case POWER_FIELD_INDEX_6:
+        case POWER_FIELD_INDEX_7:
+            // only 3.x has seven fields
+            if (!WoW::isServerExpansion(WoW::Expansion::_WotLK))
+                return 0.0f;
+            [[fallthrough]];
         case POWER_FIELD_INDEX_1:
         case POWER_FIELD_INDEX_2:
         case POWER_FIELD_INDEX_3:
         case POWER_FIELD_INDEX_4:
         case POWER_FIELD_INDEX_5:
-#if VERSION_STRING == WotLK
-        case POWER_FIELD_INDEX_6:
-        case POWER_FIELD_INDEX_7:
-#endif
-            return unitData()->power_regen_flat_modifier[powerIndex - 1];
+            return getField<float>(UnitField::PowerRegenFlatModifier, powerIndex - 1);
         default:
             return 0.0f;
     }
-#endif
 }
 
 void Unit::setPowerRegeneration(PowerType type, float value)
 {
-#if VERSION_STRING < WotLK
-    switch (type)
+    // 1.x and 2.x hold the values on the server
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        case POWER_TYPE_MANA:
-#if VERSION_STRING == TBC
-            if (isPlayer())
-                dynamic_cast<Player*>(this)->setManaRegeneration(value);
-            else
-#endif
-                m_manaRegeneration = value;
-            break;
-        case POWER_TYPE_RAGE:
-            m_rageRegeneration = value;
-            break;
-        case POWER_TYPE_FOCUS:
-            m_focusRegeneration = value;
-            break;
-        case POWER_TYPE_ENERGY:
-            m_energyRegeneration = value;
-            break;
-        default:
-            break;
+        switch (type)
+        {
+            case POWER_TYPE_MANA:
+                if (isPlayer() && WoW::isServerExpansion(WoW::Expansion::_TBC))
+                    dynamic_cast<Player*>(this)->setManaRegeneration(value);
+                else
+                    m_manaRegeneration = value;
+                break;
+            case POWER_TYPE_RAGE:
+                m_rageRegeneration = value;
+                break;
+            case POWER_TYPE_FOCUS:
+                m_focusRegeneration = value;
+                break;
+            case POWER_TYPE_ENERGY:
+                m_energyRegeneration = value;
+                break;
+            default:
+                break;
+        }
+
+        return;
     }
-#else
+
     if (type == POWER_TYPE_HEALTH)
         return;
 
     const auto powerIndex = getPowerIndexFromDBC(type);
     switch (powerIndex)
     {
+        case POWER_FIELD_INDEX_6:
+        case POWER_FIELD_INDEX_7:
+            // only 3.x has seven fields
+            if (!WoW::isServerExpansion(WoW::Expansion::_WotLK))
+                return;
+            [[fallthrough]];
         case POWER_FIELD_INDEX_1:
         case POWER_FIELD_INDEX_2:
         case POWER_FIELD_INDEX_3:
         case POWER_FIELD_INDEX_4:
         case POWER_FIELD_INDEX_5:
-#if VERSION_STRING == WotLK
-        case POWER_FIELD_INDEX_6:
-        case POWER_FIELD_INDEX_7:
-#endif
-            write(unitData()->power_regen_flat_modifier[powerIndex - 1], value);
+            setField<float>(UnitField::PowerRegenFlatModifier, value, powerIndex - 1);
             break;
         default:
             break;
     }
-#endif
 }
 
 float Unit::getPowerRegenerationWhileInterrupted(PowerType type) const
 {
-#if VERSION_STRING < WotLK
-    switch (type)
+    // 1.x and 2.x hold the values on the server
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        case POWER_TYPE_MANA:
-#if VERSION_STRING == TBC
-            if (isPlayer())
-                return dynamic_cast<Player const*>(this)->getManaRegenerationWhileCasting();
-            else
-#endif
+        switch (type)
+        {
+            case POWER_TYPE_MANA:
+                if (isPlayer() && WoW::isServerExpansion(WoW::Expansion::_TBC))
+                    return dynamic_cast<Player const*>(this)->getManaRegenerationWhileCasting();
                 return m_manaRegenerationWhileCasting;
-        case POWER_TYPE_RAGE:
-            return m_rageRegenerationWhileCombat;
-        case POWER_TYPE_FOCUS:
-            return m_focusRegeneration;
-        case POWER_TYPE_ENERGY:
-            return m_energyRegeneration;
-        default:
-            return 0.0f;
+            case POWER_TYPE_RAGE:
+                return m_rageRegenerationWhileCombat;
+            case POWER_TYPE_FOCUS:
+                return m_focusRegeneration;
+            case POWER_TYPE_ENERGY:
+                return m_energyRegeneration;
+            default:
+                return 0.0f;
+        }
     }
-#else
+
     if (type == POWER_TYPE_HEALTH)
         return 0.0f;
 
     const auto powerIndex = getPowerIndexFromDBC(type);
     switch (powerIndex)
     {
+        case POWER_FIELD_INDEX_6:
+        case POWER_FIELD_INDEX_7:
+            // only 3.x has seven fields
+            if (!WoW::isServerExpansion(WoW::Expansion::_WotLK))
+                return 0.0f;
+            [[fallthrough]];
         case POWER_FIELD_INDEX_1:
         case POWER_FIELD_INDEX_2:
         case POWER_FIELD_INDEX_3:
         case POWER_FIELD_INDEX_4:
         case POWER_FIELD_INDEX_5:
-#if VERSION_STRING == WotLK
-        case POWER_FIELD_INDEX_6:
-        case POWER_FIELD_INDEX_7:
-#endif
-            return unitData()->power_regen_interrupted_flat_modifier[powerIndex - 1];
+            return getField<float>(UnitField::PowerRegenInterruptedFlatModifier, powerIndex - 1);
         default:
             return 0.0f;
     }
-#endif
 }
 
 void Unit::setPowerRegenerationWhileInterrupted(PowerType type, float value)
 {
-#if VERSION_STRING < WotLK
-    switch (type)
+    // 1.x and 2.x hold the values on the server
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        case POWER_TYPE_MANA:
-#if VERSION_STRING == TBC
-            if (isPlayer())
-                dynamic_cast<Player*>(this)->setManaRegenerationWhileCasting(value);
-            else
-#endif
-                m_manaRegenerationWhileCasting = value;
-            break;
-        case POWER_TYPE_RAGE:
-            m_rageRegenerationWhileCombat = value;
-            break;
-        case POWER_TYPE_FOCUS:
-            m_focusRegeneration = value;
-            break;
-        case POWER_TYPE_ENERGY:
-            m_energyRegeneration = value;
-            break;
-        default:
-            break;
+        switch (type)
+        {
+            case POWER_TYPE_MANA:
+                if (isPlayer() && WoW::isServerExpansion(WoW::Expansion::_TBC))
+                    dynamic_cast<Player*>(this)->setManaRegenerationWhileCasting(value);
+                else
+                    m_manaRegenerationWhileCasting = value;
+                break;
+            case POWER_TYPE_RAGE:
+                m_rageRegenerationWhileCombat = value;
+                break;
+            case POWER_TYPE_FOCUS:
+                m_focusRegeneration = value;
+                break;
+            case POWER_TYPE_ENERGY:
+                m_energyRegeneration = value;
+                break;
+            default:
+                break;
+        }
+
+        return;
     }
-#else
+
     if (type == POWER_TYPE_HEALTH)
         return;
 
     const auto powerIndex = getPowerIndexFromDBC(type);
     switch (powerIndex)
     {
+        case POWER_FIELD_INDEX_6:
+        case POWER_FIELD_INDEX_7:
+            // only 3.x has seven fields
+            if (!WoW::isServerExpansion(WoW::Expansion::_WotLK))
+                return;
+            [[fallthrough]];
         case POWER_FIELD_INDEX_1:
         case POWER_FIELD_INDEX_2:
         case POWER_FIELD_INDEX_3:
         case POWER_FIELD_INDEX_4:
         case POWER_FIELD_INDEX_5:
-#if VERSION_STRING == WotLK
-        case POWER_FIELD_INDEX_6:
-        case POWER_FIELD_INDEX_7:
-#endif
-            write(unitData()->power_regen_interrupted_flat_modifier[powerIndex - 1], value);
+            setField<float>(UnitField::PowerRegenInterruptedFlatModifier, value, powerIndex - 1);
             break;
         default:
             break;
     }
-#endif
 }
 
-uint32_t Unit::getLevel() const { return unitData()->level; }
+uint32_t Unit::getLevel() const { return getField<uint32_t>(UnitField::Level); }
 void Unit::setLevel(uint32_t level)
 {
-    write(unitData()->level, level);
+    setField<uint32_t>(UnitField::Level, level);
     if (isPlayer())
         dynamic_cast<Player*>(this)->setNextLevelXp(sMySQLStore.getPlayerXPForLevel(level));
 
-#if VERSION_STRING == TBC
-    // TODO Fix this later
-    return;
-#endif
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+    {
+        // TODO Fix this later
+        return;
+    }
 
     // Update level also to group
     const auto plr = getPlayerOwnerOrSelf();
@@ -975,15 +988,43 @@ void Unit::setLevel(uint32_t level)
     plr->addGroupUpdateFlag(isPlayer() ? GROUP_UPDATE_FLAG_LEVEL : 0);
 }
 
-uint32_t Unit::getFactionTemplate() const { return unitData()->faction_template; }
-void Unit::setFactionTemplate(uint32_t id) { write(unitData()->faction_template, id); }
+uint32_t Unit::getFactionTemplate() const { return getField<uint32_t>(UnitField::FactionTemplate); }
 
-#if VERSION_STRING >= WotLK
-uint32_t Unit::getVirtualItemSlotId(uint8_t slot) const { return unitData()->virtual_item_slot_display[slot]; }
-#else
-uint32_t Unit::getVirtualItemDisplayId(uint8_t slot) const { return unitData()->virtual_item_slot_display[slot]; }
-#endif
-void Unit::setVirtualItemSlotId(uint8_t slot, uint32_t item_id)
+void Unit::setFactionTemplate(uint32_t id)
+{
+    const uint32_t oldFaction = getFactionTemplate();
+    if (oldFaction == id)
+        return;
+
+    setField<uint32_t>(UnitField::FactionTemplate, id);
+    setServersideFaction();
+
+    if (!IsInWorld())
+        return;
+
+    // A runtime faction change invalidates existing threat relationships and must
+    // also be observed by nearby creature AI in both directions.
+    if (AIInterface* ai = getAIInterface())
+        ai->eventChangeFaction();
+
+    if (WorldMap* map = getWorldMap())
+        map->queueUnitAwareness(this, UnitAwarenessSignal::ReactionChanged);
+}
+
+void Unit::setFaction(uint32_t factionId)
+{
+    setFactionTemplate(factionId);
+}
+
+// the same field holds the item entry since WotLK and the display id before
+// 6.x+: every visible item slot holds the item and its appearance values, the field index of a slot doubles
+static uint8_t virtualItemFieldIndex(uint8_t slot)
+{
+    return WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD) ? static_cast<uint8_t>(slot * 2) : slot;
+}
+
+uint32_t Unit::getVirtualItemSlotOrDisplayId(uint8_t slot) const { return getField<uint32_t>(UnitField::VirtualItemSlotDisplay, virtualItemFieldIndex(slot)); }
+void Unit::setVirtualItemSlotOrDisplayId(uint8_t slot, uint32_t item_id)
 {
     const auto isProperOffhandWeapon = [](uint32_t itemClass, uint32_t itemSubClass) -> bool
     {
@@ -1007,126 +1048,143 @@ void Unit::setVirtualItemSlotId(uint8_t slot, uint32_t item_id)
 
     if (item_id == 0)
     {
-        write(unitData()->virtual_item_slot_display[slot], 0U);
-#if VERSION_STRING < WotLK
+        setField<uint32_t>(UnitField::VirtualItemSlotDisplay, 0U, virtualItemFieldIndex(slot));
         setVirtualItemInfo(slot, 0);
-#endif
 
-        if (isCreature())
+        if (auto* const thisCreature = ToCreature())
         {
-#if VERSION_STRING < WotLK
-            dynamic_cast<Creature*>(this)->setVirtualItemEntry(slot, 0);
-#endif
+            thisCreature->setVirtualItemEntry(slot, 0);
             if (slot == OFFHAND)
-                dynamic_cast<Creature*>(this)->toggleDualwield(false);
+                thisCreature->toggleDualwield(false);
         }
         return;
     }
 
-#if VERSION_STRING >= WotLK
-    const auto itemDbc = sItemStore.lookupEntry(item_id);
-    if (itemDbc == nullptr
-        || !(itemDbc->Class == ITEM_CLASS_WEAPON
-        || (itemDbc->Class == ITEM_CLASS_ARMOR && itemDbc->SubClass == ITEM_SUBCLASS_ARMOR_SHIELD)
-        || itemDbc->InventoryType == INVTYPE_HOLDABLE))
-        return;
-
-    if (isCreature() && slot == OFFHAND)
-        dynamic_cast<Creature*>(this)->toggleDualwield(isProperOffhandWeapon(itemDbc->Class, itemDbc->SubClass));
-
-    write(unitData()->virtual_item_slot_display[slot], item_id);
-#else
-    unit_virtual_item_info virtualItemInfo{};
-
-    uint32_t displayId = 0;
-    virtualItemInfo.fields.item_class = 0;
-    virtualItemInfo.fields.item_subclass = 0;
-    // Seems to be always -1
-    virtualItemInfo.fields.unk0 = -1;
-    virtualItemInfo.fields.material = 0;
-    virtualItemInfo.fields.inventory_type = 0;
-    virtualItemInfo.fields.sheath = 0;
-    if (const auto itemProperties = sMySQLStore.getItemProperties(item_id))
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        displayId = itemProperties->DisplayInfoID;
-        virtualItemInfo.fields.item_class = static_cast<uint8_t>(itemProperties->Class);
-        virtualItemInfo.fields.item_subclass = static_cast<uint8_t>(itemProperties->SubClass);
-        virtualItemInfo.fields.material = static_cast<uint8_t>(itemProperties->LockMaterial);
-        virtualItemInfo.fields.inventory_type = static_cast<uint8_t>(itemProperties->InventoryType);
-        virtualItemInfo.fields.sheath = static_cast<uint8_t>(itemProperties->SheathID);
-    }
-    else if (const auto itemDbc = sItemStore.lookupEntry(item_id))
-    {
-        displayId = itemDbc->DisplayId;
-        virtualItemInfo.fields.inventory_type = static_cast<uint8_t>(itemDbc->InventoryType);
-        virtualItemInfo.fields.sheath = static_cast<uint8_t>(itemDbc->Sheath);
+        // Item entry since Wotlk
+        const auto itemDbc = sItemStore.lookupEntry(item_id);
+        if (itemDbc == nullptr
+            || !(itemDbc->itemClass == ITEM_CLASS_WEAPON
+                || (itemDbc->itemClass == ITEM_CLASS_ARMOR && itemDbc->itemSubClass == ITEM_SUBCLASS_ARMOR_SHIELD)
+                || itemDbc->inventoryType == INVTYPE_HOLDABLE))
+            return;
 
-        // Following values do not exist in dbcs and must be "hackfixed"
-        virtualItemInfo.fields.material = ITEM_MATERIAL_METAL;
-        switch (virtualItemInfo.fields.inventory_type)
-        {
-            case INVTYPE_WEAPON:
-            case INVTYPE_WEAPONMAINHAND:
-            case INVTYPE_WEAPONOFFHAND:
-                virtualItemInfo.fields.item_class = ITEM_CLASS_WEAPON;
-                virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_SWORD;
-                break;
-            case INVTYPE_SHIELD:
-                virtualItemInfo.fields.item_class = ITEM_CLASS_ARMOR;
-                virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_ARMOR_SHIELD;
-                break;
-            case INVTYPE_RANGED:
-                virtualItemInfo.fields.item_class = ITEM_CLASS_WEAPON;
-                virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_BOW;
-                break;
-            case INVTYPE_RANGEDRIGHT:
-                virtualItemInfo.fields.item_class = ITEM_CLASS_WEAPON;
-                virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_GUN;
-                break;
-            case INVTYPE_2HWEAPON:
-                virtualItemInfo.fields.item_class = ITEM_CLASS_WEAPON;
-                if (virtualItemInfo.fields.sheath == ITEM_SHEATH_STAFF)
-                    virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_STAFF;
-                else
-                    virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_TWOHAND_SWORD;
-                break;
-            case INVTYPE_HOLDABLE:
-                virtualItemInfo.fields.item_class = ITEM_CLASS_MISCELLANEOUS;
-                virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_MISC_JUNK;
-                break;
-            case INVTYPE_THROWN:
-                virtualItemInfo.fields.item_class = ITEM_CLASS_WEAPON;
-                virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_THROWN;
-                break;
-            default:
-                return;
-        }
+        if (auto* const thisCreature = ToCreature(); thisCreature != nullptr && slot == OFFHAND)
+            thisCreature->toggleDualwield(isProperOffhandWeapon(itemDbc->itemClass, itemDbc->itemSubClass));
+
+        setField<uint32_t>(UnitField::VirtualItemSlotDisplay, item_id, virtualItemFieldIndex(slot));
     }
     else
     {
-        return;
-    }
+        // Item display id and item info in Classic and TBC
+        unit_virtual_item_info virtualItemInfo{};
 
-    if (isCreature())
-    {
-        dynamic_cast<Creature*>(this)->setVirtualItemEntry(slot, item_id);
-        if (slot == OFFHAND)
-            dynamic_cast<Creature*>(this)->toggleDualwield(isProperOffhandWeapon(virtualItemInfo.fields.item_class, virtualItemInfo.fields.item_subclass));
-    }
+        uint32_t displayId = 0;
+        virtualItemInfo.fields.item_class = 0;
+        virtualItemInfo.fields.item_subclass = 0;
+        // Seems to be always -1
+        virtualItemInfo.fields.unk0 = -1;
+        virtualItemInfo.fields.material = 0;
+        virtualItemInfo.fields.inventory_type = 0;
+        virtualItemInfo.fields.sheath = 0;
+        if (const auto itemProperties = sMySQLStore.getItemProperties(item_id))
+        {
+            displayId = itemProperties->DisplayInfoID;
+            virtualItemInfo.fields.item_class = static_cast<uint8_t>(itemProperties->Class);
+            virtualItemInfo.fields.item_subclass = static_cast<uint8_t>(itemProperties->SubClass);
+            virtualItemInfo.fields.material = static_cast<uint8_t>(itemProperties->LockMaterial);
+            virtualItemInfo.fields.inventory_type = static_cast<uint8_t>(itemProperties->InventoryType);
+            virtualItemInfo.fields.sheath = static_cast<uint8_t>(itemProperties->SheathID);
+        }
+        else if (const auto itemDbc = sItemStore.lookupEntry(item_id))
+        {
+            displayId = itemDbc->displayId;
+            virtualItemInfo.fields.inventory_type = static_cast<uint8_t>(itemDbc->inventoryType);
+            virtualItemInfo.fields.sheath = static_cast<uint8_t>(itemDbc->sheath);
 
-    write(unitData()->virtual_item_slot_display[slot], displayId);
-    setVirtualItemInfo(slot, virtualItemInfo.raw);
-#endif
+            // Following values do not exist in dbcs and must be "hackfixed"
+            virtualItemInfo.fields.material = ITEM_MATERIAL_METAL;
+            switch (virtualItemInfo.fields.inventory_type)
+            {
+                case INVTYPE_WEAPON:
+                case INVTYPE_WEAPONMAINHAND:
+                case INVTYPE_WEAPONOFFHAND:
+                    virtualItemInfo.fields.item_class = ITEM_CLASS_WEAPON;
+                    virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_SWORD;
+                    break;
+                case INVTYPE_SHIELD:
+                    virtualItemInfo.fields.item_class = ITEM_CLASS_ARMOR;
+                    virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_ARMOR_SHIELD;
+                    break;
+                case INVTYPE_RANGED:
+                    virtualItemInfo.fields.item_class = ITEM_CLASS_WEAPON;
+                    virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_BOW;
+                    break;
+                case INVTYPE_RANGEDRIGHT:
+                    virtualItemInfo.fields.item_class = ITEM_CLASS_WEAPON;
+                    virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_GUN;
+                    break;
+                case INVTYPE_2HWEAPON:
+                    virtualItemInfo.fields.item_class = ITEM_CLASS_WEAPON;
+                    if (virtualItemInfo.fields.sheath == ITEM_SHEATH_STAFF)
+                        virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_STAFF;
+                    else
+                        virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_TWOHAND_SWORD;
+                    break;
+                case INVTYPE_HOLDABLE:
+                    virtualItemInfo.fields.item_class = ITEM_CLASS_MISCELLANEOUS;
+                    virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_MISC_JUNK;
+                    break;
+                case INVTYPE_THROWN:
+                    virtualItemInfo.fields.item_class = ITEM_CLASS_WEAPON;
+                    virtualItemInfo.fields.item_subclass = ITEM_SUBCLASS_WEAPON_THROWN;
+                    break;
+                default:
+                    return;
+            }
+        }
+        else
+        {
+            return;
+        }
+
+        if (auto* const thisCreature = ToCreature())
+        {
+            thisCreature->setVirtualItemEntry(slot, item_id);
+            if (slot == OFFHAND)
+                thisCreature->toggleDualwield(isProperOffhandWeapon(virtualItemInfo.fields.item_class, virtualItemInfo.fields.item_subclass));
+        }
+
+        setField<uint32_t>(UnitField::VirtualItemSlotDisplay, displayId, slot);
+        setVirtualItemInfo(slot, virtualItemInfo.raw);
+    }
 }
 
-#if VERSION_STRING < WotLK
-uint64_t Unit::getVirtualItemInfo(uint8_t slot) const { return unitData()->virtual_item_info[slot].raw; }
-unit_virtual_item_info Unit::getVirtualItemInfoFields(uint8_t slot) const { return unitData()->virtual_item_info[slot]; }
-void Unit::setVirtualItemInfo(uint8_t slot, uint64_t item_info) { write(unitData()->virtual_item_info[slot].raw, item_info); }
-#endif
+uint64_t Unit::getVirtualItemInfo(uint8_t slot) const { return getField<uint64_t>(UnitField::VirtualItemInfo, slot); }
+unit_virtual_item_info Unit::getVirtualItemInfoFields(uint8_t slot) const
+{
+    unit_virtual_item_info info{};
+    info.raw = getField<uint64_t>(UnitField::VirtualItemInfo, slot);
+    return info;
+}
+void Unit::setVirtualItemInfo(uint8_t slot, uint64_t item_info) { setField<uint64_t>(UnitField::VirtualItemInfo, item_info, slot); }
 
-uint32_t Unit::getUnitFlags() const { return unitData()->unit_flags; }
-void Unit::setUnitFlags(uint32_t unitFlags) { write(unitData()->unit_flags, unitFlags); }
+uint32_t Unit::getUnitFlags() const { return getField<uint32_t>(UnitField::UnitFlags); }
+void Unit::setUnitFlags(uint32_t unitFlags)
+{
+    const uint32_t oldFlags = getUnitFlags();
+    setField<uint32_t>(UnitField::UnitFlags, unitFlags);
+
+    constexpr uint32_t AwarenessRelevantFlags =
+        UNIT_FLAG_IGNORE_PLAYER_COMBAT | UNIT_FLAG_IGNORE_CREATURE_COMBAT |
+        UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_PVP_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE |
+        UNIT_FLAG_UNKNOWN_8 | UNIT_FLAG_PACIFIED | UNIT_FLAG_MOUNTED_TAXI | UNIT_FLAG_ALIVE |
+        UNIT_FLAG_PLAYER_CONTROLLED_CREATURE | UNIT_FLAG_FEIGN_DEATH;
+
+    if (IsInWorld() && ((oldFlags ^ unitFlags) & AwarenessRelevantFlags) != 0)
+        getWorldMap()->queueUnitAwareness(this, UnitAwarenessSignal::CombatEligibilityChanged);
+}
 void Unit::addUnitFlags(uint32_t unitFlags) { setUnitFlags(getUnitFlags() | unitFlags); }
 void Unit::removeUnitFlags(uint32_t unitFlags) { setUnitFlags(getUnitFlags() & ~unitFlags); }
 bool Unit::hasUnitFlags(uint32_t unitFlags) const { return (getUnitFlags() & unitFlags) != 0; }
@@ -1139,50 +1197,69 @@ bool Unit::canSwim()
         return false;
     if (hasUnitFlags(UNIT_FLAG_PVP_ATTACKABLE)) // is player
         return true;
-#if VERSION_STRING >= TBC
     if (hasUnitFlags2(UNIT_FLAG_PLAYER_CONTROLLED_CREATURE))
         return false;
-#endif
     if (isPet() && hasUnitFlags(UNIT_FLAG_PET_IN_COMBAT))
         return true;
-#if VERSION_STRING == Classic
-    return hasUnitFlags(UNIT_FLAG_SWIMMING);
-#else
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        return hasUnitFlags(UNIT_FLAG_SWIMMING);
+
     return hasUnitFlags(UNIT_FLAG_UNKNOWN_5 | UNIT_FLAG_SWIMMING);
-#endif
 }
 
-#if VERSION_STRING > Classic
-uint32_t Unit::getUnitFlags2() const { return unitData()->unit_flags_2; }
-void Unit::setUnitFlags2(uint32_t unitFlags2) { write(unitData()->unit_flags_2, unitFlags2); }
+
+uint32_t Unit::getUnitFlags2() const
+{
+    if (!hasField(UnitField::UnitFlags2))
+        return 0;
+
+    return getField<uint32_t>(UnitField::UnitFlags2);
+}
+
+void Unit::setUnitFlags2(uint32_t unitFlags2)
+{
+    if (!hasField(UnitField::UnitFlags2))
+        return;
+
+    const uint32_t oldFlags = getUnitFlags2();
+    setField<uint32_t>(UnitField::UnitFlags2, unitFlags2);
+
+    if (WoW::getServerExpansion() >= WoW::Expansion::_WotLK)
+    {
+        if (IsInWorld() && ((oldFlags ^ unitFlags2) & UNIT_FLAG2_FEIGN_DEATH) != 0)
+        {
+            getWorldMap()->queueUnitAwareness(this, UnitAwarenessSignal::CombatEligibilityChanged);
+        }
+    }
+}
+
 void Unit::addUnitFlags2(uint32_t unitFlags2) { setUnitFlags2(getUnitFlags2() | unitFlags2); }
 void Unit::removeUnitFlags2(uint32_t unitFlags2) { setUnitFlags2(getUnitFlags2() & ~unitFlags2); }
 bool Unit::hasUnitFlags2(uint32_t unitFlags2) const { return (getUnitFlags2() & unitFlags2) != 0; }
-#endif
 
-#if VERSION_STRING < WotLK
-uint32_t Unit::getAura(uint8_t slot) const { return unitData()->aura[slot]; }
+
+uint32_t Unit::getAura(uint8_t slot) const { return getField<uint32_t>(UnitField::Aura, slot); }
 void Unit::setAura(Aura const* aur, bool apply)
 {
     if (aur == nullptr)
         return;
 
-    const auto slot = aur->m_visualSlot;
-    if (slot >= AuraSlots::NEGATIVE_VISUAL_SLOT_END)
+    const auto slot = aur->getVisualSlot();
+    if (slot >= AuraSlots::getNegativeVisualSlotEnd())
         return;
 
     const auto spellId = apply ? aur->getSpellId() : 0;
-    write(unitData()->aura[slot], spellId);
+    setField<uint32_t>(UnitField::Aura, spellId, slot);
 }
 
-uint32_t Unit::getAuraFlags(uint8_t slot) const { return unitData()->aura_flags[slot]; }
+uint32_t Unit::getAuraFlags(uint8_t slot) const { return getField<uint32_t>(UnitField::AuraFlags, slot); }
 void Unit::setAuraFlags(Aura const* aur, bool apply)
 {
     if (aur == nullptr)
         return;
 
-    const auto slot = aur->m_visualSlot;
-    if (slot >= AuraSlots::NEGATIVE_VISUAL_SLOT_END)
+    const auto slot = aur->getVisualSlot();
+    if (slot >= AuraSlots::getNegativeVisualSlotEnd())
         return;
 
     const uint8_t index = slot / 4;
@@ -1196,39 +1273,39 @@ void Unit::setAuraFlags(Aura const* aur, bool apply)
     if (flags != 0)
         val |= (flags << byte);
 
-    write(unitData()->aura_flags[index], val);
+    setField<uint32_t>(UnitField::AuraFlags, val, index);
 }
 
-uint32_t Unit::getAuraLevel(uint8_t slot) const { return unitData()->aura_levels[slot]; }
+uint32_t Unit::getAuraLevel(uint8_t slot) const { return getField<uint32_t>(UnitField::AuraLevels, slot); }
 void Unit::setAuraLevel(Aura* aur)
 {
     if (aur == nullptr)
         return;
 
-    const auto slot = aur->m_visualSlot;
-    if (slot >= AuraSlots::NEGATIVE_VISUAL_SLOT_END)
+    const auto slot = aur->getVisualSlot();
+    if (slot >= AuraSlots::getNegativeVisualSlotEnd())
         return;
 
     const uint8_t index = slot / 4;
     const uint32_t byte = (slot % 4) * 8;
 
-    const uint32_t level = aur->GetUnitCaster() != nullptr ? aur->GetUnitCaster()->getLevel() : worldConfig.player.playerLevelCap;
+    const uint32_t level = aur->getUnitCaster() != nullptr ? aur->getUnitCaster()->getLevel() : worldConfig.player.playerLevelCap;
 
     auto val = getAuraLevel(index);
     val &= ~(0xFF << byte);
     val |= (level << byte);
 
-    write(unitData()->aura_levels[index], val);
+    setField<uint32_t>(UnitField::AuraLevels, val, index);
 }
 
-uint32_t Unit::getAuraApplication(uint8_t slot) const { return unitData()->aura_applications[slot]; }
+uint32_t Unit::getAuraApplication(uint8_t slot) const { return getField<uint32_t>(UnitField::AuraApplications, slot); }
 void Unit::setAuraApplication(Aura const* aur)
 {
     if (aur == nullptr)
         return;
 
-    const auto slot = aur->m_visualSlot;
-    if (slot >= AuraSlots::NEGATIVE_VISUAL_SLOT_END)
+    const auto slot = aur->getVisualSlot();
+    if (slot >= AuraSlots::getNegativeVisualSlotEnd())
         return;
 
     const uint8_t index = slot / 4;
@@ -1236,23 +1313,22 @@ void Unit::setAuraApplication(Aura const* aur)
 
     const uint32_t stackAmount = aur->getSpellInfo()->getMaxstack() > 0 ? aur->getStackCount() : aur->getCharges();
     // Client expects count - 1
-    const uint8_t count = stackAmount <= 255 ? stackAmount - 1 : 255 - 1;
+    const uint8_t count = static_cast<uint8_t>(stackAmount <= 255 ? stackAmount - 1 : 255 - 1);
 
     auto val = getAuraApplication(index);
     val &= ~(0xFF << byte);
     val |= (count << byte);
 
-    write(unitData()->aura_applications[index], val);
+    setField<uint32_t>(UnitField::AuraApplications, val, index);
 }
-#endif
 
-uint32_t Unit::getAuraState() const { return unitData()->aura_state; }
-void Unit::setAuraState(uint32_t state) { write(unitData()->aura_state, state); }
+uint32_t Unit::getAuraState() const { return getField<uint32_t>(UnitField::AuraState); }
+void Unit::setAuraState(uint32_t state) { setField<uint32_t>(UnitField::AuraState, state); }
 void Unit::addAuraState(uint32_t state) { setAuraState(getAuraState() | state); }
 void Unit::removeAuraState(uint32_t state) { setAuraState(getAuraState() & ~state); }
 
-uint32_t Unit::getBaseAttackTime(uint8_t slot) const { return unitData()->base_attack_time[slot]; }
-void Unit::setBaseAttackTime(uint8_t slot, uint32_t time) { write(unitData()->base_attack_time[slot], time); }
+uint32_t Unit::getBaseAttackTime(uint8_t slot) const { return getField<uint32_t>(UnitField::BaseAttackTime, slot); }
+void Unit::setBaseAttackTime(uint8_t slot, uint32_t time) { setField<uint32_t>(UnitField::BaseAttackTime, time, slot); }
 void Unit::modBaseAttackTime(uint8_t slot, int32_t modTime)
 {
     int32_t newAttackTime = getBaseAttackTime(slot);
@@ -1264,21 +1340,22 @@ void Unit::modBaseAttackTime(uint8_t slot, int32_t modTime)
     setBaseAttackTime(slot, newAttackTime);
 }
 
-float Unit::getBoundingRadius() const { return unitData()->bounding_radius; }
-void Unit::setBoundingRadius(float radius) { write(unitData()->bounding_radius, radius); }
+float Unit::getBoundingRadius() const { return getField<float>(UnitField::BoundingRadius); }
+void Unit::setBoundingRadius(float radius) { setField<float>(UnitField::BoundingRadius, radius); }
 
-float Unit::getCombatReach() const { return unitData()->combat_reach; }
-void Unit::setCombatReach(float radius) { write(unitData()->combat_reach, radius); }
+float Unit::getCombatReach() const { return getField<float>(UnitField::CombatReach); }
+void Unit::setCombatReach(float radius) { setField<float>(UnitField::CombatReach, radius); }
 
-uint32_t Unit::getDisplayId() const { return unitData()->display_id; }
+uint32_t Unit::getDisplayId() const { return getField<uint32_t>(UnitField::DisplayId); }
 void Unit::setDisplayId(uint32_t id)
 {
-    write(unitData()->display_id, id);
+    setField<uint32_t>(UnitField::DisplayId, id);
 
-#if VERSION_STRING == TBC
-    // TODO Fix this later
-    return;
-#endif
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+    {
+        // TODO Fix this later
+        return;
+    }
 
     // Update display id also to group
     const auto plr = getPlayerOwnerOrSelf();
@@ -1290,30 +1367,63 @@ void Unit::setDisplayId(uint32_t id)
 }
 void Unit::resetDisplayId()
 {
-    write(unitData()->display_id, unitData()->native_display_id);
+    setField<uint32_t>(UnitField::DisplayId, getField<uint32_t>(UnitField::NativeDisplayId));
 }
 
-uint32_t Unit::getNativeDisplayId() const { return unitData()->native_display_id; }
-void Unit::setNativeDisplayId(uint32_t id) { write(unitData()->native_display_id, id); }
+uint32_t Unit::getNativeDisplayId() const { return getField<uint32_t>(UnitField::NativeDisplayId); }
+void Unit::setNativeDisplayId(uint32_t id) { setField<uint32_t>(UnitField::NativeDisplayId, id); }
 
-uint32_t Unit::getMountDisplayId() const { return unitData()->mount_display_id; }
-void Unit::setMountDisplayId(uint32_t id) { write(unitData()->mount_display_id, id); }
+uint32_t Unit::getMountDisplayId() const { return getField<uint32_t>(UnitField::MountDisplayId); }
+void Unit::setMountDisplayId(uint32_t id) { setField<uint32_t>(UnitField::MountDisplayId, id); }
 
-float Unit::getMinDamage() const { return unitData()->minimum_damage; }
-void Unit::setMinDamage(float damage) { write(unitData()->minimum_damage, damage); }
+uint32_t Unit::getViewerDisplayId(Player const* target) const
+{
+    if (auto const* creature = ToCreature(); creature != nullptr && target != nullptr && target->isGMFlagSet())
+    {
+        if (creature->GetCreatureProperties()->isTriggerNpc)
+            return creature->GetCreatureProperties()->getVisibleModelForTriggerNpc();
+    }
 
-float Unit::getMaxDamage() const { return unitData()->maximum_damage; }
-void Unit::setMaxDamage(float damage) { write(unitData()->maximum_damage, damage); }
+    return getDisplayId();
+}
 
-float Unit::getMinOffhandDamage() const { return unitData()->minimum_offhand_damage; }
-void Unit::setMinOffhandDamage(float damage) { write(unitData()->minimum_offhand_damage, damage); }
+uint32_t Unit::getViewerUnitFlags(Player const* target) const
+{
+    uint32_t unitFlags = getUnitFlags();
+    if (isCreature() && target != nullptr && target->isGMFlagSet())
+        unitFlags &= ~UNIT_FLAG_NOT_SELECTABLE;
 
-float Unit::getMaxOffhandDamage() const { return unitData()->maximum_offhand_damage; }
-void Unit::setMaxOffhandDamage(float damage) { write(unitData()->maximum_offhand_damage, damage); }
+    return unitFlags;
+}
+
+uint32_t Unit::getViewerLevel(Player const* target) const
+{
+    return getLevelForTarget(target);
+}
+
+uint32_t Unit::getLevelForTarget(Unit const* target) const
+{
+    if (auto const* creature = ToCreature(); CreatureLevelTuning::isScaling(creature))
+        return CreatureLevelTuning::levelForTarget(creature, target);
+
+    return getLevel();
+}
+
+float Unit::getMinDamage() const { return getField<float>(UnitField::MinimumDamage); }
+void Unit::setMinDamage(float damage) { setField<float>(UnitField::MinimumDamage, damage); }
+
+float Unit::getMaxDamage() const { return getField<float>(UnitField::MaximumDamage); }
+void Unit::setMaxDamage(float damage) { setField<float>(UnitField::MaximumDamage, damage); }
+
+float Unit::getMinOffhandDamage() const { return getField<float>(UnitField::MinimumOffhandDamage); }
+void Unit::setMinOffhandDamage(float damage) { setField<float>(UnitField::MinimumOffhandDamage, damage); }
+
+float Unit::getMaxOffhandDamage() const { return getField<float>(UnitField::MaximumOffhandDamage); }
+void Unit::setMaxOffhandDamage(float damage) { setField<float>(UnitField::MaximumOffhandDamage, damage); }
 
 //bytes_1 begin
-uint32_t Unit::getBytes1() const { return unitData()->field_bytes_1.raw; }
-void Unit::setBytes1(uint32_t bytes) { write(unitData()->field_bytes_1.raw, bytes); }
+uint32_t Unit::getBytes1() const { return getField<uint32_t>(UnitField::FieldBytes1); }
+void Unit::setBytes1(uint32_t bytes) { setField<uint32_t>(UnitField::FieldBytes1, bytes); }
 
 uint8_t Unit::getBytes1ByOffset(uint32_t offset) const
 {
@@ -1322,25 +1432,19 @@ uint8_t Unit::getBytes1ByOffset(uint32_t offset) const
         case 0:
             return getStandState();
         case 1:
-#if VERSION_STRING < WotLK
-            return getPetLoyalty();
-#elif VERSION_STRING < Mop
-            return getPetTalentPoints();
-#else
-            return unitData()->field_bytes_1.s.unk1;
-#endif
+            if (hasField(UnitField::FieldBytes1PetLoyalty))
+                return getPetLoyalty();
+            if (hasField(UnitField::FieldBytes1PetTalentPoints))
+                return getPetTalentPoints();
+            return getField<uint8_t>(UnitField::FieldBytes1Unk1);
         case 2:
-#if VERSION_STRING == Classic
-            return getShapeShiftForm();
-#else
+            if (hasField(UnitField::FieldBytes1ShapeShiftForm))
+                return getShapeShiftForm();
             return getStandStateFlags();
-#endif
         case 3:
-#if VERSION_STRING == Classic
+            if (hasField(UnitField::FieldBytes1AnimationFlag))
+                return getAnimationFlags();
             return getStandStateFlags();
-#else
-            return getAnimationFlags();
-#endif
         default:
             sLogger.failure("Offset {} is not a valid offset value for byte_1 data (max 3). Returning 0", offset);
             return 0;
@@ -1355,27 +1459,24 @@ void Unit::setBytes1ForOffset(uint32_t offset, uint8_t value)
             setStandState(value);
             break;
         case 1:
-#if VERSION_STRING < WotLK
-            setPetLoyalty(value);
-#elif VERSION_STRING < Mop
-            setPetTalentPoints(value);
-#else
-            write(unitData()->field_bytes_1.s.unk1, value);
-#endif
+            if (hasField(UnitField::FieldBytes1PetLoyalty))
+                setPetLoyalty(value);
+            else if (hasField(UnitField::FieldBytes1PetTalentPoints))
+                setPetTalentPoints(value);
+            else
+                setField<uint8_t>(UnitField::FieldBytes1Unk1, value);
             break;
         case 2:
-#if VERSION_STRING == Classic
-            setShapeShiftForm(value);
-#else
-            setStandStateFlags(value);
-#endif
+            if (hasField(UnitField::FieldBytes1ShapeShiftForm))
+                setShapeShiftForm(value);
+            else
+                setStandStateFlags(value);
             break;
         case 3:
-#if VERSION_STRING == Classic
-            setStandStateFlags(value);
-#else
-            setAnimationFlags(value);
-#endif
+            if (hasField(UnitField::FieldBytes1AnimationFlag))
+                setAnimationFlags(value);
+            else
+                setStandStateFlags(value);
             break;
         default:
             sLogger.failure("Offset {} is not a valid offset value for byte_1 data (max 3)", offset);
@@ -1383,64 +1484,79 @@ void Unit::setBytes1ForOffset(uint32_t offset, uint8_t value)
     }
 }
 
-uint8_t Unit::getStandState() const { return unitData()->field_bytes_1.s.stand_state; }
+uint8_t Unit::getStandState() const { return getField<uint8_t>(UnitField::FieldBytes1StandState); }
 void Unit::setStandState(uint8_t standState)
 {
-    write(unitData()->field_bytes_1.s.stand_state, standState);
+    setField<uint8_t>(UnitField::FieldBytes1StandState, standState);
 
     if (isPlayer())
-        dynamic_cast<Player*>(this)->sendPacket(SmsgStandStateUpdate(standState).serialise().get());
+    {
+        Player* player = ToPlayer();
+        if (player && player->getSession())
+        {
+            SmsgStandStateUpdate managedPacket(standState);
+            player->getSession()->sendManagedPacket(managedPacket);
+        }
+    }
 
     if (standState != STANDSTATE_SIT)
         removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_STAND_UP);
 }
 
-#if VERSION_STRING < WotLK
-uint8_t Unit::getPetLoyalty() const { return unitData()->field_bytes_1.s.pet_loyalty; }
-void Unit::setPetLoyalty(uint8_t loyalty) { write(unitData()->field_bytes_1.s.pet_loyalty, loyalty); }
-#elif VERSION_STRING < Mop
-uint8_t Unit::getPetTalentPoints() const { return unitData()->field_bytes_1.s.pet_talent_points; }
-void Unit::setPetTalentPoints(uint8_t talentPoints) { write(unitData()->field_bytes_1.s.pet_talent_points, talentPoints); }
-#endif
+// the second byte of bytes_1: pet loyalty before WotLK, pet talent points until Cata
+uint8_t Unit::getPetLoyalty() const { return getField<uint8_t>(UnitField::FieldBytes1PetLoyalty); }
+void Unit::setPetLoyalty(uint8_t loyalty) { setField<uint8_t>(UnitField::FieldBytes1PetLoyalty, loyalty); }
+uint8_t Unit::getPetTalentPoints() const { return getField<uint8_t>(UnitField::FieldBytes1PetTalentPoints); }
+void Unit::setPetTalentPoints(uint8_t talentPoints) { setField<uint8_t>(UnitField::FieldBytes1PetTalentPoints, talentPoints); }
 
-#if VERSION_STRING == Classic
-uint8_t Unit::getShapeShiftForm() const { return unitData()->field_bytes_1.s.shape_shift_form; }
-void Unit::setShapeShiftForm(uint8_t shapeShiftForm) { write(unitData()->field_bytes_1.s.shape_shift_form, shapeShiftForm); }
-#endif
 
-uint8_t Unit::getStandStateFlags() const { return unitData()->field_bytes_1.s.stand_state_flag; }
-void Unit::setStandStateFlags(uint8_t standStateFlags) { write(unitData()->field_bytes_1.s.stand_state_flag, standStateFlags); }
+uint8_t Unit::getStandStateFlags() const { return getField<uint8_t>(UnitField::FieldBytes1StandStateFlag); }
+void Unit::setStandStateFlags(uint8_t standStateFlags) { setField<uint8_t>(UnitField::FieldBytes1StandStateFlag, standStateFlags); }
 void Unit::addStandStateFlags(uint8_t standStateFlags) { setStandStateFlags(getStandStateFlags() | standStateFlags); }
 void Unit::removeStandStateFlags(uint8_t standStateFlags) { setStandStateFlags(getStandStateFlags() & ~standStateFlags); }
 
-#if VERSION_STRING != Classic
-uint8_t Unit::getAnimationFlags() const { return unitData()->field_bytes_1.s.animation_flag; }
-void Unit::setAnimationFlags(uint8_t animationFlags) { write(unitData()->field_bytes_1.s.animation_flag, animationFlags); }
-#endif
+uint8_t Unit::getAnimationFlags() const { return getField<uint8_t>(UnitField::FieldBytes1AnimationFlag); }
+void Unit::setAnimationFlags(uint8_t animationFlags) { setField<uint8_t>(UnitField::FieldBytes1AnimationFlag, animationFlags); }
 //bytes_1 end
 
-uint32_t Unit::getPetNumber() const { return unitData()->pet_number; }
-void Unit::setPetNumber(uint32_t number) { write(unitData()->pet_number, number); }
+uint32_t Unit::getPetNumber() const { return getField<uint32_t>(UnitField::PetNumber); }
+void Unit::setPetNumber(uint32_t number) { setField<uint32_t>(UnitField::PetNumber, number); }
 
-uint32_t Unit::getPetNameTimestamp() const { return unitData()->pet_name_timestamp; }
-void Unit::setPetNameTimestamp(uint32_t timestamp) { write(unitData()->pet_name_timestamp, timestamp); }
+uint32_t Unit::getPetNameTimestamp() const { return getField<uint32_t>(UnitField::PetNameTimestamp); }
+void Unit::setPetNameTimestamp(uint32_t timestamp) { setField<uint32_t>(UnitField::PetNameTimestamp, timestamp); }
 
-uint32_t Unit::getPetExperience() const { return unitData()->pet_experience; }
-void Unit::setPetExperience(uint32_t experience) { write(unitData()->pet_experience, experience); }
+uint32_t Unit::getPetExperience() const { return getField<uint32_t>(UnitField::PetExperience); }
+void Unit::setPetExperience(uint32_t experience) { setField<uint32_t>(UnitField::PetExperience, experience); }
 
-uint32_t Unit::getPetNextLevelExperience() const { return unitData()->pet_next_level_experience; }
-void Unit::setPetNextLevelExperience(uint32_t experience) { write(unitData()->pet_next_level_experience, experience); }
+uint32_t Unit::getPetNextLevelExperience() const { return getField<uint32_t>(UnitField::PetNextLevelExperience); }
+void Unit::setPetNextLevelExperience(uint32_t experience) { setField<uint32_t>(UnitField::PetNextLevelExperience, experience); }
 
-#if VERSION_STRING < Mop
-uint32_t Unit::getDynamicFlags() const { return unitData()->dynamic_flags; }
-void Unit::setDynamicFlags(uint32_t dynamicFlags) { write(unitData()->dynamic_flags, dynamicFlags); }
+uint32_t Unit::getDynamicFlags() const
+{
+    // own unit field before Mop, the dynamic part of the object data field since
+    if (hasField(UnitField::DynamicFlags))
+        return getField<uint32_t>(UnitField::DynamicFlags);
+
+    return Object::getDynamicFlags();
+}
+
+void Unit::setDynamicFlags(uint32_t dynamicFlags)
+{
+    if (hasField(UnitField::DynamicFlags))
+    {
+        setField<uint32_t>(UnitField::DynamicFlags, dynamicFlags);
+        return;
+    }
+
+    Object::setDynamicFlags(static_cast<uint16_t>(dynamicFlags));
+}
+
 void Unit::addDynamicFlags(uint32_t dynamicFlags) { setDynamicFlags(getDynamicFlags() | dynamicFlags); }
 void Unit::removeDynamicFlags(uint32_t dynamicFlags) { setDynamicFlags(getDynamicFlags() & ~dynamicFlags); }
 bool Unit::hasDynamicFlags(uint32_t dynamicFlags) const { return (getDynamicFlags() & dynamicFlags) != 0; }
-#endif
 
-float Unit::getModCastSpeed() const { return unitData()->mod_cast_speed; }
-void Unit::setModCastSpeed(float modifier) { write(unitData()->mod_cast_speed, modifier); }
+float Unit::getModCastSpeed() const { return getField<float>(UnitField::ModCastSpeed); }
+void Unit::setModCastSpeed(float modifier) { setField<float>(UnitField::ModCastSpeed, modifier); }
 void Unit::modModCastSpeed(float modifier)
 {
     float currentMod = getModCastSpeed();
@@ -1448,55 +1564,45 @@ void Unit::modModCastSpeed(float modifier)
     setModCastSpeed(currentMod);
 }
 
-uint32_t Unit::getCreatedBySpellId() const { return unitData()->created_by_spell_id; }
-void Unit::setCreatedBySpellId(uint32_t id) { write(unitData()->created_by_spell_id, id); }
+uint32_t Unit::getCreatedBySpellId() const { return getField<uint32_t>(UnitField::CreatedBySpellId); }
+void Unit::setCreatedBySpellId(uint32_t id) { setField<uint32_t>(UnitField::CreatedBySpellId, id); }
 
-#if VERSION_STRING < Mop
-uint32_t Unit::getNpcFlags() const { return unitData()->npc_flags; }
-void Unit::setNpcFlags(uint32_t npcFlags) { write(unitData()->npc_flags, npcFlags); }
-void Unit::addNpcFlags(uint32_t npcFlags) { setNpcFlags(getNpcFlags() | npcFlags); }
-void Unit::removeNpcFlags(uint32_t npcFlags) { setNpcFlags(getNpcFlags() & ~npcFlags); }
-#else
-uint64_t Unit::getNpcFlags() const { return unitData()->npc_flags; }
-void Unit::setNpcFlags(uint64_t npcFlags) { write(unitData()->npc_flags, npcFlags); }
+// a 32 bit field before Mop, 64 bit since; the field size caps the access
+uint64_t Unit::getNpcFlags() const { return getField<uint64_t>(UnitField::NpcFlags); }
+void Unit::setNpcFlags(uint64_t npcFlags) { setField<uint64_t>(UnitField::NpcFlags, npcFlags); }
 void Unit::addNpcFlags(uint64_t npcFlags) { setNpcFlags(getNpcFlags() | npcFlags); }
 void Unit::removeNpcFlags(uint64_t npcFlags) { setNpcFlags(getNpcFlags() & ~npcFlags); }
-#endif
 
-uint32_t Unit::getEmoteState() const { return unitData()->npc_emote_state; }
-void Unit::setEmoteState(uint32_t id) { write(unitData()->npc_emote_state, id); }
+uint32_t Unit::getEmoteState() const { return getField<uint32_t>(UnitField::NpcEmoteState); }
+void Unit::setEmoteState(uint32_t id) { setField<uint32_t>(UnitField::NpcEmoteState, id); }
 
-uint32_t Unit::getStat(uint8_t stat) const { return unitData()->stat[stat]; }
-void Unit::setStat(uint8_t stat, uint32_t value) { write(unitData()->stat[stat], value); }
+uint32_t Unit::getStat(uint8_t stat) const { return getField<uint32_t>(UnitField::Stat, stat); }
+void Unit::setStat(uint8_t stat, uint32_t value) { setField<uint32_t>(UnitField::Stat, value, stat); }
 
-#if VERSION_STRING > Classic
-uint32_t Unit::getPosStat(uint8_t stat) const { return unitData()->positive_stat[stat]; }
-void Unit::setPosStat(uint8_t stat, uint32_t value) { write(unitData()->positive_stat[stat], value); }
+uint32_t Unit::getPosStat(uint8_t stat) const { return getField<uint32_t>(UnitField::PositiveStat, stat); }
+void Unit::setPosStat(uint8_t stat, uint32_t value) { setField<uint32_t>(UnitField::PositiveStat, value, stat); }
 
-uint32_t Unit::getNegStat(uint8_t stat) const { return unitData()->negative_stat[stat]; }
-void Unit::setNegStat(uint8_t stat, uint32_t value) { write(unitData()->negative_stat[stat], value); }
-#endif
+uint32_t Unit::getNegStat(uint8_t stat) const { return getField<uint32_t>(UnitField::NegativeStat, stat); }
+void Unit::setNegStat(uint8_t stat, uint32_t value) { setField<uint32_t>(UnitField::NegativeStat, value, stat); }
 
-uint32_t Unit::getResistance(uint8_t type) const { return unitData()->resistance[type]; }
-void Unit::setResistance(uint8_t type, uint32_t value) { write(unitData()->resistance[type], value); }
+uint32_t Unit::getResistance(uint8_t type) const { return getField<uint32_t>(UnitField::Resistance, type); }
+void Unit::setResistance(uint8_t type, uint32_t value) { setField<uint32_t>(UnitField::Resistance, value, type); }
 
-#if VERSION_STRING > Classic
-uint32_t Unit::getResistanceBuffModPositive(uint8_t type) const { return unitData()->resistance_buff_mod_positive[type]; }
-void Unit::setResistanceBuffModPositive(uint8_t type, uint32_t value) { write(unitData()->resistance_buff_mod_positive[type], value); }
+uint32_t Unit::getResistanceBuffModPositive(uint8_t type) const { return getField<uint32_t>(UnitField::ResistanceBuffModPositive, type); }
+void Unit::setResistanceBuffModPositive(uint8_t type, uint32_t value) { setField<uint32_t>(UnitField::ResistanceBuffModPositive, value, type); }
 
-uint32_t Unit::getResistanceBuffModNegative(uint8_t type) const { return unitData()->resistance_buff_mod_negative[type]; }
-void Unit::setResistanceBuffModNegative(uint8_t type, uint32_t value) { write(unitData()->resistance_buff_mod_negative[type], value); }
-#endif
+uint32_t Unit::getResistanceBuffModNegative(uint8_t type) const { return getField<uint32_t>(UnitField::ResistanceBuffModNegative, type); }
+void Unit::setResistanceBuffModNegative(uint8_t type, uint32_t value) { setField<uint32_t>(UnitField::ResistanceBuffModNegative, value, type); }
 
-uint32_t Unit::getBaseMana() const { return unitData()->base_mana; }
-void Unit::setBaseMana(uint32_t baseMana) { write(unitData()->base_mana, baseMana); }
+uint32_t Unit::getBaseMana() const { return getField<uint32_t>(UnitField::BaseMana); }
+void Unit::setBaseMana(uint32_t baseMana) { setField<uint32_t>(UnitField::BaseMana, baseMana); }
 
-uint32_t Unit::getBaseHealth() const { return unitData()->base_health; }
-void Unit::setBaseHealth(uint32_t baseHealth) { write(unitData()->base_health, baseHealth); }
+uint32_t Unit::getBaseHealth() const { return getField<uint32_t>(UnitField::BaseHealth); }
+void Unit::setBaseHealth(uint32_t baseHealth) { setField<uint32_t>(UnitField::BaseHealth, baseHealth); }
 
 //byte_2 begin
-uint32_t Unit::getBytes2() const { return unitData()->field_bytes_2.raw; }
-void Unit::setBytes2(uint32_t bytes) { write(unitData()->field_bytes_2.raw, bytes); }
+uint32_t Unit::getBytes2() const { return getField<uint32_t>(UnitField::FieldBytes2); }
+void Unit::setBytes2(uint32_t bytes) { setField<uint32_t>(UnitField::FieldBytes2, bytes); }
 
 uint8_t Unit::getBytes2ByOffset(uint32_t offset) const
 {
@@ -1505,25 +1611,19 @@ uint8_t Unit::getBytes2ByOffset(uint32_t offset) const
         case 0:
             return getSheathType();
         case 1:
-#if VERSION_STRING == Classic
-            return unitData()->field_bytes_2.s.unk1;
-#elif VERSION_STRING == TBC
-            return getPositiveAuraLimit();
-#else
-            return getPvpFlags();
-#endif
+            if (hasField(UnitField::FieldBytes2PvpFlag))
+                return getPvpFlags();
+            if (hasField(UnitField::FieldBytes2PositiveAuraLimit))
+                return getPositiveAuraLimit();
+            return getField<uint8_t>(UnitField::FieldBytes2Unk1);
         case 2:
-#if VERSION_STRING == Classic
-            return unitData()->field_bytes_2.s.unk2;
-#else
-            return getPetFlags();
-#endif
+            if (hasField(UnitField::FieldBytes2PetFlag))
+                return getPetFlags();
+            return getField<uint8_t>(UnitField::FieldBytes2Unk2);
         case 3:
-#if VERSION_STRING == Classic
-            return unitData()->field_bytes_2.s.unk3;
-#else
-            return getShapeShiftForm();
-#endif
+            if (hasField(UnitField::FieldBytes2ShapeShiftForm))
+                return getShapeShiftForm();
+            return getField<uint8_t>(UnitField::FieldBytes2Unk3);
         default:
             sLogger.failure("Offset {} is not a valid offset value for byte_2 data (max 3). Returning 0", offset);
             return 0;
@@ -1538,27 +1638,24 @@ void Unit::setBytes2ForOffset(uint32_t offset, uint8_t value)
             setSheathType(value);
             break;
         case 1:
-#if VERSION_STRING == Classic
-            write(unitData()->field_bytes_2.s.unk1, value);
-#elif VERSION_STRING == TBC
-            setPositiveAuraLimit(value);
-#else
-            setPvpFlags(value);
-#endif
+            if (hasField(UnitField::FieldBytes2PvpFlag))
+                setPvpFlags(value);
+            else if (hasField(UnitField::FieldBytes2PositiveAuraLimit))
+                setPositiveAuraLimit(value);
+            else
+                setField<uint8_t>(UnitField::FieldBytes2Unk1, value);
             break;
         case 2:
-#if VERSION_STRING == Classic
-            write(unitData()->field_bytes_2.s.unk2, value);
-#else
-            setPetFlags(value);
-#endif
+            if (hasField(UnitField::FieldBytes2PetFlag))
+                setPetFlags(value);
+            else
+                setField<uint8_t>(UnitField::FieldBytes2Unk2, value);
             break;
         case 3:
-#if VERSION_STRING == Classic
-            write(unitData()->field_bytes_2.s.unk3, value);
-#else
-            setShapeShiftForm(value);
-#endif
+            if (hasField(UnitField::FieldBytes2ShapeShiftForm))
+                setShapeShiftForm(value);
+            else
+                setField<uint8_t>(UnitField::FieldBytes2Unk3, value);
             break;
         default:
             sLogger.failure("Offset {} is not a valid offset value for byte_2 data (max 3)", offset);
@@ -1566,17 +1663,17 @@ void Unit::setBytes2ForOffset(uint32_t offset, uint8_t value)
     }
 }
 
-uint8_t Unit::getSheathType() const { return unitData()->field_bytes_2.s.sheath_type; }
-void Unit::setSheathType(uint8_t sheathType) { write(unitData()->field_bytes_2.s.sheath_type, sheathType); }
+uint8_t Unit::getSheathType() const { return getField<uint8_t>(UnitField::FieldBytes2SheathType); }
+void Unit::setSheathType(uint8_t sheathType) { setField<uint8_t>(UnitField::FieldBytes2SheathType, sheathType); }
 
-#if VERSION_STRING == TBC
-uint8_t Unit::getPositiveAuraLimit() const { return unitData()->field_bytes_2.s.positive_aura_limit; }
-void Unit::setPositiveAuraLimit(uint8_t limit) { write(unitData()->field_bytes_2.s.positive_aura_limit, limit); }
-#elif VERSION_STRING >= WotLK
-uint8_t Unit::getPvpFlags() const { return unitData()->field_bytes_2.s.pvp_flag; }
+// the second byte of bytes_2: positive aura limit in TBC, pvp flags since WotLK
+uint8_t Unit::getPositiveAuraLimit() const { return getField<uint8_t>(UnitField::FieldBytes2PositiveAuraLimit); }
+void Unit::setPositiveAuraLimit(uint8_t limit) { setField<uint8_t>(UnitField::FieldBytes2PositiveAuraLimit, limit); }
+
+uint8_t Unit::getPvpFlags() const { return getField<uint8_t>(UnitField::FieldBytes2PvpFlag); }
 void Unit::setPvpFlags(uint8_t pvpFlags)
 {
-    write(unitData()->field_bytes_2.s.pvp_flag, pvpFlags);
+    setField<uint8_t>(UnitField::FieldBytes2PvpFlag, pvpFlags);
 
     // Update pvp flags also to group
     const auto plr = getPlayerOwnerOrSelf();
@@ -1595,33 +1692,47 @@ void Unit::removePvpFlags(uint8_t pvpFlags)
     auto flags = getPvpFlags();
     setPvpFlags(flags &= ~pvpFlags);
 }
-#endif
 
-#if VERSION_STRING >= TBC
-uint8_t Unit::getPetFlags() const { return unitData()->field_bytes_2.s.pet_flag; }
-void Unit::setPetFlags(uint8_t petFlags) { write(unitData()->field_bytes_2.s.pet_flag, petFlags); }
+uint8_t Unit::getPetFlags() const { return getField<uint8_t>(UnitField::FieldBytes2PetFlag); }
+void Unit::setPetFlags(uint8_t petFlags) { setField<uint8_t>(UnitField::FieldBytes2PetFlag, petFlags); }
 void Unit::addPetFlags(uint8_t petFlags) { setPetFlags(getPetFlags() | petFlags); }
 void Unit::removePetFlags(uint8_t petFlags) { setPetFlags(getPetFlags() & ~petFlags); }
 
-uint8_t Unit::getShapeShiftForm() const { return unitData()->field_bytes_2.s.shape_shift_form; }
-void Unit::setShapeShiftForm(uint8_t shapeShiftForm) { write(unitData()->field_bytes_2.s.shape_shift_form, shapeShiftForm); }
-#endif
+uint8_t Unit::getShapeShiftForm() const
+{
+    // a byte of bytes_1 in classic, a byte of bytes_2 since TBC
+    if (hasField(UnitField::FieldBytes2ShapeShiftForm))
+        return getField<uint8_t>(UnitField::FieldBytes2ShapeShiftForm);
+
+    return getField<uint8_t>(UnitField::FieldBytes1ShapeShiftForm);
+}
+
+void Unit::setShapeShiftForm(uint8_t shapeShiftForm)
+{
+    if (hasField(UnitField::FieldBytes2ShapeShiftForm))
+    {
+        setField<uint8_t>(UnitField::FieldBytes2ShapeShiftForm, shapeShiftForm);
+        return;
+    }
+
+    setField<uint8_t>(UnitField::FieldBytes1ShapeShiftForm, shapeShiftForm);
+}
 //bytes_2 end
 
-uint32_t Unit::getAttackPower() const { return unitData()->attack_power; }
-void Unit::setAttackPower(uint32_t value) { write(unitData()->attack_power, value); }
+uint32_t Unit::getAttackPower() const { return getField<uint32_t>(UnitField::AttackPower); }
+void Unit::setAttackPower(uint32_t value) { setField<uint32_t>(UnitField::AttackPower, value); }
 
-int32_t Unit::getRangedAttackPower() const { return unitData()->ranged_attack_power; }
-void Unit::setRangedAttackPower(int32_t power) { write(unitData()->ranged_attack_power, power); }
+int32_t Unit::getRangedAttackPower() const { return getField<int32_t>(UnitField::RangedAttackPower); }
+void Unit::setRangedAttackPower(int32_t power) { setField<int32_t>(UnitField::RangedAttackPower, power); }
 
-float Unit::getMinRangedDamage() const { return unitData()->minimum_ranged_damage; }
-void Unit::setMinRangedDamage(float damage) { write(unitData()->minimum_ranged_damage, damage); }
+float Unit::getMinRangedDamage() const { return getField<float>(UnitField::MinimumRangedDamage); }
+void Unit::setMinRangedDamage(float damage) { setField<float>(UnitField::MinimumRangedDamage, damage); }
 
-float Unit::getMaxRangedDamage() const { return unitData()->maximum_ranged_ddamage; }
-void Unit::setMaxRangedDamage(float damage) { write(unitData()->maximum_ranged_ddamage, damage); }
+float Unit::getMaxRangedDamage() const { return getField<float>(UnitField::MaximumRangedDamage); }
+void Unit::setMaxRangedDamage(float damage) { setField<float>(UnitField::MaximumRangedDamage, damage); }
 
-uint32_t Unit::getPowerCostModifier(uint16_t school) const { return unitData()->power_cost_modifier[school]; }
-void Unit::setPowerCostModifier(uint16_t school, uint32_t modifier) { write(unitData()->power_cost_modifier[school], modifier); }
+uint32_t Unit::getPowerCostModifier(uint16_t school) const { return getField<uint32_t>(UnitField::PowerCostModifier, school); }
+void Unit::setPowerCostModifier(uint16_t school, uint32_t modifier) { setField<uint32_t>(UnitField::PowerCostModifier, modifier, school); }
 void Unit::modPowerCostModifier(uint16_t school, int32_t modifier)
 {
     int32_t currentModifier = getPowerCostModifier(school);
@@ -1633,8 +1744,8 @@ void Unit::modPowerCostModifier(uint16_t school, int32_t modifier)
     setPowerCostModifier(school, currentModifier);
 }
 
-float Unit::getPowerCostMultiplier(uint16_t school) const { return unitData()->power_cost_multiplier[school]; }
-void Unit::setPowerCostMultiplier(uint16_t school, float multiplier) { write(unitData()->power_cost_multiplier[school], multiplier); }
+float Unit::getPowerCostMultiplier(uint16_t school) const { return getField<float>(UnitField::PowerCostMultiplier, school); }
+void Unit::setPowerCostMultiplier(uint16_t school, float multiplier) { setField<float>(UnitField::PowerCostMultiplier, multiplier, school); }
 void Unit::modPowerCostMultiplier(uint16_t school, float multiplier)
 {
     float currentMultiplier = getPowerCostMultiplier(school);
@@ -1644,36 +1755,38 @@ void Unit::modPowerCostMultiplier(uint16_t school, float multiplier)
 
 int32_t Unit::getAttackPowerMods() const
 {
-#if VERSION_STRING < Cata
-    return unitData()->attack_power_mods;
-#else
-    return unitData()->attack_power_mod_pos - unitData()->attack_power_mod_neg;
-#endif
+    // one signed field before Cata, a positive and a negative field since
+    if (hasField(UnitField::AttackPowerMods))
+        return getField<int32_t>(UnitField::AttackPowerMods);
+
+    return getField<uint32_t>(UnitField::AttackPowerModPos) - getField<uint32_t>(UnitField::AttackPowerModNeg);
 }
 
 void Unit::setAttackPowerMods(int32_t modifier)
 {
-#if VERSION_STRING < Cata
-    write(unitData()->attack_power_mods, modifier);
-#else
-    write(unitData()->attack_power_mod_neg, static_cast<uint32_t>(modifier < 0 ? modifier : 0));
-    write(unitData()->attack_power_mod_pos, static_cast<uint32_t>(modifier > 0 ? modifier : 0));
-#endif
+    if (hasField(UnitField::AttackPowerMods))
+    {
+        setField<int32_t>(UnitField::AttackPowerMods, modifier);
+        return;
+    }
+
+    setField<uint32_t>(UnitField::AttackPowerModNeg, static_cast<uint32_t>(modifier < 0 ? modifier : 0));
+    setField<uint32_t>(UnitField::AttackPowerModPos, static_cast<uint32_t>(modifier > 0 ? modifier : 0));
 }
 
 void Unit::modAttackPowerMods(int32_t modifier)
 {
-#if VERSION_STRING < Cata
+    // the split positive/negative fields since Cata are not modified here yet
+    if (!hasField(UnitField::AttackPowerMods))
+        return;
+
     int32_t currentModifier = getAttackPowerMods();
     currentModifier += modifier;
     setAttackPowerMods(currentModifier);
-#else
-    if (modifier == 0) { return; }
-#endif
 }
 
-float Unit::getAttackPowerMultiplier() const { return unitData()->attack_power_multiplier; }
-void Unit::setAttackPowerMultiplier(float multiplier) { write(unitData()->attack_power_multiplier, multiplier); }
+float Unit::getAttackPowerMultiplier() const { return getField<float>(UnitField::AttackPowerMultiplier); }
+void Unit::setAttackPowerMultiplier(float multiplier) { setField<float>(UnitField::AttackPowerMultiplier, multiplier); }
 void Unit::modAttackPowerMultiplier(float multiplier)
 {
     float currentMultiplier = getAttackPowerMultiplier();
@@ -1683,36 +1796,38 @@ void Unit::modAttackPowerMultiplier(float multiplier)
 
 int32_t Unit::getRangedAttackPowerMods() const
 {
-#if VERSION_STRING < Cata
-    return unitData()->ranged_attack_power_mods;
-#else
-    return unitData()->ranged_attack_power_mods_pos - unitData()->ranged_attack_power_mods_neg;
-#endif
+    // one signed field before Cata, a positive and a negative field since
+    if (hasField(UnitField::RangedAttackPowerMods))
+        return getField<int32_t>(UnitField::RangedAttackPowerMods);
+
+    return getField<uint32_t>(UnitField::RangedAttackPowerModsPos) - getField<uint32_t>(UnitField::RangedAttackPowerModsNeg);
 }
 
 void Unit::setRangedAttackPowerMods(int32_t modifier)
 {
-#if VERSION_STRING < Cata
-    write(unitData()->ranged_attack_power_mods, modifier);
-#else
-    write(unitData()->ranged_attack_power_mods_neg, static_cast<uint32_t>(modifier < 0 ? modifier : 0));
-    write(unitData()->ranged_attack_power_mods_pos, static_cast<uint32_t>(modifier > 0 ? modifier : 0));
-#endif
+    if (hasField(UnitField::RangedAttackPowerMods))
+    {
+        setField<int32_t>(UnitField::RangedAttackPowerMods, modifier);
+        return;
+    }
+
+    setField<uint32_t>(UnitField::RangedAttackPowerModsNeg, static_cast<uint32_t>(modifier < 0 ? modifier : 0));
+    setField<uint32_t>(UnitField::RangedAttackPowerModsPos, static_cast<uint32_t>(modifier > 0 ? modifier : 0));
 }
 
 void Unit::modRangedAttackPowerMods(int32_t modifier)
 {
-#if VERSION_STRING < Cata
+    // the split positive/negative fields since Cata are not modified here yet
+    if (!hasField(UnitField::RangedAttackPowerMods))
+        return;
+
     int32_t currentModifier = getRangedAttackPowerMods();
     currentModifier += modifier;
     setRangedAttackPowerMods(currentModifier);
-#else
-    if (modifier == 0) { return; }
-#endif
 }
 
-float Unit::getRangedAttackPowerMultiplier() const { return unitData()->ranged_attack_power_multiplier; }
-void Unit::setRangedAttackPowerMultiplier(float multiplier) { write(unitData()->ranged_attack_power_multiplier, multiplier); }
+float Unit::getRangedAttackPowerMultiplier() const { return getField<float>(UnitField::RangedAttackPowerMultiplier); }
+void Unit::setRangedAttackPowerMultiplier(float multiplier) { setField<float>(UnitField::RangedAttackPowerMultiplier, multiplier); }
 void Unit::modRangedAttackPowerMultiplier(float multiplier)
 {
     float currentMultiplier = getRangedAttackPowerMultiplier();
@@ -1720,35 +1835,32 @@ void Unit::modRangedAttackPowerMultiplier(float multiplier)
     setRangedAttackPowerMultiplier(currentMultiplier);
 }
 
-#if VERSION_STRING >= WotLK
-float Unit::getHoverHeight() const { return unitData()->hover_height; }
-void Unit::setHoverHeight(float height) { write(unitData()->hover_height, height); }
-#endif
+float Unit::getHoverHeight() const { return getField<float>(UnitField::HoverHeight); }
+void Unit::setHoverHeight(float height) { setField<float>(UnitField::HoverHeight, height); }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Area & Position
 
 void Unit::setLocationWithoutUpdate(LocationVector& location)
 {
-    m_position.ChangeCoords({ location.x, location.y, location.z });
+    m_position.changeCoords({location.x, location.y, location.z});
 }
 
 void Unit::setPhase(uint8_t command/* = PHASE_SET*/, uint32_t newPhase/* = 1*/)
 {
+    const uint32_t oldPhase = GetPhase();
     Object::Phase(command, newPhase);
 
-    for (const auto& itr : getInRangeObjectsSet())
+    if (IsInWorld() && GetPhase() != oldPhase)
     {
-        if (itr && itr->isCreatureOrPlayer())
-            dynamic_cast<Unit*>(itr)->updateVisibility();
+        getWorldMap()->refreshVisibilityForObject(this);
+        getWorldMap()->queueUnitAwareness(this, UnitAwarenessSignal::PhaseChanged);
     }
-
-    updateVisibility();
 }
 
 bool Unit::isWithinCombatRange(Unit* obj, float dist2compare)
 {
-    if (!obj || !IsInMap(obj) || !(GetPhase() == obj->GetPhase()))
+    if (!obj || !IsInMap(obj) || !isInSamePhase(obj))
         return false;
 
     float dx = GetPositionX() - obj->GetPositionX();
@@ -1764,7 +1876,7 @@ bool Unit::isWithinCombatRange(Unit* obj, float dist2compare)
 
 bool Unit::isWithinMeleeRangeAt(LocationVector const& pos, Unit* obj)
 {
-    if (!obj || !IsInMap(obj) || !(GetPhase() == obj->GetPhase()))
+    if (!obj || !IsInMap(obj) || !isInSamePhase(obj))
         return false;
 
     float dx = pos.getPositionX() - obj->GetPositionX();
@@ -1781,6 +1893,19 @@ float Unit::getMeleeRange(Unit* target)
 {
     float range = getCombatReach() + target->getCombatReach() + 4.0f / 3.0f;
     return std::max(range, NOMINAL_MELEE_RANGE);
+}
+
+float Unit::getCombatRange(Unit const* target) const
+{
+    if (!target)
+        return 0.0f;
+
+    // AscEmu stores model radius separately from UNIT_FIELD_COMBATREACH.
+    // Keep one shared centre-to-centre physical contact range for AI combat
+    // and close-range stealth detection.
+    return std::max(0.0f, getCombatReach()) +
+        std::max(0.0f, getModelHalfSize()) +
+        std::max(0.0f, target->getModelHalfSize());
 }
 
 bool Unit::isInInstance() const
@@ -1905,8 +2030,8 @@ bool Unit::canBeginCombat(Unit* target)
     // ...the two units need to be on the same map
     if (getWorldMap() != target->getWorldMap())
         return false;
-    // ...the two units need to be in the same phase
-    if (GetPhase() != target->GetPhase())
+    // ...the two units need to be in related phases
+    if (!isInSamePhase(target))
         return false;
     if (hasUnitStateFlag(UNIT_STATE_EVADING) || target->hasUnitStateFlag(UNIT_STATE_EVADING))
         return false;
@@ -1953,9 +2078,9 @@ MovementInfo* Unit::getMovementInfo() { return &obj_movement_info; }
 
 uint32_t Unit::getUnitMovementFlags() const { return obj_movement_info.flags; }
 void Unit::setUnitMovementFlags(uint32_t f) { obj_movement_info.flags = f; }
-void Unit::addUnitMovementFlag(uint32_t f) { obj_movement_info.flags |= f; }
-void Unit::removeUnitMovementFlag(uint32_t f) { obj_movement_info.flags &= ~f; }
-bool Unit::hasUnitMovementFlag(uint32_t f) const { return (obj_movement_info.flags & f) != 0; }
+void Unit::addUnitMovementFlag(uint32_t f) { obj_movement_info.flags |= serverMovementFlags(f); }
+void Unit::removeUnitMovementFlag(uint32_t f) { obj_movement_info.flags &= ~serverMovementFlags(f); }
+bool Unit::hasUnitMovementFlag(uint32_t f) const { return (obj_movement_info.flags & serverMovementFlags(f)) != 0; }
 
 //\brief: this is not uint16_t on version < wotlk
 uint16_t Unit::getExtraUnitMovementFlags() const { return obj_movement_info.flags2; }
@@ -1970,7 +2095,7 @@ bool Unit::isRooted() const
 
 bool Unit::IsFalling() const
 {
-    return obj_movement_info.hasMovementFlag(MOVEFLAG_FALLING_MASK) || movespline->isFalling();
+    return obj_movement_info.hasMovementFlag(fallingMovementFlags()) || movespline->isFalling();
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -2010,187 +2135,173 @@ void Unit::setFacingToObject(Object* object, bool force)
     init.Launch();
 }
 
-void Unit::setMoveWaterWalk()
+static uint16_t resolveMovementOpcodeForReceiver(uint16_t opcode, bool isPlayer)
 {
-    addUnitMovementFlag(MOVEFLAG_WATER_WALK);
+    if (isPlayer)
+        return opcode;
+
+    switch (opcode)
+    {
+        case SMSG_MOVE_WATER_WALK:       return SMSG_SPLINE_MOVE_WATER_WALK;
+        case SMSG_MOVE_LAND_WALK:        return SMSG_SPLINE_MOVE_LAND_WALK;
+        case SMSG_MOVE_FEATHER_FALL:     return SMSG_SPLINE_MOVE_FEATHER_FALL;
+        case SMSG_MOVE_NORMAL_FALL:      return SMSG_SPLINE_MOVE_NORMAL_FALL;
+        case SMSG_MOVE_SET_HOVER:        return SMSG_SPLINE_MOVE_SET_HOVER;
+        case SMSG_MOVE_UNSET_HOVER:      return SMSG_SPLINE_MOVE_UNSET_HOVER;
+        case SMSG_MOVE_SET_CAN_FLY:      return SMSG_SPLINE_MOVE_SET_FLYING;
+        case SMSG_MOVE_UNSET_CAN_FLY:    return SMSG_SPLINE_MOVE_UNSET_FLYING;
+        case SMSG_FORCE_MOVE_ROOT:       return SMSG_SPLINE_MOVE_ROOT;
+        case SMSG_FORCE_MOVE_UNROOT:     return SMSG_SPLINE_MOVE_UNROOT;
+        case SMSG_MOVE_GRAVITY_DISABLE:  return SMSG_SPLINE_MOVE_GRAVITY_DISABLE;
+        case SMSG_MOVE_GRAVITY_ENABLE:   return SMSG_SPLINE_MOVE_GRAVITY_ENABLE;
+        default:                         return opcode;
+    }
+}
+
+void Unit::sendMoveInfoForPacket(uint16_t opcode, bool withGuid /* = true*/)
+{
+    auto resolvedOpcode = resolveMovementOpcodeForReceiver(opcode, isPlayer());
+
+    MsgMovementInfo packet(resolvedOpcode, obj_movement_info, withGuid);
 
     if (isPlayer())
     {
-        sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_MOVE_WATER_WALK).serialise().get(), true);
+        // the moving player receives the move opcode itself, other clients receive SMSG_PLAYER_MOVE since Cata
+        if (auto* const plr = dynamic_cast<Player*>(this))
+            plr->sendManagedPacket(packet);
+
+        SmsgPlayerMove broadcastPacket(obj_movement_info, withGuid, resolvedOpcode);
+        PacketBroadcast::sendToSet(*this, broadcastPacket, false);
     }
 
     if (isCreature())
+        PacketBroadcast::sendToSet(*this, packet, false);
+}
+
+void Unit::sendMovementFlagsToPlayer(Player* target)
+{
+    if (target == nullptr || target->getSession() == nullptr)
+        return;
+
+    static constexpr std::pair<uint32_t, uint16_t> activeFlagOpcodes[] =
     {
-        sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_WATER_WALK).serialise().get(), false);
+        { MOVEFLAG_CAN_FLY, SMSG_MOVE_SET_CAN_FLY },
+        { MOVEFLAG_DISABLEGRAVITY, SMSG_MOVE_GRAVITY_DISABLE },
+        { MOVEFLAG_HOVER, SMSG_MOVE_SET_HOVER },
+    };
+
+    for (const auto& [flag, opcode] : activeFlagOpcodes)
+    {
+        if (!hasUnitMovementFlag(flag))
+            continue;
+
+        const auto resolvedOpcode = resolveMovementOpcodeForReceiver(opcode, isPlayer());
+
+        MsgMovementInfo packet(resolvedOpcode, obj_movement_info, true);
+        if (auto delayedPacket = target->getSession()->buildPacket(packet))
+            target->getUpdateMgr().queueDelayedPacket(std::move(delayedPacket));
     }
+}
+
+void Unit::setMoveWaterWalk()
+{
+    if (hasUnitMovementFlag(MOVEFLAG_WATER_WALK))
+        return;
+
+    addUnitMovementFlag(MOVEFLAG_WATER_WALK);
+    sendMoveInfoForPacket(SMSG_MOVE_WATER_WALK);
 }
 
 void Unit::setMoveLandWalk()
 {
+    if (!hasUnitMovementFlag(MOVEFLAG_WATER_WALK))
+        return;
+
     removeUnitMovementFlag(MOVEFLAG_WATER_WALK);
-
-    if (isPlayer())
-    {
-        sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_MOVE_LAND_WALK).serialise().get(), true);
-    }
-
-    if (isCreature())
-    {
-        sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_LAND_WALK).serialise().get(), false);
-    }
+    sendMoveInfoForPacket(SMSG_MOVE_LAND_WALK);
 }
 
 void Unit::setMoveFeatherFall()
 {
+    if (hasUnitMovementFlag(MOVEFLAG_FEATHER_FALL))
+        return;
+
     addUnitMovementFlag(MOVEFLAG_FEATHER_FALL);
-
-    if (isPlayer())
-    {
-        sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_MOVE_FEATHER_FALL).serialise().get(), true);
-    }
-
-    if (isCreature())
-    {
-        sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_FEATHER_FALL).serialise().get(), false);
-    }
+    sendMoveInfoForPacket(SMSG_MOVE_FEATHER_FALL);
 }
 
 void Unit::setMoveNormalFall()
 {
+    if (!hasUnitMovementFlag(MOVEFLAG_FEATHER_FALL))
+        return;
+
     removeUnitMovementFlag(MOVEFLAG_FEATHER_FALL);
-
-    if (isPlayer())
-    {
-        sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_MOVE_NORMAL_FALL).serialise().get(), true);
-    }
-
-    if (isCreature())
-    {
-        sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_NORMAL_FALL).serialise().get(), false);
-    }
+    sendMoveInfoForPacket(SMSG_MOVE_NORMAL_FALL);
 }
 
 void Unit::setMoveHover(bool set_hover)
 {
-    if (isPlayer())
+    if (set_hover == hasUnitMovementFlag(MOVEFLAG_HOVER))
+        return;
+
+    if (set_hover)
     {
-        if (set_hover)
-        {
-            addUnitMovementFlag(MOVEFLAG_HOVER);
-            sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_MOVE_SET_HOVER).serialise().get(), true);
-        }
-        else
-        {
-            removeUnitMovementFlag(MOVEFLAG_HOVER);
-            sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_MOVE_UNSET_HOVER).serialise().get(), true);
-        }
+        addUnitMovementFlag(MOVEFLAG_HOVER);
+        sendMoveInfoForPacket(SMSG_MOVE_SET_HOVER);
+    }
+    else
+    {
+        removeUnitMovementFlag(MOVEFLAG_HOVER);
+        sendMoveInfoForPacket(SMSG_MOVE_UNSET_HOVER);
     }
 
-    //\todo spline update
     if (isCreature())
     {
-        if (set_hover)
-        {
-            addUnitMovementFlag(MOVEFLAG_HOVER);
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_SET_HOVER).serialise().get(), false);
-        }
-        else
-        {
-            removeUnitMovementFlag(MOVEFLAG_HOVER);
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_UNSET_HOVER).serialise().get(), false);
-        }
-
-#if VERSION_STRING >= TBC
         if (hasUnitMovementFlag(MOVEFLAG_DISABLEGRAVITY))
             setAnimationFlags(ANIMATION_FLAG_FLY);
         else if (isHovering())
             setAnimationFlags(ANIMATION_FLAG_HOVER);
         else
             setAnimationFlags(ANIMATION_FLAG_GROUND);
-#endif
     }
 }
 
 void Unit::setMoveCanFly(bool set_fly)
 {
-    if (isPlayer())
-    {
-        if (set_fly)
-        {
-            addUnitMovementFlag(MOVEFLAG_CAN_FLY);
+    if (set_fly == hasUnitMovementFlag(MOVEFLAG_CAN_FLY))
+        return;
 
-            // Remove falling flag if set
-            removeUnitMovementFlag(MOVEFLAG_FALLING);
-            sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_MOVE_SET_CAN_FLY).serialise().get(), true);
-        }
-        else
-        {
-            // Remove all fly related moveflags
-            removeUnitMovementFlag(MOVEFLAG_CAN_FLY);
-#if VERSION_STRING > TBC
-            removeUnitMovementFlag(MOVEFLAG_DESCENDING);
-#endif
-            removeUnitMovementFlag(MOVEFLAG_ASCENDING);
-            sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_MOVE_UNSET_CAN_FLY).serialise().get(), true);
-        }
+    if (set_fly)
+    {
+        addUnitMovementFlag(MOVEFLAG_CAN_FLY);
+
+        removeUnitMovementFlag(MOVEFLAG_FALLING);
+        sendMoveInfoForPacket(SMSG_MOVE_SET_CAN_FLY);
     }
-
-    if (isCreature())
+    else
     {
-        if (set_fly == hasUnitMovementFlag(MOVEFLAG_CAN_FLY))
-            return;
-
-        if (set_fly)
-        {
-            addUnitMovementFlag(MOVEFLAG_CAN_FLY);
-            removeUnitMovementFlag(MOVEFLAG_FALLING);
-        }
-        else
-        {
-            removeUnitMovementFlag(MOVEFLAG_CAN_FLY);
-        }
-
-        if (!movespline->Initialized())
-            return;
-
-        if (set_fly)
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_SET_FLYING).serialise().get(), false);
-        else
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_UNSET_FLYING).serialise().get(), false);
+        removeUnitMovementFlag(MOVEFLAG_CAN_FLY);
+        removeUnitMovementFlag(MOVEFLAG_DESCENDING);
+        removeUnitMovementFlag(MOVEFLAG_ASCENDING);
+        sendMoveInfoForPacket(SMSG_MOVE_UNSET_CAN_FLY);
     }
 }
 
 void Unit::setMoveRoot(bool set_root)
 {
-    if (isPlayer())
-    {
-        if (set_root)
-        {
-            addUnitMovementFlag(MOVEFLAG_ROOTED);
-            stopMoving();
-            sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_FORCE_MOVE_ROOT).serialise().get(), true);
-        }
-        else
-        {
-            removeUnitMovementFlag(MOVEFLAG_ROOTED);
-            stopMoving();
-            sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_FORCE_MOVE_UNROOT).serialise().get(), true);
-        }
-    }
+    if (set_root == hasUnitMovementFlag(MOVEFLAG_ROOTED))
+        return;
 
-    if (isCreature())
+    if (set_root)
     {
-        if (set_root)
-        {
-            stopMoving();
-            addUnitMovementFlag(MOVEFLAG_ROOTED);
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_ROOT).serialise().get(), true);
-        }
-        else
-        {
-            removeUnitMovementFlag(MOVEFLAG_ROOTED);
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_UNROOT).serialise().get(), true);
-        }
+        addUnitMovementFlag(MOVEFLAG_ROOTED);
+        stopMoving();
+        sendMoveInfoForPacket(SMSG_FORCE_MOVE_ROOT);
+    }
+    else
+    {
+        removeUnitMovementFlag(MOVEFLAG_ROOTED);
+        sendMoveInfoForPacket(SMSG_FORCE_MOVE_UNROOT);
     }
 }
 
@@ -2198,50 +2309,45 @@ void Unit::setMoveSwim(bool set_swim)
 {
     if (isCreature())
     {
+        if (set_swim == hasUnitMovementFlag(MOVEFLAG_SWIMMING))
+            return;
+
         if (set_swim)
         {
             addUnitMovementFlag(MOVEFLAG_SWIMMING);
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_START_SWIM).serialise().get(), false);
+            sendMoveInfoForPacket(SMSG_SPLINE_MOVE_START_SWIM);
         }
         else
         {
             removeUnitMovementFlag(MOVEFLAG_SWIMMING);
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_STOP_SWIM).serialise().get(), false);
+            sendMoveInfoForPacket(SMSG_SPLINE_MOVE_STOP_SWIM);
         }
     }
 }
 
-void Unit::setMoveDisableGravity(bool disable_gravity)
+void Unit::setMoveDisableGravity([[maybe_unused]] bool disable_gravity)
 {
-#if VERSION_STRING > TBC
-    if (isPlayer())
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return;
+
+    if (disable_gravity == hasUnitMovementFlag(MOVEFLAG_DISABLEGRAVITY))
+        return;
+
+    if (disable_gravity)
     {
-        if (disable_gravity)
-        {
-            addUnitMovementFlag(MOVEFLAG_DISABLEGRAVITY);
-            sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_MOVE_GRAVITY_DISABLE).serialise().get(), true);
-        }
-        else
-        {
-            removeUnitMovementFlag(MOVEFLAG_DISABLEGRAVITY);
-            sendMessageToSet(SmsgMoveSetUnset(GetNewGUID(), SMSG_MOVE_GRAVITY_ENABLE).serialise().get(), true);
-        }
+        addUnitMovementFlag(MOVEFLAG_DISABLEGRAVITY);
+        sendMoveInfoForPacket(SMSG_MOVE_GRAVITY_DISABLE);
+    }
+    else
+    {
+        removeUnitMovementFlag(MOVEFLAG_DISABLEGRAVITY);
+        sendMoveInfoForPacket(SMSG_MOVE_GRAVITY_ENABLE);
     }
 
     if (isCreature())
     {
-        if (disable_gravity == hasUnitMovementFlag(MOVEFLAG_DISABLEGRAVITY))
-            return;
-
         if (disable_gravity)
-        {
-            addUnitMovementFlag(MOVEFLAG_DISABLEGRAVITY);
             removeUnitMovementFlag(MOVEFLAG_FALLING);
-        }
-        else
-        {
-            removeUnitMovementFlag(MOVEFLAG_DISABLEGRAVITY);
-        }
 
         if (isAlive() && !hasUnitStateFlag(UNIT_STATE_ROOTED))
         {
@@ -2255,13 +2361,7 @@ void Unit::setMoveDisableGravity(bool disable_gravity)
 
         if (!movespline->Initialized())
             return;
-
-        if (disable_gravity)
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_GRAVITY_DISABLE).serialise().get(), false);
-        else
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_GRAVITY_ENABLE).serialise().get(), false);
     }
-#endif
 }
 
 //\todo Zyres: call it if creature has MoveFlag in its movement info (set in Object::_BuildMovementUpdate)
@@ -2270,73 +2370,34 @@ void Unit::setMoveWalk(bool set_walk)
 {
     if (isCreature())
     {
+        if (set_walk == hasUnitMovementFlag(MOVEFLAG_WALK))
+            return;
+
         if (set_walk)
         {
             addUnitMovementFlag(MOVEFLAG_WALK);
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_SET_WALK_MODE).serialise().get(), false);
+            sendMoveInfoForPacket(SMSG_SPLINE_MOVE_SET_WALK_MODE);
         }
         else
         {
             removeUnitMovementFlag(MOVEFLAG_WALK);
-            sendMessageToSet(SmsgSplineMoveSetUnset(GetNewGUID(), SMSG_SPLINE_MOVE_SET_RUN_MODE).serialise().get(), false);
+            sendMoveInfoForPacket(SMSG_SPLINE_MOVE_SET_RUN_MODE);
         }
     }
 }
 
-#if VERSION_STRING == TBC
 void Unit::setFacing(float newo)
 {
     SetOrientation(newo);
 
-    WorldPacket data(SMSG_MONSTER_MOVE, 60);
-    data << GetNewGUID();
-    data << GetPositionX();
-    data << GetPositionY();
-    data << GetPositionZ();
-    data << Util::getMSTime();
-    if (newo != 0.0f)
-    {
-        data << uint8_t(4);
-        data << newo;
-    }
-    else
-    {
-        data << uint8_t(0);
-    }
+    // 2.x sends the facing only for an orientation
+    const bool withFacing = !WoW::isServerExpansion(WoW::Expansion::_TBC) || newo != 0.0f;
 
-    data << uint32_t(0x1000);   // move flags: run
-    data << uint32_t(0);        // movetime
-    data << uint32_t(1);        // 1 point
-    data << GetPositionX();
-    data << GetPositionY();
-    data << GetPositionZ();
-
-    sendMessageToSet(&data, true);
+    SmsgMonsterMove managedPacket(GetNewGUID(), GetPositionX(), GetPositionY(), GetPositionZ(),
+        Util::getMSTime(), uint32_t(0x1000), uint32_t(0), GetPositionX(), GetPositionY(), GetPositionZ(),
+        withFacing, newo);
+    PacketBroadcast::sendToSet(*this, managedPacket, true);
 }
-#else
-void Unit::setFacing(float newo)
-{
-    SetOrientation(newo);
-
-    WorldPacket data(SMSG_MONSTER_MOVE, 100);
-    data << GetNewGUID();
-    data << uint8_t(0);         // vehicle seat index
-    data << GetPositionX();
-    data << GetPositionY();
-    data << GetPositionZ();
-    data << Util::getMSTime();
-    data << uint8_t(4);         // set orientation
-    data << newo;
-    data << uint32_t(0x1000);   // move flags: run
-    data << uint32_t(0);        // movetime
-    data << uint32_t(1);        // 1 point
-    data << GetPositionX();
-    data << GetPositionY();
-    data << GetPositionZ();
-
-    sendMessageToSet(&data, true);
-}
-#endif
 
 void Unit::handleFall(MovementInfo const& movementInfo)
 {
@@ -2363,7 +2424,6 @@ void Unit::handleFall(MovementInfo const& movementInfo)
         {
             health_loss = getHealth();
         }
-#if VERSION_STRING > TBC
         else if ((falldistance >= 65))
         {
             if (isPlayer())
@@ -2375,7 +2435,6 @@ void Unit::handleFall(MovementInfo const& movementInfo)
                     0);
             }
         }
-#endif
 
         sendEnvironmentalDamageLogPacket(getGuid(), DAMAGE_FALL, health_loss);
         addSimpleEnvironmentalDamageBatchEvent(DAMAGE_FALL, health_loss);
@@ -2414,18 +2473,17 @@ void Unit::setSpeedRate(UnitSpeedType mtype, float rate, bool current)
 
     // Spline packets are for units controlled by AI. "Force speed change" (wrongly named opcodes) and "move set speed" packets are for units controlled by a player.
 
-    // Zyres: keep this as a reference to the old logic. On Cata SMSG_FORCE and MSG_MOVE opcodes where flipped.
-    static Opcodes const moveTypeToOpcode[MAX_SPEED_TYPE][3] =
-    {//   ->send to all players               ->send to player                        ->send to all but player
-        {SMSG_SPLINE_SET_WALK_SPEED,        SMSG_FORCE_WALK_SPEED_CHANGE,           MSG_MOVE_SET_WALK_SPEED         },
-        {SMSG_SPLINE_SET_RUN_SPEED,         SMSG_FORCE_RUN_SPEED_CHANGE,            MSG_MOVE_SET_RUN_SPEED          },
-        {SMSG_SPLINE_SET_RUN_BACK_SPEED,    SMSG_FORCE_RUN_BACK_SPEED_CHANGE,       MSG_MOVE_SET_RUN_BACK_SPEED     },
-        {SMSG_SPLINE_SET_SWIM_SPEED,        SMSG_FORCE_SWIM_SPEED_CHANGE,           MSG_MOVE_SET_SWIM_SPEED         },
-        {SMSG_SPLINE_SET_SWIM_BACK_SPEED,   SMSG_FORCE_SWIM_BACK_SPEED_CHANGE,      MSG_MOVE_SET_SWIM_BACK_SPEED    },
-        {SMSG_SPLINE_SET_TURN_RATE,         SMSG_FORCE_TURN_RATE_CHANGE,            MSG_MOVE_SET_TURN_RATE          },
-        {SMSG_SPLINE_SET_FLIGHT_SPEED,      SMSG_FORCE_FLIGHT_SPEED_CHANGE,         MSG_MOVE_SET_FLIGHT_SPEED       },
-        {SMSG_SPLINE_SET_FLIGHT_BACK_SPEED, SMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE,    MSG_MOVE_SET_FLIGHT_BACK_SPEED  },
-        {SMSG_SPLINE_SET_PITCH_RATE,        SMSG_FORCE_PITCH_RATE_CHANGE,           MSG_MOVE_SET_PITCH_RATE         },
+    static uint16_t const moveTypeToOpcode[MAX_SPEED_TYPE][3] =
+    {//   ->send to all players              ->send to player                     ->send to all but player
+        { SMSG_SPLINE_SET_WALK_SPEED,        SMSG_FORCE_WALK_SPEED_CHANGE,        MSG_MOVE_SET_WALK_SPEED        },
+        { SMSG_SPLINE_SET_RUN_SPEED,         SMSG_FORCE_RUN_SPEED_CHANGE,         MSG_MOVE_SET_RUN_SPEED         },
+        { SMSG_SPLINE_SET_RUN_BACK_SPEED,    SMSG_FORCE_RUN_BACK_SPEED_CHANGE,    MSG_MOVE_SET_RUN_BACK_SPEED    },
+        { SMSG_SPLINE_SET_SWIM_SPEED,        SMSG_FORCE_SWIM_SPEED_CHANGE,        MSG_MOVE_SET_SWIM_SPEED        },
+        { SMSG_SPLINE_SET_SWIM_BACK_SPEED,   SMSG_FORCE_SWIM_BACK_SPEED_CHANGE,   MSG_MOVE_SET_SWIM_BACK_SPEED   },
+        { SMSG_SPLINE_SET_TURN_RATE,         SMSG_FORCE_TURN_RATE_CHANGE,         MSG_MOVE_SET_TURN_RATE         },
+        { SMSG_SPLINE_SET_FLIGHT_SPEED,      SMSG_FORCE_FLIGHT_SPEED_CHANGE,      MSG_MOVE_SET_FLIGHT_SPEED      },
+        { SMSG_SPLINE_SET_FLIGHT_BACK_SPEED, SMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE, MSG_MOVE_SET_FLIGHT_BACK_SPEED },
+        { SMSG_SPLINE_SET_PITCH_RATE,        SMSG_FORCE_PITCH_RATE_CHANGE,        MSG_MOVE_SET_PITCH_RATE        },
     };
 
     if (auto* const plr = isPlayer() ? dynamic_cast<Player*>(this) : nullptr)
@@ -2445,54 +2503,24 @@ void Unit::setSpeedRate(UnitSpeedType mtype, float rate, bool current)
             player_mover = dynamic_cast<Player*>(this);
     }
 
+    MovementInfo mi = obj_movement_info;
+    mi.newSpeed = rate;
+    mi.guid = GetNewGUID();
+
     if (player_mover) // unit controlled by a player.
     {
-        switch (mtype)
-        {
-            case TYPE_WALK:
-                player_mover->sendPacket(MsgMoveSetWalkSpeed(GetNewGUID(), rate).serialise().get());
-                player_mover->sendMessageToSet(SmsgForceWalkSpeedChange(GetNewGUID(), rate, obj_movement_info).serialise().get(), false);
-                break;
-            case TYPE_RUN:
-                player_mover->sendPacket(MsgMoveSetRunSpeed(GetNewGUID(), rate).serialise().get());
-                player_mover->sendMessageToSet(SmsgForceRunSpeedChange(GetNewGUID(), rate, obj_movement_info).serialise().get(), false);
-                break;
-            case TYPE_RUN_BACK:
-                player_mover->sendPacket(MsgMoveSetRunBackSpeed(GetNewGUID(), rate).serialise().get());
-                player_mover->sendMessageToSet(SmsgForceRunBackSpeedChange(GetNewGUID(), rate, obj_movement_info).serialise().get(), false);
-                break;
-            case TYPE_SWIM:
-                player_mover->sendPacket(MsgMoveSetSwimSpeed(GetNewGUID(), rate).serialise().get());
-                player_mover->sendMessageToSet(SmsgForceSwimSpeedChange(GetNewGUID(), rate, obj_movement_info).serialise().get(), false);
-                break;
-            case TYPE_SWIM_BACK:
-                player_mover->sendPacket(MsgMoveSetSwimBackSpeed(GetNewGUID(), rate).serialise().get());
-                player_mover->sendMessageToSet(SmsgForceSwimBackSpeedChange(GetNewGUID(), rate, obj_movement_info).serialise().get(), false);
-                break;
-            case TYPE_TURN_RATE:
-                player_mover->sendPacket(MsgMoveSetTurnRate(GetNewGUID(), rate).serialise().get());
-                player_mover->sendMessageToSet(SmsgForceTurnRateChange(GetNewGUID(), rate, obj_movement_info).serialise().get(), false);
-                break;
-            case TYPE_FLY:
-                player_mover->sendPacket(MsgMoveSetFlightSpeed(GetNewGUID(), rate).serialise().get());
-                player_mover->sendMessageToSet(SmsgForceFlightSpeedChange(GetNewGUID(), rate, obj_movement_info).serialise().get(), false);
-                break;
-            case TYPE_FLY_BACK:
-                player_mover->sendPacket(MsgMoveSetFlightBackSpeed(GetNewGUID(), rate).serialise().get());
-                player_mover->sendMessageToSet(SmsgForceFlightBackSpeedChange(GetNewGUID(), rate, obj_movement_info).serialise().get(), false);
-                break;
-            case TYPE_PITCH_RATE:
-                player_mover->sendPacket(MsgMoveSetPitchRate(GetNewGUID(), rate).serialise().get());
-                player_mover->sendMessageToSet(SmsgForcePitchRateChange(GetNewGUID(), rate, obj_movement_info).serialise().get(), false);
-                break;
-            default:
-                break;
-        }
+        // note: do not send this packet to the player, otherwise you will stuck in an endless loop
+        MsgMovementInfo setPacket(moveTypeToOpcode[mtype][2], mi);
+        PacketBroadcast::sendToSet(*player_mover, setPacket, false);
+
+        MsgMovementInfo playerPacket(moveTypeToOpcode[mtype][1], mi);
+        player_mover->sendManagedPacket(playerPacket);
     }
     else // unit controlled by AI
     {
         // send notification to all clients
-        sendMessageToSet(SmsgSplineSetSpeed(GetNewGUID(), rate, moveTypeToOpcode[mtype][0]).serialise().get(), true);
+        MsgMovementInfo unitPacket(moveTypeToOpcode[mtype][0], mi);
+        PacketBroadcast::sendToSet(*this, unitPacket, true);
     }
 }
 
@@ -2640,7 +2668,7 @@ void Unit::setFeared(bool apply)
 
         Unit* caster = nullptr;
         if (const auto fearAura = getAuraWithAuraEffect(SPELL_AURA_MOD_FEAR))
-            caster = fearAura->GetUnitCaster();
+            caster = fearAura->getUnitCaster();
 
         if (caster == nullptr)
             caster = getAIInterface()->getCurrentTarget();
@@ -2705,7 +2733,7 @@ void Unit::setStunned(bool apply)
         // MOVEMENTFLAG_ROOT cannot be used in conjunction with MOVEMENTFLAG_MASK_MOVING (tested 3.3.5a)
         // this will freeze clients. That's why we remove MOVEMENTFLAG_MASK_MOVING before
         // setting MOVEMENTFLAG_ROOT
-        removeUnitMovementFlag(MOVEFLAG_MOVING_MASK);
+        removeUnitMovementFlag(movingMovementFlags());
         addUnitMovementFlag(MOVEFLAG_ROOTED);
         stopMoving();
 
@@ -2716,9 +2744,8 @@ void Unit::setStunned(bool apply)
         }
         else
         {
-            WorldPacket data(SMSG_SPLINE_MOVE_ROOT, 8);
-            data << 0;
-            sendMessageToSet(&data, true);
+            SmsgSplineMoveRoot managedPacket(GetNewGUID());
+            PacketBroadcast::sendToSet(*this, managedPacket, true);
         }
     }
     else
@@ -2739,9 +2766,8 @@ void Unit::setStunned(bool apply)
             }
             else
             {
-                WorldPacket data(SMSG_SPLINE_MOVE_UNROOT, 8);
-                data << GetNewGUID();
-                sendMessageToSet(&data, true);
+                SmsgSplineMoveUnroot managedPacket(GetNewGUID());
+                PacketBroadcast::sendToSet(*this, managedPacket, true);
             }
 
             removeUnitMovementFlag(MOVEFLAG_ROOTED);
@@ -2764,23 +2790,16 @@ void Unit::updateSplineMovement(uint32_t t_diff)
         {
             m_splineSyncTimer = 5000; // Retail value, do not change
 
-            ByteBuffer packedGuid;
-            packedGuid.appendPackGUID(getGuid());
-
-            WorldPacket data(SMSG_FLIGHT_SPLINE_SYNC, 4 + packedGuid.size());
-            MovementMgr::PacketBuilder::WriteSplineSync(*movespline, data);
-            data.append(packedGuid);
-            sendMessageToSet(&data, true);
+            SmsgFlightSplineSync managedPacket(movespline.get(), getGuid());
+            PacketBroadcast::sendToSet(*this, managedPacket, true);
         }
     }
 
     if (arrived)
     {
         disableSpline();
-#if VERSION_STRING >= WotLK
-        if (movespline->HasAnimation())
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && movespline->HasAnimation())
             setAnimationFlags(movespline->GetAnimationTier());
-#endif
     }
 
     updateSplinePosition();
@@ -2796,9 +2815,8 @@ void Unit::updateSplinePosition()
         pos.x = loc.x;
         pos.y = loc.y;
         pos.z = loc.z;
-        pos.o = normalizeOrientation(loc.orientation);
+        pos.o = LocationVector::normalizeOrientation(loc.orientation);
 
-#ifdef FT_VEHICLES
         if (TransportBase* vehicle = getVehicle())
         {
             vehicle->calculatePassengerPosition(loc.x, loc.y, loc.z, &loc.orientation);
@@ -2811,16 +2829,6 @@ void Unit::updateSplinePosition()
         {
             return;
         }
-#else
-        if (TransportBase* transport = GetTransport())
-        {
-            transport->calculatePassengerPosition(loc.x, loc.y, loc.z, &loc.orientation);
-        }
-        else
-        {
-            return;
-        }
-#endif
     }
 
     if (hasUnitStateFlag(UNIT_STATE_CANNOT_TURN))
@@ -2831,11 +2839,8 @@ void Unit::updateSplinePosition()
 
 void Unit::disableSpline()
 {
-#if VERSION_STRING >= Cata
-    getMovementInfo()->removeMovementFlag(MovementFlags(MOVEFLAG_MOVE_FORWARD));
-#else
-    getMovementInfo()->removeMovementFlag(MovementFlags(MOVEFLAG_SPLINE_FORWARD_ENABLED));
-#endif
+    // the spline flag is one of the clients before 4.x
+    getMovementInfo()->removeMovementFlag(MOVEFLAG_SPLINE_FORWARD_ENABLED);
 
     movespline->_Interrupt();
 }
@@ -2847,7 +2852,7 @@ bool Unit::isSplineEnabled() const
 
 void Unit::jumpTo(float speedXY, float speedZ, bool forward, Optional<LocationVector> dest)
 {
-    float angle = forward ? 0 : static_cast<float>(M_PI);
+    float angle = forward ? 0 : AscEmu::Math::PiF;
     if (dest)
         angle += getRelativeAngle(*dest);
 
@@ -2860,14 +2865,9 @@ void Unit::jumpTo(float speedXY, float speedZ, bool forward, Optional<LocationVe
         const float vcos = std::cos(angle + GetOrientation());
         const float vsin = std::sin(angle + GetOrientation());
 
-        WorldPacket data(SMSG_MOVE_KNOCK_BACK, (8 + 4 + 4 + 4 + 4 + 4));
-        data << GetNewGUID();
-        data << uint32_t(0);                                    // Sequence
-        data << vcos << vsin;
-        data << float(speedXY);                                 // Horizontal speed
-        data << float(-speedZ);                                 // Z Movement speed (vertical)
-
-        ToPlayer()->sendPacket(&data);
+        SmsgMoveKnockBack managedPacket(GetNewGUID(), uint32_t(0), vcos, vsin, float(speedXY), float(-speedZ));
+        if (const auto session = ToPlayer()->getSession())
+            session->sendManagedPacket(managedPacket);
     }
 }
 
@@ -2886,7 +2886,7 @@ void Unit::handleKnockback(Object* object, float horizontal, float vertical)
 
     float angle = calcRadAngle(object->GetPositionX(), object->GetPositionY(), GetPositionX(), GetPositionY());
     if (object == this)
-        angle = static_cast<float>(M_PI + GetOrientation());
+        angle = (AscEmu::Math::PiF + GetOrientation());
 
     float destx, desty, destz;
     if (GetPoint(angle, horizontal, destx, desty, destz, true))
@@ -2969,6 +2969,12 @@ void Unit::setControlled(bool apply, UnitStates state)
 
         applyControlStatesIfNeeded();
     }
+
+    if (IsInWorld() && isCreature() &&
+        (state == UNIT_STATE_STUNNED || state == UNIT_STATE_CONFUSED || state == UNIT_STATE_FLEEING))
+    {
+        getWorldMap()->queueUnitAwareness(this, UnitAwarenessSignal::ControlStateChanged);
+    }
 }
 
 void Unit::applyControlStatesIfNeeded()
@@ -2992,7 +2998,26 @@ void Unit::applyControlStatesIfNeeded()
 
 void Unit::playSpellVisual(uint32_t visual_id, uint32_t type)
 {
-    sendMessageToSet(SmsgPlaySpellVisual(getGuid(), visual_id, type).serialise().get(), true);
+    SmsgPlaySpellVisual sendPacket(getGuid(), visual_id, type);
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
+}
+
+void Unit::playSpellVisualTargeted(Unit* target, uint32_t visualId, float travelSpeed, bool speedAsTime/* = false*/, uint16_t missReason/* = 0*/, uint16_t reflectStatus/* = 0*/)
+{
+    if (target == nullptr || WoW::getServerExpansion() < WoW::Expansion::_Cata)
+        return;
+
+    SmsgPlaySpellVisualTargeted sendPacket(getGuid(), target->getGuid(), target->GetPosition(), visualId, travelSpeed, speedAsTime, missReason, reflectStatus);
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
+}
+
+void Unit::playSpellVisualTargeted(LocationVector const& targetPosition, uint32_t visualId, float travelSpeed, bool speedAsTime/* = false*/, float launchDelay/* = 0.0f*/)
+{
+    if (WoW::getServerExpansion() < WoW::Expansion::_Cata)
+        return;
+
+    SmsgPlaySpellVisualTargeted sendPacket(getGuid(), 0, targetPosition, visualId, travelSpeed, speedAsTime, 0, 0, launchDelay);
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
 }
 
 void Unit::applyDiminishingReturnTimer(uint32_t* duration, SpellInfo const* spell)
@@ -3065,9 +3090,9 @@ void Unit::removeDiminishingReturnTimer(SpellInfo const* spell)
     causing corruption on the diminishAura counter and locking the entire diminishing group.
     So it's better to check the active auras one by one*/
     m_diminishAuraCount[group] = 0;
-    for (uint16_t x = AuraSlots::NEGATIVE_SLOT_START; x < AuraSlots::NEGATIVE_SLOT_END; ++x)
+    for (const auto& aur : getNegativeAuraRange())
     {
-        if (const auto* aur = getAuraWithAuraSlot(x))
+        if (aur != nullptr)
         {
             aura_group = sSpellMgr.getDiminishingGroup(aur->getSpellInfo()->getId());
             if (aura_group == status)
@@ -3223,7 +3248,7 @@ void Unit::eventCastSpell(Unit* target, SpellInfo const* spellInfo)
     if (spellInfo != nullptr)
         castSpell(target, spellInfo, forcedBasePoints, true);
     else
-        sLogger.failure("Unit::eventCastSpell tried to cast invalid spell with no spellInfo (nullptr)");
+        sLogger.failure("Unit::eventCastSpell tried to cast invalid spell with no spellInfo (nullptr).");
 }
 
 SpellCastResult Unit::castSpell(uint64_t targetGuid, SpellInfo const* spellInfo, SpellForcedBasePoints forcedBasepoints, bool triggered)
@@ -3299,9 +3324,9 @@ SpellProc* Unit::addProcTriggerSpell(SpellInfo const* spellInfo, SpellInfo const
     if (spellProcHolder == nullptr)
     {
         if (originalSpellInfo != nullptr)
-            sLogger.failure("Unit::addProcTriggerSpell : Spell id {} tried to add a non-existent spell to Unit {} as SpellProc", originalSpellInfo->getId(), fmt::ptr(this));
+            sLogger.debugAuraEffect("Unit::addProcTriggerSpell : Spell id {} tried to add a non-existent spell to Unit {} as SpellProc", originalSpellInfo->getId(), fmt::ptr(this));
         else
-            sLogger.failure("Unit::addProcTriggerSpell : Something tried to add a non-existent spell to Unit {} as SpellProc", fmt::ptr(this));
+            sLogger.debugAuraEffect("Unit::addProcTriggerSpell : Something tried to add a non-existent spell to Unit {} as SpellProc", fmt::ptr(this));
         return nullptr;
     }
 
@@ -3347,144 +3372,127 @@ void Unit::clearProcCooldowns()
     }
 }
 
-float_t Unit::applySpellHealingBonus(SpellInfo const* spellInfo, int32_t baseHeal, float_t effectPctModifier/* = 1.0f*/, bool isPeriodic/* = false*/, Spell* castingSpell/* = nullptr*/, Aura* aur/* = nullptr*/)
+float_t Unit::applySpellHealingBonusDone(Unit* originalCaster, SpellInfo const* spellInfo, uint8_t effectIndex, int32_t baseHeal, bool multiplyBaseDmg/* = false*/, Spell* castingSpell/* = nullptr*/, AuraEffectModifier const* aurEff/* = nullptr*/)
 {
-    const auto floatHeal = static_cast<float_t>(baseHeal);
+    return applySpellHealingBonusDone(originalCaster, spellInfo, effectIndex, static_cast<float_t>(baseHeal), multiplyBaseDmg, castingSpell, aurEff);
+}
+
+float_t Unit::applySpellHealingBonusDone(Unit* originalCaster, SpellInfo const* spellInfo, uint8_t effectIndex, float_t floatHeal, bool multiplyBaseDmg/* = false*/, Spell* castingSpell/* = nullptr*/, AuraEffectModifier const* aurEff/* = nullptr*/)
+{
     if (spellInfo->getAttributesExC() & ATTRIBUTESEXC_NO_HEALING_BONUS)
         return floatHeal;
 
+    auto* const realCaster = originalCaster != nullptr ? originalCaster : this;
+
     // Check for correct class
-    if (isPlayer())
+    if (realCaster->isPlayer())
     {
-        switch (this->getClass())
+        switch (realCaster->getClass())
         {
-            case WARRIOR:
-#if VERSION_STRING != Classic
-            // Hunters in classic benefit from spell power
             case HUNTER:
-#endif
+                // Hunters in classic benefit from spell power
+                if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+                    break;
+                return floatHeal;
+            case WARRIOR:
             case ROGUE:
-#if VERSION_STRING >= WotLK
             case DEATHKNIGHT:
-#endif
                 return floatHeal;
             default:
                 break;
         }
     }
 
-    float_t bonusHeal = 0.0f, bonusAp = 0.0f;
+    float_t bonusHeal = 0.0f, bonusPctHeal = 0.0f;
+    // int32_t bonusFlatHeal = 0;
     const auto school = spellInfo->getFirstSchoolFromSchoolMask();
+    const auto effectPctModifier = aurEff != nullptr ? aurEff->getEffectPercentModifier() : 1.0f;
 
-    if (aur != nullptr)
-    {
-        bonusHeal = static_cast<float_t>(aur->getHealPowerBonus());
-        bonusAp = static_cast<float_t>(aur->getAttackPowerBonus());
-    }
-    else
-    {
-        bonusHeal = static_cast<float_t>(m_healDoneMod[school]);
-        bonusAp = static_cast<float_t>(getAttackPower());
-    }
+    const auto healPower = aurEff != nullptr ?
+        static_cast<float_t>(aurEff->getAura()->getHealPowerBonus()) :
+        static_cast<float_t>(realCaster->m_healDoneMod[school]);
 
     // Get spell coefficient value
-    if (bonusHeal > 0.0f)
+    auto healCoeff = spellInfo->getEffectSpellPowerCoefficient(effectIndex) * effectPctModifier;
+    realCaster->applySpellModifiers(SPELLMOD_PENALTY, &healCoeff, spellInfo, castingSpell, aurEff != nullptr ? aurEff->getAura() : nullptr);
+
+    // Apply general downranking penalty
+    // Level 20 penalty is already applied in DBC files for WotLK+
+    // and calculated for Classic and TBC in SpellMgr::setSpellCoefficient
+    // General downranking penalty only existed in late TBC and WotLK, in Cata spells lost their ranks
+    auto penalty = 1.0f;
+    if (WoW::isServerExpansionBetween(WoW::Expansion::_TBC, WoW::Expansion::_WotLK))
     {
-        if (!isPeriodic || spellInfo->isChanneled())
-        {
-            if (spellInfo->spell_coeff_direct > 0.0f)
-                bonusHeal *= spellInfo->spell_coeff_direct * effectPctModifier;
-            else
-                bonusHeal = 0.0f;
-        }
-        else
-        {
-            if (spellInfo->spell_coeff_overtime > 0.0f)
-                bonusHeal *= spellInfo->spell_coeff_overtime * effectPctModifier;
-            else
-                bonusHeal = 0.0f;
-        }
-
-        // Apply general downranking penalty
-        // Level 20 penalty is already applied in SpellMgr::setSpellCoefficient
-        // This method only existed in late TBC and WotLK, in Cata spells lost their ranks
-#if VERSION_STRING >= TBC
-#if VERSION_STRING <= WotLK
-        /*
-        If caster level is less than max caster level, then the penalty = 1.0.
-        If caster level is at or greater than max caster level, then the penalty = (22 + max level - caster level) / 20.
-        The penalty is capped at 0.
-        */
-        const auto maxLevel = spellInfo->getMaxLevel();
-        if (maxLevel != 0 && isPlayer())
-        {
-            float_t penalty = 1.0f;
-            if (maxLevel <= getLevel())
-                penalty = (22.0f + maxLevel - getLevel()) / 20.0f;
-
-            if (penalty > 1.0f)
-                penalty = 1.0f;
-            if (penalty < 0.0f)
-                penalty = 0.0f;
-
-            bonusHeal *= penalty;
-        }
-#endif
-#endif
+        if (realCaster->isPlayer())
+            penalty = realCaster->getSpellDownrankingPenalty(spellInfo->getMaxLevel());
     }
 
-    if (bonusAp > 0.0f)
+    bonusHeal += healPower * healCoeff * penalty;
+
+    // Get attack power bonus
+    if (const auto apCoeff = spellInfo->getAttackPowerCoefficient())
     {
-        // Get attack power bonus
-        if (isPeriodic || aur != nullptr)
-            bonusAp *= spellInfo->spell_ap_coeff_overtime * effectPctModifier;
-        else
-            bonusAp *= spellInfo->spell_ap_coeff_direct * effectPctModifier;
+        const auto attackPower = aurEff != nullptr ?
+            static_cast<float_t>(aurEff->getAura()->getAttackPowerBonus()) :
+            static_cast<float_t>(realCaster->getCalculatedAttackPower());
+
+        bonusHeal += attackPower * (apCoeff * effectPctModifier);
     }
 
-    applySpellModifiers(SPELLMOD_PENALTY, &bonusHeal, spellInfo, castingSpell, aur);
-    bonusHeal += bonusAp;
+    // Apply pct healing modifiers from caster
+    // but not necessarily from original caster
+    // e.g. Earth Shield in TBC does not gain bonus from Purification if casted on someone else
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        bonusPctHeal += 1.0f + m_healDonePctMod[school];
+    else
+        bonusPctHeal += 1.0f + realCaster->m_healDonePctMod[school];
 
-    if (isPeriodic && aur != nullptr)
-        bonusHeal *= aur->getStackCount();
+    // bonusHeal += bonusFlatHeal;
+    if (aurEff != nullptr && aurEff->isPeriodicEffect())
+        bonusHeal *= aurEff->getAura()->getStackCount();
 
-    float_t heal = floatHeal + std::max(0.0f, bonusHeal);
+    float_t heal = multiplyBaseDmg ?
+        floatHeal * std::max(0.0f, bonusHeal) :
+        floatHeal + std::max(0.0f, bonusHeal);
 
-    if (isPeriodic && aur != nullptr)
-        applySpellModifiers(SPELLMOD_PERIODIC_DAMAGE, &heal, spellInfo, nullptr, aur);
+    heal *= bonusPctHeal;
+
+    if (aurEff != nullptr && aurEff->isPeriodicEffect())
+        realCaster->applySpellModifiers(SPELLMOD_PERIODIC_DAMAGE, &heal, spellInfo, nullptr, aurEff->getAura());
     else if (castingSpell != nullptr)
-        applySpellModifiers(SPELLMOD_DAMAGE_DONE, &heal, spellInfo, castingSpell, nullptr);
-
-    // Apply pct healing modifiers
-    heal += heal * m_healDonePctMod[school];
+        realCaster->applySpellModifiers(SPELLMOD_DAMAGE_DONE, &heal, spellInfo, castingSpell, nullptr);
 
     return heal;
 }
 
-float_t Unit::applySpellDamageBonus(SpellInfo const* spellInfo, int32_t baseDmg, float_t effectPctModifier/* = 1.0f*/, bool isPeriodic/* = false*/, Spell* castingSpell/* = nullptr*/, Aura* aur/* = nullptr*/)
+float_t Unit::applySpellDamageBonusDone(Unit* originalCaster, Unit const* target, SpellInfo const* spellInfo, uint8_t effectIndex, int32_t baseDmg, bool multiplyBaseDmg/* = false*/, Spell* castingSpell/* = nullptr*/, AuraEffectModifier const* aurEff/* = nullptr*/)
 {
-    const auto floatDmg = static_cast<float_t>(baseDmg);
+    return applySpellDamageBonusDone(originalCaster, target, spellInfo, effectIndex, static_cast<float_t>(baseDmg), multiplyBaseDmg, castingSpell, aurEff);
+}
+
+float_t Unit::applySpellDamageBonusDone(Unit* originalCaster, Unit const* target, SpellInfo const* spellInfo, uint8_t effectIndex, float_t floatDmg, bool multiplyBaseDmg/* = false*/, Spell* castingSpell/* = nullptr*/, AuraEffectModifier const* aurEff/* = nullptr*/)
+{
     if (spellInfo->getAttributesExC() & ATTRIBUTESEXC_NO_DONE_BONUS)
         return floatDmg;
 
     if (spellInfo->custom_c_is_flags & SPELL_FLAG_IS_NOT_USING_DMG_BONUS)
         return floatDmg;
 
+    auto* const realCaster = originalCaster != nullptr ? originalCaster : this;
+
     // Check if class can benefit from spell power
     auto canBenefitFromSpellPower = true;
-    if (isPlayer())
+    if (realCaster->isPlayer())
     {
-        switch (this->getClass())
+        switch (realCaster->getClass())
         {
-            case WARRIOR:
-#if VERSION_STRING != Classic
-            // Hunters in classic benefit from spell power
             case HUNTER:
-#endif
+                // Hunters in classic benefit from spell power
+                canBenefitFromSpellPower = WoW::isServerExpansion(WoW::Expansion::_Vanilla);
+                break;
+            case WARRIOR:
             case ROGUE:
-#if VERSION_STRING >= WotLK
             case DEATHKNIGHT:
-#endif
                 canBenefitFromSpellPower = false;
                 break;
             default:
@@ -3492,233 +3500,294 @@ float_t Unit::applySpellDamageBonus(SpellInfo const* spellInfo, int32_t baseDmg,
         }
     }
 
-    float_t bonusDmg = 0.0f, bonusAp = 0.0f;
+    float_t bonusDmg = 0.0f, bonusPctDmg = 0.0f;
+    int32_t bonusFlatDmg = 0;
     const auto school = spellInfo->getFirstSchoolFromSchoolMask();
+    const auto effectPctModifier = aurEff != nullptr ? aurEff->getEffectPercentModifier() : 1.0f;
+
+    // Add creature type bonuses
+    if (const auto* victimCreature = target != nullptr ? target->ToCreature() : nullptr)
+    {
+        if (const auto* playerCaster = realCaster->ToPlayer())
+        {
+            const auto creatureType = victimCreature->GetCreatureProperties()->Type;
+            // Increase pct damage by creature type
+            bonusPctDmg += playerCaster->m_increaseDamageByTypePct[creatureType];
+            // Increase flat damage by creature type
+            if (aurEff != nullptr && aurEff->isPeriodicEffect())
+                bonusFlatDmg += playerCaster->m_increaseDamageByType[creatureType] / aurEff->getAura()->getPeriodicTickCountForEffect(aurEff->getEffectIndex());
+            else
+                bonusFlatDmg += playerCaster->m_increaseDamageByType[creatureType];
+        }
+    }
 
     if (canBenefitFromSpellPower)
     {
-        if (aur != nullptr)
-            bonusDmg = static_cast<float_t>(aur->getSpellPowerBonus());
-        else
-            bonusDmg = static_cast<float_t>(GetDamageDoneMod(school));
+        // Spell power
+        const auto spellPower = aurEff != nullptr ?
+            static_cast<float_t>(aurEff->getAura()->getSpellPowerBonus()) :
+            static_cast<float_t>(realCaster->GetDamageDoneMod(school));
 
         // Get spell coefficient value
-        if (bonusDmg > 0.0f)
+        auto spCoeff = spellInfo->getEffectSpellPowerCoefficient(effectIndex) * effectPctModifier;
+        realCaster->applySpellModifiers(SPELLMOD_PENALTY, &spCoeff, spellInfo, castingSpell, aurEff != nullptr ? aurEff->getAura() : nullptr);
+
+        // Apply general downranking penalty
+        // Level 20 penalty is already applied in DBC files for WotLK+
+        // and calculated for Classic and TBC in SpellMgr::setSpellCoefficient
+        // General downranking penalty only existed in late TBC and WotLK, in Cata spells lost their ranks
+        auto penalty = 1.0f;
+        if (WoW::isServerExpansionBetween(WoW::Expansion::_TBC, WoW::Expansion::_WotLK))
         {
-            if (!isPeriodic || spellInfo->isChanneled())
-            {
-                if (spellInfo->spell_coeff_direct > 0.0f)
-                    bonusDmg *= spellInfo->spell_coeff_direct * effectPctModifier;
-                else
-                    bonusDmg = 0.0f;
-            }
-            else
-            {
-                if (spellInfo->spell_coeff_overtime > 0.0f)
-                    bonusDmg *= spellInfo->spell_coeff_overtime * effectPctModifier;
-                else
-                    bonusDmg = 0.0f;
-            }
-
-            // Apply general downranking penalty
-            // Level 20 penalty is already applied in SpellMgr::setSpellCoefficient
-            // This method only existed in late TBC and WotLK, in Cata spells lost their ranks
-#if VERSION_STRING >= TBC
-#if VERSION_STRING <= WotLK
-            /*
-            If caster level is less than max caster level, then the penalty = 1.0.
-            If caster level is at or greater than max caster level, then the penalty = (22 + max level - caster level) / 20.
-            The penalty is capped at 0.
-            */
-            const auto maxLevel = spellInfo->getMaxLevel();
-            if (maxLevel != 0 && isPlayer())
-            {
-                float_t penalty = 1.0f;
-                if (maxLevel <= getLevel())
-                    penalty = (22.0f + maxLevel - getLevel()) / 20.0f;
-
-                if (penalty > 1.0f)
-                    penalty = 1.0f;
-                if (penalty < 0.0f)
-                    penalty = 0.0f;
-
-                bonusDmg *= penalty;
-            }
-#endif
-#endif
+            if (realCaster->isPlayer())
+                penalty = realCaster->getSpellDownrankingPenalty(spellInfo->getMaxLevel());
         }
 
-        applySpellModifiers(SPELLMOD_PENALTY, &bonusDmg, spellInfo, castingSpell, aur);
+        bonusDmg += spellPower * spCoeff * penalty;
     }
 
-    if (aur != nullptr)
-        bonusAp = static_cast<float_t>(aur->getAttackPowerBonus());
-    else
-        bonusAp = static_cast<float_t>(getAttackPower());
-
-    if (bonusAp > 0.0f)
+    // Get attack power bonus
+    if (const auto apCoeff = spellInfo->getAttackPowerCoefficient())
     {
-        // Get attack power bonus
-        if (isPeriodic || aur != nullptr)
-        {
-            if (spellInfo->spell_ap_coeff_overtime > 0.0f)
-                bonusAp *= spellInfo->spell_ap_coeff_overtime * effectPctModifier;
-            else
-                bonusAp = 0.0f;
-        }
-        else
-        {
-            if (spellInfo->spell_ap_coeff_direct > 0.0f)
-                bonusAp *= spellInfo->spell_ap_coeff_direct * effectPctModifier;
-            else
-                bonusAp = 0.0f;
-        }
+        const auto attackPower = aurEff != nullptr ?
+            static_cast<float_t>(aurEff->getAura()->getAttackPowerBonus()) :
+            static_cast<float_t>(realCaster->getCalculatedAttackPower());
+
+        bonusDmg += attackPower * (apCoeff * effectPctModifier);
     }
 
-    bonusDmg += bonusAp;
+    // Apply pct damage modifiers from caster
+    // but not necessarily from original caster
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        bonusPctDmg += GetDamageDonePctMod(school);
+    else
+        bonusPctDmg += realCaster->GetDamageDonePctMod(school);
 
-    if (isPeriodic && aur != nullptr)
-        bonusDmg *= aur->getStackCount();
+    bonusDmg += bonusFlatDmg;
+    if (aurEff != nullptr && aurEff->isPeriodicEffect())
+        bonusDmg *= aurEff->getAura()->getStackCount();
 
-    float_t dmg = floatDmg + std::max(0.0f, bonusDmg);
+    float_t dmg = multiplyBaseDmg ?
+        floatDmg * std::max(0.0f, bonusDmg) :
+        floatDmg + std::max(0.0f, bonusDmg);
 
-    if (isPeriodic && aur != nullptr)
-        applySpellModifiers(SPELLMOD_PERIODIC_DAMAGE, &dmg, spellInfo, nullptr, aur);
+    dmg *= bonusPctDmg;
+
+    if (aurEff != nullptr && aurEff->isPeriodicEffect())
+        realCaster->applySpellModifiers(SPELLMOD_PERIODIC_DAMAGE, &dmg, spellInfo, nullptr, aurEff->getAura());
     else if (castingSpell != nullptr)
-        applySpellModifiers(SPELLMOD_DAMAGE_DONE, &dmg, spellInfo, castingSpell, nullptr);
-
-    // Apply pct damage modifiers
-    dmg *= GetDamageDonePctMod(school);
+        realCaster->applySpellModifiers(SPELLMOD_DAMAGE_DONE, &dmg, spellInfo, castingSpell, nullptr);
 
     return dmg;
 }
 
-float_t Unit::getCriticalChanceForDamageSpell(Spell* spell, Aura* aura, Unit* target)
+float_t Unit::applySpellHealingBonusTaken(SpellInfo const* spellInfo, int32_t heal, AuraEffectModifier const* aurEff/* = nullptr*/) const
 {
-    if (spell == nullptr && aura == nullptr)
+    return applySpellHealingBonusTaken(spellInfo, static_cast<float_t>(heal), aurEff);
+}
+
+float_t Unit::applySpellHealingBonusTaken(SpellInfo const* spellInfo, float_t heal, AuraEffectModifier const* aurEff/* = nullptr*/) const
+{
+    if (spellInfo == nullptr)
+        return heal;
+
+    const auto school = spellInfo->getFirstSchoolFromSchoolMask();
+
+    // Calculate healing reduction
+    float_t flatHealingTaken = 0.0f;
+    if (aurEff != nullptr && aurEff->isPeriodicEffect())
+        flatHealingTaken = static_cast<float_t>(m_healTakenMod[school] / aurEff->getAura()->getPeriodicTickCountForEffect(aurEff->getEffectIndex()));
+    else
+        flatHealingTaken += static_cast<float_t>(m_healTakenMod[school]);
+
+    float_t pctHealingTaken = 1.0f;
+    pctHealingTaken += m_healTakenPctMod[school];
+
+    heal = (heal + flatHealingTaken) * pctHealingTaken;
+    return std::max(0.0f, heal);
+}
+
+float_t Unit::applySpellDamageBonusTaken(SpellInfo const* spellInfo, int32_t damage, AuraEffectModifier const* aurEff/* = nullptr*/) const
+{
+    return applySpellDamageBonusTaken(spellInfo, static_cast<float_t>(damage), aurEff);
+}
+
+float_t Unit::applySpellDamageBonusTaken(SpellInfo const* spellInfo, float_t damage, AuraEffectModifier const* aurEff/* = nullptr*/) const
+{
+    if (spellInfo == nullptr)
+        return damage;
+
+    const auto school = spellInfo->getFirstSchoolFromSchoolMask();
+
+    // Calculate damage reduction
+    float_t flatDamageTaken = 0.0f;
+    if (aurEff != nullptr && aurEff->isPeriodicEffect())
+        flatDamageTaken += static_cast<float_t>(m_damageTakenMod[school] / aurEff->getAura()->getPeriodicTickCountForEffect(aurEff->getEffectIndex()));
+    else
+        flatDamageTaken += static_cast<float_t>(m_damageTakenMod[school]);
+
+    float_t pctDamageTaken = 1.0f;
+    pctDamageTaken += m_damageTakenPctMod[school];
+    pctDamageTaken += m_modDamageTakenByMechPct[spellInfo->getMechanicsType()];
+
+    damage = (damage + flatDamageTaken) * pctDamageTaken;
+    return std::max(0.0f, damage);
+}
+
+float_t Unit::getSpellDownrankingPenalty(uint32_t spellMaxLevel) const
+{
+    float_t penalty = 1.0f;
+    if (spellMaxLevel == 0)
+        return penalty;
+
+    /*
+    If caster level is less than max caster level, then the penalty = 1.0.
+    If caster level is at or greater than max caster level, then the penalty = (22 + max level - caster level) / 20.
+    The penalty is capped at 0.
+    */
+    if (spellMaxLevel <= getLevel())
+        penalty = (22.0f + spellMaxLevel - getLevel()) / 20.0f;
+
+    if (penalty > 1.0f)
+        penalty = 1.0f;
+    if (penalty < 0.0f)
+        penalty = 0.0f;
+
+    return penalty;
+}
+
+float_t Unit::getSpellCriticalChanceDone(SpellInfo const* spellInfo, Spell* spell, Aura* aura)
+{
+    if (spellInfo == nullptr || (spell == nullptr && aura == nullptr))
         return 0.0f;
 
-    SpellInfo const* spellInfo = nullptr;
-    if (spell != nullptr)
-        spellInfo = spell->getSpellInfo();
-    else
-        spellInfo = aura->getSpellInfo();
+    // Pure creatures cannot crit with any spell
+    if (!hasUnitFlags(UNIT_FLAG_PVP_ATTACKABLE))
+        return 0.0f;
 
-    ///\ todo: this is mostly copied from legacy method, needs rewrite later
     float_t critChance = 0.0f;
-    const auto school = spellInfo->getFirstSchoolFromSchoolMask();
-    PlayerCombatRating resilienceType = CR_WEAPON_SKILL;
 
-    if (spellInfo->getDmgClass() == SPELL_DMG_TYPE_RANGED)
+    if (spellInfo->getDmgClass() == SPELL_DMG_TYPE_RANGED ||
+        spellInfo->getAttributesExC() & ATTRIBUTESEXC_PLAYER_RANGED_SPELLS)
     {
-        if (isPlayer())
-        {
-            critChance = dynamic_cast<Player const*>(this)->getRangedCritPercentage();
-            if (target->isPlayer())
-                critChance += dynamic_cast<Player*>(target)->getResistRCrit();
-
-            critChance += static_cast<float_t>(target->m_attackerCritChanceMod[school]);
-        }
+        // TODO: pet/summon crit chance
+        // use static value for now
+        if (const auto* thisPlayer = ToPlayer())
+            critChance = thisPlayer->getRangedCritPercentage();
         else
-        {
-            // static value for mobs.. not blizzlike, but an unfinished formula is not fatal :)
             critChance = 5.0f;
-        }
-
-        if (target->isPlayer())
-#if VERSION_STRING >= Cata
-            resilienceType = CR_RESILIENCE_PLAYER_DAMAGE_TAKEN;
-#else
-            resilienceType = CR_CRIT_TAKEN_RANGED;
-#endif
     }
     else if (spellInfo->getDmgClass() == SPELL_DMG_TYPE_MELEE)
     {
-        // Same shit with the melee spells, such as Judgment/Seal of Command
-        if (isPlayer())
-            critChance = dynamic_cast<Player const*>(this)->getMeleeCritPercentage();
-
-        if (target->isPlayer())
-        {
-            //this could be ability but in that case we overwrite the value
-            critChance += dynamic_cast<Player*>(target)->getResistMCrit();
-#if VERSION_STRING >= Cata
-            resilienceType = CR_RESILIENCE_CRIT_TAKEN;
-#else
-            resilienceType = CR_CRIT_TAKEN_MELEE;
-#endif
-        }
-
-        // Victim's (!) crit chance mod for physical attacks?
-        critChance += static_cast<float_t>(target->m_attackerCritChanceMod[0]);
+        // TODO: pet/summon crit chance
+        // use static value for now
+        if (const auto* thisPlayer = ToPlayer())
+            critChance = thisPlayer->getMeleeCritPercentage();
+        else
+            critChance = 5.0f;
     }
     else
     {
-        critChance = m_spellCritPercentage + m_spellCritChanceSchool[school];
+        critChance = m_spellCritPercentage;
 
-        critChance += static_cast<float_t>(target->m_attackerCritChanceMod[school]);
-
-        //\todo Zyres: is tis relly the way this should work?
-        if (isPlayer() && (target->m_rootCounter - target->m_stunned))
-            critChance += static_cast<float_t>(dynamic_cast<Player const*>(this)->m_rootedCritChanceBonus);
-
-        if (target->isPlayer())
-            resilienceType = CR_CRIT_TAKEN_SPELL;
+        if (hasAuraWithAuraEffect(SPELL_AURA_MOD_SPELL_CRIT_CHANCE_SCHOOL))
+        {
+            // Get highest crit chance for given spell school mask
+            // e.g. Frostfire Bolt uses either fire or frost crit chance
+            // Based on which one is higher
+            std::optional<float_t> schoolCritChance = std::nullopt;
+            for (uint8_t school = SCHOOL_NORMAL; school < TOTAL_SPELL_SCHOOLS; ++school)
+            {
+                const uint8_t schoolMask = 1 << school;
+                if (spellInfo->getSchoolMask() & schoolMask)
+                {
+                    const auto tmpCritChance = getTotalFloatDamageForAuraEffectByMiscValueSchoolMask(SPELL_AURA_MOD_SPELL_CRIT_CHANCE_SCHOOL, schoolMask);
+                    if (!schoolCritChance.has_value() || tmpCritChance > schoolCritChance.value_or(0.0f))
+                        schoolCritChance = tmpCritChance;
+                }
+            }
+            critChance += schoolCritChance.value_or(0.0f);
+        }
     }
 
     applySpellModifiers(SPELLMOD_CRITICAL, &critChance, spellInfo, spell, aura);
 
-    if (resilienceType != CR_WEAPON_SKILL)
-        critChance -= dynamic_cast<Player*>(target)->calcRating(resilienceType);
-
-    if (critChance < 0.0f)
-        critChance = 0.0f;
-    if (critChance > 95.0f)
-        critChance = 95.0f;
+    // Verify limits
+    critChance = std::max(critChance, 0.0f);
+    critChance = std::min(critChance, 95.0f);
 
     return critChance;
 }
 
-float_t Unit::getCriticalChanceForHealSpell(Spell* spell, Aura* aura, Unit* /*target*/)
+float_t Unit::getSpellCriticalChanceTaken(SpellInfo const* spellInfo, Unit const* caster, float_t critChance/* = 0.0f*/)
 {
-    if (spell == nullptr && aura == nullptr)
-        return 0.0f;
+    if (spellInfo == nullptr || caster == nullptr)
+        return critChance;
 
-    SpellInfo const* spellInfo = nullptr;
-    if (spell != nullptr)
-        spellInfo = spell->getSpellInfo();
+    auto* const thisPlayer = ToPlayer();
+    std::optional<PlayerCombatRating> resilienceType = std::nullopt;
+    uint32_t critSchoolMask = SCHOOL_MASK_NORMAL;
+
+    if (spellInfo->getDmgClass() == SPELL_DMG_TYPE_RANGED ||
+        spellInfo->getAttributesExC() & ATTRIBUTESEXC_PLAYER_RANGED_SPELLS)
+    {
+        critChance += getTotalFloatDamageForAuraEffect(SPELL_AURA_DECREASE_ATTACKER_CHANGE_TO_CRIT_RANGED);
+        resilienceType = CR_CRIT_TAKEN_RANGED;
+        critSchoolMask = spellInfo->getSchoolMask();
+    }
+    else if (spellInfo->getDmgClass() == SPELL_DMG_TYPE_MELEE)
+    {
+        critChance += getTotalFloatDamageForAuraEffect(SPELL_AURA_DECREASE_ATTACKER_CHANGE_TO_CRIT_MELEE);
+        resilienceType = CR_CRIT_TAKEN_MELEE;
+        critSchoolMask = SCHOOL_MASK_NORMAL;
+    }
     else
-        spellInfo = aura->getSpellInfo();
+    {
+        // Mage - Shatter crit calculated at spell launch
+        // Patch 7.0: "Due to the importance of Shatter, Frost Mage damage will be calculated on impact, rather than on finishing the cast"
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Legion))
+        {
+            if (const auto* casterPlayer = caster->ToPlayer(); casterPlayer != nullptr && (m_rootCounter - m_stunned))
+                critChance += static_cast<float_t>(casterPlayer->m_rootedCritChanceBonus);
+        }
 
-    const auto school = spellInfo->getFirstSchoolFromSchoolMask();
+        resilienceType = CR_CRIT_TAKEN_SPELL;
+        critSchoolMask = spellInfo->getSchoolMask();
+    }
 
-    float_t critChance = m_spellCritPercentage + m_spellCritChanceSchool[school];
-    applySpellModifiers(SPELLMOD_CRITICAL, &critChance, spellInfo, spell, aura);
+    critChance += getTotalFloatDamageForAuraEffect(SPELL_AURA_REDUCE_ATTACKER_CRICTICAL_HIT_CHANCE_PCT);
 
-    if (critChance < 0.0f)
-        critChance = 0.0f;
-    if (critChance > 95.0f)
-        critChance = 95.0f;
+    if (hasAuraWithAuraEffect(SPELL_AURA_INCREASE_ATTACKER_SPELL_CRIT))
+    {
+        // Get highest crit chance for given spell school mask
+        // e.g. Frostfire Bolt uses either fire or frost crit chance
+        // Based on which one is higher
+        std::optional<float_t> schoolCritChance = std::nullopt;
+        for (uint8_t school = SCHOOL_NORMAL; school < TOTAL_SPELL_SCHOOLS; ++school)
+        {
+            const uint8_t schoolMask = 1 << school;
+            if (critSchoolMask & schoolMask)
+            {
+                const auto tmpCritChance = getTotalFloatDamageForAuraEffectByMiscValueSchoolMask(SPELL_AURA_INCREASE_ATTACKER_SPELL_CRIT, schoolMask);
+                if (!schoolCritChance.has_value() || tmpCritChance > schoolCritChance.value_or(0.0f))
+                    schoolCritChance = tmpCritChance;
+            }
+        }
+        critChance += schoolCritChance.value_or(0.0f);
+    }
+
+    // Resilience reduces chance to be critically hit in TBC - Wotlk
+    if (WoW::isServerExpansionBetween(WoW::Expansion::_TBC, WoW::Expansion::_WotLK))
+    {
+        if (resilienceType.has_value() && thisPlayer != nullptr)
+            critChance -= thisPlayer->calcRating(resilienceType.value());
+    }
+
+    // Verify limits
+    critChance = std::max(critChance, 0.0f);
+    critChance = std::min(critChance, 95.0f);
 
     return critChance;
-}
-
-bool Unit::isCriticalDamageForSpell(Object* target, Spell* spell)
-{
-    // Spell cannot crit against gameobjects or items
-    if (!target->isCreatureOrPlayer())
-        return false;
-
-    return Util::checkChance(getCriticalChanceForDamageSpell(spell, nullptr, dynamic_cast<Unit*>(target)));
-}
-
-bool Unit::isCriticalHealForSpell(Object* target, Spell* spell)
-{
-    // Spell cannot crit against gameobjects or items
-    if (!target->isCreatureOrPlayer())
-        return false;
-
-    return Util::checkChance(getCriticalChanceForHealSpell(spell, nullptr, dynamic_cast<Unit*>(target)));
 }
 
 float_t Unit::getCriticalDamageBonusForSpell(float_t damage, Unit* target, Spell* spell, Aura* aura)
@@ -3745,11 +3814,8 @@ float_t Unit::getCriticalDamageBonusForSpell(float_t damage, Unit* target, Spell
     // todo: move this elsewhere and correct it to work on all versions
     if (target != nullptr && target->isPlayer())
     {
-#if VERSION_STRING >= Cata
-        float_t dmgReductionPct = 2.0f * dynamic_cast<Player*>(target)->calcRating(CR_RESILIENCE_CRIT_TAKEN) / 100.0f;
-#else
+        // the same rating slot holds the resilience rating in 4.x+
         float_t dmgReductionPct = 2.0f * static_cast<Player*>(target)->calcRating(CR_CRIT_TAKEN_MELEE) / 100.0f;
-#endif
         if (dmgReductionPct > 1.0f)
             dmgReductionPct = 1.0f;
 
@@ -3787,37 +3853,14 @@ void Unit::sendSpellNonMeleeDamageLog(Object* caster, Object* target, SpellInfo 
 
     // Classic does not use school mask
     uint32_t school = 0;
-#if VERSION_STRING == Classic
-    school = spellInfo->getFirstSchoolFromSchoolMask();
-#else
-    school = spellInfo->getSchoolMask();
-#endif
-
-    WorldPacket data(SMSG_SPELLNONMELEEDAMAGELOG, 48);
-
-    data << target->GetNewGUID();
-    data << caster->GetNewGUID();
-    data << uint32_t(spellInfo->getId());
-    data << uint32_t(damage);
-#if VERSION_STRING >= WotLK
-    data << uint32_t(overKill);
-#endif
-    data << uint8_t(school);
-    data << uint32_t(absorbedDamage);
-    data << uint32_t(resistedDamage);
-    data << uint8_t(isPeriodicDamage);
-    data << uint8_t(0); // unk
-    data << uint32_t(blockedDamage);
-
-    // Some sort of hit info, other values need more research
-    if (isCriticalHit)
-        data << uint32_t(0x2);
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        school = spellInfo->getFirstSchoolFromSchoolMask();
     else
-        data << uint32_t(0);
+        school = spellInfo->getSchoolMask();
 
-    data << uint8_t(0); // debug mode boolean
-
-    target->sendMessageToSet(&data, true);
+    SmsgSpellnonmeleedamagelog managedPacket(target->GetNewGUID(), caster->GetNewGUID(), uint32_t(spellInfo->getId()), uint32_t(damage),
+        uint32_t(overKill), uint8_t(school), uint32_t(absorbedDamage), uint32_t(resistedDamage), isPeriodicDamage, uint32_t(blockedDamage), isCriticalHit);
+    PacketBroadcast::sendToSet(*target, managedPacket, true);
 }
 
 void Unit::sendSpellHealLog(Object* caster, Object* target, uint32_t spellId, uint32_t healAmount, bool isCritical, uint32_t overHeal, uint32_t absorbedHeal)
@@ -3825,139 +3868,25 @@ void Unit::sendSpellHealLog(Object* caster, Object* target, uint32_t spellId, ui
     if (caster == nullptr || target == nullptr)
         return;
 
-    target->sendMessageToSet(SmsgSpellHealLog(target->GetNewGUID(), caster->GetNewGUID(), spellId, healAmount, overHeal, absorbedHeal, isCritical).serialise().get(), true);
+    SmsgSpellHealLog sendPacket(target->GetNewGUID(), caster->GetNewGUID(), spellId, healAmount, overHeal, absorbedHeal, isCritical);
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
 }
 
 void Unit::sendSpellOrDamageImmune(uint64_t casterGuid, Unit* target, uint32_t spellId)
 {
-    target->sendMessageToSet(SmsgSpellOrDamageImmune(casterGuid, target->getGuid(), spellId).serialise().get(), true);
+    SmsgSpellOrDamageImmune sendPacket(casterGuid, target->getGuid(), spellId);
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
 }
 
-#if VERSION_STRING > TBC
-void Unit::sendAttackerStateUpdate(const WoWGuid& attackerGuid, const WoWGuid& victimGuid, HitStatus hitStatus, uint32_t damage, [[maybe_unused]]uint32_t overKill, DamageInfo damageInfo, uint32_t absorbedDamage, VisualState visualState, uint32_t blockedDamage, [[maybe_unused]]uint32_t rageGain)
+void Unit::sendAttackerStateUpdate(const WoWGuid& attackerGuid, const WoWGuid& victimGuid, HitStatus hitStatus, uint32_t damage, uint32_t overKill, DamageInfo damageInfo, uint32_t absorbedDamage, VisualState visualState, uint32_t blockedDamage, uint32_t rageGain)
 {
-#if VERSION_STRING < WotLK
-    const size_t size = 106;
-#else
-    const size_t size = 114;
-#endif
-    WorldPacket data(SMSG_ATTACKERSTATEUPDATE, size);
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        sLogger.debugOpcode("Status {}, damage {}", toLegacyHitStatus(hitStatus), damage);
 
-    // School type in classic, school mask in tbc+
-    uint32_t school = 0;
-#if VERSION_STRING == Classic
-    school = damageInfo.getSchoolTypeFromMask();
-#else
-    school = damageInfo.schoolMask;
-#endif
-
-    data << uint32_t(hitStatus);
-    data << attackerGuid;
-    data << victimGuid;
-
-    data << uint32_t(damage);                                   // real damage
-#if VERSION_STRING >= WotLK
-    data << uint32_t(overKill);
-#endif
-    data << uint8_t(1);                                         // damage counter
-
-    data << uint32_t(school);                                   // damage school
-    data << float(1.0f);                                        // some sort of damage coefficient
-    data << uint32_t(damage);                                   // full damage in int
-
-    if (hitStatus & HITSTATUS_ABSORBED)
-        data << uint32_t(absorbedDamage);
-
-    if (hitStatus & HITSTATUS_RESIST)
-        data << uint32_t(damageInfo.resistedDamage);
-
-    data << uint8_t(visualState);
-    data << uint32_t(0);                                        // unk, can be 0, 1000 or -1
-    data << uint32_t(0);                                        // unk, probably GetMeleeSpell
-
-    if (hitStatus & HITSTATUS_BLOCK)
-        data << uint32_t(blockedDamage);
-
-#if VERSION_STRING >= WotLK
-    if (hitStatus & HITSTATUS_RAGE_GAIN)
-        data << uint32_t(rageGain);
-#endif
-
-    if (hitStatus & HITSTATUS_UNK_00)                           // debug information
-    {
-        data << uint32_t(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-
-        data << float(0);                                       // Found in loop
-        data << float(0);                                       // Found in loop
-        data << uint32_t(0);
-    }
-
-    sendMessageToSet(&data, true);
+    SmsgAttackerstateupdate managedPacket(attackerGuid, victimGuid, hitStatus, damage, overKill,
+        damageInfo, absorbedDamage, visualState, blockedDamage, rageGain);
+    PacketBroadcast::sendToSet(*this, managedPacket, true);
 }
-#else // Classic
-void Unit::sendAttackerStateUpdate(const WoWGuid& attackerGuid, const WoWGuid& victimGuid, HitStatus hitStatus, uint32_t damage, [[maybe_unused]] uint32_t overKill, DamageInfo damageInfo, uint32_t absorbedDamage, VisualState visualState, uint32_t blockedDamage, [[maybe_unused]] uint32_t rageGain)
-{
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Status {}, damage {}", uint32_t(hitStatus), damage);
-
-    WorldPacket data(SMSG_ATTACKERSTATEUPDATE, (4 + 8 + 8 + 4) + 1 + (1 * (4 + 4 + 4 + 4 + 4)) + (4 + 4 + 4 + 4));
-
-    // School type in classic, school mask in tbc+
-    uint32_t school;
-#if VERSION_STRING == Classic
-    school = damageInfo.getSchoolTypeFromMask();
-#else
-    school = damageInfo.schoolMask;
-#endif
-
-    data << uint32_t(hitStatus);
-    data << attackerGuid;
-    data << victimGuid;
-    data << uint32_t(damage);                                   // real damage
-
-    data << uint8_t(1);                                         // damage counter
-
-    data << uint32_t(school);       // damage school
-    data << float(damageInfo.fullDamage);
-    data << uint32_t(damageInfo.fullDamage);
-    data << uint32_t(absorbedDamage);
-    data << int32_t(damageInfo.resistedDamage);
-
-    data << uint32_t(visualState);
-    data << uint32_t(0);
-    data << uint32_t(0);
-
-    data << uint32_t(blockedDamage);
-
-    if (hitStatus & HITSTATUS_UNK_00)
-    {
-        data << uint32_t(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        data << float(0);
-        for (uint8_t i = 0; i < 5; ++i)
-        {
-            data << float(0);
-            data << float(0);
-        }
-        data << uint32_t(0);
-    }
-
-    sendMessageToSet(&data, true);
-}
-#endif
 
 void Unit::addSpellModifier(AuraEffectModifier const* aurEff, bool apply)
 {
@@ -3967,9 +3896,9 @@ void Unit::addSpellModifier(AuraEffectModifier const* aurEff, bool apply)
     const auto aur = aurEff->getAura();
     if (isPlayer())
     {
-#if VERSION_STRING >= Cata
+        // 4.x+ sends all groups in one packet
+        const bool onePacket = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata);
         std::vector<std::pair<uint8_t, float>> modValues;
-#endif
         const auto isPct = aurEff->getAuraEffectType() == SPELL_AURA_ADD_PCT_MODIFIER;
         uint8_t groupNum = 0, intBit = 0;
         for (uint8_t bit = 0; bit < SPELL_GROUPS; ++bit, ++intBit)
@@ -3993,18 +3922,15 @@ void Unit::addSpellModifier(AuraEffectModifier const* aurEff, bool apply)
                 }
                 totalMod += apply ? aurEff->getEffectDamage() : -aurEff->getEffectDamage();
 
-#if VERSION_STRING < Cata
-                static_cast<Player*>(this)->sendSpellModifierPacket(bit, static_cast<uint8_t>(aurEff->getEffectMiscValue()), totalMod, isPct);
-#else
-                modValues.push_back(std::make_pair(bit, static_cast<float>(totalMod)));
-#endif
+                if (onePacket)
+                    modValues.push_back(std::make_pair(bit, static_cast<float>(totalMod)));
+                else
+                    static_cast<Player*>(this)->sendSpellModifierPacket(bit, static_cast<uint8_t>(aurEff->getEffectMiscValue()), totalMod, isPct);
             }
         }
 
-#if VERSION_STRING >= Cata
-        dynamic_cast<Player*>(this)->sendSpellModifierPacket(static_cast<uint8_t>(aurEff->getEffectMiscValue()), modValues, isPct);
-        modValues.clear();
-#endif
+        if (onePacket)
+            dynamic_cast<Player*>(this)->sendSpellModifierPacket(static_cast<uint8_t>(aurEff->getEffectMiscValue()), modValues, isPct);
     }
 
     if (apply)
@@ -4024,9 +3950,9 @@ template <typename T> void Unit::applySpellModifiers(SpellModifierType modType, 
     if (totalPct != 100 || totalFlat != 0)
         *value = static_cast<T>((*value + totalFlat) * std::max(0, totalPct) / 100);
 }
-template void Unit::applySpellModifiers<int32_t>(SpellModifierType modType, int32_t* value, SpellInfo const* spellInfo, Spell* castingSpell, Aura* castingAura);
-template void Unit::applySpellModifiers<uint32_t>(SpellModifierType modType, uint32_t* value, SpellInfo const* spellInfo, Spell* castingSpell, Aura* castingAura);
-template void Unit::applySpellModifiers<float_t>(SpellModifierType modType, float_t* value, SpellInfo const* spellInfo, Spell* castingSpell, Aura* castingAura);
+template SERVER_DECL void Unit::applySpellModifiers<int32_t>(SpellModifierType modType, int32_t* value, SpellInfo const* spellInfo, Spell* castingSpell, Aura* castingAura);
+template SERVER_DECL void Unit::applySpellModifiers<uint32_t>(SpellModifierType modType, uint32_t* value, SpellInfo const* spellInfo, Spell* castingSpell, Aura* castingAura);
+template SERVER_DECL void Unit::applySpellModifiers<float_t>(SpellModifierType modType, float_t* value, SpellInfo const* spellInfo, Spell* castingSpell, Aura* castingAura);
 
 template <typename T> void Unit::getTotalSpellModifiers(SpellModifierType modType, T baseValue, int32_t* flatMod, int32_t* pctMod, SpellInfo const* spellInfo, Spell* castingSpell/* = nullptr*/, Aura* castingAura/* = nullptr*/, bool checkOnly/* = false*/)
 {
@@ -4102,6 +4028,24 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
         return;
     }
 
+    auto* const caster = auraHolder->getUnitCaster();
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        // Check aura apply immunity (aur eff 267)
+        if (auraHolder->isNegative() && caster != nullptr && caster->isHostileTo(this))
+        {
+            for (const auto& aurEff : m_auraEffectList[SPELL_AURA_IMMUNE_NEGATIVE_AURA_SCHOOL_AND_CANCEL_AURA_WHEN_ABSORBED])
+            {
+                if (aurEff->getEffectMiscValue() & auraHolder->getSpellInfo()->getSchoolMask())
+                {
+                    caster->sendSpellOrDamageImmune(auraHolder->getCasterGuid(), this, auraHolder->getSpellId());
+                    return;
+                }
+            }
+        }
+    }
+
     // Check if aura has effects
     if (auraHolder->getAppliedEffectCount() == 0)
     {
@@ -4126,7 +4070,6 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
     {
         uint64_t previousTargetGuid = 0;
 
-        const auto caster = auraHolder->GetUnitCaster();
         if (caster != nullptr)
         {
             previousTargetGuid = caster->getSingleTargetGuidForAura(auraHolder->getSpellId());
@@ -4136,7 +4079,7 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
             {
                 const auto previousTarget = getWorldMapUnit(previousTargetGuid);
                 if (previousTarget != nullptr)
-                    previousTarget->removeAllAurasByIdForGuid(auraHolder->getSpellId(), caster->getGuid());
+                    previousTarget->removeAllAurasById(auraHolder->getSpellId(), caster->getGuid());
             }
         }
     }
@@ -4144,24 +4087,19 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
     const auto spellInfo = auraHolder->getSpellInfo();
     uint16_t auraSlot = 0xFFFF;
 
-    if (!auraHolder->IsPassive())
+    // Add also passive area auras to positive/negative slots
+    if (auraHolder->isAreaAura() || !auraHolder->isPassive())
     {
-        uint16_t startLimit = 0, endLimit = 0;
+        std::pair<uint16_t, uint16_t> auraSlots;
         if (auraHolder->isNegative())
-        {
-            startLimit = AuraSlots::NEGATIVE_SLOT_START;
-            endLimit = AuraSlots::NEGATIVE_SLOT_END;
-        }
+            auraSlots = { AuraSlots::getNegativeSlotStart(), AuraSlots::getNegativeSlotEnd()};
         else
-        {
-            startLimit = AuraSlots::POSITIVE_SLOT_START;
-            endLimit = AuraSlots::POSITIVE_SLOT_END;
-        }
+            auraSlots = { AuraSlots::getPositiveSlotStart(), AuraSlots::getPositiveSlotEnd()};
 
         auto deleteAur = false;
 
         // Find available slot for new aura
-        for (auto i = startLimit; i < endLimit; ++i)
+        for (auto i = auraSlots.first; i < auraSlots.second; ++i)
         {
             auto* _aura = m_auraList[i].get();
             if (_aura == nullptr)
@@ -4186,7 +4124,7 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
                 // but old aura can have less effects if certain effects have been removed by i.e. pvp trinket
                 for (uint8_t x = 0; x < MAX_SPELL_EFFECTS; ++x)
                 {
-                    _aura->removeAuraEffect(x, true);
+                    _aura->removeAuraEffect(x);
 
                     // Do not add empty effects
                     if (auraHolder->getAuraEffect(x)->getAuraEffectType() == SPELL_AURA_NONE)
@@ -4205,7 +4143,7 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
                 break;
             }
             // If this is a proc spell, it should not remove its mother aura
-            else if (auraHolder->pSpellId != _aura->getSpellId())
+            else if (auraHolder->getTriggeredBySpellId() != _aura->getSpellId())
             {
                 // Check for auras by specific type
                 if (auraHolder->getSpellInfo()->getMaxstack() == 0 && spellInfo->custom_BGR_one_buff_on_target > 0 && auraHolder->getSpellInfo()->custom_BGR_one_buff_on_target & spellInfo->custom_BGR_one_buff_on_target)
@@ -4227,7 +4165,7 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
                         // Remove the weaker aura
                         _aura->removeAura();
                         // Restart search
-                        i = startLimit;
+                        i = auraSlots.first;
                         continue;
                     }
                 }
@@ -4241,7 +4179,7 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
     {
         // Passive spells always apply
         ///\ todo: probably should add check for passive aura stacking
-        for (uint16_t i = AuraSlots::PASSIVE_SLOT_START; i < AuraSlots::PASSIVE_SLOT_END; ++i)
+        for (uint16_t i = AuraSlots::PassiveSlotStart; i < AuraSlots::getPassiveSlotEnd(); ++i)
         {
             if (m_auraList[i] == nullptr)
             {
@@ -4258,22 +4196,38 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
     // Find a visual slot for aura
     const auto visualSlot = findVisualSlotForAura(auraHolder.get());
 
-    auraHolder->m_visualSlot = visualSlot;
+    auraHolder->setVisualSlot(visualSlot);
     auraHolder->setAuraSlot(auraSlot);
 
     auto* aur = auraHolder.get();
     _addAura(std::move(auraHolder));
 
-    if (visualSlot < AuraSlots::NEGATIVE_VISUAL_SLOT_END)
+    if (isPlayer())
+    {
+        auto* const player = static_cast<Player*>(this);
+        player->failAchievementCriteria(Achievements::FailGainAura, aur->getSpellId());
+        player->startAchievementCriteria(Achievements::StartGainAura, aur->getSpellId());
+        for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            const auto effectType = aur->getAuraEffect(i)->getAuraEffectType();
+            if (effectType == SPELL_AURA_NONE)
+                continue;
+            player->failAchievementCriteria(Achievements::FailGainAuraEffect, effectType);
+            player->startAchievementCriteria(Achievements::StartGainAuraEffect, effectType);
+        }
+    }
+
+    if (visualSlot < AuraSlots::getNegativeVisualSlotEnd())
     {
         m_auraVisualList[visualSlot] = aur->getSpellId();
 
-#if VERSION_STRING < WotLK
-        setAura(aur, true);
-        setAuraFlags(aur, true);
-        setAuraLevel(aur);
-        setAuraApplication(aur);
-#endif
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            setAura(aur, true);
+            setAuraFlags(aur, true);
+            setAuraLevel(aur);
+            setAuraApplication(aur);
+        }
 
         // Send packet
         sendAuraUpdate(aur, false);
@@ -4281,7 +4235,6 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
     }
 
     aur->applyModifiers(true);
-    aur->RelocateEvents();
     aur->takeUsedSpellModifiers();
 
     // Call scripted aura apply hook
@@ -4295,7 +4248,7 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
     // Hackfix from legacy method
     if (aur->getSpellInfo()->getAuraInterruptFlags() & AURA_INTERRUPT_ON_INVINCIBLE)
     {
-        const auto pCaster = aur->GetUnitCaster();
+        const auto pCaster = aur->getUnitCaster();
         if (pCaster != nullptr)
         {
             pCaster->removeAllAurasByAuraEffect(SPELL_AURA_MOD_STEALTH);
@@ -4345,7 +4298,6 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
     // Store target's guid for single target auras
     if (aur->getSpellInfo()->getAttributesExE() & ATTRIBUTESEXE_SINGLE_TARGET_AURA)
     {
-        const auto caster = aur->GetUnitCaster();
         if (caster != nullptr)
             caster->setSingleTargetGuidForAura(aur->getSpellId(), getGuid());
     }
@@ -4357,31 +4309,34 @@ void Unit::addAura(std::unique_ptr<Aura> auraHolder)
         addAuraStateAndAuras(AURASTATE_FLAG_BLEED);
     if (aur->getSpellInfo()->custom_BGR_one_buff_on_target & SPELL_TYPE_SEAL && !m_ascSeal++)
         addAuraStateAndAuras(AURASTATE_FLAG_JUDGEMENT);
-
 }
 
 uint8_t Unit::findVisualSlotForAura(Aura const* aur) const
 {
     uint8_t visualSlot = 0xFF;
-#if VERSION_STRING < WotLK
-    // Pre wotlk do not send self casted passive area auras
-    if (aur->IsPassive())
-#else
-    // Since wotlk send all passive area auras
-    if (aur->IsPassive() && !aur->IsAreaAura() && !aur->hasAuraEffect(SPELL_AURA_IGNORE_TARGET_AURA_STATE))
-#endif
-        return visualSlot;
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        // Pre wotlk do not send self casted passive area auras
+        if (aur->isPassive() && (!aur->isAreaAura() || aur->getCasterGuid() == getGuid()))
+            return visualSlot;
+    }
+    else
+    {
+        // Since wotlk send all passive area auras
+        if (aur->isPassive() && !aur->isAreaAura() && !aur->hasAuraEffect(SPELL_AURA_IGNORE_TARGET_AURA_STATE))
+            return visualSlot;
+    }
 
     uint8_t start, end;
     if (!aur->isNegative())
     {
-        start = AuraSlots::POSITIVE_VISUAL_SLOT_START;
-        end = AuraSlots::POSITIVE_VISUAL_SLOT_END;
+        start = AuraSlots::PositiveVisualSlotStart;
+        end = AuraSlots::getPositiveVisualSlotEnd();
     }
     else
     {
-        start = AuraSlots::NEGATIVE_VISUAL_SLOT_START;
-        end = AuraSlots::NEGATIVE_VISUAL_SLOT_END;
+        start = AuraSlots::getNegativeVisualSlotStart();
+        end = AuraSlots::getNegativeVisualSlotEnd();
     }
 
     // Find an empty slot
@@ -4397,44 +4352,45 @@ uint8_t Unit::findVisualSlotForAura(Aura const* aur) const
     return visualSlot;
 }
 
-Aura* Unit::getAuraWithId(uint32_t spell_id) const
+Aura* Unit::getAuraWithId(uint32_t spell_id, uint64_t casterGuid/* = 0*/) const
 {
-    for (const auto& aur : getAuraList())
+    const auto* const spellInfo = sSpellMgr.getSpellInfo(spell_id);
+    if (spellInfo == nullptr)
+        return nullptr;
+
+    AuraRange auraRange;
+    if (spellInfo->isPassive() && !spellInfo->hasAreaAuraEffect(false))
+        auraRange = getPassiveAuraRange();
+    else if (spellInfo->isNegativeAura())
+        auraRange = getNegativeAuraRange();
+    else
+        auraRange = getPositiveAuraRange();
+
+    for (const auto& aur : auraRange)
     {
-        if (aur && aur->getSpellId() == spell_id)
-            return aur.get();
+        if (aur != nullptr && aur->getSpellId() == spell_id)
+        {
+            if (casterGuid == 0 || aur->getCasterGuid() == casterGuid)
+                return aur.get();
+        }
     }
 
     return nullptr;
 }
 
-Aura* Unit::getAuraWithId(uint32_t const* auraId) const
+Aura* Unit::getAuraWithId(uint32_t const* auraIds, uint64_t casterGuid/* = 0*/) const
 {
-    for (const auto& aur : getAuraList())
+    for (const auto& aur : m_auraList)
     {
         if (aur == nullptr)
             continue;
 
-        for (int i = 0; auraId[i] != 0; ++i)
-        {
-            if (aur->getSpellId() == auraId[i])
-                return aur.get();
-        }
-    }
-
-    return nullptr;
-}
-
-Aura* Unit::getAuraWithIdForGuid(uint32_t const* auraId, uint64_t guid) const
-{
-    for (const auto& aur : getAuraList())
-    {
-        if (aur == nullptr || aur->getCasterGuid() != guid)
+        if (casterGuid != 0 && aur->getCasterGuid() != casterGuid)
             continue;
 
-        for (int i = 0; auraId[i] != 0; ++i)
+        for (int i = 0; auraIds[i] != 0; ++i)
         {
-            if (aur->getSpellId() == auraId[i])
+            if (aur->getSpellId() == auraIds[i])
                 return aur.get();
         }
     }
@@ -4442,39 +4398,21 @@ Aura* Unit::getAuraWithIdForGuid(uint32_t const* auraId, uint64_t guid) const
     return nullptr;
 }
 
-Aura* Unit::getAuraWithIdForGuid(uint32_t spell_id, uint64_t target_guid) const
-{
-    for (const auto& aur : getAuraList())
-    {
-        if (aur && aur->getSpellId() == spell_id && aur->getCasterGuid() == target_guid)
-            return aur.get();
-    }
-
-    return nullptr;
-}
-
-Aura* Unit::getAuraWithAuraEffect(AuraEffect aura_effect) const
+Aura* Unit::getAuraWithAuraEffect(AuraEffect aura_effect, uint64_t casterGuid/* = 0*/) const
 {
     if (aura_effect >= TOTAL_SPELL_AURAS)
         return nullptr;
 
-    if (getAuraEffectList(aura_effect).empty())
+    const auto& aurEffs = m_auraEffectList[aura_effect];
+    if (aurEffs.empty())
         return nullptr;
 
-    return getAuraEffectList(aura_effect).front()->getAura();
-}
+    if (casterGuid == 0)
+        return aurEffs.front()->getAura();
 
-Aura* Unit::getAuraWithAuraEffectForGuid(AuraEffect aura_effect, uint64_t guid) const
-{
-    if (aura_effect >= TOTAL_SPELL_AURAS)
-        return nullptr;
-
-    if (m_auraEffectList[aura_effect].empty())
-        return nullptr;
-
-    for (const auto& aurEff : m_auraEffectList[aura_effect])
+    for (const auto& aurEff : aurEffs)
     {
-        if (aurEff->getAura()->getCasterGuid() == guid)
+        if (aurEff->getAura()->getCasterGuid() == casterGuid)
             return aurEff->getAura();
     }
 
@@ -4483,9 +4421,9 @@ Aura* Unit::getAuraWithAuraEffectForGuid(AuraEffect aura_effect, uint64_t guid) 
 
 Aura* Unit::getAuraWithVisualSlot(uint8_t visualSlot) const
 {
-    for (const auto& aur : getAuraList())
+    for (const auto& aur : m_auraList)
     {
-        if (aur && aur->m_visualSlot == visualSlot)
+        if (aur != nullptr && aur->getVisualSlot() == visualSlot)
             return aur.get();
     }
 
@@ -4494,16 +4432,39 @@ Aura* Unit::getAuraWithVisualSlot(uint8_t visualSlot) const
 
 Aura* Unit::getAuraWithAuraSlot(uint16_t auraSlot) const
 {
-    if (auraSlot >= AuraSlots::TOTAL_SLOT_END)
+    if (auraSlot >= AuraSlots::getTotalSlotEnd())
         return nullptr;
 
     return m_auraList[auraSlot].get();
 }
 
+AuraEffectModifier const* Unit::getAuraEffectWithAnyRankOfAndByEffect(AuraEffect effect, uint32_t auraId) const
+{
+    if (m_auraEffectList[effect].empty())
+        return nullptr;
+
+    const auto* const aurInfo = sSpellMgr.getSpellInfo(auraId);
+    for (const auto& aurEff : m_auraEffectList[effect])
+    {
+        const auto* const aurEffInfo = aurEff->getAura()->getSpellInfo();
+        if (aurEffInfo->hasSpellRanks())
+        {
+            if (aurEffInfo->getRankInfo()->isSpellPartOfThisSpellRankChain(aurInfo))
+                return aurEff;
+        }
+        else if (aurEffInfo->getId() == auraId)
+        {
+            return aurEff;
+        }
+    }
+
+    return nullptr;
+}
+
 int32_t Unit::getTotalIntDamageForAuraEffect(AuraEffect aura_effect) const
 {
     int32_t totalDamage = 0;
-    for (const auto& aurEff : getAuraEffectList(aura_effect))
+    for (const auto& aurEff : m_auraEffectList[aura_effect])
         totalDamage += aurEff->getEffectDamage();
 
     return totalDamage;
@@ -4512,7 +4473,7 @@ int32_t Unit::getTotalIntDamageForAuraEffect(AuraEffect aura_effect) const
 int32_t Unit::getTotalIntDamageForAuraEffectByMiscValue(AuraEffect aura_effect, int32_t miscValue) const
 {
     int32_t totalDamage = 0;
-    for (const auto& aurEff : getAuraEffectList(aura_effect))
+    for (const auto& aurEff : m_auraEffectList[aura_effect])
     {
         if (aurEff->getEffectMiscValue() == miscValue)
             totalDamage += aurEff->getEffectDamage();
@@ -4524,7 +4485,7 @@ int32_t Unit::getTotalIntDamageForAuraEffectByMiscValue(AuraEffect aura_effect, 
 float_t Unit::getTotalFloatDamageForAuraEffect(AuraEffect aura_effect) const
 {
     float_t totalDamage = 0.0f;
-    for (const auto& aurEff : getAuraEffectList(aura_effect))
+    for (const auto& aurEff : m_auraEffectList[aura_effect])
         totalDamage += aurEff->getEffectFloatDamage();
 
     return totalDamage;
@@ -4533,9 +4494,21 @@ float_t Unit::getTotalFloatDamageForAuraEffect(AuraEffect aura_effect) const
 float_t Unit::getTotalFloatDamageForAuraEffectByMiscValue(AuraEffect aura_effect, int32_t miscValue) const
 {
     float_t totalDamage = 0.0f;
-    for (const auto& aurEff : getAuraEffectList(aura_effect))
+    for (const auto& aurEff : m_auraEffectList[aura_effect])
     {
         if (aurEff->getEffectMiscValue() == miscValue)
+            totalDamage += aurEff->getEffectFloatDamage();
+    }
+
+    return totalDamage;
+}
+
+float_t Unit::getTotalFloatDamageForAuraEffectByMiscValueSchoolMask(AuraEffect aura_effect, uint32_t schoolMask) const
+{
+    float_t totalDamage = 0.0f;
+    for (const auto& aurEff : m_auraEffectList[aura_effect])
+    {
+        if (aurEff->getEffectMiscValue() & schoolMask)
             totalDamage += aurEff->getEffectFloatDamage();
     }
 
@@ -4552,87 +4525,24 @@ float_t Unit::getTotalPctMultiplierForAuraEffectByMiscValue(AuraEffect aura_effe
     return 1.0f + (getTotalFloatDamageForAuraEffectByMiscValue(aura_effect, miscValue) / 100.0f);
 }
 
-bool Unit::hasAurasWithId(uint32_t auraId) const
+bool Unit::hasAurasWithId(uint32_t auraId, uint64_t casterGuid/* = 0*/) const
 {
-    for (const auto& aur : getAuraList())
-    {
-        if (aur && aur->getSpellId() == auraId)
-            return true;
-    }
-
-    return false;
+    return getAuraWithId(auraId, casterGuid) != nullptr;
 }
 
-bool Unit::hasAurasWithId(uint32_t const* auraId) const
+bool Unit::hasAurasWithId(uint32_t const* auraIds, uint64_t casterGuid/* = 0*/) const
 {
-    for (const auto& aur : getAuraList())
-    {
-        if (aur == nullptr)
-            continue;
-
-        for (int i = 0; auraId[i] != 0; ++i)
-        {
-            if (aur->getSpellId() == auraId[i])
-                return true;
-        }
-    }
-
-    return false;
+    return getAuraWithId(auraIds, casterGuid) != nullptr;
 }
 
-bool Unit::hasAurasWithIdForGuid(uint32_t auraId, uint64_t guid) const
+bool Unit::hasAuraWithAuraEffect(AuraEffect type, uint64_t casterGuid/* = 0*/) const
 {
-    for (const auto& aur : m_auraList)
-    {
-        if (aur && aur->getSpellId() == auraId && aur->getCasterGuid() == guid)
-            return true;
-    }
-
-    return false;
-}
-
-bool Unit::hasAurasWithIdForGuid(uint32_t const* auraId, uint64_t guid) const
-{
-    for (const auto& aur : m_auraList)
-    {
-        if (aur == nullptr)
-            continue;
-
-        for (int i = 0; auraId[i] != 0; ++i)
-        {
-            if (aur->getSpellId() == auraId[i] && aur->getCasterGuid() == guid)
-                return true;
-        }
-    }
-
-    return false;
-}
-
-bool Unit::hasAuraWithAuraEffect(AuraEffect type) const
-{
-    if (type >= TOTAL_SPELL_AURAS)
-        return false;
-
-    return !getAuraEffectList(type).empty();
-}
-
-bool Unit::hasAuraWithAuraEffectForGuid(AuraEffect type, uint64_t guid) const
-{
-    if (type >= TOTAL_SPELL_AURAS)
-        return false;
-
-    for (const auto& aurEff : m_auraEffectList[type])
-    {
-        if (aurEff->getAura()->getCasterGuid() == guid)
-            return true;
-    }
-
-    return false;
+    return getAuraWithAuraEffect(type, casterGuid) != nullptr;
 }
 
 bool Unit::hasAuraWithMechanic(SpellMechanic mechanic) const
 {
-    for (const auto& aur : getAuraList())
+    for (const auto& aur : m_auraList)
     {
         if (aur == nullptr)
             continue;
@@ -4660,7 +4570,7 @@ bool Unit::hasAuraWithMechanic(SpellMechanic mechanic) const
 bool Unit::hasAuraWithSpellType(SpellTypes type, uint64_t casterGuid/* = 0*/, uint32_t skipSpellId/* = 0*/) const
 {
     const uint64_t sGuid = type == SPELL_TYPE_BLESSING || type == SPELL_TYPE_WARRIOR_SHOUT ? casterGuid : 0;
-    for (const auto& aur : getAuraList())
+    for (const auto& aur : m_auraList)
     {
         if (aur == nullptr)
             continue;
@@ -4678,10 +4588,9 @@ bool Unit::hasAuraWithSpellType(SpellTypes type, uint64_t casterGuid/* = 0*/, ui
     return false;
 }
 
-bool Unit::hasAuraState(AuraState state, SpellInfo const* spellInfo, Unit const* caster) const
+bool Unit::hasAuraState(AuraState state, [[maybe_unused]] SpellInfo const* spellInfo, [[maybe_unused]] Unit const* caster) const
 {
-#if VERSION_STRING >= WotLK
-    if (caster != nullptr && spellInfo != nullptr && caster->hasAuraWithAuraEffect(SPELL_AURA_IGNORE_TARGET_AURA_STATE))
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && caster != nullptr && spellInfo != nullptr && caster->hasAuraWithAuraEffect(SPELL_AURA_IGNORE_TARGET_AURA_STATE))
     {
         const auto& auraStateList = caster->getAuraEffectList(SPELL_AURA_IGNORE_TARGET_AURA_STATE);
         for (const auto& aurEff : auraStateList)
@@ -4690,7 +4599,6 @@ bool Unit::hasAuraState(AuraState state, SpellInfo const* spellInfo, Unit const*
                 return true;
         }
     }
-#endif
 
     return getAuraState() & (1 << (state - 1));
 }
@@ -4723,18 +4631,14 @@ void Unit::removeAuraStateAndAuras(AuraState state)
         removeAuraState(static_cast<uint32_t>(1 << (state - 1)));
 
         // Remove self-applied auras requiring this aurastate
-        uint16_t startLimit = AuraSlots::TOTAL_SLOT_START;
-        uint16_t endLimit = AuraSlots::TOTAL_SLOT_END;
+        std::pair<uint16_t, uint16_t> auraSlots{ AuraSlots::TotalSlotStart, AuraSlots::getTotalSlotEnd() };
         // Do not remove non-passive enrage effects
         if (state == AURASTATE_FLAG_ENRAGED)
-        {
-            startLimit = AuraSlots::PASSIVE_SLOT_START;
-            endLimit = AuraSlots::PASSIVE_SLOT_END;
-        }
+            auraSlots = { AuraSlots::PassiveSlotStart, AuraSlots::getPassiveSlotEnd() };
 
-        for (auto i = startLimit; i < endLimit; ++i)
+        const auto auraRange = std::ranges::subrange(m_auraList.cbegin() + auraSlots.first, m_auraList.cbegin() + auraSlots.second);
+        for (const auto& aur : auraRange)
         {
-            auto* const aur = getAuraWithAuraSlot(i);
             if (aur == nullptr)
                 continue;
             if (aur->getCasterGuid() != getGuid())
@@ -4749,12 +4653,23 @@ void Unit::removeAuraStateAndAuras(AuraState state)
 
 uint32_t Unit::getAuraCountForId(uint32_t auraId) const
 {
-    uint32_t auraCount = 0;
+    const auto* const spellInfo = sSpellMgr.getSpellInfo(auraId);
+    if (spellInfo == nullptr)
+        return 0;
 
-    for (const auto& aur : getAuraList())
+    AuraRange auraRange;
+    if (spellInfo->isPassive() && !spellInfo->hasAreaAuraEffect(false))
+        auraRange = getPassiveAuraRange();
+    else if (spellInfo->isNegativeAura())
+        auraRange = getNegativeAuraRange();
+    else
+        auraRange = getPositiveAuraRange();
+
+    uint32_t auraCount = 0;
+    for (const auto& aur : auraRange)
     {
-        if (aur && aur->getSpellId() == auraId)
-            ++auraCount;
+        if (aur != nullptr && aur->getSpellId() == auraId)
+            auraCount += aur->getStackCount();
     }
 
     return auraCount;
@@ -4765,14 +4680,14 @@ uint32_t Unit::getAuraCountForEffect(AuraEffect aura_effect) const
     if (aura_effect >= TOTAL_SPELL_AURAS)
         return 0;
 
-    return static_cast<uint32_t>(getAuraEffectList(aura_effect).size());
+    return static_cast<uint32_t>(m_auraEffectList[aura_effect].size());
 }
 
 uint32_t Unit::getAuraCountWithDispelType(DispelType type, uint64_t casterGuid/* = 0*/) const
 {
     uint32_t auraCount = 0;
 
-    for (const auto& aur : getAuraList())
+    for (const auto& aur : m_auraList)
     {
         if (aur == nullptr)
             continue;
@@ -4781,68 +4696,70 @@ uint32_t Unit::getAuraCountWithDispelType(DispelType type, uint64_t casterGuid/*
             continue;
 
         if (aur->getSpellInfo()->getDispelType() == type)
-            ++auraCount;
+            auraCount += aur->getStackCount();
     }
 
     return auraCount;
 }
 
-void Unit::removeAllAuras()
+void Unit::removeAllAuras() const
 {
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
+    for (const auto& aur : m_auraList)
     {
-        if (auto* const aur = getAuraWithAuraSlot(i))
+        if (aur != nullptr)
             aur->removeAura();
     }
 }
 
-void Unit::removeAllAurasById(uint32_t auraId, AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/)
+void Unit::removeAllAurasById(uint32_t auraId, uint64_t casterGuid/*= 0*/, AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/) const
 {
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
-    {
-        auto* const aur = getAuraWithAuraSlot(i);
-        if (aur && aur->getSpellId() == auraId)
-            aur->removeAura(mode);
-    }
-}
+    const auto* const spellInfo = sSpellMgr.getSpellInfo(auraId);
+    if (spellInfo == nullptr)
+        return;
 
-void Unit::removeAllAurasById(uint32_t const* auraId, AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/)
-{
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
-    {
-        auto* const aur = getAuraWithAuraSlot(i);
-        if (aur == nullptr)
-            continue;
+    AuraRange auraRange;
+    if (spellInfo->isPassive() && !spellInfo->hasAreaAuraEffect(false))
+        auraRange = getPassiveAuraRange();
+    else if (spellInfo->isNegativeAura())
+        auraRange = getNegativeAuraRange();
+    else
+        auraRange = getPositiveAuraRange();
 
-        for (int x = 0; auraId[x] != 0; ++x)
+    for (const auto& aur : auraRange)
+    {
+        if (aur != nullptr && aur->getSpellId() == auraId)
         {
-            if (aur->getSpellId() == auraId[x])
+            if (casterGuid == 0 || aur->getCasterGuid() == casterGuid)
                 aur->removeAura(mode);
         }
     }
 }
 
-void Unit::removeAllAurasByIdForGuid(uint32_t auraId, uint64_t guid, AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/)
+void Unit::removeAllAurasById(uint32_t const* auraId, uint64_t casterGuid/* = 0*/, AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/) const
 {
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
+    for (const auto& aur : m_auraList)
     {
-        auto* const aur = getAuraWithAuraSlot(i);
         if (aur == nullptr)
             continue;
 
-        if (guid != 0 && aur->getCasterGuid() != guid)
+        if (casterGuid != 0 && aur->getCasterGuid() != casterGuid)
             continue;
 
-        if (aur->getSpellId() == auraId)
-            aur->removeAura(mode);
+        for (int x = 0; auraId[x] != 0; ++x)
+        {
+            if (aur && (aur->getSpellId() == auraId[x]))
+            {
+                aur->removeAura(mode);
+                break;
+            }
+        }
     }
 }
 
-void Unit::removeAllAurasByAuraInterruptFlag(uint32_t auraInterruptFlag, uint32_t skipSpellId/* = 0*/)
+void Unit::removeAllAurasByAuraInterruptFlag(uint32_t auraInterruptFlag, uint32_t skipSpellId/* = 0*/) const
 {
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
+    for (const auto& aur : m_auraList)
     {
-        auto* const aur = getAuraWithAuraSlot(i);
         if (aur == nullptr)
             continue;
 
@@ -4854,12 +4771,12 @@ void Unit::removeAllAurasByAuraInterruptFlag(uint32_t auraInterruptFlag, uint32_
     }
 }
 
-void Unit::removeAllAurasByAuraEffect(AuraEffect effect, uint32_t skipSpell/* = 0*/, bool removeOnlyEffect/* = false*/, uint64_t casterGuid/* = 0*/, AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/)
+void Unit::removeAllAurasByAuraEffect(AuraEffect effect, uint32_t skipSpell/* = 0*/, bool removeOnlyEffect/* = false*/, uint64_t casterGuid/* = 0*/, AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/) const
 {
     if (!hasAuraWithAuraEffect(effect))
         return;
 
-    const auto& aurEffList = getAuraEffectList(effect);
+    const auto& aurEffList = m_auraEffectList[effect];
     for (auto itr = aurEffList.cbegin(); itr != aurEffList.cend();)
     {
         const auto aurEff = *itr;
@@ -4879,14 +4796,15 @@ void Unit::removeAllAurasByAuraEffect(AuraEffect effect, uint32_t skipSpell/* = 
     }
 }
 
-void Unit::removeAllAurasBySpellMechanic(SpellMechanic mechanic, bool negativeOnly/* = true*/)
+void Unit::removeAllAurasBySpellMechanic(SpellMechanic mechanic, bool negativeOnly/* = true*/) const
 {
-    const uint16_t start = negativeOnly ? AuraSlots::NEGATIVE_SLOT_START : AuraSlots::TOTAL_SLOT_START;
-    const uint16_t end = negativeOnly ? AuraSlots::NEGATIVE_SLOT_END : AuraSlots::TOTAL_SLOT_END;
+    std::pair<uint16_t, uint16_t> auraSlots{ AuraSlots::TotalSlotStart, AuraSlots::getTotalSlotEnd() };
+    if (negativeOnly)
+        auraSlots = { AuraSlots::getNegativeSlotStart(), AuraSlots::getNegativeSlotEnd() };
 
-    for (auto i = start; i < end; ++i)
+    const auto auraRange = std::ranges::subrange(m_auraList.cbegin() + auraSlots.first, m_auraList.cbegin() + auraSlots.second);
+    for (const auto& aur : auraRange)
     {
-        auto* const aur = getAuraWithAuraSlot(i);
         if (aur == nullptr)
             continue;
 
@@ -4909,14 +4827,15 @@ void Unit::removeAllAurasBySpellMechanic(SpellMechanic mechanic, bool negativeOn
     }
 }
 
-void Unit::removeAllAurasBySpellMechanic(SpellMechanic const* mechanic, bool negativeOnly/* = true*/)
+void Unit::removeAllAurasBySpellMechanic(SpellMechanic const* mechanic, bool negativeOnly/* = true*/) const
 {
-    const uint16_t start = negativeOnly ? AuraSlots::NEGATIVE_SLOT_START : AuraSlots::TOTAL_SLOT_START;
-    const uint16_t end = negativeOnly ? AuraSlots::NEGATIVE_SLOT_END : AuraSlots::TOTAL_SLOT_END;
+    std::pair<uint16_t, uint16_t> auraSlots{ AuraSlots::TotalSlotStart, AuraSlots::getTotalSlotEnd() };
+    if (negativeOnly)
+        auraSlots = { AuraSlots::getNegativeSlotStart(), AuraSlots::getNegativeSlotEnd() };
 
-    for (auto i = start; i < end; ++i)
+    const auto auraRange = std::ranges::subrange(m_auraList.cbegin() + auraSlots.first, m_auraList.cbegin() + auraSlots.second);
+    for (const auto& aur : auraRange)
     {
-        auto* const aur = getAuraWithAuraSlot(i);
         if (aur == nullptr)
             continue;
 
@@ -4925,6 +4844,7 @@ void Unit::removeAllAurasBySpellMechanic(SpellMechanic const* mechanic, bool neg
             if (aur->getSpellInfo()->getMechanicsType() == mechanic[x])
             {
                 aur->removeAura();
+                break;
             }
             else
             {
@@ -4942,12 +4862,11 @@ void Unit::removeAllAurasBySpellMechanic(SpellMechanic const* mechanic, bool neg
     }
 }
 
-void Unit::removeAllAurasBySpellType(SpellTypes type, uint64_t casterGuid/* = 0*/, uint32_t skipSpellId/* = 0*/)
+void Unit::removeAllAurasBySpellType(SpellTypes type, uint64_t casterGuid/* = 0*/, uint32_t skipSpellId/* = 0*/) const
 {
     const uint64_t sGuid = type >= SPELL_TYPE_BLESSING ? casterGuid : 0;
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
+    for (const auto& aur : m_auraList)
     {
-        auto* const aur = getAuraWithAuraSlot(i);
         if (aur == nullptr)
             continue;
 
@@ -4962,15 +4881,16 @@ void Unit::removeAllAurasBySpellType(SpellTypes type, uint64_t casterGuid/* = 0*
     }
 }
 
-void Unit::removeAllAurasBySchoolMask(SchoolMask schoolMask, bool negativeOnly/* = true*/, bool isImmune/* = false*/)
+void Unit::removeAllAurasBySchoolMask(SchoolMask schoolMask, bool negativeOnly/* = true*/, bool isImmune/* = false*/) const
 {
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
-    {
-        auto* const aur = getAuraWithAuraSlot(i);
-        if (aur == nullptr)
-            continue;
+    std::pair<uint16_t, uint16_t> auraSlots{ AuraSlots::TotalSlotStart, AuraSlots::getTotalSlotEnd() };
+    if (negativeOnly)
+        auraSlots = { AuraSlots::getNegativeSlotStart(), AuraSlots::getNegativeSlotEnd() };
 
-        if (negativeOnly && !aur->isNegative())
+    const auto auraRange = std::ranges::subrange(m_auraList.cbegin() + auraSlots.first, m_auraList.cbegin() + auraSlots.second);
+    for (const auto& aur : auraRange)
+    {
+        if (aur == nullptr)
             continue;
 
         if (!(aur->getSpellInfo()->getSchoolMask() & schoolMask))
@@ -4981,51 +4901,72 @@ void Unit::removeAllAurasBySchoolMask(SchoolMask schoolMask, bool negativeOnly/*
     }
 }
 
-void Unit::removeAllNegativeAuras()
+void Unit::removeAllNegativeAuras() const
 {
-    for (uint16_t i = AuraSlots::NEGATIVE_SLOT_START; i < AuraSlots::NEGATIVE_SLOT_END; ++i)
+    for (const auto& aur : getNegativeAuraRange())
     {
-        if (auto* const aur = getAuraWithAuraSlot(i))
+        if (aur != nullptr)
             aur->removeAura();
     }
 }
 
-void Unit::removeAllPositiveAuras()
+void Unit::removeAllPositiveAuras() const
 {
-    for (uint16_t i = AuraSlots::POSITIVE_SLOT_START; i < AuraSlots::POSITIVE_SLOT_END; ++i)
+    for (const auto& aur : getPositiveAuraRange())
     {
-        if (auto* const aur = getAuraWithAuraSlot(i))
+        if (aur != nullptr)
             aur->removeAura();
     }
 }
 
-void Unit::removeAllNonPersistentAuras()
+void Unit::removeAllNonPersistentAuras() const
 {
-    for (uint16_t i = AuraSlots::REMOVABLE_SLOT_START; i < AuraSlots::REMOVABLE_SLOT_END; ++i)
+    for (const auto& aur : getRemovableAuraRange())
     {
-        auto* const aur = getAuraWithAuraSlot(i);
-        if (aur && !aur->getSpellInfo()->isDeathPersistent())
+        if (aur != nullptr && !aur->getSpellInfo()->isDeathPersistent())
             aur->removeAura();
     }
 }
 
-void Unit::removeAuraByItemGuid(uint32_t auraId, uint64_t itemGuid)
+void Unit::removeAuraByItemGuid(uint32_t auraId, uint64_t itemGuid) const
 {
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
+    const auto* const spellInfo = sSpellMgr.getSpellInfo(auraId);
+    if (spellInfo == nullptr)
+        return;
+
+    AuraRange auraRange;
+    if (spellInfo->isPassive() && !spellInfo->hasAreaAuraEffect(false))
+        auraRange = getPassiveAuraRange();
+    else if (spellInfo->isNegativeAura())
+        auraRange = getNegativeAuraRange();
+    else
+        auraRange = getPositiveAuraRange();
+
+    for (const auto& aur : auraRange)
     {
-        auto* const aur = getAuraWithAuraSlot(i);
-        if (aur && aur->getSpellId() == auraId && aur->itemCasterGUID == itemGuid)
+        if (aur != nullptr && aur->getSpellId() == auraId && aur->getItemCasterGuid() == itemGuid)
             aur->removeAura();
     }
 }
 
-uint32_t Unit::removeAllAurasByIdReturnCount(uint32_t auraId, AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/)
+uint32_t Unit::removeAllAurasByIdReturnCount(uint32_t auraId, AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/) const
 {
+    const auto* const spellInfo = sSpellMgr.getSpellInfo(auraId);
+    if (spellInfo == nullptr)
+        return 0;
+
+    AuraRange auraRange;
+    if (spellInfo->isPassive() && !spellInfo->hasAreaAuraEffect(false))
+        auraRange = getPassiveAuraRange();
+    else if (spellInfo->isNegativeAura())
+        auraRange = getNegativeAuraRange();
+    else
+        auraRange = getPositiveAuraRange();
+
     uint32_t res = 0;
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
+    for (const auto& aur : auraRange)
     {
-        auto* const aur = getAuraWithAuraSlot(i);
-        if (aur && aur->getSpellInfo()->getId() == auraId)
+        if (aur != nullptr && aur->getSpellInfo()->getId() == auraId)
         {
             aur->removeAura(mode);
             ++res;
@@ -5035,7 +4976,7 @@ uint32_t Unit::removeAllAurasByIdReturnCount(uint32_t auraId, AuraRemoveMode mod
     return res;
 }
 
-uint64_t Unit::getSingleTargetGuidForAura(uint32_t spell)
+uint64_t Unit::getSingleTargetGuidForAura(uint32_t spell) const
 {
     auto itr = m_singleTargetAura.find(spell);
 
@@ -5045,7 +4986,7 @@ uint64_t Unit::getSingleTargetGuidForAura(uint32_t spell)
         return 0;
 }
 
-uint64_t Unit::getSingleTargetGuidForAura(uint32_t const* spellIds, uint32_t* index)
+uint64_t Unit::getSingleTargetGuidForAura(uint32_t const* spellIds, uint32_t* index) const
 {
     for (uint8_t i = 0; ; i++)
     {
@@ -5080,29 +5021,30 @@ void Unit::removeSingleTargetGuidForAura(uint32_t spellId)
         m_singleTargetAura.erase(itr);
 }
 
-void Unit::clearAllAreaAuraTargets()
+void Unit::clearAllAreaAuraTargets() const
 {
-    for (const auto& aur : getAuraList())
+    for (const auto& aur : m_auraList)
     {
-        // Aura is area aura but it was not casted by this unit
-        if (aur == nullptr || aur->m_areaAura)
+        if (aur == nullptr)
             continue;
 
-        if (aur->IsAreaAura())
-            aur->ClearAATargets();
+        // Only self casted area auras
+        if (!aur->isAreaAura() || aur->getCasterGuid() != getGuid())
+            continue;
+
+        aur->clearAreaAuraTargets();
     }
 }
 
-void Unit::removeAllAreaAurasCastedByOther()
+void Unit::removeAllAreaAurasCastedByOther() const
 {
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
+    for (const auto& aur : m_auraList)
     {
-        auto* const aur = getAuraWithAuraSlot(i);
         if (aur == nullptr)
             continue;
 
         // Not area aura, or is area aura casted by this unit
-        if (!aur->m_areaAura)
+        if (!aur->isAreaAura() || aur->getCasterGuid() == getGuid())
             continue;
 
         aur->removeAura();
@@ -5121,54 +5063,58 @@ void Unit::setTransformAura(uint32_t auraId)
 
 void Unit::sendAuraUpdate(Aura* aur, bool remove)
 {
-    if (aur->m_visualSlot >= AuraSlots::NEGATIVE_VISUAL_SLOT_END)
+    if (aur->getVisualSlot() >= AuraSlots::getNegativeVisualSlotEnd())
         return;
 
-#if VERSION_STRING < WotLK
-    if (!remove)
+    // 1.x and 2.x: the auras are unit fields, the packets carry the durations
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-#if VERSION_STRING == Classic
-        if (isPlayer() && !aur->IsPassive())
-            static_cast<Player*>(this)->sendMessageToSet(SmsgUpdateAuraDuration(aur->m_visualSlot, aur->getTimeLeft()).serialise().get(), true);
-#else
-
-        if (isPlayer() && !aur->IsPassive() && !(aur->getSpellInfo()->getAttributesExE() & ATTRIBUTESEXE_HIDE_DURATION))
+        const bool isTbc = WoW::isServerExpansion(WoW::Expansion::_TBC);
+        const auto caster = isTbc ? aur->getUnitCaster() : nullptr;
+        if (!remove)
         {
-            static_cast<Player*>(this)->sendMessageToSet(SmsgUpdateAuraDuration(aur->m_visualSlot, aur->getTimeLeft()).serialise().get(), true);
+            auto sendDuration = isPlayer() && !(aur->isPassive() && (!aur->isAreaAura() || aur->getCasterGuid() == getGuid()));
+            if (isTbc && (aur->getSpellInfo()->getAttributesExE() & ATTRIBUTESEXE_HIDE_DURATION))
+                sendDuration = false;
 
-            auto guid = GetNewGUID();
-            static_cast<Player*>(this)->sendMessageToSet(SmsgSetExtraAuraInfo(guid, aur->m_visualSlot, aur->getSpellId(), aur->getMaxDuration(), aur->getTimeLeft()).serialise().get(), true);
+            if (sendDuration)
+            {
+                SmsgUpdateAuraDuration updateAuraDuration(aur->getVisualSlot(), aur->getTimeLeft());
+                PacketBroadcast::sendToSet(*this, updateAuraDuration, true);
+
+                if (isTbc)
+                {
+                    auto guid = GetNewGUID();
+                    SmsgSetExtraAuraInfo setExtraAuraInfo(guid, aur->getVisualSlot(), aur->getSpellId(), aur->getMaxDuration(), aur->getTimeLeft());
+                    PacketBroadcast::sendToSet(*this, setExtraAuraInfo, true);
+                }
+            }
+
+            if (caster != nullptr && caster->isPlayer() && caster->getGuid() != getGuid())
+            {
+                SmsgSetExtraAuraInfoNeedUpdate managedPacket(GetNewGUID(), uint8_t(aur->getVisualSlot()), uint32_t(aur->getSpellId()),
+                    uint32_t(aur->getMaxDuration()), uint32_t(aur->getTimeLeft()));
+                PacketBroadcast::sendToSet(*caster, managedPacket, true);
+            }
+        }
+        else if (caster != nullptr && caster->isPlayer())
+        {
+            SmsgClearExtraAuraInfo managedPacket(getGuid(), aur->getSpellId());
+            PacketBroadcast::sendToSet(*caster, managedPacket, true);
         }
 
-        const auto caster = aur->GetUnitCaster();
-        if (caster != nullptr && caster->isPlayer() && caster->getGuid() != getGuid())
-        {
-            WorldPacket data(SMSG_SET_EXTRA_AURA_INFO_NEED_UPDATE, 21);
-            data << GetNewGUID();
-            data << uint8_t(aur->m_visualSlot);
-            data << uint32_t(aur->getSpellId());
-            data << uint32_t(aur->getMaxDuration());
-            data << uint32_t(aur->getTimeLeft());
-            caster->sendMessageToSet(&data, true);
-        }
-#endif
+        return;
     }
-#if VERSION_STRING == TBC
-    else
-    {
-        const auto caster = aur->GetUnitCaster();
-        if (caster != nullptr && caster->isPlayer())
-            static_cast<Player*>(caster)->sendMessageToSet(SmsgClearExtraAuraInfo(getGuid(), aur->getSpellId()).serialise().get(), true);
-    }
-#endif
-#else
+
     SmsgAuraUpdate::AuraUpdate auraUpdate;
 
-    auraUpdate.visualSlot = aur->m_visualSlot;
+    auraUpdate.visualSlot = aur->getVisualSlot();
     auraUpdate.flags = aur->getAuraFlags();
     auraUpdate.spellId = aur->getSpellId();
+    if (WoW::hasOwnClientData(WoW::getServerExpansion()))
+        auraUpdate.spellVisualId = aur->getSpellInfo()->getSpellVisual(0);
 
-    const auto casterUnit = aur->GetUnitCaster();
+    const auto casterUnit = aur->getUnitCaster();
     if (casterUnit != nullptr)
         auraUpdate.level = static_cast<uint8_t>(casterUnit->getLevel());
     else
@@ -5186,8 +5132,7 @@ void Unit::sendAuraUpdate(Aura* aur, bool remove)
         auraUpdate.timeLeft = aur->getTimeLeft();
     }
 
-#if VERSION_STRING >= Cata
-    if (auraUpdate.flags & AFLAG_SEND_EFFECT_AMOUNT)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && (auraUpdate.flags & AFLAG_SEND_EFFECT_AMOUNT))
     {
         for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
         {
@@ -5197,35 +5142,109 @@ void Unit::sendAuraUpdate(Aura* aur, bool remove)
                 auraUpdate.effAmount[i] = 0;
         }
     }
-#endif
 
-    sendMessageToSet(SmsgAuraUpdate(getGuid(), auraUpdate, remove).serialise().get(), true);
-#endif
+    SmsgAuraUpdate sendPacket(getGuid(), auraUpdate, remove);
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
+}
+
+void Unit::queueInitialVisiblePacketsForPlayer(Player* target)
+{
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        if (target == nullptr)
+            return;
+
+        auto packetData = SmsgAuraUpdateAll(getGuid(), {});
+        auto updates = 0u;
+
+        for (const auto& aur : getAuraList())
+        {
+            if (aur == nullptr)
+                continue;
+
+            // Update only auras with a visual slot
+            if (aur->getVisualSlot() == 0xFF)
+                continue;
+
+            SmsgAuraUpdateAll::AuraUpdate auraUpdate;
+
+            auraUpdate.flags = aur->getAuraFlags();
+            auraUpdate.visualSlot = aur->getVisualSlot();
+            auraUpdate.spellId = aur->getSpellId();
+            if (WoW::hasOwnClientData(WoW::getServerExpansion()))
+                auraUpdate.spellVisualId = aur->getSpellInfo()->getSpellVisual(0);
+
+            const auto casterUnit = aur->getUnitCaster();
+            if (casterUnit != nullptr)
+                auraUpdate.level = static_cast<uint8_t>(casterUnit->getLevel());
+            else
+                auraUpdate.level = static_cast<uint8_t>(worldConfig.player.playerLevelCap);
+
+            const uint32_t stackAmount = aur->getSpellInfo()->getMaxstack() > 0 ? aur->getStackCount() : aur->getCharges();
+            auraUpdate.stackCount = static_cast<uint8_t>(stackAmount <= 255 ? stackAmount : 255);
+
+            if (!(auraUpdate.flags & AFLAG_IS_CASTER))
+                auraUpdate.casterGuid = aur->getCasterGuid();
+
+            if (auraUpdate.flags & AFLAG_DURATION)
+            {
+                auraUpdate.duration = aur->getMaxDuration();
+                auraUpdate.timeLeft = aur->getTimeLeft();
+            }
+
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && (auraUpdate.flags & AFLAG_SEND_EFFECT_AMOUNT))
+            {
+                for (uint8_t x = 0; x < MAX_SPELL_EFFECTS; ++x)
+                {
+                    if (aur->getAuraEffect(x)->getAuraEffectType() != SPELL_AURA_NONE)
+                        auraUpdate.effAmount[x] = aur->getAuraEffect(x)->getEffectDamage();
+                    else
+                        auraUpdate.effAmount[x] = 0;
+                }
+            }
+
+            packetData.addAuraUpdate(auraUpdate);
+            ++updates;
+        }
+
+        if (updates > 0)
+        {
+            if (WorldSession* session = target->getSession())
+                if (auto packet = session->buildPacket(packetData))
+                    target->getUpdateMgr().queueDelayedPacket(std::move(packet));
+        }
+    }
+
+    sendMovementFlagsToPlayer(target);
 }
 
 void Unit::sendFullAuraUpdate()
 {
-#if VERSION_STRING < Mop
-#if VERSION_STRING >= WotLK
+    // 3.x and 4.x only
+    if (!WoW::isServerExpansionBetween(WoW::Expansion::_WotLK, WoW::Expansion::_Cata))
+        return;
+
     auto packetData = SmsgAuraUpdateAll(getGuid(), {});
     auto updates = 0u;
 
-    for (const auto& aur : getAuraList())
+    for (const auto& aur : m_auraList)
     {
         if (aur == nullptr)
             continue;
 
         // Update only auras with a visual slot
-        if (aur->m_visualSlot == 0xFF)
+        if (aur->getVisualSlot() == 0xFF)
             continue;
 
         SmsgAuraUpdateAll::AuraUpdate auraUpdate;
 
         auraUpdate.flags = aur->getAuraFlags();
-        auraUpdate.visualSlot = aur->m_visualSlot;
+        auraUpdate.visualSlot = aur->getVisualSlot();
         auraUpdate.spellId = aur->getSpellId();
+        if (WoW::hasOwnClientData(WoW::getServerExpansion()))
+            auraUpdate.spellVisualId = aur->getSpellInfo()->getSpellVisual(0);
 
-        const auto casterUnit = aur->GetUnitCaster();
+        const auto casterUnit = aur->getUnitCaster();
         if (casterUnit != nullptr)
             auraUpdate.level = static_cast<uint8_t>(casterUnit->getLevel());
         else
@@ -5243,8 +5262,7 @@ void Unit::sendFullAuraUpdate()
             auraUpdate.timeLeft = aur->getTimeLeft();
         }
 
-#if VERSION_STRING >= Cata
-        if (auraUpdate.flags & AFLAG_SEND_EFFECT_AMOUNT)
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && (auraUpdate.flags & AFLAG_SEND_EFFECT_AMOUNT))
         {
             for (uint8_t x = 0; x < MAX_SPELL_EFFECTS; ++x)
             {
@@ -5254,16 +5272,12 @@ void Unit::sendFullAuraUpdate()
                     auraUpdate.effAmount[x] = 0;
             }
         }
-#endif
-
         packetData.addAuraUpdate(auraUpdate);
         ++updates;
     }
 
-    sendMessageToSet(packetData.serialise().get(), true);
+    PacketBroadcast::sendToSet(*this, packetData, true);
     sLogger.debug("Unit::sendFullAuraUpdate : Updated {} auras for guid {}", updates, getGuid());
-#endif
-#endif
 }
 
 bool Unit::sendPeriodicAuraLog(const WoWGuid& casterGuid, const WoWGuid& targetGuid, SpellInfo const* spellInfo, uint32_t amount, uint32_t overKillOrOverHeal, uint32_t absorbed, uint32_t resisted, AuraEffect auraEffect, bool isCritical, uint32_t miscValue/* = 0*/, float gainMultiplier/* = 0.0f*/)
@@ -5273,11 +5287,10 @@ bool Unit::sendPeriodicAuraLog(const WoWGuid& casterGuid, const WoWGuid& targetG
 
     // Classic does not use school mask
     uint32_t school = 0;
-#if VERSION_STRING == Classic
-    school = spellInfo->getFirstSchoolFromSchoolMask();
-#else
-    school = spellInfo->getSchoolMask();
-#endif
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        school = spellInfo->getFirstSchoolFromSchoolMask();
+    else
+        school = spellInfo->getSchoolMask();
 
     switch (auraEffect)
     {
@@ -5293,13 +5306,40 @@ bool Unit::sendPeriodicAuraLog(const WoWGuid& casterGuid, const WoWGuid& targetG
             return false;
     }
 
-    sendMessageToSet(SmsgPeriodicAuraLog(targetGuid, casterGuid, spellInfo->getId(), auraEffect, amount, overKillOrOverHeal, school, absorbed, resisted, isCritical, miscValue, gainMultiplier).serialise().get(), true);
+    SmsgPeriodicAuraLog sendPacket(targetGuid, casterGuid, spellInfo->getId(), auraEffect, amount, overKillOrOverHeal,
+        school, absorbed, resisted, isCritical, miscValue, gainMultiplier);
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
     return true;
 }
 
-AuraArray const& Unit::getAuraList() const
+AuraVector const& Unit::getAuraList() const
 {
     return m_auraList;
+}
+
+AuraRange Unit::getPassiveAuraRange() const
+{
+    return std::ranges::subrange(m_auraList.cbegin() + AuraSlots::PassiveSlotStart, m_auraList.cbegin() + AuraSlots::getPassiveSlotEnd());
+}
+
+AuraRange Unit::getPositiveAuraRange() const
+{
+    return std::ranges::subrange(m_auraList.cbegin() + AuraSlots::getPositiveSlotStart(), m_auraList.cbegin() + AuraSlots::getPositiveSlotEnd());
+}
+
+AuraRange Unit::getNegativeAuraRange() const
+{
+    return std::ranges::subrange(m_auraList.cbegin() + AuraSlots::getNegativeSlotStart(), m_auraList.cbegin() + AuraSlots::getNegativeSlotEnd());
+}
+
+AuraRange Unit::getRemovableAuraRange() const
+{
+    return std::ranges::subrange(m_auraList.cbegin() + AuraSlots::getRemovableSlotStart(), m_auraList.cbegin() + AuraSlots::getRemovableSlotEnd());
+}
+
+AuraRange Unit::getPassiveAndPositiveAuraRange() const
+{
+    return std::ranges::subrange(m_auraList.cbegin() + AuraSlots::PassiveSlotStart, m_auraList.cbegin() + AuraSlots::getPositiveSlotEnd());
 }
 
 AuraEffectList const& Unit::getAuraEffectList(AuraEffect effect) const
@@ -5307,17 +5347,16 @@ AuraEffectList const& Unit::getAuraEffectList(AuraEffect effect) const
     return m_auraEffectList[effect];
 }
 
-VisualAuraArray const& Unit::getVisualAuraList() const
+VisualAuraVector const& Unit::getVisualAuraList() const
 {
     return m_auraVisualList;
 }
 
-bool Unit::isPoisoned()
+bool Unit::isPoisoned() const
 {
-    for (uint16_t x = AuraSlots::NEGATIVE_SLOT_START; x < AuraSlots::NEGATIVE_SLOT_END; ++x)
+    for (const auto& aur : getNegativeAuraRange())
     {
-        const auto* aur = getAuraWithAuraSlot(x);
-        if (aur && aur->getSpellInfo()->custom_c_is_flags & SPELL_FLAG_IS_POISON)
+        if (aur != nullptr && aur->getSpellInfo()->custom_c_is_flags & SPELL_FLAG_IS_POISON)
             return true;
     }
 
@@ -5326,14 +5365,14 @@ bool Unit::isPoisoned()
 
 bool Unit::isDazed() const
 {
-    for (const auto& aur : getAuraList())
+    for (const auto& aur : m_auraList)
     {
-        if (aur)
+        if (aur != nullptr)
         {
             if (aur->getSpellInfo()->getMechanicsType() == MECHANIC_ENSNARED)
                 return true;
 
-            for (uint8_t y = 0; y < 3;++y)
+            for (uint8_t y = 0; y < MAX_SPELL_EFFECTS; ++y)
                 if (aur->getSpellInfo()->getEffectMechanic(y) == MECHANIC_ENSNARED)
                     return true;
         }
@@ -5367,7 +5406,7 @@ void Unit::_addAuraEffect(AuraEffectModifier const* aurEff)
     m_auraEffectList[aurEff->getAuraEffectType()].push_back(aurEff);
 }
 
-std::unique_ptr<Aura> Unit::_removeAura(Aura* aur)
+std::unique_ptr<Aura> Unit::_removeAura(Aura const* aur)
 {
     if (aur == nullptr)
         return nullptr;
@@ -5384,11 +5423,11 @@ void Unit::_removeAuraEffect(AuraEffectModifier const* aurEff)
     m_auraEffectList[aurEff->getAuraEffectType()].remove(aurEff);
 }
 
-void Unit::_updateAuras(unsigned long diff)
+void Unit::_updateAuras(unsigned long diff) const
 {
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
+    for (const auto& aur : m_auraList)
     {
-        if (auto* const aur = getAuraWithAuraSlot(i))
+        if (aur != nullptr)
             aur->update(diff);
     }
 }
@@ -5397,44 +5436,48 @@ void Unit::_updateAuras(unsigned long diff)
 // Visibility system
 bool Unit::canSee(Object const* obj) const
 {
-    if (obj == nullptr)
+    return canSeeFrom(obj, this);
+}
+
+bool Unit::canSeeFrom(Object const* obj, Object const* viewpoint) const
+{
+    return _canSeeFrom(obj, viewpoint, false);
+}
+
+bool Unit::canSeeFrom(Object const* obj, Object const* viewpoint, float visibilityDistanceSq) const
+{
+    return _canSeeFrom(obj, viewpoint, false, visibilityDistanceSq);
+}
+
+bool Unit::_canSeeFrom(Object const* obj, Object const* viewpoint, bool stealthSuspicionCheck, float visibilityDistanceSq) const
+{
+    if (obj == nullptr || viewpoint == nullptr)
         return false;
 
     if (this == obj)
         return true;
 
-    if (!IsInWorld() || !obj->IsInWorld() || GetMapId() != obj->GetMapId())
+    if (!IsInWorld() || !obj->IsInWorld() || !viewpoint->IsInWorld() ||
+        GetMapId() != obj->GetMapId() || viewpoint->GetMapId() != obj->GetMapId())
         return false;
 
-    // Unit cannot see objects from different phases
-    if ((GetPhase() & obj->GetPhase()) == 0)
+    // Visibility rules belong to this unit/player, while the physical viewpoint can
+    // be a possessed unit, pet or farsight DynamicObject. The viewpoint phase is
+    // authoritative for what exists around that remote camera position.
+    if (!viewpoint->isInSamePhase(obj))
         return false;
 
-    // Get map view distance (WIP: usually 100 yards for open world and 500 yards for instanced maps)
-    //\ todo: there are some objects which should be visible even further and some objects which should always be visible
-    // should cover all Instances with 5000 * 5000 easyier for far Gameobjects / Creatures to Handle, also Loaded Cells affect the Distance standart 2 Cells equal 500.0f * 500.0f : aaron02
-    const auto viewDistance = getWorldMap()->getBaseMap()->isInstanceMap() ? 5000.0f * 5000.0f : getWorldMap()->getVisibilityRange();
-    if (const auto* const gobj = obj->ToGameObject())
-    {
-        // TODO: for now, all maps have 500 yard view distance
-        // problem is that objects on active map cells are updated only if player can see it, iirc
+    // Published objects can use a visibility range that differs from the map's
+    // normal view distance. The visibility system resolves that range from the
+    // object's active publish profile and passes it in here. A zero override
+    // means the object uses the map's normal visibility distance.
+    const float mapVisibilityDistanceSq = getWorldMap()->getVisibilityDistanceSq();
+    const float effectiveVisibilityDistanceSq = visibilityDistanceSq > 0.0f
+        ? std::max(mapVisibilityDistanceSq, visibilityDistanceSq)
+        : mapVisibilityDistanceSq;
 
-        // Transports and Destructible Buildings should always be visible
-        if (gobj->getGoType() == GAMEOBJECT_TYPE_TRANSPORT || gobj->getGoType() == GAMEOBJECT_TYPE_MO_TRANSPORT || gobj->getGoType() == GAMEOBJECT_TYPE_DESTRUCTIBLE_BUILDING)
-        {
-            return true;
-        }
-        else
-        {
-            if (!isInRange(gobj->GetPosition(), viewDistance))
-                return false;
-        }
-    }
-    else
-    {
-        if (!isInRange(obj->GetPosition(), viewDistance))
-            return false;
-    }
+    if (!viewpoint->isInRange(obj->GetPosition(), effectiveVisibilityDistanceSq))
+        return false;
 
     const auto* const playerMe = ToPlayer();
     const auto* const playerObj = obj->ToPlayer();
@@ -5460,28 +5503,32 @@ bool Unit::canSee(Object const* obj) const
             return true;
 
         const float_t corpseViewDistance = 1600.0f; // 40*40 yards
+        const bool corpseIsOnCurrentMap = playerMe->hasCorpseData() && playerMe->getCorpseMapId() == playerMe->GetMapId();
+        const bool spiritIsNearCorpse = corpseIsOnCurrentMap && playerMe->isInRange(playerMe->getCorpseLocation(), corpseViewDistance);
 
         // If object is another player
         if (playerObj != nullptr)
         {
-            // Player can see all friendly and unfriendly players within 40 yards from their corpse
-            if (playerMe->getCorpseInstanceId() == playerMe->GetInstanceID() &&
-                playerObj->isInRange(playerMe->getCorpseLocation(), corpseViewDistance))
+            // While released, the player may see living players around the corpse only while the
+            // spirit is actually near the corpse. Otherwise a graveyard spirit would keep stale
+            // corpse-area visibility without receiving proper movement updates for those units.
+            if (spiritIsNearCorpse && playerObj->isInRange(playerMe->getCorpseLocation(), corpseViewDistance))
                 return true;
 
             // Otherwise player can only see other players who have released their spirits as well
             return playerObj->getDeathState() == CORPSE;
         }
 
-        if (playerMe->getCorpseInstanceId() == GetInstanceID())
+        if (corpseIsOnCurrentMap)
         {
-            // Player can see their own corpse
+            // Player can always see their own corpse on the same instance.
             const auto* const corpseObj = obj->isCorpse() ? dynamic_cast<Corpse const*>(obj) : nullptr;
             if (corpseObj != nullptr && corpseObj->getOwnerGuid() == getGuid())
                 return true;
 
-            // Player can see all objects within 40 yards from their own corpse
-            if (obj->isInRange(playerMe->getCorpseLocation(), corpseViewDistance))
+            // Player can see objects around their own corpse only while the spirit is near the
+            // corpse. At the graveyard this must not keep creatures at the death location visible.
+            if (spiritIsNearCorpse && obj->isInRange(playerMe->getCorpseLocation(), corpseViewDistance))
                 return true;
         }
 
@@ -5651,77 +5698,158 @@ bool Unit::canSee(Object const* obj) const
 
     if ((unitTarget != nullptr && unitTarget->isStealthed()) || (gobTarget != nullptr && gobTarget->inStealth))
     {
-        // Get absolute distance
-        const auto distance = meUnit->CalcDistance(obj);
-        const auto combatReach = meUnit->getCombatReach();
-        if (unitTarget != nullptr)
-        {
-#if VERSION_STRING >= TBC
-            // Shadow Sight buff in arena makes unit detect stealth regardless of distance and facing
-            if (meUnit->hasAuraWithAuraEffect(SPELL_AURA_DETECT_STEALTH))
-                return true;
-#endif
-
-            // Normally units not in front cannot be detected
-            if (!meUnit->isInFront(obj))
-                return false;
-
-            // If object is closer than unit's combat reach
-            if (distance < combatReach)
-                return true;
-        }
-
-        // Objects outside of Line of Sight cannot be detected
-        if (worldConfig.terrainCollision.isCollisionEnabled)
-        {
-            if (!meUnit->IsWithinLOSInMap(obj))
-                return false;
-        }
-
-        // In unit cases base stealth level and base stealth detection increases by 5 points per unit's level
-        // Stealth detection base points start from 30ish, exact value unknown
-        int detectionValue = 30 + meUnit->getLevel() * 5;
-
-        // Apply modifiers which increases unit's stealth detection
-        if (unitTarget != nullptr)
-            detectionValue += meUnit->getStealthDetection(STEALTH_FLAG_NORMAL);
-        else if (gobTarget != nullptr)
-            detectionValue += meUnit->getStealthDetection(STEALTH_FLAG_TRAP);
-
-        // Subtract object's stealth level from detection value
-        if (unitTarget != nullptr)
-        {
-            detectionValue -= unitTarget->getStealthLevel(STEALTH_FLAG_NORMAL);
-        }
-        else if (gobTarget != nullptr)
-        {
-            // Base value for stealthed gameobjects seems to be 70 according to spell id 2836
-            detectionValue -= 70;
-            if (const auto* const summoner = gobTarget->getUnitOwner())
-            {
-                // If trap has an owner, subtract owner's stealth level (unit level * 5) from detection value
-                detectionValue -= summoner->getLevel() * 5;
-            }
-            else
-            {
-                // If trap has no owner, subtract trap's level from detection value
-                detectionValue -= gobTarget->GetGameObjectProperties()->trap.level * 5;
-            }
-        }
-
-        auto visibilityRange = detectionValue * 0.3f + combatReach;
-        if (visibilityRange <= 0.0f)
-            return false;
-
-        // Players cannot see stealthed objects from further than 30 yards
-        if (meUnit->isPlayer() && visibilityRange > 30.0f)
-            visibilityRange = 30.0f;
-
-        // Object is further than unit's visibility range
-        if (distance > visibilityRange)
+        if (!_canDetectStealthed(obj, stealthSuspicionCheck))
             return false;
     }
     return true;
+}
+
+bool Unit::canNoticeStealthed(Object const* obj, float aggroRange) const
+{
+    if (!obj || aggroRange <= 0.0f)
+        return false;
+
+    const auto* unitTarget = obj->ToUnit();
+    const auto* gobTarget = obj->ToGameObject();
+    if ((unitTarget == nullptr || !unitTarget->isStealthed()) && (gobTarget == nullptr || !gobTarget->inStealth))
+        return false;
+
+    // Suspicion is only meaningful while normal detection still fails. Run the
+    // exact same visibility stack with only the stealth detector switched to its
+    // narrow alert margin. Phase, invisibility, ownership and all other rules stay
+    // identical to normal visibility.
+    const bool normallyVisible = _canSeeFrom(obj, this, false);
+    const bool suspicionVisible = _canSeeFrom(obj, this, true);
+    const float alertRange = _getStealthDetectionRange(obj, true);
+
+    if (normallyVisible || !suspicionVisible)
+        return false;
+
+    // Match the established WoW alert behaviour: if the extended stealth range
+    // already reaches the dynamic attack distance there is no separate suspicion
+    // band to trigger.
+    if (alertRange <= 0.0f || alertRange >= aggroRange)
+        return false;
+
+    return true;
+}
+
+bool Unit::canDetectStealthed(Object const* obj) const
+{
+    return _canDetectStealthed(obj, false);
+}
+
+float Unit::_getStealthDetectionRange(Object const* obj, bool stealthSuspicionCheck) const
+{
+    if (!obj)
+        return 0.0f;
+
+    const auto* unitTarget = obj->ToUnit();
+    const auto* gobTarget = obj->ToGameObject();
+    if ((unitTarget == nullptr || !unitTarget->isStealthed()) && (gobTarget == nullptr || !gobTarget->inStealth))
+        return 0.0f;
+
+    const Unit* detector = getUnitOwnerOrSelf();
+    if (detector != this)
+    {
+        const Unit* nextOwner = detector->getUnitOwner();
+        while (nextOwner != nullptr)
+        {
+            detector = nextOwner;
+            nextOwner = detector->getUnitOwner();
+        }
+    }
+
+    const float combatReach = unitTarget != nullptr
+        ? detector->getCombatRange(unitTarget)
+        : std::max(0.0f, detector->getCombatReach()) + std::max(0.0f, detector->getModelHalfSize());
+
+    // Stealth detection starts at 30 points and gains 5 points for each level
+    // after level 1. One stealth point corresponds to roughly 0.3 yard.
+    const int32_t detectorLevel = std::max<int32_t>(1, static_cast<int32_t>(detector->getLevel()));
+    int32_t detectionValue = 30 + (detectorLevel - 1) * 5;
+
+    if (unitTarget != nullptr)
+    {
+        detectionValue += detector->getStealthDetection(STEALTH_FLAG_NORMAL);
+        detectionValue -= unitTarget->getStealthLevel(STEALTH_FLAG_NORMAL);
+    }
+    else
+    {
+        detectionValue += detector->getStealthDetection(STEALTH_FLAG_TRAP);
+        detectionValue -= 70;
+
+        if (const auto* summoner = gobTarget->getUnitOwner())
+        {
+            const int32_t summonerLevel = std::max<int32_t>(1, static_cast<int32_t>(summoner->getLevel()));
+            detectionValue -= (summonerLevel - 1) * 5;
+        }
+        else
+        {
+            const int32_t trapLevel = std::max<int32_t>(1, static_cast<int32_t>(gobTarget->GetGameObjectProperties()->trap.level));
+            detectionValue -= (trapLevel - 1) * 5;
+        }
+    }
+
+    float visibilityRange = static_cast<float>(detectionValue) * 0.3f + combatReach;
+
+    // Player stealth detection is capped at 30 yards. NPC detection is allowed to
+    // use the complete calculated distance. Apply the suspicion margin afterwards,
+    // matching the client-era alert behaviour.
+    if (detector->isPlayer() && visibilityRange > 30.0f)
+        visibilityRange = 30.0f;
+
+    if (stealthSuspicionCheck)
+        visibilityRange += visibilityRange * 0.08f + 1.5f;
+
+    return std::max(0.0f, visibilityRange);
+}
+
+bool Unit::_canDetectStealthed(Object const* obj, bool stealthSuspicionCheck) const
+{
+    if (!obj)
+        return false;
+
+    const auto* unitTarget = obj->ToUnit();
+    const auto* gobTarget = obj->ToGameObject();
+    if ((unitTarget == nullptr || !unitTarget->isStealthed()) && (gobTarget == nullptr || !gobTarget->inStealth))
+        return true;
+
+    const Unit* detector = getUnitOwnerOrSelf();
+    if (detector != this)
+    {
+        const Unit* nextOwner = detector->getUnitOwner();
+        while (nextOwner != nullptr)
+        {
+            detector = nextOwner;
+            nextOwner = detector->getUnitOwner();
+        }
+    }
+
+    const float distance = detector->CalcDistance(obj);
+    const float combatReach = unitTarget != nullptr
+        ? detector->getCombatRange(unitTarget)
+        : std::max(0.0f, detector->getCombatReach()) + std::max(0.0f, detector->getModelHalfSize());
+
+    // Combat range is the minimum stealth detection distance in front and
+    // behind. The facing check is only applied outside that close range.
+    if (distance < combatReach)
+        return true;
+
+    if (unitTarget != nullptr)
+    {
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) && detector->hasAuraWithAuraEffect(SPELL_AURA_DETECT_STEALTH))
+            return true;
+
+        if (!detector->isInFront(obj))
+            return false;
+    }
+
+    if (worldConfig.terrainCollision.isCollisionEnabled && !detector->IsWithinLOSInMap(obj))
+        return false;
+
+    const float visibilityRange = _getStealthDetectionRange(obj, stealthSuspicionCheck);
+    return visibilityRange > 0.0f && distance <= visibilityRange;
 }
 
 int32_t Unit::getStealthLevel(StealthFlag flag) const
@@ -5776,122 +5904,18 @@ bool Unit::isInvisible() const
 
 void Unit::setVisible(const bool visible)
 {
+    const bool wasVisible = getInvisibilityLevel(INVIS_FLAG_NEVER_VISIBLE) == 0;
+
     if (!visible)
         modInvisibilityLevel(INVIS_FLAG_NEVER_VISIBLE, 1);
     else
         modInvisibilityLevel(INVIS_FLAG_NEVER_VISIBLE, -getInvisibilityLevel(INVIS_FLAG_NEVER_VISIBLE));
-    updateVisibility();
-}
 
-void Unit::updateVisibility()
-{
-    ByteBuffer buf(3000);
-    uint32_t count;
-    bool canSee;
-    bool isVisible;
-
-    if (isPlayer())
+    if (IsInWorld())
     {
-        Player* player = dynamic_cast<Player*>(this);
-        for (const auto& inRangeObject : getInRangeObjectsSet())
-        {
-            if (inRangeObject)
-            {
-                canSee = player->canSee(inRangeObject);
-                isVisible = player->isVisibleObject(inRangeObject->getGuid());
-                if (canSee)
-                {
-                    if (!isVisible)
-                    {
-                        buf.clear();
-                        count = inRangeObject->buildCreateUpdateBlockForPlayer(&buf, player);
-                        player->getUpdateMgr().pushCreationData(&buf, count);
-                        player->addVisibleObject(inRangeObject->getGuid());
-                    }
-                }
-                else
-                {
-                    if (isVisible)
-                    {
-                        player->sendDestroyObjectPacket(inRangeObject->getGuid());
-                        player->removeVisibleObject(inRangeObject->getGuid());
-                    }
-                }
-
-                if (inRangeObject->isPlayer())
-                {
-                    Player* inRangePlayer = dynamic_cast<Player*>(inRangeObject);
-                    canSee = inRangePlayer->canSee(player);
-                    isVisible = inRangePlayer->isVisibleObject(player->getGuid());
-                    if (canSee)
-                    {
-                        if (!isVisible)
-                        {
-                            buf.clear();
-                            count = player->buildCreateUpdateBlockForPlayer(&buf, inRangePlayer);
-                            inRangePlayer->getUpdateMgr().pushCreationData(&buf, count);
-                            inRangePlayer->addVisibleObject(player->getGuid());
-                        }
-                    }
-                    else
-                    {
-                        if (isVisible)
-                        {
-                            inRangePlayer->sendDestroyObjectPacket(player->getGuid());
-                            inRangePlayer->removeVisibleObject(player->getGuid());
-                        }
-                    }
-                }
-                else if (inRangeObject->isCreature() && player->getSession() && player->getSession()->HasGMPermissions())
-                {
-                    auto* const inRangeCreature = dynamic_cast<Creature*>(inRangeObject);
-
-                    uint32_t fieldIds[] =
-                    {
-                        // Update unit flags to remove not selectable flag
-                        getOffsetForStructuredField(WoWUnit, unit_flags),
-                        // Placeholder if creature is a trigger npc
-                        0,
-                        0
-                    };
-
-                    // Update trigger model
-                    if (inRangeCreature->GetCreatureProperties()->isTriggerNpc)
-                        fieldIds[1] = getOffsetForStructuredField(WoWUnit, display_id);
-
-                    inRangeCreature->forceBuildUpdateValueForFields(fieldIds, player);
-                }
-            }
-        }
-    }
-    else // For units we can save a lot of work
-    {
-        for (const auto& inRangeObject : getInRangePlayersSet())
-        {
-            if (Player* inRangePlayer = dynamic_cast<Player*>(inRangeObject))
-            {
-                canSee = inRangePlayer->canSee(this);
-                isVisible = inRangePlayer->isVisibleObject(this->getGuid());
-                if (!canSee)
-                {
-                    if (isVisible)
-                    {
-                        inRangePlayer->sendDestroyObjectPacket(getGuid());
-                        inRangePlayer->removeVisibleObject(getGuid());
-                    }
-                }
-                else
-                {
-                    if (!isVisible)
-                    {
-                        buf.clear();
-                        count = buildCreateUpdateBlockForPlayer(&buf, inRangePlayer);
-                        inRangePlayer->getUpdateMgr().pushCreationData(&buf, count);
-                        inRangePlayer->addVisibleObject(this->getGuid());
-                    }
-                }
-            }
-        }
+        getWorldMap()->refreshVisibilityForObject(this);
+        if (wasVisible != visible)
+            getWorldMap()->queueUnitAwareness(this, UnitAwarenessSignal::VisibilityChanged);
     }
 }
 
@@ -5922,64 +5946,67 @@ void Unit::regenerateHealthAndPowers(uint16_t timePassed)
         }
     }
 
-#if VERSION_STRING < WotLK
-    // Mana and Energy
-    m_manaEnergyRegenerateTimer += timePassed;
-    if (isPlayer())
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        if (m_manaEnergyRegenerateTimer >= REGENERATION_INTERVAL_MANA_ENERGY)
+        // Mana and Energy
+        m_manaEnergyRegenerateTimer += timePassed;
+        if (isPlayer())
         {
-            regeneratePower(POWER_TYPE_MANA, m_manaEnergyRegenerateTimer);
-            regeneratePower(POWER_TYPE_ENERGY, m_manaEnergyRegenerateTimer);
-            m_manaEnergyRegenerateTimer = 0;
+            if (m_manaEnergyRegenerateTimer >= REGENERATION_INTERVAL_MANA_ENERGY)
+            {
+                regeneratePower(POWER_TYPE_MANA, m_manaEnergyRegenerateTimer);
+                regeneratePower(POWER_TYPE_ENERGY, m_manaEnergyRegenerateTimer);
+                m_manaEnergyRegenerateTimer = 0;
+            }
+        }
+        else
+        {
+            if (m_manaEnergyRegenerateTimer >= CREATURE_REGENERATION_INTERVAL_MANA_ENERGY)
+            {
+                if (!(isCreature() && getNpcFlags() & UNIT_NPC_FLAG_DISABLE_PWREGEN))
+                {
+                    regeneratePower(POWER_TYPE_MANA, m_manaEnergyRegenerateTimer);
+                    regeneratePower(POWER_TYPE_ENERGY, m_manaEnergyRegenerateTimer);
+                }
+                m_manaEnergyRegenerateTimer = 0;
+            }
+        }
+
+        // Focus
+        m_focusRegenerateTimer += timePassed;
+        if (m_focusRegenerateTimer >= REGENERATION_INTERVAL_FOCUS)
+        {
+            regeneratePower(POWER_TYPE_FOCUS, m_focusRegenerateTimer);
+            m_focusRegenerateTimer = 0;
         }
     }
     else
     {
-        if (m_manaEnergyRegenerateTimer >= CREATURE_REGENERATION_INTERVAL_MANA_ENERGY)
+        m_powerUpdatePacketTime += timePassed;
+        m_powerRegenerateTimer += timePassed;
+
+        // Creatures that are not owned by players do not need to be updated in real time
+        const auto updateInterval = getPlayerOwnerOrSelf() != nullptr
+            ? REGENERATION_INTERVAL_POWER
+            : REGENERATION_PACKET_UPDATE_INTERVAL;
+
+        // Since wotlk most powers regenerate in real time
+        if (m_powerRegenerateTimer >= updateInterval)
         {
-            if (!(isCreature() && getNpcFlags() & UNIT_NPC_FLAG_DISABLE_PWREGEN))
+            regeneratePower(POWER_TYPE_MANA, m_powerRegenerateTimer);
+            regeneratePower(POWER_TYPE_ENERGY, m_powerRegenerateTimer);
+            regeneratePower(POWER_TYPE_FOCUS, m_powerRegenerateTimer);
+            if (isPlayer())
             {
-                regeneratePower(POWER_TYPE_MANA, m_manaEnergyRegenerateTimer);
-                regeneratePower(POWER_TYPE_ENERGY, m_manaEnergyRegenerateTimer);
+                regeneratePower(POWER_TYPE_RAGE, m_powerRegenerateTimer);
+                regeneratePower(POWER_TYPE_RUNIC_POWER, m_powerRegenerateTimer);
             }
-            m_manaEnergyRegenerateTimer = 0;
+
+            m_powerRegenerateTimer = 0;
+            if (m_powerUpdatePacketTime >= REGENERATION_PACKET_UPDATE_INTERVAL)
+                m_powerUpdatePacketTime = 0;
         }
     }
-
-    // Focus
-    m_focusRegenerateTimer += timePassed;
-    if (m_focusRegenerateTimer >= REGENERATION_INTERVAL_FOCUS)
-    {
-        regeneratePower(POWER_TYPE_FOCUS, m_focusRegenerateTimer);
-        m_focusRegenerateTimer = 0;
-    }
-#else
-    m_powerUpdatePacketTime += timePassed;
-    m_powerRegenerateTimer += timePassed;
-
-    // Creatures that are not owned by players do not need to be updated in real time
-    const auto updateInterval = getPlayerOwnerOrSelf() != nullptr
-        ? REGENERATION_INTERVAL_POWER
-        : REGENERATION_PACKET_UPDATE_INTERVAL;
-
-    // Since wotlk most powers regenerate in real time
-    if (m_powerRegenerateTimer >= updateInterval)
-    {
-        regeneratePower(POWER_TYPE_MANA, m_powerRegenerateTimer);
-        regeneratePower(POWER_TYPE_ENERGY, m_powerRegenerateTimer);
-        regeneratePower(POWER_TYPE_FOCUS, m_powerRegenerateTimer);
-        if (isPlayer())
-        {
-            regeneratePower(POWER_TYPE_RAGE, m_powerRegenerateTimer);
-            regeneratePower(POWER_TYPE_RUNIC_POWER, m_powerRegenerateTimer);
-        }
-
-        m_powerRegenerateTimer = 0;
-        if (m_powerUpdatePacketTime >= REGENERATION_PACKET_UPDATE_INTERVAL)
-            m_powerUpdatePacketTime = 0;
-    }
-#endif
 
     // Update player only resources
     if (isPlayer())
@@ -5988,10 +6015,8 @@ void Unit::regenerateHealthAndPowers(uint16_t timePassed)
 
 void Unit::regeneratePower(PowerType type, uint16_t timePassed)
 {
-#if VERSION_STRING >= Cata
-    if (getPowerIndexFromDBC(type) == TOTAL_PLAYER_POWER_TYPES)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && getPowerIndexFromDBC(type) == TOTAL_PLAYER_POWER_TYPES)
         return;
-#endif
 
     if (isCreature())
     {
@@ -6016,23 +6041,15 @@ void Unit::regeneratePower(PowerType type, uint16_t timePassed)
         {
             if (isPlayer())
             {
-#if VERSION_STRING < Cata
-                // Check for 5 second regen interruption
+                // Check for 5 second regen interruption pre-Cata
+                // Check for combat Cata+
                 if (isPowerRegenerationInterrupted())
                     amount = getPowerRegenerationWhileInterrupted(POWER_TYPE_MANA);
                 else
                     amount = getPowerRegeneration(POWER_TYPE_MANA);
-#else
-                // Check for combat (5 second rule was removed in cata)
-                if (getCombatHandler().isInCombat())
-                    amount = getPowerRegenerationWhileInterrupted(POWER_TYPE_MANA);
-                else
-                    amount = getPowerRegeneration(POWER_TYPE_MANA);
-#endif
-#if VERSION_STRING < WotLK
                 // Send update packet pre-wotlk
-                sendUpdatePacket = true;
-#endif
+                if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                    sendUpdatePacket = true;
             }
             else
             {
@@ -6052,10 +6069,8 @@ void Unit::regeneratePower(PowerType type, uint16_t timePassed)
                 }
 
                 // Send update packet for creatures in all versions
-#if VERSION_STRING >= WotLK
                 // but not for player owned creatures after wotlk, they regen in real time
-                if (getPlayerOwner() == nullptr)
-#endif
+                if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) || getPlayerOwner() == nullptr)
                 {
                     sendUpdatePacket = true;
                 }
@@ -6066,9 +6081,7 @@ void Unit::regeneratePower(PowerType type, uint16_t timePassed)
             amount *= timePassed / 1000.0f;
         } break;
         case POWER_TYPE_RAGE:
-#if VERSION_STRING >= WotLK
         case POWER_TYPE_RUNIC_POWER:
-#endif
         {
             if (getCombatHandler().isInCombat())
             {
@@ -6083,23 +6096,25 @@ void Unit::regeneratePower(PowerType type, uint16_t timePassed)
 
             // Convert it to correct amount for expansion (wotlk 100ms, pre wotlk 3000ms)
             amount *= timePassed / 1000.0f;
-#if VERSION_STRING < WotLK
-            sendUpdatePacket = true;
-#endif
+            if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                sendUpdatePacket = true;
         } break;
         case POWER_TYPE_FOCUS:
         {
-#if VERSION_STRING < WotLK
-            // 24 focus per 4 seconds or 6 focus per 1 second according to WoWWiki
-            amount = 6.0f;
-            sendUpdatePacket = true;
-#else
-            // Focus regens 1 point per 200ms or 5 point per 1 second as of 3.0.2
-            amount = 5.0f;
-            // Do not send for players or player owned creatures after wotlk, they regen in real time
-            if (getPlayerOwnerOrSelf() == nullptr)
+            if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            {
+                // 24 focus per 4 seconds or 6 focus per 1 second according to WoWWiki
+                amount = 6.0f;
                 sendUpdatePacket = true;
-#endif
+            }
+            else
+            {
+                // Focus regens 1 point per 200ms or 5 point per 1 second as of 3.0.2
+                amount = 5.0f;
+                // Do not send for players or player owned creatures after wotlk, they regen in real time
+                if (getPlayerOwnerOrSelf() == nullptr)
+                    sendUpdatePacket = true;
+            }
             amount += getPowerRegeneration(type);
             // Convert it to correct amount for expansion (wotlk 100ms, pre wotlk 4000ms)
             amount *= timePassed / 1000.0f;
@@ -6111,10 +6126,8 @@ void Unit::regeneratePower(PowerType type, uint16_t timePassed)
             amount += getPowerRegeneration(type);
 
             // Send update packet for creatures in all versions
-#if VERSION_STRING >= WotLK
             // but not for players or player owned creatures after wotlk, they regen in real time
-            if (getPlayerOwnerOrSelf() == nullptr)
-#endif
+            if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) || getPlayerOwnerOrSelf() == nullptr)
             {
                 sendUpdatePacket = true;
             }
@@ -6122,7 +6135,6 @@ void Unit::regeneratePower(PowerType type, uint16_t timePassed)
             // Convert it to correct amount for expansion / unit (i.e in wotlk 100ms for players and 2000ms for creatures)
             amount *= timePassed / 1000.0f;
         } break;
-#if VERSION_STRING >= Cata
         case POWER_TYPE_HOLY_POWER:
         {
             if (getCombatHandler().isInCombat())
@@ -6130,7 +6142,6 @@ void Unit::regeneratePower(PowerType type, uint16_t timePassed)
 
             amount = -1.0f;
         } break;
-#endif
         default:
             return;
     }
@@ -6184,12 +6195,15 @@ void Unit::regeneratePower(PowerType type, uint16_t timePassed)
         }
     }
 
-#if VERSION_STRING < WotLK
-    setPower(type, powerResult, sendUpdatePacket);
-#else
-    const auto updateObject = sendUpdatePacket || m_powerUpdatePacketTime >= REGENERATION_PACKET_UPDATE_INTERVAL || powerResult == maxPower || powerResult == 0;
-    setPower(type, powerResult, sendUpdatePacket, !updateObject);
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        setPower(type, powerResult, sendUpdatePacket);
+    }
+    else
+    {
+        const auto updateObject = sendUpdatePacket || m_powerUpdatePacketTime >= REGENERATION_PACKET_UPDATE_INTERVAL || powerResult == maxPower || powerResult == 0;
+        setPower(type, powerResult, sendUpdatePacket, !updateObject);
+    }
 }
 
 void Unit::interruptHealthRegeneration(uint32_t timeInMS)
@@ -6202,22 +6216,29 @@ bool Unit::isHealthRegenerationInterrupted() const
     return m_healthRegenerateTimer != 0;
 }
 
-#if VERSION_STRING < Cata
 void Unit::interruptPowerRegeneration(uint32_t timeInMS)
 {
-#if VERSION_STRING > TBC
-    if (isPlayer() && !isPowerRegenerationInterrupted())
-        removeUnitFlags2(UNIT_FLAG2_ENABLE_POWER_REGEN);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return;
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        if (isPlayer() && !isPowerRegenerationInterrupted())
+            removeUnitFlags2(UNIT_FLAG2_ENABLE_POWER_REGEN);
+    }
 
     m_powerRegenerationInterruptTime = timeInMS;
 }
 
 bool Unit::isPowerRegenerationInterrupted() const
 {
+    // Check for combat (5 second rule was removed in cata)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return m_combatHandler.isInCombat();
+
+    // Check for 5 second regen interruption
     return m_powerRegenerationInterruptTime != 0;
 }
-#endif
 
 void Unit::energize(Unit* target, uint32_t spellId, uint32_t amount, PowerType type, bool sendPacket/* = true*/)
 {
@@ -6231,16 +6252,15 @@ void Unit::energize(Unit* target, uint32_t spellId, uint32_t amount, PowerType t
     // Send either SMSG_SPELLENERGIZELOG or SMSG_POWER_UPDATE packet, not both
     target->setPower(type, target->getPower(type) + amount, !sendPacket);
 
-#if VERSION_STRING >= Cata
     // Reset Holy Power timer back to 10 seconds
-    if (isPlayer() && type == POWER_TYPE_HOLY_POWER)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && isPlayer() && type == POWER_TYPE_HOLY_POWER)
         dynamic_cast<Player*>(this)->resetHolyPowerTimer();
-#endif
 }
 
 void Unit::sendSpellEnergizeLog(Unit* target, uint32_t spellId, uint32_t amount, PowerType type)
 {
-    sendMessageToSet(SmsgSpellEnergizeLog(target->GetNewGUID(), GetNewGUID(), spellId, type, amount).serialise().get(), true);
+    SmsgSpellEnergizeLog sendPacket(target->GetNewGUID(), GetNewGUID(), spellId, type, amount);
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
 }
 
 uint8_t Unit::getHealthPct() const
@@ -6273,22 +6293,26 @@ uint8_t Unit::getPowerPct(PowerType powerType) const
     return static_cast<uint8_t>(getPower(powerType) * 100 / getMaxPower(powerType));
 }
 
-void Unit::sendPowerUpdate([[maybe_unused]]bool self)
+void Unit::sendPowerUpdate([[maybe_unused]] bool self)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return;
+
     // Save current power so the same amount is sent to player and everyone else
     const auto powerAmount = getPower(getPowerType());
 
-#if VERSION_STRING >= WotLK
-    sendMessageToSet(SmsgPowerUpdate(GetNewGUID(), static_cast<uint8_t>(getPowerType()), powerAmount).serialise().get(), self);
-#endif
+    SmsgPowerUpdate sendPacket(GetNewGUID(), static_cast<uint8_t>(getPowerType()), powerAmount);
+    PacketBroadcast::sendToSet(*this, sendPacket, self);
 }
 
 uint8_t Unit::getPowerIndexFromDBC(PowerType type) const
 {
-#if VERSION_STRING <= WotLK
-    // Prior to Cataclysm power type equals index
-    return static_cast<uint8_t>(type + 1);
-#else
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        // Prior to Cataclysm power type equals index
+        return static_cast<uint8_t>(type + 1);
+    }
+
     if (!isPlayer())
     {
         // For creatures return first index
@@ -6297,53 +6321,55 @@ uint8_t Unit::getPowerIndexFromDBC(PowerType type) const
     }
 
     return getPowerIndexByClass(getClass(), static_cast<uint8_t>(type));
-#endif
 }
 
 void Unit::_regeneratePowersAtRegenUpdate([[maybe_unused]]PowerType type)
 {
     // Before power regeneration is updated there must be a regeneration update with old values
-#if VERSION_STRING < WotLK
-    switch (type)
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-        case POWER_TYPE_MANA:
-        case POWER_TYPE_ENERGY:
-            // Mana and energy are linked together with same timer
-            regeneratePower(POWER_TYPE_MANA, m_manaEnergyRegenerateTimer);
-            regeneratePower(POWER_TYPE_ENERGY, m_manaEnergyRegenerateTimer);
-            m_manaEnergyRegenerateTimer = 0;
-            break;
-        case POWER_TYPE_RAGE:
-            regeneratePower(POWER_TYPE_RAGE, m_rageRegenerateTimer);
-            m_rageRegenerateTimer = 0;
-            break;
-        case POWER_TYPE_FOCUS:
-            regeneratePower(POWER_TYPE_FOCUS, m_focusRegenerateTimer);
-            m_focusRegenerateTimer = 0;
-            break;
-        default:
-            break;
+        switch (type)
+        {
+            case POWER_TYPE_MANA:
+            case POWER_TYPE_ENERGY:
+                // Mana and energy are linked together with same timer
+                regeneratePower(POWER_TYPE_MANA, m_manaEnergyRegenerateTimer);
+                regeneratePower(POWER_TYPE_ENERGY, m_manaEnergyRegenerateTimer);
+                m_manaEnergyRegenerateTimer = 0;
+                break;
+            case POWER_TYPE_RAGE:
+                regeneratePower(POWER_TYPE_RAGE, m_rageRegenerateTimer);
+                m_rageRegenerateTimer = 0;
+                break;
+            case POWER_TYPE_FOCUS:
+                regeneratePower(POWER_TYPE_FOCUS, m_focusRegenerateTimer);
+                m_focusRegenerateTimer = 0;
+                break;
+            default:
+                break;
+        }
     }
-#else
-    // In wotlk all powers are on same timer so must update all
-    regeneratePower(POWER_TYPE_MANA, m_powerRegenerateTimer);
-    regeneratePower(POWER_TYPE_ENERGY, m_powerRegenerateTimer);
-    regeneratePower(POWER_TYPE_FOCUS, m_powerRegenerateTimer);
-    if (isPlayer())
+    else
     {
-        regeneratePower(POWER_TYPE_RAGE, m_powerRegenerateTimer);
-        regeneratePower(POWER_TYPE_RUNIC_POWER, m_powerRegenerateTimer);
-    }
+        // In wotlk all powers are on same timer so must update all
+        regeneratePower(POWER_TYPE_MANA, m_powerRegenerateTimer);
+        regeneratePower(POWER_TYPE_ENERGY, m_powerRegenerateTimer);
+        regeneratePower(POWER_TYPE_FOCUS, m_powerRegenerateTimer);
+        if (isPlayer())
+        {
+            regeneratePower(POWER_TYPE_RAGE, m_powerRegenerateTimer);
+            regeneratePower(POWER_TYPE_RUNIC_POWER, m_powerRegenerateTimer);
+        }
 
-    m_powerRegenerateTimer = 0;
-    if (m_powerUpdatePacketTime >= REGENERATION_PACKET_UPDATE_INTERVAL)
-        m_powerUpdatePacketTime = 0;
-#endif
+        m_powerRegenerateTimer = 0;
+        if (m_powerUpdatePacketTime >= REGENERATION_PACKET_UPDATE_INTERVAL)
+            m_powerUpdatePacketTime = 0;
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Chat
-std::unique_ptr<WorldPacket> Unit::createChatPacket(uint8_t type, uint32_t language, std::string msg, Unit* target/* = nullptr*/,  uint32_t sessionLanguage/* = 0*/)
+SmsgMessageChat Unit::createChatPacket(uint8_t type, uint32_t language, std::string msg, Unit* target/* = nullptr*/,  uint32_t sessionLanguage/* = 0*/)
 {
     // Note: target is not the one who receives the message
     // it is whom the message should be pointed at
@@ -6387,13 +6413,13 @@ std::unique_ptr<WorldPacket> Unit::createChatPacket(uint8_t type, uint32_t langu
         }
     }
 
-    return SmsgMessageChat(type, language, 0, msg, getGuid(), senderName, targetGuid, targetName).serialise();
+    return SmsgMessageChat(type, language, 0, msg, getGuid(), senderName, targetGuid, targetName);
 }
 
 void Unit::sendChatMessage(uint8_t type, uint32_t language, std::string msg, Unit* target/* = nullptr*/, uint32_t sessionLanguage/* = 0*/)
 {
-    const auto data = createChatPacket(type, language, msg, target, sessionLanguage);
-    sendMessageToSet(data.get(), true);
+    SmsgMessageChat data = createChatPacket(type, language, msg, target, sessionLanguage);
+    PacketBroadcast::sendToSet(*this, data, true);
 }
 
 void Unit::sendChatMessage(uint8_t type, uint32_t language, std::string msg, uint32_t delay)
@@ -6426,16 +6452,16 @@ void Unit::sendChatMessageToPlayer(uint8_t type, uint32_t language, std::string 
     if (plr == nullptr)
         return;
 
-    const auto data = createChatPacket(type, language, msg, plr, plr->getSession()->language);
-    plr->getSession()->SendPacket(data.get());
+    SmsgMessageChat data = createChatPacket(type, language, msg, plr, plr->getSession()->language);
+    plr->getSession()->sendManagedPacket(data);
 }
 
 void Unit::sendChatMessageAlternateEntry(uint32_t entry, uint8_t type, uint32_t lang, std::string  msg)
 {
     if (CreatureProperties const* creatureProperties = sMySQLStore.getCreatureProperties(entry))
     {
-        const auto data = SmsgMessageChat(type, lang, 0, msg, getGuid(), creatureProperties->Name).serialise();
-        sendMessageToSet(data.get(), true);
+        SmsgMessageChat sendPacket(type, lang, 0, msg, getGuid(), creatureProperties->Name);
+        PacketBroadcast::sendToSet(*this, sendPacket, true);
     }
 }
 
@@ -6476,7 +6502,8 @@ float Unit::getAttackSpeedModifier(WeaponDamageType type) const
 
 void Unit::sendEnvironmentalDamageLogPacket(uint64_t guid, uint8_t type, uint32_t damage, uint64_t unk /*= 0*/)
 {
-    sendMessageToSet(SmsgEnvironmentalDamageLog(guid, type, damage, unk).serialise().get(), true, false);
+    SmsgEnvironmentalDamageLog sendPacket(guid, type, damage, unk);
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
 }
 
 bool Unit::isPvpFlagSet() const { return false; }
@@ -6494,14 +6521,18 @@ void Unit::removeSanctuaryFlag() {}
 void Unit::restoreDisplayId()
 {
     // Standard transform aura
-    Aura* transform = nullptr;
+    Aura const* transform = nullptr;
     // Mostly a negative transform
-    Aura* forcedTransform = nullptr;
+    Aura const* forcedTransform = nullptr;
 
-    const auto& transformAuraList = getAuraEffectList(SPELL_AURA_TRANSFORM);
+    const auto& transformAuraList = m_auraEffectList[SPELL_AURA_TRANSFORM];
     for (auto itr = transformAuraList.crbegin(); itr != transformAuraList.crend(); ++itr)
     {
-        auto* const aur = (*itr)->getAura();
+        const auto* const aur = (*itr)->getAura();
+        // Impossible, but make compiler happy -Appled
+        if (aur == nullptr)
+            continue;
+
         if (transform == nullptr)
             transform = aur;
 
@@ -6510,11 +6541,9 @@ void Unit::restoreDisplayId()
         if (isForcedTransform && forcedTransform == nullptr)
             forcedTransform = aur;
 
-#if VERSION_STRING == Classic
         // In Classic skeleton transforms (i.e. Noggenfogger Elixir) are considered forced transforms and they take priority over shapeshifting
-        if (aur->getSpellInfo()->getAttributes() == 0x28000000)
+        if (WoW::isServerExpansion(WoW::Expansion::_Vanilla) && aur->getSpellInfo()->getAttributes() == 0x28000000)
             forcedTransform = aur;
-#endif
 
         // Negative aura has highest priority
         if (aur->isNegative())
@@ -6538,7 +6567,7 @@ void Unit::restoreDisplayId()
             if (forcedTransform->getAuraEffect(i)->getAuraEffectType() != SPELL_AURA_TRANSFORM)
                 continue;
 
-            const auto displayId = forcedTransform->getAuraEffect(i)->getEffectFixedDamage();
+            const auto displayId = forcedTransform->getAuraEffect(i)->getEffectExtraField();
             if (displayId != 0)
             {
                 setDisplayId(displayId);
@@ -6559,7 +6588,7 @@ void Unit::restoreDisplayId()
             if (shapeshift->getAuraEffect(i)->getAuraEffectType() != SPELL_AURA_MOD_SHAPESHIFT)
                 continue;
 
-            const auto displayId = shapeshift->getAuraEffect(i)->getEffectFixedDamage();
+            const auto displayId = shapeshift->getAuraEffect(i)->getEffectExtraField();
             if (displayId != 0)
             {
                 setDisplayId(displayId);
@@ -6577,7 +6606,7 @@ void Unit::restoreDisplayId()
             if (transform->getAuraEffect(i)->getAuraEffectType() != SPELL_AURA_TRANSFORM)
                 continue;
 
-            const auto displayId = transform->getAuraEffect(i)->getEffectFixedDamage();
+            const auto displayId = transform->getAuraEffect(i)->getEffectExtraField();
             if (displayId != 0)
             {
                 setDisplayId(displayId);
@@ -6604,13 +6633,11 @@ bool Unit::isSitting() const
 
 void Unit::emote(EmoteType emote)
 {
-
-#if VERSION_STRING < Cata
-    if (emote == 0)
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && emote == 0)
         return;
-#endif
 
-    sendMessageToSet(SmsgEmote(emote, this->getGuid()).serialise().get(), true);
+    SmsgEmote sendPacket(emote, this->getGuid());
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
 }
 
 void Unit::eventAddEmote(EmoteType emote, uint32_t time)
@@ -6627,6 +6654,34 @@ void Unit::emoteExpire()
 }
 
 uint32_t Unit::getOldEmote() const { return m_oldEmote; }
+
+namespace
+{
+    void handleDamageAuraInterrupts(Unit& victim, uint32_t spellId, bool directDamage, uint32_t damage)
+    {
+        // Preserve the existing any-damage behavior and additionally honor the
+        // dedicated direct-damage interrupt flag that was previously never
+        // processed by the damage pipeline.
+        if (spellId != 0)
+        {
+            victim.removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_ANY_DAMAGE_TAKEN, spellId);
+            if (directDamage)
+                victim.removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_DIRECT_DAMAGE, spellId);
+        }
+        else
+        {
+            victim.removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_ANY_DAMAGE_TAKEN);
+            if (directDamage)
+                victim.removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_DIRECT_DAMAGE);
+        }
+
+        // Some legacy spell data does not carry the expected interrupt flag on
+        // stealth auras. Real direct damage must still break stealth. skipSpell
+        // keeps an aura created by the same spell from being removed accidentally.
+        if (directDamage && damage > 0 && victim.isStealthed())
+            victim.removeAllAurasByAuraEffect(SPELL_AURA_MOD_STEALTH, spellId);
+    }
+}
 
 void Unit::dealDamage(Unit* victim, uint32_t damage, uint32_t spellId, bool removeAuras/* = true*/)
 {
@@ -6676,22 +6731,11 @@ void Unit::dealDamage(Unit* victim, uint32_t damage, uint32_t spellId, bool remo
 
     if (removeAuras)
     {
-        // Check for auras which are interrupted on damage taken
-        // But do not remove the aura created by this spell
-        if (spellId != 0)
-        {
-            victim->removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_ANY_DAMAGE_TAKEN, spellId);
-            ///\ todo: fix this, currently used for root and fear auras
-            if (Util::checkChance(35.0f))
-                victim->removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_UNUSED2, spellId);
-        }
-        else
-        {
-            victim->removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_ANY_DAMAGE_TAKEN);
-            ///\ todo: fix this, currently used for root and fear auras
-            if (Util::checkChance(35.0f))
-                victim->removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_UNUSED2);
-        }
+        handleDamageAuraInterrupts(*victim, spellId, true, damage);
+
+        ///\ todo: fix this, currently used for root and fear auras
+        if (Util::checkChance(35.0f))
+            victim->removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_UNUSED2, spellId);
     }
 
     victim->takeDamage(this, damage, spellId);
@@ -6745,9 +6789,9 @@ void Unit::takeDamage(Unit* attacker, uint32_t damage, uint32_t spellId)
             else if (isCreature())
             {
                 plrOwner->onKillUnitReputation(this, false);
-#ifdef FT_ACHIEVEMENTS
-                plrOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILLING_BLOW, attacker->GetMapId(), 0, 0);
-#endif
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                    plrOwner->onKillUnitCurrency(this, false);
+                plrOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILLING_BLOW, attacker->GetMapId(), 0, 0, this);
             }
 
             // Check is the unit gray level for attacker
@@ -6755,10 +6799,9 @@ void Unit::takeDamage(Unit* attacker, uint32_t damage, uint32_t spellId)
             {
                 if (isPlayer())
                 {
-#ifdef FT_ACHIEVEMENTS
-                    plrOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_HONORABLE_KILL_AT_AREA, plrOwner->getAreaId(), 1, 0);
-                    plrOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EARN_HONORABLE_KILL, 1, 0, 0);
-#endif
+                    plrOwner->startAchievementCriteria(Achievements::StartKillPlayer, 0);
+                    plrOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_HONORABLE_KILL_AT_AREA, plrOwner->getAreaId(), 1, 0, this);
+                    plrOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EARN_HONORABLE_KILL, 1, 0, 0, this);
                     HonorHandler::OnPlayerKilled(plrOwner, dynamic_cast<Player*>(this));
                 }
 
@@ -6863,7 +6906,6 @@ void Unit::takeDamage(Unit* attacker, uint32_t damage, uint32_t spellId)
                     {
                         sQuestMgr.OnPlayerKill(tagger, dynamic_cast<Creature*>(this), true);
 
-#ifdef FT_ACHIEVEMENTS
                         if (tagger->isInGroup())
                         {
                             tagger->getGroup()->UpdateAchievementCriteriaForInrange(this, ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE, getEntry(), 1, 0);
@@ -6871,23 +6913,22 @@ void Unit::takeDamage(Unit* attacker, uint32_t damage, uint32_t spellId)
                         }
                         else
                         {
-                            tagger->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE, getEntry(), 1, 0);
-                            tagger->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE_TYPE, getGuidHigh(), getGuidLow(), 0);
+                            tagger->startAchievementCriteria(Achievements::StartKillCreature, getEntry());
+                            tagger->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE, getEntry(), 1, 0, this);
+                            tagger->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE_TYPE, getGuidHigh(), getGuidLow(), 0, this);
                         }
-#endif
                     }
                 }
             }
-#ifdef FT_ACHIEVEMENTS
             else if (isCritter())
             {
                 if (auto* const plrOwner = attacker->getPlayerOwnerOrSelf())
                 {
-                    plrOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE, getEntry(), 1, 0);
-                    plrOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE_TYPE, getGuidHigh(), getGuidLow(), 0);
+                    plrOwner->startAchievementCriteria(Achievements::StartKillCreature, getEntry());
+                    plrOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE, getEntry(), 1, 0, this);
+                    plrOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE_TYPE, getGuidHigh(), getGuidLow(), 0, this);
                 }
             }
-#endif
         }
 
         // The unit has died so no need to proceed any further
@@ -6974,18 +7015,7 @@ uint32_t Unit::calculateEstimatedOverKillForCombatLog(uint32_t damage) const
     if (damage == 0 || !isAlive())
         return 0;
 
-    const auto curHealth = getHealth();
-    int32_t totalDamage = 0;
-
-    for (const auto& batch : m_healthBatch)
-    {
-        if (batch->isHeal)
-            totalDamage += batch->damageInfo.realDamage;
-        else
-            totalDamage -= batch->damageInfo.realDamage;
-    }
-
-    const int32_t healthValue = curHealth + totalDamage;
+    const auto healthValue = getExactCurrentHealth();
     if (healthValue <= 0)
         return damage;
     
@@ -7000,19 +7030,8 @@ uint32_t Unit::calculateEstimatedOverHealForCombatLog(uint32_t heal) const
     if (heal == 0 || !isAlive())
         return 0;
 
-    const auto curHealth = getHealth();
     const auto maxHealth = getMaxHealth();
-    int32_t totalHeal = 0;
-
-    for (const auto& batch : m_healthBatch)
-    {
-        if (batch->isHeal)
-            totalHeal += batch->damageInfo.realDamage;
-        else
-            totalHeal -= batch->damageInfo.realDamage;
-    }
-
-    const int32_t healthValue = curHealth + totalHeal;
+    const auto healthValue = getExactCurrentHealth();
     if (healthValue < 0)
         return 0;
 
@@ -7027,6 +7046,20 @@ uint32_t Unit::calculateEstimatedOverHealForCombatLog(uint32_t heal) const
     return 0;
 }
 
+int32_t Unit::getExactCurrentHealth() const
+{
+    int32_t totalHpUpdate = 0;
+    for (const auto& batch : m_healthBatch)
+    {
+        if (batch->isHeal)
+            totalHpUpdate += batch->damageInfo.realDamage;
+        else
+            totalHpUpdate -= batch->damageInfo.realDamage;
+    }
+
+    return getHealth() + totalHpUpdate;
+}
+
 void Unit::clearHealthBatch()
 {
     m_healthBatch.clear();
@@ -7034,9 +7067,8 @@ void Unit::clearHealthBatch()
     // This function is also called on unit death so make sure to remove health based aurastates
     removeAuraStateAndAuras(AURASTATE_FLAG_HEALTH35);
     removeAuraStateAndAuras(AURASTATE_FLAG_HEALTH20);
-#if VERSION_STRING >= WotLK
-    removeAuraStateAndAuras(AURASTATE_FLAG_HEALTH75);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        removeAuraStateAndAuras(AURASTATE_FLAG_HEALTH75);
 }
 
 void Unit::clearCasterFromHealthBatch(Unit const* caster)
@@ -7048,25 +7080,87 @@ void Unit::clearCasterFromHealthBatch(Unit const* caster)
     }
 }
 
-uint32_t Unit::absorbDamage(SchoolMask schoolMask, uint32_t* dmg, bool checkOnly/* = true*/)
+uint32_t Unit::absorbDamage(SchoolMask schoolMask, uint32_t* dmg, bool initialCheck/* = true*/)
 {
-    if (dmg == nullptr)
+    if (dmg == nullptr || *dmg == 0)
         return 0;
 
     uint32_t totalAbsorbedDamage = 0;
-    for (auto& aur : getAuraList())
+    // In initial check absorb auras are checked and absorbed values are pre calculated for packets
+    // In final check real absorption happens at health update and aura effects are modified
+    // Absorptions are synced with health batching
+    if (initialCheck)
     {
-        if (aur == nullptr || !aur->isAbsorbAura())
-            continue;
+        if (const auto& absorbAuras = m_auraEffectList[SPELL_AURA_SCHOOL_ABSORB]; !absorbAuras.empty())
+        {
+            // Do in 2 iterations; first by auras that absorb specific school
+            // and next all normal absorb auras
+            for (uint8_t itr = 0; itr < 2; ++itr)
+            {
+                for (const auto& aurEff : absorbAuras)
+                {
+                    if (itr == 0)
+                    {
+                        // Must absorb this school but not all schools
+                        if (aurEff->getEffectMiscValue() == SCHOOL_MASK_NONE || aurEff->getEffectMiscValue() == SCHOOL_MASK_ALL)
+                            continue;
+                        if (!(aurEff->getEffectMiscValue() & schoolMask))
+                            continue;
+                    }
+                    else
+                    {
+                        // Must absorb all schools
+                        if (aurEff->getEffectMiscValue() != SCHOOL_MASK_NONE && aurEff->getEffectMiscValue() != SCHOOL_MASK_ALL)
+                            continue;
+                    }
 
-        AbsorbAura* abs = dynamic_cast<AbsorbAura*>(aur.get());
-        totalAbsorbedDamage += abs->absorbDamage(schoolMask, dmg, checkOnly);
+                    totalAbsorbedDamage += aurEff->getAura()->absorbDamage(aurEff->getEffectIndex(), dmg, initialCheck);
+                    if (*dmg == 0)
+                        return totalAbsorbedDamage;
+                }
+            }
+        }
+
+        // Mana shield
+        for (const auto& aurEff : m_auraEffectList[SPELL_AURA_MANA_SHIELD])
+        {
+            if (!(aurEff->getEffectMiscValue() & schoolMask))
+                continue;
+
+            totalAbsorbedDamage += aurEff->getAura()->absorbDamage(aurEff->getEffectIndex(), dmg, initialCheck);
+            if (*dmg == 0)
+                return totalAbsorbedDamage;
+        }
+
+        if (isPlayer() && dynamic_cast<Player*>(this)->m_cheats.hasGodModeCheat)
+        {
+            totalAbsorbedDamage += *dmg;
+            *dmg = 0;
+        }
     }
-
-    if (isPlayer() && dynamic_cast<Player*>(this)->m_cheats.hasGodModeCheat)
+    else
     {
-        totalAbsorbedDamage += *dmg;
-        *dmg = 0;
+        // In health update just modify all absorb aura effects that have absorbed damage
+        // If effect damage reaches zero, aura will be removed
+        if (const auto& absorbAuras = m_auraEffectList[SPELL_AURA_SCHOOL_ABSORB]; !absorbAuras.empty())
+        {
+            for (auto itr = absorbAuras.cbegin(); itr != absorbAuras.cend();)
+            {
+                const auto* const aurEff = (*itr++);
+                if (aurEff->getEffectExtraField() != 0)
+                    totalAbsorbedDamage += aurEff->getAura()->absorbDamage(aurEff->getEffectIndex(), dmg, initialCheck);
+            }
+        }
+
+        if (const auto& manaShields = m_auraEffectList[SPELL_AURA_MANA_SHIELD]; !manaShields.empty())
+        {
+            for (auto itr = manaShields.cbegin(); itr != manaShields.cend();)
+            {
+                const auto* const aurEff = (*itr++);
+                if (aurEff->getEffectExtraField() != 0)
+                    totalAbsorbedDamage += aurEff->getAura()->absorbDamage(aurEff->getEffectIndex(), dmg, initialCheck);
+            }
+        }
     }
 
     return totalAbsorbedDamage;
@@ -7074,17 +7168,16 @@ uint32_t Unit::absorbDamage(SchoolMask schoolMask, uint32_t* dmg, bool checkOnly
 
 void Unit::smsg_AttackStop(Unit* pVictim)
 {
-    if (pVictim)
-        sendMessageToSet(SmsgAttackStop(GetNewGUID(), pVictim->GetNewGUID()).serialise().get(), true);
-    else
-        sendMessageToSet(SmsgAttackStop(GetNewGUID(), WoWGuid()).serialise().get(), true);
+    SmsgAttackStop sendPacket(GetNewGUID(), pVictim ? pVictim->GetNewGUID() : WoWGuid(), pVictim != nullptr && pVictim->isDead());
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
 }
 
 void Unit::smsg_AttackStart(Unit* pVictim)
 {
-    sendMessageToSet(SmsgAttackStart(getGuid(), pVictim->getGuid()).serialise().get(), false);
+    SmsgAttackStart sendPacket(getGuid(), pVictim->getGuid());
+    PacketBroadcast::sendToSet(*this, sendPacket, false);
 
-    sLogger.debug("WORLD: Sent SMSG_ATTACK_START");
+    //sLogger.debugOpcode("WORLD: Sent SMSG_ATTACK_START");
 
     if (isPlayer())
     {
@@ -7098,35 +7191,16 @@ void Unit::smsg_AttackStart(Unit* pVictim)
     }
 }
 
-void Unit::addToInRangeObjects(Object* pObj)
-{
-    if (pObj->isCreatureOrPlayer())
-    {
-        if (this->isHostileTo(pObj))
-            addInRangeOppositeFaction(pObj);
-
-        if (this->isFriendlyTo(pObj))
-            addInRangeSameFaction(pObj);
-    }
-
-    Object::addToInRangeObjects(pObj);
-}
-
 void Unit::onRemoveInRangeObject(Object* pObj)
 {
-    removeObjectFromInRangeOppositeFactionSet(pObj);
-    removeObjectFromInRangeSameFactionSet(pObj);
+    if (!pObj)
+        return;
 
     if (pObj->isCreatureOrPlayer())
     {
         if (getCharmGuid() == pObj->getGuid())
             interruptSpell();
     }
-}
-
-void Unit::clearInRangeSets()
-{
-    Object::clearInRangeSets();
 }
 
 bool Unit::setDetectRangeMod(uint64_t guid, int32_t amount)
@@ -7193,12 +7267,10 @@ void Unit::knockbackFrom(float x, float y, float speedXY, float speedZ)
     }
     else
     {
-        player->getSession()->SendPacket(SmsgMoveKnockBack(player->GetNewGUID(), Util::getMSTime(), cosf(player->GetOrientation()), sinf(player->GetOrientation()), speedXY, -speedZ).serialise().get());
-
-#if VERSION_STRING >= TBC
-        if (player->hasAuraWithAuraEffect(SPELL_AURA_ENABLE_FLIGHT2) || player->hasAuraWithAuraEffect(SPELL_AURA_FLY))
+        SmsgMoveKnockBack managedPacket(player->GetNewGUID(), Util::getMSTime(), cosf(player->GetOrientation()), sinf(player->GetOrientation()), speedXY, -speedZ);
+        player->getSession()->sendManagedPacket(managedPacket);
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) && (player->hasAuraWithAuraEffect(SPELL_AURA_ENABLE_FLIGHT2) || player->hasAuraWithAuraEffect(SPELL_AURA_FLY)))
             player->setMoveCanFly(true);
-#endif
     }
 }
 
@@ -7290,13 +7362,14 @@ void Unit::_updateHealth()
     else
         removeAuraStateAndAuras(AURASTATE_FLAG_HEALTH20);
 
-#if VERSION_STRING >= WotLK
     // Health above 75%
-    if (healthPct > 75)
-        addAuraStateAndAuras(AURASTATE_FLAG_HEALTH75);
-    else
-        removeAuraStateAndAuras(AURASTATE_FLAG_HEALTH75);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        if (healthPct > 75)
+            addAuraStateAndAuras(AURASTATE_FLAG_HEALTH75);
+        else
+            removeAuraStateAndAuras(AURASTATE_FLAG_HEALTH75);
+    }
 }
 
 uint32_t Unit::_handleBatchDamage(HealthBatchEvent const* batch, uint32_t* rageGenerated)
@@ -7357,27 +7430,18 @@ uint32_t Unit::_handleBatchDamage(HealthBatchEvent const* batch, uint32_t* rageG
             healAmount = damage;
         }
 
-        attacker->doSpellHealing(attacker, spellId, healAmount * batch->leechMultipleValue, false, batch->isPeriodic, true, false);
+        auto floatHeal = healAmount * batch->leechMultipleValue;
+        floatHeal = attacker->applySpellHealingBonusTaken(batch->spellInfo, floatHeal);
+        attacker->doSpellHealing(attacker, spellId, floatHeal, false, batch->isPeriodic, true, 0.0f);
     }
 
     setStandState(STANDSTATE_STAND);
 
-    // Check for auras which are interrupted on damage taken
-    // But do not remove the aura created by this spell
-    if (spellId != 0)
-    {
-        removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_ANY_DAMAGE_TAKEN, spellId);
-        ///\ todo: fix this, currently used for root and fear auras
-        if (Util::checkChance(35.0f))
-            removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_UNUSED2, spellId);
-    }
-    else
-    {
-        removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_ANY_DAMAGE_TAKEN);
-        ///\ todo: fix this, currently used for root and fear auras
-        if (Util::checkChance(35.0f))
-            removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_UNUSED2);
-    }
+    handleDamageAuraInterrupts(*this, spellId, !batch->isPeriodic, damage);
+
+    ///\ todo: fix this, currently used for root and fear auras
+    if (Util::checkChance(35.0f))
+        removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_UNUSED2, spellId);
 
     return damage;
 }
@@ -7411,26 +7475,20 @@ uint32_t Unit::_handleBatchHealing(HealthBatchEvent const* batch, uint32_t* abso
 //////////////////////////////////////////////////////////////////////////////////////////
 // Death
 bool Unit::isAlive() const { return m_deathState == ALIVE; }
-bool Unit::isDead() const { return  m_deathState != ALIVE; }
+bool Unit::isDead() const { return m_deathState != ALIVE; }
 bool Unit::justDied() const { return m_deathState == JUST_DIED; }
 
 void Unit::setDeathState(DeathState state)
 {
     m_deathState = state;
 
-#ifdef FT_VEHICLES
     bool isOnVehicle = getVehicle() != nullptr;
-#else
-    bool isOnVehicle = false;
-#endif
 
     if (state != ALIVE && state != JUST_RESPAWNED)
     {
-#ifdef FT_VEHICLES
         exitVehicle();
-#endif
         removeAllNonPersistentAuras();
-        
+
         if (!isPet())
             removeUnitFlags(UNIT_FLAG_PET_IN_COMBAT);
     }
@@ -7480,6 +7538,22 @@ TotemSummon* Unit::getTotem(SummonSlot slot) const
         return nullptr;
 
     return dynamic_cast<TotemSummon*>(totem);
+}
+
+uint32_t Unit::getVehicleSeatId() const
+{
+    if (Vehicle const* vehicle = getVehicleKit())
+        return vehicle->getVehicleInfo()->seatID[obj_movement_info.transport_seat];
+
+    return 0;
+}
+
+Unit* Unit::getVehiclePassenger([[maybe_unused]] int8_t seatId) const
+{
+    if (Vehicle const* vehicle = getVehicleKit())
+        return vehicle->getPassenger(seatId);
+
+    return nullptr;
 }
 
 SummonHandler* Unit::getSummonInterface()
@@ -7539,10 +7613,8 @@ bool Unit::isUnitOwnerInRaid(Unit* unit)
 
 uint64_t Unit::getTransGuid()
 {
-#ifdef FT_VEHICLES
     if (getVehicle())
         return getVehicleBase()->getGuid();
-#endif
     if (GetTransport())
         return GetTransport()->getGuid();
 
@@ -7554,33 +7626,32 @@ MovementGeneratorType Unit::getDefaultMovementType() const
     return IDLE_MOTION_TYPE;
 }
 
-#if VERSION_STRING >= Cata
 WDB::Structures::MountCapabilityEntry const* Unit::getMountCapability(uint32_t mountType)
 {
-    if (!mountType)
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return nullptr;
+
+    if (mountType == 0)
         return nullptr;
 
     auto const* mountTypeEntry = sMountTypeStore.lookupEntry(mountType);
-    if (!mountTypeEntry)
+    if (mountTypeEntry == nullptr)
         return nullptr;
 
-    uint32_t zoneId = 0;
+    const auto zoneId = getZoneId();
+
     uint32_t areaId = 0;
-
-    if (getZoneId())
-        zoneId = getZoneId();
-
-    if (GetArea())
-        areaId = GetArea()->id;
+    if (const auto* area = GetArea())
+        areaId = area->id;
 
     uint32_t ridingSkill = 5000;
-    if (GetTypeFromGUID() == TYPEID_PLAYER)
-        ridingSkill = ToPlayer()->getSkillLineCurrent(SKILL_RIDING);
+    if (const auto* thisPlayer = ToPlayer())
+        ridingSkill = thisPlayer->getSkillLineCurrent(SKILL_RIDING);
 
     for (uint32_t i = MAX_MOUNT_CAPABILITIES; i > 0; --i)
     {
         auto const* mountCapability = sMountCapabilityStore.lookupEntry(mountTypeEntry->capabilities[i - 1]);
-        if (!mountCapability)
+        if (mountCapability == nullptr)
             continue;
 
         if (ridingSkill < mountCapability->reqRidingSkill)
@@ -7596,30 +7667,32 @@ WDB::Structures::MountCapabilityEntry const* Unit::getMountCapability(uint32_t m
             if (!(mountCapability->flag & MOUNT_FLAG_CAN_SWIM))
                 continue;
         }
-        else if (!(mountCapability->flag & 0x1))   // unknown flags, checked in 4.2.2 14545 client
+        else if (!(mountCapability->flag & 0x1)) // unknown flags, checked in 4.2.2 14545 client
         {
             if (!(mountCapability->flag & 0x2))
                 continue;
         }
 
-        if (mountCapability->reqMap != -1 && int32_t(GetMapId()) != mountCapability->reqMap)
+        if (mountCapability->reqMap != std::numeric_limits<uint32_t>::max() && GetMapId() != mountCapability->reqMap)
             continue;
 
-        if (mountCapability->reqArea && (mountCapability->reqArea != zoneId && mountCapability->reqArea != areaId))
+        if (mountCapability->reqArea != 0 && (mountCapability->reqArea != zoneId && mountCapability->reqArea != areaId))
             continue;
 
-        if (mountCapability->reqAura && !hasAurasWithId(mountCapability->reqAura))
+        if (mountCapability->reqAura != 0 && !hasAurasWithId(mountCapability->reqAura))
             continue;
 
-        if (mountCapability->reqSpell && (GetTypeFromGUID() != TYPEID_PLAYER || !ToPlayer()->hasSpell(mountCapability->reqSpell)))
-            continue;
+        if (mountCapability->reqSpell != 0)
+        {
+            if (const auto* thisPlayer = ToPlayer(); thisPlayer == nullptr || !thisPlayer->hasSpell(mountCapability->reqSpell))
+                continue;
+        }
 
         return mountCapability;
     }
 
     return nullptr;
 }
-#endif
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Threat Management
@@ -7666,7 +7739,8 @@ uint64_t Unit::getTaggerGuid() const
 
 bool Unit::isTagged() const
 {
-    return hasDynamicFlags(U_DYN_FLAG_TAGGED_BY_OTHER) || (m_taggerGuid != 0 && m_taggedBySummon);
+    // the tagged by other flag exists only in the outgoing update of each viewer, the stored tagger decides
+    return m_taggerGuid != 0;
 }
 
 bool Unit::isTaggableFor(Unit const* unit) const
@@ -7731,7 +7805,6 @@ bool Unit::isLootable()
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Vehicle
-#ifdef FT_VEHICLES
 bool Unit::createVehicleKit(uint32_t id, uint32_t creatureEntry)
 {
     auto vehInfo = sVehicleStore.lookupEntry(id);
@@ -7918,7 +7991,7 @@ void Unit::enterVehicle(Vehicle* vehicle, int8_t seatId)
     if (!vehicle->addPassenger(this, seatId))
     {
         if (isCreature())
-            ToCreature()->Despawn(2000, 0);
+            ToCreature()->despawn(2000, 0);
     }
 }
 
@@ -7985,9 +8058,8 @@ void Unit::exitVehicle(LocationVector const* exitPosition)
     // Unroot the Passenger when the Above code fails
     if (hasUnitMovementFlag(MOVEFLAG_ROOTED))
     {
-        WorldPacket data(SMSG_SPLINE_MOVE_UNROOT, 8);
-        data << GetNewGUID();
-        sendMessageToSet(&data, false);
+        SmsgSplineMoveUnroot managedPacket(GetNewGUID());
+        PacketBroadcast::sendToSet(*this, managedPacket, false);
     }
 
     LocationVector pos;
@@ -8006,9 +8078,9 @@ void Unit::exitVehicle(LocationVector const* exitPosition)
         if (seatAddon)
         {
             if (seatAddon->exitParameter == VehicleExitParameters::Offset)
-                pos.ChangeCoordsOffset(seatAddon->exitLocation);
+                pos.changeCoordsOffset(seatAddon->exitLocation);
             else if (seatAddon->exitParameter == VehicleExitParameters::Destination)
-                pos.ChangeCoords(seatAddon->exitLocation);
+                pos.changeCoords(seatAddon->exitLocation);
         }
     }
 
@@ -8026,7 +8098,7 @@ void Unit::exitVehicle(LocationVector const* exitPosition)
     // Despawn Accessories
     if (vehicle->getBase()->hasUnitStateFlag(UNIT_STATE_ACCESSORY) && vehicle->getBase()->isCreature())
         if ((vehicle->getBase())->getVehicleKit()->getBase() == this)
-            vehicle->getBase()->ToCreature()->Despawn(2000, 0);
+            vehicle->getBase()->ToCreature()->despawn(2000, 0);
 
     if (hasUnitStateFlag(UNIT_STATE_ACCESSORY))
     {
@@ -8039,62 +8111,30 @@ void Unit::exitVehicle(LocationVector const* exitPosition)
         {
             // If for other reason we as Accessories are exiting the vehicle 
             // (ejected, master dismounted) despawn.
-            ToCreature()->Despawn(2000, 0);
+            ToCreature()->despawn(2000, 0);
         }
     }
 }
-#else
-void Unit::handleSpellClick(Unit* clicker)
-{
-    bool spellClickHandled = false;
-    uint32_t spellClickEntry = getEntry();
-
-    std::vector<SpellClickInfo> clickBounds = sMySQLStore.getSpellClickInfo(spellClickEntry);
-    for (const auto& clickPair : clickBounds)
-    {
-        //! First check simple relations from clicker to clickee
-        if (!clickPair.isFitToRequirements(clicker, this))
-            continue;
-
-        Unit* caster = (clickPair.castFlags & NPC_CLICK_CAST_CASTER_CLICKER) ? clicker : this;
-        Unit* target = (clickPair.castFlags & NPC_CLICK_CAST_TARGET_CLICKER) ? clicker : this;
-        auto* const unitOwner = getUnitOwner();
-        uint64_t origCasterGUID = (unitOwner && clickPair.castFlags & NPC_CLICK_CAST_ORIG_CASTER_OWNER) ? unitOwner->getGuid() : clicker->getGuid();
-
-        SpellInfo const* spellEntry = sSpellMgr.getSpellInfo(clickPair.spellId);
-
-        // Creatures like Lightwell...
-        if (IsInMap(caster))
-            caster->castSpell(target, spellEntry->getId(), true);
-
-        spellClickHandled = true;
-    }
-
-    if (isCreature())
-    {
-        if (CreatureAIScript* ai = ToCreature()->GetScript())
-        {
-            ai->OnSpellClick(clicker, spellClickHandled);
-        }
-    }
-}
-#endif
 
 bool Unit::isMounted() const
 {
-#if VERSION_STRING == Classic
-    // TODO
-    return false;
-#else
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+    {
+        // TODO
+        return false;
+    }
+
     return hasUnitFlags(UNIT_FLAG_MOUNT);
-#endif
 }
 
-void Unit::mount(uint32_t mount, uint32_t VehicleId, uint32_t creatureEntry)
+void Unit::mount([[maybe_unused]] uint32_t mount, [[maybe_unused]] uint32_t VehicleId, [[maybe_unused]] uint32_t creatureEntry)
 {
-#if VERSION_STRING == Classic
-    // TODO
-#else
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+    {
+        // TODO
+        return;
+    }
+
     if (mount)
         setMountDisplayId(mount);
 
@@ -8102,22 +8142,23 @@ void Unit::mount(uint32_t mount, uint32_t VehicleId, uint32_t creatureEntry)
 
     if (Player* player = ToPlayer())
     {
-#if VERSION_STRING > TBC
         // mount as a vehicle
-        if (VehicleId)
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && VehicleId)
         {
             if (createVehicleKit(VehicleId, creatureEntry))
             {
                 // Send others that we now have a vehicle
-                sendMessageToSet(SmsgPlayerVehicleData(WoWGuid(getGuid()), VehicleId).serialise().get(), true);
-                sendPacket(SmsgControlVehicle().serialise().get());
+                SmsgPlayerVehicleData sendPacket(WoWGuid(getGuid()), VehicleId);
+                PacketBroadcast::sendToSet(*this, sendPacket, true);
+
+                SmsgControlVehicle smsgPacket;
+                player->getSession()->sendManagedPacket(smsgPacket);
 
                 // mounts can also have accessories
                 getVehicleKit()->initialize();
                 getVehicleKit()->loadAllAccessories(false);
             }
         }
-#endif
         // unsummon pet
         if (player->isPetRequiringTemporaryUnsummon())
             player->unSummonPetTemporarily();
@@ -8127,40 +8168,43 @@ void Unit::mount(uint32_t mount, uint32_t VehicleId, uint32_t creatureEntry)
             if (charm->isCreature())
                 charm->addUnitFlags(UNIT_FLAG_STUNNED);
 
-        ByteBuffer guidData;
-        guidData << GetNewGUID();
+        SmsgMoveSetCollisionHgt managedPacket(GetNewGUID(), uint32_t(Util::getTimeNow()), getCollisionHeight(), getMountDisplayId());
+        if (const auto session = player->getSession())
+            session->sendManagedPacket(managedPacket);
 
-        WorldPacket data(SMSG_MOVE_SET_COLLISION_HGT, guidData.size() + 4 + 4);
-        data.append(guidData);
-        data << uint32_t(Util::getTimeNow());   // Packet counter
-        data << getCollisionHeight();
-        sendPacket(&data);
+        // Cata/Mop also broadcast the new collision height to nearby observers (no-op on WotLK and earlier,
+        // where SMSG_MOVE_UPDATE_COLLISION_HEIGHT does not exist)
+        SmsgMoveUpdateCollisionHeight updateBroadcastPacket(obj_movement_info, getCollisionHeight());
+        PacketBroadcast::sendToSet(*this, updateBroadcastPacket, false);
     }
 
     removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_MOUNT);
-#endif
 }
 
-void Unit::dismount(bool resummonPet/* = true*/)
+void Unit::dismount([[maybe_unused]] bool resummonPet/* = true*/)
 {
     if (!isMounted())
         return;
 
-#if VERSION_STRING == Classic
-    // TODO
-#else
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+    {
+        // TODO
+        return;
+    }
+
     setMountDisplayId(0);
     removeUnitFlags(UNIT_FLAG_MOUNT);
 
     if (Player* player = ToPlayer())
     {
-        ByteBuffer guidData;
-        guidData << GetNewGUID();
-        WorldPacket data(SMSG_MOVE_SET_COLLISION_HGT, guidData.size() + 4 + 4);
-        data.append(guidData);
-        data << uint32_t(Util::getTimeNow());   // Packet counter
-        data << getCollisionHeight();
-        sendPacket(&data);
+        SmsgMoveSetCollisionHgt managedPacket(GetNewGUID(), uint32_t(Util::getTimeNow()), getCollisionHeight(), getMountDisplayId());
+        if (const auto session = player->getSession())
+            session->sendManagedPacket(managedPacket);
+
+        // Cata/Mop also broadcast the new collision height to nearby observers (no-op on WotLK and earlier,
+        // where SMSG_MOVE_UPDATE_COLLISION_HEIGHT does not exist)
+        SmsgMoveUpdateCollisionHeight updateBroadcastPacket(obj_movement_info, getCollisionHeight());
+        PacketBroadcast::sendToSet(*this, updateBroadcastPacket, false);
 
         if (player->getMountSpellId() != 0)
         {
@@ -8173,20 +8217,19 @@ void Unit::dismount(bool resummonPet/* = true*/)
             player->summonTemporarilyUnsummonedPet();
     }
 
-    WorldPacket data(SMSG_DISMOUNT, 8);
-    data << GetNewGUID();
-    sendMessageToSet(&data, true);
+    SmsgDismount managedDismountPacket(GetNewGUID());
+    PacketBroadcast::sendToSet(*this, managedDismountPacket, true);
 
-#if VERSION_STRING >= WotLK
     // dismount as a vehicle
-    if (isPlayer() && getVehicleKit())
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && isPlayer() && getVehicleKit())
     {
         // Send other players that we are no longer a vehicle
-        sendMessageToSet(SmsgPlayerVehicleData().serialise().get(), true);
+        SmsgPlayerVehicleData sendPacket;
+        PacketBroadcast::sendToSet(*this, sendPacket, true);
+
         // Remove vehicle from player
         removeVehicleKit();
     }
-#endif
 
     removeAllAurasByAuraInterruptFlag(AURA_INTERRUPT_ON_DISMOUNT);
 
@@ -8194,7 +8237,6 @@ void Unit::dismount(bool resummonPet/* = true*/)
     if (Unit* charm = getWorldMapUnit(getCharmGuid()))
         if (charm->isCreature() && charm->hasUnitFlags(UNIT_FLAG_STUNNED) && !charm->hasUnitStateFlag(UNIT_STATE_STUNNED))
             charm->removeUnitFlags(UNIT_FLAG_STUNNED);
-#endif
 }
 
 // Returns collisionheight of the unit. If it is 0, it returns DEFAULT_COLLISION_HEIGHT.
@@ -8217,12 +8259,9 @@ float Unit::getCollisionHeight() const
                 if (!modelData)
                     return DEFAULT_COLLISION_HEIGHT;
 
-#if VERSION_STRING > Classic
-                float const collisionHeight = scaleMod * (mountModelData->MountHeight + modelData->CollisionHeight * displayInfo->creatureModelScale * 0.5f);
-#else
-                // Do the Collision Calc without Mount height since there are not that many Different Mounts
-                float const collisionHeight = scaleMod * (modelData->CollisionHeight * displayInfo->creatureModelScale * 0.5f);
-#endif
+                // 1.x: without the mount height since there are not that many different mounts
+                const float mountHeight = WoW::isServerExpansion(WoW::Expansion::_Vanilla) ? 0.0f : mountModelData->mountHeight;
+                float const collisionHeight = scaleMod * (mountHeight + modelData->collisionHeight * displayInfo->creatureModelScale * 0.5f);
                 return collisionHeight == 0.0f ? DEFAULT_COLLISION_HEIGHT : collisionHeight;
             }
         }
@@ -8237,7 +8276,7 @@ float Unit::getCollisionHeight() const
     if (!modelData)
         return DEFAULT_COLLISION_HEIGHT;
 
-    float const collisionHeight = scaleMod * modelData->CollisionHeight * displayInfo->creatureModelScale;
+    float const collisionHeight = scaleMod * modelData->collisionHeight * displayInfo->creatureModelScale;
     return collisionHeight == 0.0f ? DEFAULT_COLLISION_HEIGHT : collisionHeight;
 }
 
@@ -8271,9 +8310,9 @@ void Unit::removeGameObject(GameObject* gameObj, bool del)
 
     for (uint8_t i = 0; i < 4; ++i)
     {
-        if (m_objectSlots[i] == gameObj->GetUIdFromGUID())
+        if (m_objectSlots[i] == gameObj->GetNewGUID())
         {
-            m_objectSlots[i] = 0;
+            m_objectSlots[i].clear();
             break;
         }
     }
@@ -8286,8 +8325,7 @@ void Unit::removeGameObject(GameObject* gameObj, bool del)
 
     if (del)
     {
-        gameObj->setRespawnTime(0);
-        gameObj->Delete();
+        gameObj->despawn(0, 0);
     }
 }
 
@@ -8305,8 +8343,7 @@ void Unit::removeGameObject(uint32_t spellId, bool del)
             (*i)->setOwnerGuid(0);
             if (del)
             {
-                (*i)->setRespawnTime(0);
-                (*i)->Delete();
+                (*i)->despawn(0, 0);
             }
 
             next = m_gameObj.erase(i);
@@ -8325,8 +8362,7 @@ void Unit::removeAllGameObjects()
     {
         GameObjectList::iterator i = m_gameObj.begin();
         (*i)->setOwnerGuid(0);
-        (*i)->setRespawnTime(0);
-        (*i)->Delete();
+        (*i)->despawn(0, 0);
         m_gameObj.erase(i);
     }
 }
@@ -8342,127 +8378,126 @@ void Unit::deMorph()
 // Misc
 void Unit::buildMovementPacket(ByteBuffer* data)
 {
-    *data << static_cast<uint32_t>(getUnitMovementFlags());            // movement flags
-#if VERSION_STRING == TBC
-    * data << static_cast<uint8_t>(getExtraUnitMovementFlags());        // 2.3.0
-#elif VERSION_STRING >= WotLK
-    * data << uint16_t(getExtraUnitMovementFlags());       // 3.x.x
-#endif
+    *data << toClientMovementFlags(getUnitMovementFlags(), WoW::getServerExpansion());    // movement flags
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+        *data << static_cast<uint8_t>(toClientMovementFlags2(getExtraUnitMovementFlags(), WoW::getServerExpansion()));        // 2.3.0
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        *data << toClientMovementFlags2(getExtraUnitMovementFlags(), WoW::getServerExpansion());       // 3.x.x
     * data << static_cast<uint32_t>(Util::getMSTime());                 // time / counter
     *data << GetPositionX();
     *data << GetPositionY();
     *data << GetPositionZ();
     *data << GetOrientation();
 
-#if VERSION_STRING < Cata
     // 0x00000200
-    if (hasUnitMovementFlag(MOVEFLAG_TRANSPORT))
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        if (isPlayer())
+        if (hasUnitMovementFlag(MOVEFLAG_TRANSPORT))
         {
-            const auto plr = dynamic_cast<Player*>(this);
-            if (plr->obj_movement_info.hasMovementFlag(MOVEFLAG_TRANSPORT))
+            if (isPlayer())
             {
-                obj_movement_info.transport_guid = plr->obj_movement_info.transport_guid;
+                const auto plr = dynamic_cast<Player*>(this);
+                if (plr->obj_movement_info.hasMovementFlag(MOVEFLAG_TRANSPORT))
+                {
+                    obj_movement_info.transport_guid = plr->obj_movement_info.transport_guid;
+                }
+            }
+            if (Unit* u = getVehicleBase())
+                obj_movement_info.transport_guid = u->getGuid();
+            * data << obj_movement_info.transport_guid;
+            *data << obj_movement_info.transport_guid;
+            *data << GetTransOffsetX();
+            *data << GetTransOffsetY();
+            *data << GetTransOffsetZ();
+            *data << GetTransOffsetO();
+            *data << GetTransTime();
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            {
+                *data << GetTransSeat();
+                if (getExtraUnitMovementFlags() & MOVEFLAG2_INTERPOLATED_MOVE)
+                    *data << getMovementInfo()->transport_time2;
             }
         }
-#ifdef FT_VEHICLES
-        if (Unit* u = getVehicleBase())
-            obj_movement_info.transport_guid = u->getGuid();
-#endif
-        * data << obj_movement_info.transport_guid;
-        *data << obj_movement_info.transport_guid;
-        *data << GetTransOffsetX();
-        *data << GetTransOffsetY();
-        *data << GetTransOffsetZ();
-        *data << GetTransOffsetO();
-        *data << GetTransTime();
-#ifdef FT_VEHICLES
-        * data << GetTransSeat();
 
-        // TODO what is this in BC?
-        if (getExtraUnitMovementFlags() & MOVEFLAG2_INTERPOLATED_MOVE)
-            *data << getMovementInfo()->transport_time2;
-#endif
+        // 0x02200000
+        if ((getUnitMovementFlags() & (MOVEFLAG_SWIMMING | MOVEFLAG_FLYING))
+            || (getExtraUnitMovementFlags() & MOVEFLAG2_ALLOW_PITCHING))
+            *data << getMovementInfo()->pitch_rate;
+
+        *data << getMovementInfo()->fall_time;
     }
-
-    // 0x02200000
-    if ((getUnitMovementFlags() & (MOVEFLAG_SWIMMING | MOVEFLAG_FLYING))
-        || (getExtraUnitMovementFlags() & MOVEFLAG2_ALLOW_PITCHING))
-        *data << getMovementInfo()->pitch_rate;
-
-    *data << getMovementInfo()->fall_time;
-#endif
     // 0x00001000
-#if VERSION_STRING < Cata
-    if (getUnitMovementFlags() & MOVEFLAG_FALLING)
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        *data << getMovementInfo()->jump_info.velocity;
-        *data << getMovementInfo()->jump_info.sinAngle;
-        *data << getMovementInfo()->jump_info.cosAngle;
-        *data << getMovementInfo()->jump_info.xyspeed;
-    }
+        if (getUnitMovementFlags() & MOVEFLAG_FALLING)
+        {
+            *data << getMovementInfo()->jump_info.velocity;
+            *data << getMovementInfo()->jump_info.sinAngle;
+            *data << getMovementInfo()->jump_info.cosAngle;
+            *data << getMovementInfo()->jump_info.xyspeed;
+        }
 
-    // 0x04000000
-    if (getUnitMovementFlags() & MOVEFLAG_SPLINE_ELEVATION)
-        *data << getMovementInfo()->spline_elevation;
-#endif
+        // 0x04000000
+        if (getUnitMovementFlags() & MOVEFLAG_SPLINE_ELEVATION)
+            *data << getMovementInfo()->spline_elevation;
+    }
 }
 
 
 void Unit::buildMovementPacket(ByteBuffer* data, float x, float y, float z, float o)
 {
-    *data << getUnitMovementFlags();            // movement flags
-#if VERSION_STRING == TBC
-    * data << static_cast<uint8_t>(getExtraUnitMovementFlags());        // 2.3.0
-#elif VERSION_STRING >= WotLK
-    * data << getExtraUnitMovementFlags();      // 3.x.x
-#endif
+    *data << toClientMovementFlags(getUnitMovementFlags(), WoW::getServerExpansion());            // movement flags
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+        *data << static_cast<uint8_t>(toClientMovementFlags2(getExtraUnitMovementFlags(), WoW::getServerExpansion()));        // 2.3.0
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        *data << toClientMovementFlags2(getExtraUnitMovementFlags(), WoW::getServerExpansion());      // 3.x.x
     * data << Util::getMSTime();                // time / counter
     *data << x;
     *data << y;
     *data << z;
     *data << o;
 
-#if VERSION_STRING < Cata
     // 0x00000200
-    if (hasUnitMovementFlag(MOVEFLAG_TRANSPORT))
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        *data << obj_movement_info.transport_guid;
-        *data << GetTransOffsetX();
-        *data << GetTransOffsetY();
-        *data << GetTransOffsetZ();
-        *data << GetTransOffsetO();
-        *data << GetTransTime();
-#ifdef FT_VEHICLES
-        * data << GetTransSeat();
+        if (hasUnitMovementFlag(MOVEFLAG_TRANSPORT))
+        {
+            *data << obj_movement_info.transport_guid;
+            *data << GetTransOffsetX();
+            *data << GetTransOffsetY();
+            *data << GetTransOffsetZ();
+            *data << GetTransOffsetO();
+            *data << GetTransTime();
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            {
+                *data << GetTransSeat();
+                if (getExtraUnitMovementFlags() & MOVEFLAG2_INTERPOLATED_MOVE)
+                    *data << getMovementInfo()->transport_time2;
+            }
+        }
 
-        if (getExtraUnitMovementFlags() & MOVEFLAG2_INTERPOLATED_MOVE)
-            *data << getMovementInfo()->transport_time2;
-#endif
+        // 0x02200000
+        if ((getUnitMovementFlags() & (MOVEFLAG_SWIMMING | MOVEFLAG_FLYING))
+            || (getExtraUnitMovementFlags() & MOVEFLAG2_ALLOW_PITCHING))
+            *data << getMovementInfo()->pitch_rate;
+
+        *data << getMovementInfo()->fall_time;
     }
-
-    // 0x02200000
-    if ((getUnitMovementFlags() & (MOVEFLAG_SWIMMING | MOVEFLAG_FLYING))
-        || (getExtraUnitMovementFlags() & MOVEFLAG2_ALLOW_PITCHING))
-        *data << getMovementInfo()->pitch_rate;
-
-    *data << getMovementInfo()->fall_time;
-#endif
     // 0x00001000
-#if VERSION_STRING < Cata
-    if (getUnitMovementFlags() & MOVEFLAG_FALLING)
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        *data << getMovementInfo()->jump_info.velocity;
-        *data << getMovementInfo()->jump_info.sinAngle;
-        *data << getMovementInfo()->jump_info.cosAngle;
-        *data << getMovementInfo()->jump_info.xyspeed;
-    }
+        if (getUnitMovementFlags() & MOVEFLAG_FALLING)
+        {
+            *data << getMovementInfo()->jump_info.velocity;
+            *data << getMovementInfo()->jump_info.sinAngle;
+            *data << getMovementInfo()->jump_info.cosAngle;
+            *data << getMovementInfo()->jump_info.xyspeed;
+        }
 
-    // 0x04000000
-    if (getUnitMovementFlags() & MOVEFLAG_SPLINE_ELEVATION)
-        *data << getMovementInfo()->spline_elevation;
-#endif
+        // 0x04000000
+        if (getUnitMovementFlags() & MOVEFLAG_SPLINE_ELEVATION)
+            *data << getMovementInfo()->spline_elevation;
+    }
 }
 
 void Unit::removeGarbage()
@@ -8528,16 +8563,19 @@ void Unit::possess(Unit* unitTarget, uint32_t delay)
     unitTarget->setCharmTempVal(unitTarget->getFactionTemplate());
 
     playerController->setFarsightGuid(unitTarget->getGuid());
-    playerController->m_controledUnit = unitTarget;
+    // Keep the session active-mover GUID and controlled-unit pointer in sync.
+    // Directly assigning m_controledUnit leaves the movement session half-switched
+    // (and Cata+ clients also require SMSG_MOVE_SET_ACTIVE_MOVER from setMover()).
+    playerController->setMover(unitTarget);
 
     unitTarget->setFaction(getFactionTemplate());
     unitTarget->addUnitFlags(UNIT_FLAG_PLAYER_CONTROLLED_CREATURE | UNIT_FLAG_PVP_ATTACKABLE);
 
     addUnitFlags(UNIT_FLAG_LOCK_PLAYER);
 
-    playerController->sendClientControlPacket(unitTarget, 1);
+    unitTarget->setPossessedVisibilityRoles(true);
 
-    unitTarget->updateInRangeOppositeFactionSet();
+    playerController->sendClientControlPacket(unitTarget, 1);
 
     if (!(unitTarget->isPet() && dynamic_cast<Pet*>(unitTarget) == playerController->getPet()))
     {
@@ -8560,11 +8598,33 @@ void Unit::unPossess()
     if (!getCharmGuid())
         return;
 
-    Unit* unitTarget = getWorldMap()->getUnit(getCharmGuid());
+    Unit* unitTarget = getWorldMapUnit(getCharmGuid());
     if (!unitTarget)
+    {
+        // Defensive cleanup for interrupted map changes / forced despawns.
+        // The controlled unit is already gone from this map, so we can only clear
+        // the controller-side state here. This prevents stale charm/farsight state
+        // on the player even when the target can no longer be resolved.
+        playerController->speedCheatReset();
+        playerController->setFarsightGuid(0);
+        playerController->setMover(this);
+        setCharmGuid(0);
+        removeUnitFlags(UNIT_FLAG_LOCK_PLAYER);
+        setMoveRoot(false);
+
+        if (m_noInterrupt > 0)
+            --m_noInterrupt;
+
+        playerController->sendEmptyPetSpellList();
         return;
+    }
 
     playerController->speedCheatReset();
+
+    // Remove the possessed viewer/activator roles while m_playerControler still
+    // points to the possessor. Hidden visibility events emitted during this drain
+    // must still be delivered to that player.
+    unitTarget->setPossessedVisibilityRoles(false);
 
     if (unitTarget->isCreature())
     {
@@ -8573,9 +8633,10 @@ void Unit::unPossess()
         unitTarget->m_playerControler = nullptr;
     }
 
-    m_noInterrupt--;
+    if (m_noInterrupt > 0)
+        --m_noInterrupt;
     playerController->setFarsightGuid(0);
-    playerController->m_controledUnit = this;
+    playerController->setMover(this);
 
     setCharmGuid(0);
     unitTarget->setCharmedByGuid(0);
@@ -8584,7 +8645,6 @@ void Unit::unPossess()
 
     unitTarget->removeUnitFlags(UNIT_FLAG_PLAYER_CONTROLLED_CREATURE | UNIT_FLAG_PVP_ATTACKABLE);
     unitTarget->setFaction(unitTarget->getCharmTempVal());
-    unitTarget->updateInRangeOppositeFactionSet();
 
     playerController->sendClientControlPacket(unitTarget, 0);
 
@@ -8594,30 +8654,40 @@ void Unit::unPossess()
     setMoveRoot(false);
 
     if (!unitTarget->isPet() && (unitTarget->getCreatedByGuid() == getGuid()))
-        sEventMgr.AddEvent(static_cast<Object*>(unitTarget), &Object::Delete, 0, 1, 1, 0);
+        sEventMgr.AddEvent(static_cast<Object*>(unitTarget), &Object::destroy, 0, 1, 1, 0);
 }
 
-void Unit::deactivate(WorldMap* mgr)
+void Unit::deactivate(WorldMap* /*mgr*/)
 {
     if (m_useAI)
         getAIInterface()->enterEvadeMode();
 
     getCombatHandler().clearCombat();
-    Object::deactivate(mgr);
+    Object::deactivate();
 }
 
 float Unit::getChanceToDaze(Unit* target)
 {
-    if (target->getLevel() < CREATURE_DAZE_MIN_LEVEL) // since 3.3.0
+    if (target->getLevelForTarget(this) < CREATURE_DAZE_MIN_LEVEL) // since 3.3.0
         return 0.0f;
 
-    float attack_skill = getLevel() * 5.0f;
+    float attack_skill = getLevelForTarget(target) * 5.0f;
     float defense_skill;
 
-    if (target->isPlayer())
-        defense_skill = static_cast<float>(dynamic_cast<Player*>(target)->getSkillLineCurrent(SKILL_DEFENSE, false));
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        // Defense skill was removed from the client in patch 4.0.1 - see Unit::strike() for the full
+        // explanation. Use the same flat level*5 value real Cata/Mop uses instead of a skill line that
+        // no longer gets populated for player characters.
+        defense_skill = target->getLevelForTarget(this) * 5.0f;
+    }
     else
-        defense_skill = target->getLevel() * 5.0f;
+    {
+        if (target->isPlayer())
+            defense_skill = static_cast<float>(dynamic_cast<Player*>(target)->getSkillLineCurrent(SKILL_DEFENSE, false));
+        else
+            defense_skill = target->getLevel() * 5.0f;
+    }
 
     if (!defense_skill)
         defense_skill = 1;
@@ -8797,7 +8867,7 @@ void Unit::addExtraStrikeTarget(SpellInfo const* spellInfo, uint32_t charges)
 
 uint32_t Unit::doDamageSplitTarget(uint32_t res, SchoolMask schoolMask, bool isMeleeDmg)
 {
-    Unit* splittarget = (getWorldMap() != nullptr) ? getWorldMap()->getUnit(m_damageSplitTarget->m_target) : nullptr;
+    Unit* splittarget = (getWorldMap() != nullptr) ? getWorldMapUnit(m_damageSplitTarget->m_target) : nullptr;
     if (splittarget != nullptr && res > 0)
     {
         // calculate damage
@@ -8841,7 +8911,7 @@ uint32_t Unit::doDamageSplitTarget(uint32_t res, SchoolMask schoolMask, bool isM
 
 //////////////////////////////////////////////////////////////////////////////////////////
 ///Removes and deletes reflects from unit by spell id, does not remove aura which created it
-///In specific cases reflects can be created by a dummy spelleffect (eg. spell 28332 or 13043), then we need to remove it in ~unit
+///In specific cases reflects can be created by a dummy spelleffect (e.g. spell 28332 or 13043), then we need to remove it in ~unit
 //////////////////////////////////////////////////////////////////////////////////////////
 void Unit::removeReflect(uint32_t spellId, bool apply)
 {
@@ -8877,25 +8947,29 @@ void Unit::removeReflect(uint32_t spellId, bool apply)
                     targets = 2;
                 else if (player->hasAurasWithId(59089))
                     targets = 4;
-
-                group->Lock();
-                for (uint32_t subGroupNumber = 0; subGroupNumber < group->GetSubGroupCount(); ++subGroupNumber)
+                if (targets > 0)
                 {
-                    SubGroup* subGroup = group->GetSubGroup(subGroupNumber);
-                    for (auto subGroupMember : subGroup->getGroupMembers())
+                    group->Lock();
+                    for (uint32_t subGroupNumber = 0; subGroupNumber < group->GetSubGroupCount() && targets > 0; ++subGroupNumber)
                     {
-                        Player* member = sObjectMgr.getPlayer(subGroupMember->guid);
-                        if (member == nullptr || member == player || !member->IsInWorld() || !member->isAlive() || member->hasAurasWithId(59725))
-                            continue;
+                        SubGroup* subGroup = group->GetSubGroup(subGroupNumber);
+                        for (auto subGroupMember : subGroup->getGroupMembers())
+                        {
+                            if (targets <= 0)
+                                break;
+                            Player* member = sObjectMgr.getPlayer(subGroupMember->guid);
+                            if (member == nullptr || member == player || !member->IsInWorld() || !member->isAlive() || member->hasAurasWithId(59725))
+                                continue;
 
-                        if (!member->isInRange(player, 20))
-                            continue;
+                            if (!member->isInRange(player, 20))
+                                continue;
 
-                        player->castSpell(member, 59725, true);
-                        targets -= 1;
+                            player->castSpell(member, 59725, true);
+                            targets -= 1;
+                        }
                     }
+                    group->Unlock();
                 }
-                group->Unlock();
             }
         }
     }
@@ -9052,25 +9126,28 @@ void Unit::giveGroupXP(Unit* unitVictim, Player* playerInGroup)
     }
 }
 
-void Unit::calculateResistanceReduction(Unit* unitVictim, DamageInfo* damageInfo, SpellInfo const* spellInfoAbility, float armorPctReduce)
+void Unit::calculateResistanceReduction(Unit* unitVictim, DamageInfo* damageInfo, SpellInfo const* spellInfoAbility, [[maybe_unused]] float armorPctReduce)
 {
     float averageResistance = 0.0f;
-    
+
     if ((*damageInfo).schoolMask == SCHOOL_MASK_NORMAL)
     {
         float armorReduction;
 
-#if VERSION_STRING > TBC
-        if (this->isPlayer())
-            armorReduction = m_powerCostPctMod[0] + ((float)unitVictim->getResistance(0) * (armorPctReduce + static_cast<Player*>(this)->calcRating(CR_ARMOR_PENETRATION)) / 100.0f);
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            if (this->isPlayer())
+                armorReduction = m_powerCostPctMod[0] + ((float)unitVictim->getResistance(0) * (armorPctReduce + static_cast<Player*>(this)->calcRating(CR_ARMOR_PENETRATION)) / 100.0f);
+            else
+                armorReduction = 0.0f;
+        }
         else
-            armorReduction = 0.0f;
-#else
-        if (this->isPlayer())
-            armorReduction = m_powerCostPctMod[0];
-        else
-            armorReduction = 0.0f;
-#endif
+        {
+            if (this->isPlayer())
+                armorReduction = m_powerCostPctMod[0];
+            else
+                armorReduction = 0.0f;
+        }
 
         if (armorReduction >= unitVictim->getResistance(0))
             return;
@@ -9078,7 +9155,7 @@ void Unit::calculateResistanceReduction(Unit* unitVictim, DamageInfo* damageInfo
         double levelReduction = 0;
         if (getLevel() < 60)
             levelReduction = static_cast<double>(unitVictim->getResistance(0) - armorReduction) / static_cast<double>(unitVictim->getResistance(0) + 400 + (85 * getLevel()));
-        else if (getLevel() > 59 && getLevel() < DBC_PLAYER_LEVEL_CAP)
+        else if (getLevel() > 59 && getLevel() < WoW::getExpansionMaxLevel(WoW::getServerExpansion()))
             levelReduction = static_cast<double>(unitVictim->getResistance(0) - armorReduction) / static_cast<double>(unitVictim->getResistance(0) - 22167.5 + (467.5 * getLevel()));
         else
             levelReduction = static_cast<double>(unitVictim->getResistance(0) - armorReduction) / static_cast<double>(unitVictim->getResistance(0) + 10557.5);
@@ -9121,9 +9198,9 @@ void Unit::calculateResistanceReduction(Unit* unitVictim, DamageInfo* damageInfo
 bool Unit::removeAurasByHeal()
 {
     bool result = false;
-    for (uint16_t x = AuraSlots::TOTAL_SLOT_START; x < AuraSlots::TOTAL_SLOT_END; x++)
+    for (const auto& aur : m_auraList)
     {
-        if (auto* const aur = getAuraWithAuraSlot(x))
+        if (aur != nullptr)
         {
             switch (aur->getSpellId())
             {
@@ -9170,45 +9247,19 @@ bool Unit::auraActionIf(AuraAction* auraAction, AuraCondition* auraCondition)
 {
     bool done = false;
 
-    for (uint16_t i = AuraSlots::TOTAL_SLOT_START; i < AuraSlots::TOTAL_SLOT_END; ++i)
+    for (const auto& aura : m_auraList)
     {
-        Aura* aura = getAuraWithAuraSlot(i);
         if (aura == nullptr)
             continue;
 
-        if ((*auraCondition)(aura))
+        if ((*auraCondition)(aura.get()))
         {
-            (*auraAction)(aura);
+            (*auraAction)(aura.get());
             done = true;
         }
     }
 
     return done;
-}
-
-uint32_t Unit::getManaShieldAbsorbedDamage(uint32_t damage)
-{
-    if (!m_manashieldAmount)
-        return 0;
-
-    uint32_t mana = getPower(POWER_TYPE_MANA);
-
-    int32_t potential = (mana * 50) / 100;
-    if (potential > m_manashieldAmount)
-        potential = m_manashieldAmount;
-
-    if (static_cast<int32_t>(damage) < potential)
-        potential = damage;
-
-    uint32_t cost = (potential * 100) / 50;
-
-    setPower(POWER_TYPE_MANA, mana - cost);
-
-    m_manashieldAmount -= potential;
-    if (!m_manashieldAmount)
-        removeAllAurasById(m_manaShieldId);
-
-    return potential;
 }
 
 AuraCheckResponse Unit::auraCheck(SpellInfo const* spellInfo, Object* /*caster*/)
@@ -9223,9 +9274,8 @@ AuraCheckResponse Unit::auraCheck(SpellInfo const* spellInfo, Object* /*caster*/
         return auraCheckResponse;
 
     // look for spells with same namehash
-    for (uint16_t x = AuraSlots::TOTAL_SLOT_START; x < AuraSlots::TOTAL_SLOT_END; x++)
+    for (const auto& aura : m_auraList)
     {
-        Aura* aura = getAuraWithAuraSlot(x);
         if (aura != nullptr)
         {
             if (!spellInfo->getRankInfo()->isSpellPartOfThisSpellRankChain(aura->getSpellId()))
@@ -9306,416 +9356,24 @@ AuraCheckResponse Unit::auraCheck(SpellInfo const* spellInfo, Aura* aura, Object
     return auraCheckResponse;
 }
 
-#ifdef AE_CLASSIC
-static float AttackToRageConversionTable[DBC_PLAYER_LEVEL_CAP + 1] =
+static constexpr std::array<float, 71> AttackToRageConversionTable =
 {
-    0.0f,               // 0
-    0.499999998893f,
-    0.34874214056f,
-    0.267397170992f,
-    0.216594535676f,
-    0.181852997475f,
-    0.156596678244f,
-    0.137408407814f,
-    0.12233646474f,
-    0.110185074062f,
-    0.100180723915f,    //10
-    0.0918008940243f,
-    0.084679891259f,
-    0.0785541194583f,
-    0.0732287738371f,
-    0.0685567746212f,
-    0.0644249954237f,
-    0.0607450001819f,
-    0.0574466557344f,
-    0.0544736297718f,
-    0.0517801553458f,   //20
-    0.0493286648502f,
-    0.0470880325642f,
-    0.0450322506478f,
-    0.0431394187932f,
-    0.0413909641335f,
-    0.0397710324301f,
-    0.0382660082118f,
-    0.0368641330875f,
-    0.035555199573f,
-    0.0343303035574f,   //30
-    0.0331816427126f,
-    0.0321023511953f,
-    0.0310863632415f,
-    0.0301282999279f,
-    0.0292233746364f,
-    0.0283673137143f,
-    0.0275562895548f,
-    0.0267868638875f,
-    0.0260559395055f,
-    0.0253607190016f,   //40
-    0.0246986693537f,
-    0.0240674914139f,
-    0.0234650935281f,
-    0.0228895686471f,
-    0.0223391744027f,
-    0.0218123157088f,
-    0.0213075295236f,
-    0.0208234714647f,
-    0.02035890402f,
-    0.019912686137f,    //50
-    0.0194837640053f,
-    0.0190711628769f,
-    0.0186739797893f,
-    0.0182913770778f,
-    0.0179225765793f,
-    0.0175668544424f,
-    0.0172235364711f,
-    0.0168919939405f,
-    0.0165716398271f,
-    0.0162619254091f   //60
+    0.0f,                                               // 0
+    0.499999998893f,  0.34874214056f,   0.267397170992f, 0.216594535676f, 0.181852997475f,
+    0.156596678244f,  0.137408407814f,  0.12233646474f,  0.110185074062f, 0.100180723915f, // 1-10
+    0.0918008940243f, 0.084679891259f,  0.0785541194583f, 0.0732287738371f, 0.0685567746212f,
+    0.0644249954237f, 0.0607450001819f, 0.0574466557344f, 0.0544736297718f, 0.0517801553458f, // 11-20
+    0.0493286648502f, 0.0470880325642f, 0.0450322506478f, 0.0431394187932f, 0.0413909641335f,
+    0.0397710324301f, 0.0382660082118f, 0.0368641330875f, 0.035555199573f,  0.0343303035574f, // 21-30
+    0.0331816427126f, 0.0321023511953f, 0.0310863632415f, 0.0301282999279f, 0.0292233746364f,
+    0.0283673137143f, 0.0275562895548f, 0.0267868638875f, 0.0260559395055f, 0.0253607190016f, // 31-40
+    0.0246986693537f, 0.0240674914139f, 0.0234650935281f, 0.0228895686471f, 0.0223391744027f,
+    0.0218123157088f, 0.0213075295236f, 0.0208234714647f, 0.02035890402f,   0.019912686137f,  // 41-50
+    0.0194837640053f, 0.0190711628769f, 0.0186739797893f, 0.0182913770778f, 0.0179225765793f,
+    0.0175668544424f, 0.0172235364711f, 0.0168919939405f, 0.0165716398271f, 0.0162619254091f, // 51-60
+    0.0159623371939f, 0.0156723941359f, 0.0153916451144f, 0.0151196666436f, 0.0148560607885f,
+    0.0146004532678f, 0.0143524917226f, 0.0141118441351f, 0.0138781973828f, 0.0136512559131f  // 61-70
 };
-#endif
-#ifdef AE_TBC
-static float AttackToRageConversionTable[DBC_PLAYER_LEVEL_CAP + 1] =
-{
-    0.0f,               // 0
-    0.499999998893f,
-    0.34874214056f,
-    0.267397170992f,
-    0.216594535676f,
-    0.181852997475f,
-    0.156596678244f,
-    0.137408407814f,
-    0.12233646474f,
-    0.110185074062f,
-    0.100180723915f,    //10
-    0.0918008940243f,
-    0.084679891259f,
-    0.0785541194583f,
-    0.0732287738371f,
-    0.0685567746212f,
-    0.0644249954237f,
-    0.0607450001819f,
-    0.0574466557344f,
-    0.0544736297718f,
-    0.0517801553458f,   //20
-    0.0493286648502f,
-    0.0470880325642f,
-    0.0450322506478f,
-    0.0431394187932f,
-    0.0413909641335f,
-    0.0397710324301f,
-    0.0382660082118f,
-    0.0368641330875f,
-    0.035555199573f,
-    0.0343303035574f,   //30
-    0.0331816427126f,
-    0.0321023511953f,
-    0.0310863632415f,
-    0.0301282999279f,
-    0.0292233746364f,
-    0.0283673137143f,
-    0.0275562895548f,
-    0.0267868638875f,
-    0.0260559395055f,
-    0.0253607190016f,   //40
-    0.0246986693537f,
-    0.0240674914139f,
-    0.0234650935281f,
-    0.0228895686471f,
-    0.0223391744027f,
-    0.0218123157088f,
-    0.0213075295236f,
-    0.0208234714647f,
-    0.02035890402f,
-    0.019912686137f,    //50
-    0.0194837640053f,
-    0.0190711628769f,
-    0.0186739797893f,
-    0.0182913770778f,
-    0.0179225765793f,
-    0.0175668544424f,
-    0.0172235364711f,
-    0.0168919939405f,
-    0.0165716398271f,
-    0.0162619254091f,   //60
-    0.0159623371939f,
-    0.0156723941359f,
-    0.0153916451144f,
-    0.0151196666436f,
-    0.0148560607885f,
-    0.0146004532678f,
-    0.0143524917226f,
-    0.0141118441351f,
-    0.0138781973828f,
-    0.0136512559131f    //70
-};
-#endif
-#ifdef AE_WOTLK
-static float AttackToRageConversionTable[DBC_PLAYER_LEVEL_CAP + 1] =
-{
-    0.0f,               // 0
-    0.499999998893f,
-    0.34874214056f,
-    0.267397170992f,
-    0.216594535676f,
-    0.181852997475f,
-    0.156596678244f,
-    0.137408407814f,
-    0.12233646474f,
-    0.110185074062f,
-    0.100180723915f,    //10
-    0.0918008940243f,
-    0.084679891259f,
-    0.0785541194583f,
-    0.0732287738371f,
-    0.0685567746212f,
-    0.0644249954237f,
-    0.0607450001819f,
-    0.0574466557344f,
-    0.0544736297718f,
-    0.0517801553458f,   //20
-    0.0493286648502f,
-    0.0470880325642f,
-    0.0450322506478f,
-    0.0431394187932f,
-    0.0413909641335f,
-    0.0397710324301f,
-    0.0382660082118f,
-    0.0368641330875f,
-    0.035555199573f,
-    0.0343303035574f,   //30
-    0.0331816427126f,
-    0.0321023511953f,
-    0.0310863632415f,
-    0.0301282999279f,
-    0.0292233746364f,
-    0.0283673137143f,
-    0.0275562895548f,
-    0.0267868638875f,
-    0.0260559395055f,
-    0.0253607190016f,   //40
-    0.0246986693537f,
-    0.0240674914139f,
-    0.0234650935281f,
-    0.0228895686471f,
-    0.0223391744027f,
-    0.0218123157088f,
-    0.0213075295236f,
-    0.0208234714647f,
-    0.02035890402f,
-    0.019912686137f,    //50
-    0.0194837640053f,
-    0.0190711628769f,
-    0.0186739797893f,
-    0.0182913770778f,
-    0.0179225765793f,
-    0.0175668544424f,
-    0.0172235364711f,
-    0.0168919939405f,
-    0.0165716398271f,
-    0.0162619254091f,   //60
-    0.0159623371939f,
-    0.0156723941359f,
-    0.0153916451144f,
-    0.0151196666436f,
-    0.0148560607885f,
-    0.0146004532678f,
-    0.0143524917226f,
-    0.0141118441351f,
-    0.0138781973828f,
-    0.0136512559131f,   //70
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f     //80
-};
-#endif
-#ifdef AE_CATA
-static float AttackToRageConversionTable[DBC_PLAYER_LEVEL_CAP + 1] =
-{
-    0.0f,               // 0
-    0.499999998893f,
-    0.34874214056f,
-    0.267397170992f,
-    0.216594535676f,
-    0.181852997475f,
-    0.156596678244f,
-    0.137408407814f,
-    0.12233646474f,
-    0.110185074062f,
-    0.100180723915f,    //10
-    0.0918008940243f,
-    0.084679891259f,
-    0.0785541194583f,
-    0.0732287738371f,
-    0.0685567746212f,
-    0.0644249954237f,
-    0.0607450001819f,
-    0.0574466557344f,
-    0.0544736297718f,
-    0.0517801553458f,   //20
-    0.0493286648502f,
-    0.0470880325642f,
-    0.0450322506478f,
-    0.0431394187932f,
-    0.0413909641335f,
-    0.0397710324301f,
-    0.0382660082118f,
-    0.0368641330875f,
-    0.035555199573f,
-    0.0343303035574f,   //30
-    0.0331816427126f,
-    0.0321023511953f,
-    0.0310863632415f,
-    0.0301282999279f,
-    0.0292233746364f,
-    0.0283673137143f,
-    0.0275562895548f,
-    0.0267868638875f,
-    0.0260559395055f,
-    0.0253607190016f,   //40
-    0.0246986693537f,
-    0.0240674914139f,
-    0.0234650935281f,
-    0.0228895686471f,
-    0.0223391744027f,
-    0.0218123157088f,
-    0.0213075295236f,
-    0.0208234714647f,
-    0.02035890402f,
-    0.019912686137f,    //50
-    0.0194837640053f,
-    0.0190711628769f,
-    0.0186739797893f,
-    0.0182913770778f,
-    0.0179225765793f,
-    0.0175668544424f,
-    0.0172235364711f,
-    0.0168919939405f,
-    0.0165716398271f,
-    0.0162619254091f,   //60
-    0.0159623371939f,
-    0.0156723941359f,
-    0.0153916451144f,
-    0.0151196666436f,
-    0.0148560607885f,
-    0.0146004532678f,
-    0.0143524917226f,
-    0.0141118441351f,
-    0.0138781973828f,
-    0.0136512559131f,   //70
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,    //80
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f    // 85
-};
-#endif
-#ifdef AE_MOP
-static float AttackToRageConversionTable[DBC_PLAYER_LEVEL_CAP + 1] =
-{
-    0.0f,               // 0
-    0.499999998893f,
-    0.34874214056f,
-    0.267397170992f,
-    0.216594535676f,
-    0.181852997475f,
-    0.156596678244f,
-    0.137408407814f,
-    0.12233646474f,
-    0.110185074062f,
-    0.100180723915f,    //10
-    0.0918008940243f,
-    0.084679891259f,
-    0.0785541194583f,
-    0.0732287738371f,
-    0.0685567746212f,
-    0.0644249954237f,
-    0.0607450001819f,
-    0.0574466557344f,
-    0.0544736297718f,
-    0.0517801553458f,   //20
-    0.0493286648502f,
-    0.0470880325642f,
-    0.0450322506478f,
-    0.0431394187932f,
-    0.0413909641335f,
-    0.0397710324301f,
-    0.0382660082118f,
-    0.0368641330875f,
-    0.035555199573f,
-    0.0343303035574f,   //30
-    0.0331816427126f,
-    0.0321023511953f,
-    0.0310863632415f,
-    0.0301282999279f,
-    0.0292233746364f,
-    0.0283673137143f,
-    0.0275562895548f,
-    0.0267868638875f,
-    0.0260559395055f,
-    0.0253607190016f,   //40
-    0.0246986693537f,
-    0.0240674914139f,
-    0.0234650935281f,
-    0.0228895686471f,
-    0.0223391744027f,
-    0.0218123157088f,
-    0.0213075295236f,
-    0.0208234714647f,
-    0.02035890402f,
-    0.019912686137f,    //50
-    0.0194837640053f,
-    0.0190711628769f,
-    0.0186739797893f,
-    0.0182913770778f,
-    0.0179225765793f,
-    0.0175668544424f,
-    0.0172235364711f,
-    0.0168919939405f,
-    0.0165716398271f,
-    0.0162619254091f,   //60
-    0.0159623371939f,
-    0.0156723941359f,
-    0.0153916451144f,
-    0.0151196666436f,
-    0.0148560607885f,
-    0.0146004532678f,
-    0.0143524917226f,
-    0.0141118441351f,
-    0.0138781973828f,
-    0.0136512559131f,   //70
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,    //80
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f,
-    0.0136512559131f    // 85
-};
-#endif
 
 uint32_t Unit::getSpellDidHitResult(Unit* pVictim, uint32_t weapon_damage_type, Spell* castingSpell)
 {
@@ -9738,7 +9396,16 @@ uint32_t Unit::getSpellDidHitResult(Unit* pVictim, uint32_t weapon_damage_type, 
     //Victim Skill Base Calculation
     if (pVictim->isPlayer())
     {
-        vskill = static_cast<Player*>(pVictim)->getSkillLineCurrent(SKILL_DEFENSE);
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        {
+            // See Unit::strike() for the full explanation: weapon/defense skill no longer exist as
+            // trainable stats from patch 4.0.1 onward, real Cata/Mop uses a flat level*5 value instead.
+            vskill = pVictim->getLevelForTarget(this) * 5;
+        }
+        else
+        {
+            vskill = static_cast<Player*>(pVictim)->getSkillLineCurrent(SKILL_DEFENSE);
+        }
         if (weapon_damage_type != RANGED && !backAttack)                // block chance
         {
             block = static_cast<Player*>(pVictim)->getBlockPercentage(); //shield check already done in Update chances
@@ -9756,20 +9423,23 @@ uint32_t Unit::getSpellDidHitResult(Unit* pVictim, uint32_t weapon_damage_type, 
                 }
             }
         }
-        victim_skill = Util::float2int32(vskill + static_cast<Player*>(pVictim)->calcRating(CR_DEFENSE_SKILL));
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            victim_skill = static_cast<int32_t>(vskill);
+        else
+            victim_skill = Util::float2int32(vskill + static_cast<Player*>(pVictim)->calcRating(CR_DEFENSE_SKILL));
     }
     else                                                                // mob defensive chances
     {
         if (weapon_damage_type != RANGED && !backAttack)
             dodge = pVictim->getStat(STAT_AGILITY) / 14.5f;             // what is this value?
-        victim_skill = pVictim->getLevel() * 5;
+        victim_skill = pVictim->getLevelForTarget(this) * 5;
 
         if (pVictim->isCreature())
         {
             Creature* c = static_cast<Creature*>(pVictim);
             if (c->GetCreatureProperties()->Rank == ELITE_WORLDBOSS)
             {
-                victim_skill = std::max(victim_skill, (static_cast<int32_t>(this->getLevel()) + 3) * 5);       //used max to avoid situation when lowlvl hits boss.
+                victim_skill = std::max(victim_skill, (static_cast<int32_t>(getLevelForTarget(pVictim)) + 3) * 5);       //used max to avoid situation when lowlvl hits boss.
             }
         }
     }
@@ -9783,21 +9453,30 @@ uint32_t Unit::getSpellDidHitResult(Unit* pVictim, uint32_t weapon_damage_type, 
 
         switch (weapon_damage_type)
         {
-        case MELEE:   // melee main hand weapon
-            it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
-            hitmodifier += pr->calcRating(CR_HIT_MELEE);
-            self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_MAINHAND));
-            break;
-        case OFFHAND: // melee offhand weapon (dualwield)
-            it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_OFFHAND);
-            hitmodifier += pr->calcRating(CR_HIT_MELEE);
-            self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_OFFHAND));
-            break;
-        case RANGED:  // ranged weapon
-            it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_RANGED);
-            hitmodifier += pr->calcRating(CR_HIT_RANGED);
-            self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_RANGED));
-            break;
+            case MELEE: // melee main hand weapon
+                it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
+                hitmodifier += pr->calcRating(CR_HIT_MELEE);
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                    self_skill = static_cast<int32_t>(pr->getLevel()) * 5;
+                else
+                    self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_MAINHAND));
+                break;
+            case OFFHAND: // melee offhand weapon (dualwield)
+                it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_OFFHAND);
+                hitmodifier += pr->calcRating(CR_HIT_MELEE);
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                    self_skill = static_cast<int32_t>(pr->getLevel()) * 5;
+                else
+                    self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_OFFHAND));
+                break;
+            case RANGED: // ranged weapon
+                it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_RANGED);
+                hitmodifier += pr->calcRating(CR_HIT_RANGED);
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                    self_skill = static_cast<int32_t>(pr->getLevel()) * 5;
+                else
+                    self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_RANGED));
+                break;
         }
 
         // erm. some spells don't use ranged weapon skill but are still a ranged spell and use melee stats instead
@@ -9807,24 +9486,27 @@ uint32_t Unit::getSpellDidHitResult(Unit* pVictim, uint32_t weapon_damage_type, 
             switch (ability->getId())
             {
                 //SPELL_HASH_HAMMER_OF_WRATH
-            case 24239:
-            case 24274:
-            case 24275:
-            case 27180:
-            case 32772:
-            case 37251:
-            case 37255:
-            case 37259:
-            case 48805:
-            case 48806:
-            case 51384:
-            {
-                it = pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
-                hitmodifier += pr->calcRating(CR_HIT_MELEE);
-                self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_MAINHAND));
-            } break;
-            default:
-                break;
+                case 24239:
+                case 24274:
+                case 24275:
+                case 27180:
+                case 32772:
+                case 37251:
+                case 37255:
+                case 37259:
+                case 48805:
+                case 48806:
+                case 51384:
+                    {
+                        it = pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
+                        hitmodifier += pr->calcRating(CR_HIT_MELEE);
+                        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                            self_skill = static_cast<int32_t>(pr->getLevel()) * 5;
+                        else
+                            self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_MAINHAND));
+                    } break;
+                default:
+                    break;
             }
         }
 
@@ -9842,41 +9524,29 @@ uint32_t Unit::getSpellDidHitResult(Unit* pVictim, uint32_t weapon_damage_type, 
             uint8_t form = this->getShapeShiftForm();
             if (form == FORM_CAT || form == FORM_BEAR || form == FORM_DIREBEAR)
             {
-#if VERSION_STRING <= Cata
-                SubClassSkill = SKILL_FERAL_COMBAT;
-#endif
-                self_skill += pr->getLevel() * 5;           // Adjust skill for Level * 5 for Feral Combat
+                if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                {
+                    SubClassSkill = SKILL_FERAL_COMBAT;
+                    self_skill += pr->getLevel() * 5; // Adjust skill for Level * 5 for Feral Combat
+                }
             }
         }
 
-
-        self_skill += pr->getSkillLineCurrent(SubClassSkill);
+        // For Cata+, self_skill is already the complete level*5 value (see above) - see the matching
+        // comment in Unit::strike().
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            self_skill += pr->getSkillLineCurrent(SubClassSkill);
     }
     else
     {
-        self_skill = this->getLevel() * 5;
+        self_skill = this->getLevelForTarget(pVictim) * 5;
         if (isCreature())
         {
             Creature* c = static_cast<Creature*>(this);
             if (c->GetCreatureProperties()->Rank == ELITE_WORLDBOSS)
-                self_skill = std::max(self_skill, (static_cast<int32_t>(pVictim->getLevel()) + 3) * 5);        //used max to avoid situation when lowlvl hits boss.
+                self_skill = std::max(self_skill, (static_cast<int32_t>(pVictim->getLevelForTarget(this)) + 3) * 5); //used max to avoid situation when lowlvl hits boss.
         }
     }
-    //////////////////////////////////////////////////////////////////////////////////////////
-    //Special Chances Base Calculation
-    //<THE SHIT> to avoid Linux bug.
-    float diffVcapped = static_cast<float>(self_skill);
-    if (static_cast<int32_t>(pVictim->getLevel() * 5) > victim_skill)
-        diffVcapped -= static_cast<float>(victim_skill);
-    else
-        diffVcapped -= static_cast<float>(pVictim->getLevel() * 5);
-
-    float diffAcapped = static_cast<float>(victim_skill);
-    if (static_cast<int32_t>(this->getLevel() * 5) > self_skill)
-        diffAcapped -= static_cast<float>(self_skill);
-    else
-        diffAcapped -= static_cast<float>(getLevel() * 5);
-    //<SHIT END>
 
     // by victim state
     if (pVictim->isPlayer() && pVictim->getStandState()) //every not standing state is>0
@@ -9895,20 +9565,20 @@ uint32_t Unit::getSpellDidHitResult(Unit* pVictim, uint32_t weapon_damage_type, 
     float vsk = static_cast<float>(self_skill) - static_cast<float>(victim_skill);
     dodge = std::max(0.0f, dodge - vsk * 0.04f);
 
-    if (parry)
+    if (parry > 0.0f)
         parry = std::max(0.0f, parry - vsk * 0.04f);
 
-    if (block)
+    if (block > 0.0f)
         block = std::max(0.0f, block - vsk * 0.04f);
 
-    if (vsk > 0)
+    if (vsk > 0.0f)
         hitchance = std::max(hitchance, 95.0f + vsk * 0.02f + hitmodifier);
     else
     {
         if (pVictim->isPlayer())
-            hitchance = std::max(hitchance, 95.0f + vsk * 0.1f + hitmodifier);      //wowwiki multiplier - 0.04 but i think 0.1 more balanced
+            hitchance = std::max(hitchance, 95.0f + vsk * 0.1f + hitmodifier); // wowwiki multiplier - 0.04 but i think 0.1 more balanced
         else
-            hitchance = std::max(hitchance, 100.0f + vsk * 0.6f + hitmodifier);     //not wowwiki but more balanced
+            hitchance = std::max(hitchance, 100.0f + vsk * 0.6f + hitmodifier); // not wowwiki but more balanced
     }
 
     if (ability != nullptr && castingSpell != nullptr)
@@ -9932,7 +9602,6 @@ uint32_t Unit::getSpellDidHitResult(Unit* pVictim, uint32_t weapon_damage_type, 
     chances[2] = chances[1] + parry;
     chances[3] = chances[2] + block;
 
-
     // roll
     float Roll = Util::getRandomFloat(100.0f);
     uint32_t r = 0;
@@ -9942,7 +9611,7 @@ uint32_t Unit::getSpellDidHitResult(Unit* pVictim, uint32_t weapon_damage_type, 
         r++;
     }
 
-    uint32_t roll_results[5] = { SPELL_DID_HIT_MISS, SPELL_DID_HIT_DODGE, SPELL_DID_HIT_PARRY, SPELL_DID_HIT_BLOCK, SPELL_DID_HIT_SUCCESS };
+    uint32_t roll_results[5] = {SPELL_DID_HIT_MISS, SPELL_DID_HIT_DODGE, SPELL_DID_HIT_PARRY, SPELL_DID_HIT_BLOCK, SPELL_DID_HIT_SUCCESS};
     return roll_results[r];
 }
 
@@ -9958,10 +9627,15 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
         const auto spellTargetMask = ability != nullptr ? ability->getRequiredTargetMask(true) : 0;
         if (!(ability && ability->getAttributesEx() & ATTRIBUTESEX_IGNORE_IN_FRONT) && !(spellTargetMask & SPELL_TARGET_AREA_MASK))
         {
-#if VERSION_STRING < Mop
             if (isPlayer())
-                dynamic_cast<Player*>(this)->sendPacket(SmsgAttackSwingBadFacing().serialise().get());
-#endif
+            {
+                Player* player = ToPlayer();
+                if (player && player->getSession())
+                {
+                    SmsgAttackSwingBadFacing managedPacket;
+                    player->getSession()->sendManagedPacket(managedPacket);
+                }
+            }
 
             return DamageInfo();
         }
@@ -9982,7 +9656,6 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
     float crit = 0.0f;
     float crush = 0.0f;
 
-    uint32_t targetEvent = 0;
     uint32_t hit_status = HITSTATUS_NORMALSWING;
 
     VisualState vstate = VisualState::ATTACK;
@@ -9994,7 +9667,6 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
     uint16_t SubClassSkill = SKILL_UNARMED;
 
     bool backAttack = !pVictim->isInFront(this);
-    uint32_t vskill = 0;
     bool disable_dR = false;
 
     if (ability)
@@ -10007,13 +9679,24 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
             dmg.schoolMask = SCHOOL_MASK_NORMAL;
     }
 
-#if VERSION_STRING >= TBC // support classic
+    // todo: 1.x skips the victim values
+    const bool useVictimValues = !WoW::isServerExpansion(WoW::Expansion::_Vanilla);
+    uint32_t vskill = 0;
     //////////////////////////////////////////////////////////////////////////////////////////
     //Victim Skill Base Calculation
-    if (pVictim->isPlayer())
+    if (useVictimValues && pVictim->isPlayer())
     {
         Player* plr = static_cast<Player*>(pVictim);
-        vskill = plr->getSkillLineCurrent(SKILL_DEFENSE);
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        {
+            // Weapon skill and defense skill were removed from the client entirely in patch 4.0.1;
+            // real Cata/Mop combat uses a flat level*5 "max skill value" for every unit regardless of type
+            vskill = pVictim->getLevelForTarget(this) * 5;
+        }
+        else
+        {
+            vskill = plr->getSkillLineCurrent(SKILL_DEFENSE);
+        }
 
         if (!backAttack)
         {
@@ -10047,12 +9730,15 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
                 block = plr->getBlockChance();
             }
         }
-        victim_skill = Util::float2int32(vskill + floorf(plr->calcRating(CR_DEFENSE_SKILL)));
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            victim_skill = static_cast<int32_t>(vskill);
+        else
+            victim_skill = Util::float2int32(vskill + floorf(plr->calcRating(CR_DEFENSE_SKILL)));
     }
 
     //////////////////////////////////////////////////////////////////////////////////////////
     //mob defensive chances
-    else
+    else if (useVictimValues)
     {
         // not a player, must be a creature
         Creature* c = static_cast<Creature*>(pVictim);
@@ -10077,16 +9763,15 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
             ///\todo add shield check/block chance here how do we check what the creature has equipped?
         }
 
-        victim_skill = pVictim->getLevel() * 5;
+        victim_skill = pVictim->getLevelForTarget(this) * 5;
         if (pVictim->isCreature())
         {
             if (c->GetCreatureProperties()->Rank == ELITE_WORLDBOSS)
             {
-                victim_skill = std::max(victim_skill, (static_cast<int32_t>(getLevel()) + 3) * 5);     //used max to avoid situation when lowlvl hits boss.
+                victim_skill = std::max(victim_skill, (static_cast<int32_t>(getLevelForTarget(pVictim)) + 3) * 5);     //used max to avoid situation when lowlvl hits boss.
             }
         }
     }
-#endif
 
     //////////////////////////////////////////////////////////////////////////////////////////
     //Attacker Skill Base Calculation
@@ -10098,33 +9783,50 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
 
         switch (dmg.weaponType)
         {
-        case MELEE:   // melee main hand weapon
-            it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
-            self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_MAINHAND));
-            if (it)
-            {
-                dmg.schoolMask = static_cast<SchoolMask>(g_spellSchoolConversionTable[it->getItemProperties()->Damage[0].Type]);
-                if (it->getItemProperties()->SubClass == ITEM_SUBCLASS_WEAPON_MACE)
-                    ArmorPctReduce += m_ignoreArmorPctMaceSpec;
-            }
-            break;
-        case OFFHAND: // melee offhand weapon (dualwield)
-            it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_OFFHAND);
-            self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_OFFHAND));
-            hit_status |= HITSTATUS_DUALWIELD;//animation
-            if (it)
-            {
-                dmg.schoolMask = static_cast<SchoolMask>(g_spellSchoolConversionTable[it->getItemProperties()->Damage[0].Type]);
-                if (it->getItemProperties()->SubClass == ITEM_SUBCLASS_WEAPON_MACE)
-                    ArmorPctReduce += m_ignoreArmorPctMaceSpec;
-            }
-            break;
-        case RANGED:  // ranged weapon
-            it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_RANGED);
-            self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_RANGED));
-            if (it)
-                dmg.schoolMask = static_cast<SchoolMask>(g_spellSchoolConversionTable[it->getItemProperties()->Damage[0].Type]);
-            break;
+            case MELEE: // melee main hand weapon
+                it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                {
+                    // See the matching comment on the victim-skill side above: weapon skill was removed
+                    // from the client in 4.0.1, real Cata/Mop uses a flat level*5 value instead.
+                    self_skill = static_cast<int32_t>(pr->getLevel()) * 5;
+                }
+                else
+                {
+                    self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_MAINHAND));
+                }
+                if (it)
+                {
+                    dmg.schoolMask = static_cast<SchoolMask>(g_spellSchoolConversionTable[it->getItemProperties()->Damage[0].Type]);
+                    if (it->getItemProperties()->SubClass == ITEM_SUBCLASS_WEAPON_MACE)
+                        ArmorPctReduce += m_ignoreArmorPctMaceSpec;
+                }
+                break;
+            case OFFHAND: // melee offhand weapon (dualwield)
+                it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_OFFHAND);
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                    self_skill = static_cast<int32_t>(pr->getLevel()) * 5;
+                else
+                    self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_OFFHAND));
+                hit_status |= HITSTATUS_DUALWIELD;//animation
+                if (it)
+                {
+                    dmg.schoolMask = static_cast<SchoolMask>(g_spellSchoolConversionTable[it->getItemProperties()->Damage[0].Type]);
+                    if (it->getItemProperties()->SubClass == ITEM_SUBCLASS_WEAPON_MACE)
+                        ArmorPctReduce += m_ignoreArmorPctMaceSpec;
+                }
+                break;
+            case RANGED: // ranged weapon
+                it = m_isDisarmed ? NULL : pr->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_RANGED);
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                    self_skill = static_cast<int32_t>(pr->getLevel()) * 5;
+                else
+                    self_skill = Util::float2int32(pr->calcRating(CR_WEAPON_SKILL_RANGED));
+                if (it)
+                    dmg.schoolMask = static_cast<SchoolMask>(g_spellSchoolConversionTable[it->getItemProperties()->Damage[0].Type]);
+                break;
+            default:
+                break;
         }
 
         if (it)
@@ -10136,33 +9838,38 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
         else
             SubClassSkill = SKILL_UNARMED;
 
-
         //chances in feral form don't depend on weapon skill
         if (pr->isInFeralForm())
         {
             uint8_t form = pr->getShapeShiftForm();
             if (form == FORM_CAT || form == FORM_BEAR || form == FORM_DIREBEAR)
             {
-#if VERSION_STRING <= Cata
-                SubClassSkill = SKILL_FERAL_COMBAT;
-#endif
-                self_skill += pr->getLevel() * 5;
+                if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                {
+                    SubClassSkill = SKILL_FERAL_COMBAT;
+                    self_skill += pr->getLevel() * 5;
+                }
             }
         }
 
-        self_skill += pr->getSkillLineCurrent(SubClassSkill);
+        // For Cata+, self_skill is already the complete level*5 value set in the switch above -
+        // weapon skill lines no longer exist as an additive stat (see the comments where self_skill
+        // is assigned in the MELEE/OFFHAND/RANGED cases), so adding SubClassSkill here would
+        // silently double the value.
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            self_skill += pr->getSkillLineCurrent(SubClassSkill);
         crit = static_cast<Player*>(this)->getMeleeCritPercentage();
     }
     else
     {
-        self_skill = this->getLevel() * 5;
+        self_skill = this->getLevelForTarget(pVictim) * 5;
         if (isCreature())
         {
             Creature* c = static_cast<Creature*>(this);
             if (c->GetCreatureProperties()->Rank == ELITE_WORLDBOSS)
-                self_skill = std::max(self_skill, (static_cast<int32_t>(pVictim->getLevel()) + 3) * 5);    //used max to avoid situation when lowlvl hits boss.
+                self_skill = std::max(self_skill, (static_cast<int32_t>(pVictim->getLevelForTarget(this)) + 3) * 5); //used max to avoid situation when lowlvl hits boss.
         }
-        crit = 5.0f;        //will be modified later
+        crit = 5.0f; //will be modified later
 
         if (dmg.weaponType == OFFHAND)
             hit_status |= HITSTATUS_DUALWIELD;
@@ -10174,7 +9881,9 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
     //http://www.wowwiki.com/Crushing_blow
     if (pVictim->isPlayer() && !this->isPlayer() && !ability && dmg.schoolMask == SCHOOL_MASK_NORMAL)
     {
-        int32_t baseDefense = static_cast<Player*>(pVictim)->getSkillLineCurrent(SKILL_DEFENSE, false);
+        const int32_t baseDefense = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata)
+            ? static_cast<int32_t>(pVictim->getLevelForTarget(this)) * 5
+            : static_cast<int32_t>(static_cast<Player*>(pVictim)->getSkillLineCurrent(SKILL_DEFENSE, false));
         int32_t skillDiff = self_skill - baseDefense;
         if (skillDiff >= 15)
             crush = -15.0f + 2.0f * skillDiff;
@@ -10186,7 +9895,7 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
     //http://www.wowwiki.com/Glancing_blow
     // did my own quick research here, seems base glancing against equal level mob is about 5%
     // and goes up 5% each level. Need to check this further.
-    float diffAcapped = victim_skill - std::min(static_cast<float>(self_skill), getLevel() * 5.0f);
+    float diffAcapped = victim_skill - std::min(static_cast<float>(self_skill), getLevelForTarget(pVictim) * 5.0f);
 
     if (this->isPlayer() && !pVictim->isPlayer() && !ability)
     {
@@ -10203,16 +9912,16 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
     {
         if (dmg.weaponType != RANGED)
         {
-            crit += static_cast<Player*>(pVictim)->getResistMCrit();
+            crit += pVictim->getTotalFloatDamageForAuraEffect(SPELL_AURA_DECREASE_ATTACKER_CHANGE_TO_CRIT_MELEE);
             hitmodifier += static_cast<Player*>(pVictim)->m_resistHit[MOD_MELEE];
         }
         else
         {
-            crit += static_cast<Player*>(pVictim)->getResistRCrit();                 //this could be ability but in that case we overwrite the value
+            crit += getTotalFloatDamageForAuraEffect(SPELL_AURA_DECREASE_ATTACKER_CHANGE_TO_CRIT_RANGED);                 //this could be ability but in that case we overwrite the value
             hitmodifier += static_cast<Player*>(pVictim)->m_resistHit[MOD_RANGED];
         }
     }
-    crit += static_cast<float>(pVictim->m_attackerCritChanceMod[0]);
+    crit += pVictim->getTotalFloatDamageForAuraEffect(SPELL_AURA_REDUCE_ATTACKER_CRICTICAL_HIT_CHANCE_PCT);
 
     // by skill difference
     float vsk = static_cast<float>(self_skill - victim_skill);
@@ -10254,11 +9963,8 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
     }
 
     // by ratings
-#if VERSION_STRING >= Cata
-    crit -= pVictim->isPlayer() ? static_cast<Player*>(pVictim)->calcRating(CR_RESILIENCE_CRIT_TAKEN) : 0.0f;
-#else
+    // the same rating slot holds the resilience rating in 4.x+
     crit -= pVictim->isPlayer() ? static_cast<Player*>(pVictim)->calcRating(CR_CRIT_TAKEN_MELEE) : 0.0f;
-#endif
 
     if (crit < 0)
         crit = 0.0f;
@@ -10269,12 +9975,13 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
         hitmodifier += (dmg.weaponType == RANGED) ? plr->calcRating(CR_HIT_RANGED) : plr->calcRating(CR_HIT_MELEE);
 
         float expertise_bonus = plr->calcRating(CR_EXPERTISE);
-#if VERSION_STRING != Classic
-        if (dmg.weaponType == MELEE)
-            expertise_bonus += plr->getExpertise();
-        else if (dmg.weaponType == OFFHAND)
-            expertise_bonus += plr->getOffHandExpertise();
-#endif
+        if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+        {
+            if (dmg.weaponType == MELEE)
+                expertise_bonus += plr->getExpertise();
+            else if (dmg.weaponType == OFFHAND)
+                expertise_bonus += plr->getOffHandExpertise();
+        }
 
         dodge -= expertise_bonus;
         if (dodge < 0)
@@ -10380,6 +10087,9 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
     {
         r++;
     }
+    // hit roll of player attacks and attacks on players
+    if (isPlayer() || pVictim->isPlayer())
+        sLogger.debug("strike: {} -> {} self_skill {} victim_skill {} hitchance {} miss {} dodge {} parry {} glanc {} block {} crit {} roll {} result {}", getGuidLow(), pVictim->getGuidLow(), self_skill, victim_skill, hitchance, chances[0], dodge, parry, glanc, block, crit, Roll, r);
     if (force_crit)
         r = 5;
     // postroll processing
@@ -10393,14 +10103,13 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
         hit_status |= HITSTATUS_MISS;
         vstate = VisualState::MISS;
         break;
-    case 1:     //dodge
+    case 1: //dodge
         if (pVictim->IsInWorld() && pVictim->isCreature() && static_cast<Creature*>(pVictim)->GetScript())
             static_cast<Creature*>(pVictim)->GetScript()->OnTargetDodged(this);
 
         if (IsInWorld() && isCreature() && static_cast<Creature*>(this)->GetScript())
             static_cast<Creature*>(this)->GetScript()->OnDodged(this);
 
-        targetEvent = 1;
         vstate = VisualState::DODGE;
         pVictim->emote(EMOTE_ONESHOT_PARRYUNARMED); // Animation
 
@@ -10416,10 +10125,8 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
         }
 
         // Rune strike
-#if VERSION_STRING > TBC
-        if (pVictim->isPlayer() && pVictim->getClass() == DEATHKNIGHT)   // omg! dirty hack!
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && pVictim->isPlayer() && pVictim->getClass() == DEATHKNIGHT) // omg! dirty hack!
             pVictim->castSpell(pVictim, 56817, true);
-#endif
 
         pVictim->addAuraStateAndAuras(AURASTATE_FLAG_DODGE_BLOCK_PARRY);
         if (!sEventMgr.HasEvent(pVictim, EVENT_DODGE_BLOCK_FLAG_EXPIRE))
@@ -10434,17 +10141,14 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
         if (IsInWorld() && isCreature() && static_cast<Creature*>(this)->GetScript())
             static_cast<Creature*>(this)->GetScript()->OnParried(this);
 
-        targetEvent = 3;
         vstate = VisualState::PARRY;
         pVictim->emote(EMOTE_ONESHOT_PARRYUNARMED); // Animation
 
         if (pVictim->isPlayer())
         {
-#if VERSION_STRING > TBC
             // Rune strike
-            if (pVictim->getClass() == DEATHKNIGHT) // omg! dirty hack!
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && pVictim->getClass() == DEATHKNIGHT) // omg! dirty hack!
                 pVictim->castSpell(pVictim, 56817, true);
-#endif
 
             pVictim->addAuraStateAndAuras(AURASTATE_FLAG_PARRY); // SB@L: Enables spells requiring parry
             if (!sEventMgr.HasEvent(pVictim, EVENT_PARRY_FLAG_EXPIRE))
@@ -10511,9 +10215,9 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
             else
             {
                 if (dmg.weaponType == MELEE && ability)
-                    dmg.fullDamage = CalculateDamage(this, pVictim, MELEE, ability->getSpellFamilyFlags(), ability);
+                    dmg.fullDamage = CalculateDamage(this, pVictim, MELEE, ability);
                 else
-                    dmg.fullDamage = CalculateDamage(this, pVictim, dmg.weaponType, 0, ability);
+                    dmg.fullDamage = CalculateDamage(this, pVictim, dmg.weaponType, ability);
             }
 
             if (pct_dmg_mod > 0)
@@ -10592,11 +10296,9 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
                 }
             }
 
-#if VERSION_STRING < Cata
             //pet happiness state dmg modifier
-            if (isPet() && static_cast<Pet*>(this)->isHunterPet())
+            if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && isPet() && static_cast<Pet*>(this)->isHunterPet())
                 dmg.fullDamage = (dmg.fullDamage <= 0) ? 0 : Util::float2int32(dmg.fullDamage * static_cast<Pet*>(this)->getHappinessDamageMod());
-#endif
 
             if (dmg.fullDamage < 0)
                 dmg.fullDamage = 0;
@@ -10634,8 +10336,7 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
                 Item* shield = static_cast<Player*>(pVictim)->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_OFFHAND);
                 if (shield != nullptr)
                 {
-                    targetEvent = 2;
-                    pVictim->emote(EMOTE_ONESHOT_PARRYSHIELD);// Animation
+                    pVictim->emote(EMOTE_ONESHOT_PARRYSHIELD); // Animation
 
                     if (shield->getItemProperties()->InventoryType == INVTYPE_SHIELD)
                     {
@@ -10704,11 +10405,7 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
                 if (pVictim->isPlayer())
                 {
                     //Resilience is a special new rating which was created to reduce the effects of critical hits against your character.
-#if VERSION_STRING >= Cata
-                    float dmg_reduction_pct = 2.0f * static_cast<Player*>(pVictim)->calcRating(CR_RESILIENCE_CRIT_TAKEN) / 100.0f;
-#else
                     float dmg_reduction_pct = 2.0f * static_cast<Player*>(pVictim)->calcRating(CR_CRIT_TAKEN_MELEE) / 100.0f;
-#endif
                     if (dmg_reduction_pct > 1.0f)
                         dmg_reduction_pct = 1.0f; //we cannot resist more then he is criticalling us, there is no point of the critical then :P
                     dmg.fullDamage = Util::float2int32(dmg.fullDamage - dmg.fullDamage * dmg_reduction_pct);
@@ -10745,18 +10442,9 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
 
             if (dmg.fullDamage > static_cast<int32_t>(dmg.blockedDamage))
             {
-                uint32_t sh = pVictim->getManaShieldAbsorbedDamage(dmg.fullDamage);
                 //////////////////////////////////////////////////////////////////////////////////////////
                 //armor reducing
-                if (sh)
-                {
-                    dmg.fullDamage -= sh;
-                    if (dmg.fullDamage && !disable_dR)
-                        calculateResistanceReduction(pVictim, &dmg, ability, ArmorPctReduce);
-                    dmg.fullDamage += sh;
-                    dmg.absorbedDamage += sh;
-                }
-                else if (!disable_dR)
+                if (!disable_dR)
                     calculateResistanceReduction(pVictim, &dmg, ability, ArmorPctReduce);
             }
 
@@ -10790,6 +10478,12 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
     if (pVictim->m_damageSplitTarget)
     {
         dmg.fullDamage = pVictim->doDamageSplitTarget(dmg.fullDamage, dmg.schoolMask, true);
+        dmg.realDamage = dmg.fullDamage;
+    }
+    // a level range creature deals the damage of the victim's level
+    if (auto const* scalingAttacker = ToCreature(); CreatureLevelTuning::isScaling(scalingAttacker))
+    {
+        dmg.fullDamage = Util::float2int32(dmg.fullDamage * CreatureLevelTuning::damageMultiplierForTarget(scalingAttacker, pVictim));
         dmg.realDamage = dmg.fullDamage;
     }
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -10836,7 +10530,7 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
         //ugly hack for shadowfiend restoring mana
         if (getSummonedByGuid() != 0 && getEntry() == 19668)
         {
-            Player* owner = getWorldMap()->getPlayer(static_cast<uint32_t>(getSummonedByGuid()));
+            Player* owner = getWorldMapPlayer(getSummonedByGuid());
             if (owner)
             {
                 uint32_t amount = static_cast<uint32_t>(owner->getMaxPower(POWER_TYPE_MANA) * 0.05f);
@@ -10846,8 +10540,8 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
         //ugly hack for Bloodsworm restoring hp
         if (getSummonedByGuid() != 0 && getEntry() == 28017)
         {
-            Player* owner = getWorldMap()->getPlayer(static_cast<uint32_t>(getSummonedByGuid()));
-            if (owner != NULL)
+            Player* owner = getWorldMapPlayer(getSummonedByGuid());
+            if (owner != nullptr)
                 owner->addSimpleHealingBatchEvent(Util::float2int32(1.5f * dmg.realDamage), owner, sSpellMgr.getSpellInfo(50452));
         }
     }
@@ -10858,15 +10552,10 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
     {
         if (dmg.fullDamage > 0)
         {
-#if VERSION_STRING >= WotLK
             if (dmg.fullDamage == (int32_t)dmg.absorbedDamage)
                 hit_status |= HITSTATUS_ABSORB_FULL;
             else if (dmg.absorbedDamage > 0)
                 hit_status |= HITSTATUS_ABSORB_PARTIAL;
-#else
-            if (dmg.absorbedDamage > 0)
-                hit_status |= HITSTATUS_ABSORBED;
-#endif
 
             if (dmg.fullDamage <= static_cast<int32_t>(dmg.resistedDamage))
             {
@@ -10944,10 +10633,21 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
         float_t val = 0.0f;
         uint32_t level = getLevel();
         float_t conv = 0.0f;
-        if (level <= DBC_PLAYER_LEVEL_CAP)
+
+        if (level < AttackToRageConversionTable.size())
+        {
             conv = AttackToRageConversionTable[level];
+        }
+        else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            // Since WotLK, the conversion table is capped at level 70, so we use the last value for any level above that
+            conv = AttackToRageConversionTable.back();
+        }
         else
+        {
+            // Classic/TBC fallback for custom levels above level 70
             conv = 3.75f / (0.0091107836f * level * level + 3.225598133f * level + 4.2652911f);
+        }
 
         // Hit Factor
         float_t f = (dmg.weaponType == OFFHAND) ? 1.75f : 3.5f;
@@ -10984,9 +10684,10 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
         if (val > 0)
         {
             rageGenerated = static_cast<uint32_t>(std::ceil(val));
-#if VERSION_STRING > TBC
-            hit_status |= HITSTATUS_RAGE_GAIN;
-#endif
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            {
+                hit_status |= HITSTATUS_RAGE_GAIN;
+            }
         }
     }
 
@@ -11000,7 +10701,7 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
     // invincible people don't take damage
     if (pVictim->m_isInvincible == false)
     {
-        if (dmg.realDamage)
+        if (dmg.realDamage > 0 || dmg.absorbedDamage > 0)
         {
             auto batch = std::make_unique<HealthBatchEvent>();
             batch->caster = this;
@@ -11050,9 +10751,7 @@ DamageInfo Unit::strike(Unit* pVictim, WeaponDamageType weaponType, SpellInfo co
             if (Util::checkChance(pr->getSkillUpChance(SKILL_DEFENSE) * worldConfig.getFloatRate(RATE_SKILLCHANCE)))
             {
                 pr->advanceSkillLine(SKILL_DEFENSE, static_cast<uint16_t>(Util::float2int32(1.0f * worldConfig.getFloatRate(RATE_SKILLRATE))));
-#if VERSION_STRING >= TBC // support classic
                 pr->updateChances();
-#endif
             }
         }
         else
@@ -11288,12 +10987,13 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
                 uint32_t weaponSpeed = 2000;
                 if (plr->isInFeralForm())
                 {
-#if VERSION_STRING > Classic
                     // Get shapeshift form's attack speed
-                    const auto form = sSpellShapeshiftFormStore.lookupEntry(plr->getShapeShiftForm());
-                    if (form != nullptr && form->AttackSpeed != 0)
-                        weaponSpeed = form->AttackSpeed;
-#endif
+                    if (!WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+                    {
+                        const auto form = sSpellShapeshiftFormStore.lookupEntry(plr->getShapeShiftForm());
+                        if (form != nullptr && form->attackSpeed != 0)
+                            weaponSpeed = form->attackSpeed;
+                    }
                 }
                 else
                 {
@@ -11350,18 +11050,19 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
         // MIT End
         // APGL Start
 
-#if VERSION_STRING >= TBC
         // SPELL_AURA_PROC_TRIGGER_SPELL_WITH_VALUE
-        for (uint8_t i = 0; i < 3; ++i)
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
         {
-            if (ospinfo && ospinfo->getEffectApplyAuraName(i) == SPELL_AURA_PROC_TRIGGER_SPELL_WITH_VALUE)
+            for (uint8_t i = 0; i < 3; ++i)
             {
-                spell_proc->setOverrideEffectDamage(i, ospinfo->getEffectBasePoints(i) + 1);
-                sScriptMgr.callScriptedSpellProcDoEffect(spell_proc, victim, CastingSpell, damageInfo);
-                spell_proc->doEffect(victim, CastingSpell, flag, damageInfo.realDamage, damageInfo.absorbedDamage, damageInfo.weaponType);
+                if (ospinfo && ospinfo->getEffectApplyAuraName(i) == SPELL_AURA_PROC_TRIGGER_SPELL_WITH_VALUE)
+                {
+                    spell_proc->setOverrideEffectDamage(i, ospinfo->getEffectBasePoints(i) + 1);
+                    sScriptMgr.callScriptedSpellProcDoEffect(spell_proc, victim, CastingSpell, damageInfo);
+                    spell_proc->doEffect(victim, CastingSpell, flag, damageInfo.realDamage, damageInfo.absorbedDamage, damageInfo.weaponType);
+                }
             }
         }
-#endif
 
         // give spell_proc a chance to handle the effect
         const auto scriptResult = sScriptMgr.callScriptedSpellProcDoEffect(spell_proc, victim, CastingSpell, damageInfo);
@@ -11951,7 +11652,7 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
                     continue;
                 const auto spellInfo = sSpellMgr.getSpellInfo(spellId);   //we already modified this spell on server loading so it must exist
                 auto spell_duration = sSpellDurationStore.lookupEntry(spellInfo->getDurationIndex());
-                uint32_t tickcount = GetDuration(spell_duration) / spellInfo->getEffectAmplitude(0);
+                uint32_t tickcount = getDuration(spell_duration) / spellInfo->getEffectAmplitude(0);
 
                 if (ospinfo)
                     spell_proc->setOverrideEffectDamage(0, ospinfo->getEffectBasePoints(0) * damageInfo.realDamage / (100 * tickcount));
@@ -12605,10 +12306,13 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
                 }
             }
             break;
-#if VERSION_STRING <= WotLK
             //warlock - Aftermath
             case 18118:
             {
+                // up to 3.x only
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                    break;
+
                 if (CastingSpell == NULL)
                     continue;//this should not occur unless we made a fuckup somewhere
 
@@ -12628,7 +12332,6 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
                     continue;
             }
             break;
-#endif
             //warlock - Nether Protection
             case 30300:
             {
@@ -12884,7 +12587,6 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
                 } break;
                 default:
                     amount = 0;
-
                 }
 
                 if (!amount)
@@ -12893,8 +12595,10 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
                 const auto spellInfo = sSpellMgr.getSpellInfo(spellId);
                 Spell* spell = sSpellMgr.newSpell(this, spellInfo, true, NULL);
                 spell->setUnitTarget(this);
+                auto floatHeal = amount * (ospinfo->calculateEffectValue(0)) / 100.0f;
+                floatHeal = applySpellHealingBonusTaken(spellInfo, floatHeal);
                 if (ospinfo)
-                    doSpellHealing(this, spellId, amount * (ospinfo->calculateEffectValue(0)) / 100.0f, true);
+                    doSpellHealing(this, spellId, floatHeal, true);
                 delete spell;
                 spell = NULL;
                 continue;
@@ -12904,7 +12608,7 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
             case 18093:
             {
                 if (CastingSpell == NULL)
-                    continue;//this should not occur unless we made a fuckup somewhere
+                    continue; //this should not occur unless we made a fuckup somewhere
 
                 switch (CastingSpell->getId())
                 {
@@ -14408,6 +14112,7 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
                 if (ospinfo)
                 {
                     auto tdmg = damageInfo.absorbedDamage * (ospinfo->calculateEffectValue(0)) / 100.0f;
+                    tdmg = victim->applySpellDamageBonusTaken(sSpellMgr.getSpellInfo(power_word_id), tdmg);
                     //somehow we should make this not caused any threat (to be done)
                     doSpellDamage(victim, power_word_id, tdmg, 0, true);
                 }
@@ -14619,7 +14324,7 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
 
                 const auto spellInfo = sSpellMgr.getSpellInfo(54203);
                 auto spell_duration = sSpellDurationStore.lookupEntry(spellInfo->getDurationIndex());
-                uint32_t tickcount = GetDuration(spell_duration) / spellInfo->getEffectAmplitude(0);
+                uint32_t tickcount = getDuration(spell_duration) / spellInfo->getEffectAmplitude(0);
                 if (ospinfo)
                     spell_proc->setOverrideEffectDamage(0, ospinfo->getEffectBasePoints(0) * damageInfo.realDamage / (100 * tickcount));
             }
@@ -14868,7 +14573,6 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
                 default:
                     continue;
                 }
-
             }
             break;
             //Spell Haste Trinket
@@ -15751,7 +15455,7 @@ uint32_t Unit::handleProc(uint32_t flag, Unit* victim, SpellInfo const* CastingS
                 if (CastingSpell == NULL)
                     continue;
 
-                switch (CastingSpell->getAreaAuraEffect())
+                switch (CastingSpell->getId())
                 {
                     //SPELL_HASH_SHIELD_SLAM
                 case 8242:
@@ -16529,7 +16233,9 @@ void Unit::handleProcDmgShield(uint32_t flag, Unit* attacker)
             {
                 if (const auto spellInfo = sSpellMgr.getSpellInfo((*i2).m_spellId))
                 {
-                    sendMessageToSet(SmsgSpellDamageShield(this->getGuid(), attacker->getGuid(), spellInfo->getId(), (*i2).m_damage, spellInfo->getSchoolMask()).serialise().get(), true);
+                    SmsgSpellDamageShield sendPacket(this->getGuid(), attacker->getGuid(), spellInfo->getId(), (*i2).m_damage, spellInfo->getSchoolMask());
+                    PacketBroadcast::sendToSet(*this, sendPacket, true);
+
                     addSimpleDamageBatchEvent((*i2).m_damage, this);
                 }
             }
@@ -16538,3 +16244,51 @@ void Unit::handleProcDmgShield(uint32_t flag, Unit* attacker)
     m_damageShieldsInUse = false;
 }
 
+void Unit::setPossessedVisibilityRoles(bool possessed)
+{
+    if (!IsInWorld())
+        return;
+
+    WorldMap* map = getWorldMap();
+    if (!map)
+        return;
+
+    auto h = map->getSpatialIndex().handleByGuid(GetNewGUID());
+    if (!h.id)
+        return;
+
+    if (possessed)
+    {
+        Player* controller = m_playerControler;
+        if (!controller || !controller->IsInWorld() || controller->getWorldMap() != map)
+            return;
+
+        // Keep packet routing explicit. The controlled unit is the spatial viewer,
+        // while the controlling player owns the client-visible GUID set/session.
+        map->setVisibilityRecipientForViewer(GetNewGUID(), controller);
+
+        // Store possession in the canonical interest profile. This prevents later
+        // visibility refreshes from reverting the controlled creature to the normal
+        // non-viewer Creature profile.
+        const auto profile = map->getVisibilitySystem().buildInterestProfile(this);
+        map->getVisibilitySystem().applyInterestProfile(h, profile);
+
+        // Deliver the initial remote view synchronously. Subsequent movement uses
+        // WorldMap::onObjectMoved(), which refreshes and flushes this viewer as it moves.
+        map->getVisibilitySystem().refreshObjectVisibility(h);
+        map->processPendingVisibilityChangesForViewer(GetNewGUID(), 512, 512);
+        return;
+    }
+
+    Player* controller = m_playerControler;
+    if (controller)
+        map->clearVisibilitySourceForRecipient(GetNewGUID(), controller);
+
+    // Do not rebuild the interest profile here while m_playerControler is still set.
+    // That would classify the unit as player-controlled and immediately re-enable
+    // the viewer/activator roles we are trying to remove.
+    map->getVisibilitySystem().setViewerRole(h, false, 0);
+    map->getVisibilitySystem().setActivatorRole(h, false, 0);
+    map->processPendingVisibilityChangesForViewer(GetNewGUID(), 512, 512);
+    map->clearVisibilityRecipientForViewer(GetNewGUID());
+}

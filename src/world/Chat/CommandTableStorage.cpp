@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -17,7 +17,7 @@ CommandTableStorage::CommandTableStorage()
 {
     m_commandRegistry = {
 
-        {"account",                       "0", 0 },
+        {"account",                       "0", 0},
         {"account create",                "a", 2, wrap(&ChatCommandHandler::handleAccountCreate),               "Creates an account with name and password" },
         {"account setgm",                 "z", 2, wrap(&ChatCommandHandler::handleAccountSetGMCommand),         "Sets gm level on account. Pass it username and 0,1,2,3,az, etc." },
         {"account mute",                  "a", 2, wrap(&ChatCommandHandler::handleAccountMuteCommand),          "Mutes account for <timeperiod>." },
@@ -27,14 +27,12 @@ CommandTableStorage::CommandTableStorage()
         {"account changepw",              "0", 1, wrap(&ChatCommandHandler::handleAccountChangePassword),       "Change the password of your account." },
         {"account getid",                 "1", 1, wrap(&ChatCommandHandler::handleAccountGetAccountID),         "Get Account ID for account name X" },
 
-        {"achieve",                       "0", 0 },
-#if VERSION_STRING > TBC
-        {"achieve complete",              "m", 1, wrap(&ChatCommandHandler::handleAchievementCompleteCommand),  "Completes the specified achievement." },
-        {"achieve criteria",              "m", 1, wrap(&ChatCommandHandler::handleAchievementCriteriaCommand),  "Completes the specified achievement criteria." },
-        {"achieve reset",                 "m", 1, wrap(&ChatCommandHandler::handleAchievementResetCommand),     "Resets achievement data from the target." },
-#endif
+        {"achieve",                       "0", 0, WoW::Expansion::_WotLK},
+        {"achieve complete",              "m", 1, wrap(&ChatCommandHandler::handleAchievementCompleteCommand),  "Completes the specified achievement.", WoW::Expansion::_WotLK},
+        {"achieve criteria",              "m", 1, wrap(&ChatCommandHandler::handleAchievementCriteriaCommand),  "Completes the specified achievement criteria.", WoW::Expansion::_WotLK},
+        {"achieve reset",                 "m", 1, wrap(&ChatCommandHandler::handleAchievementResetCommand),     "Resets achievement data from the target.", WoW::Expansion::_WotLK},
 
-        {"admin",                         "0", 0 },
+        {"admin",                         "0", 0},
         {"admin castall",                 "z", 1, wrap(&ChatCommandHandler::HandleAdminCastAllCommand),         "Makes all players online cast spell <x>." },
         {"admin dispelall",               "z", 1, wrap(&ChatCommandHandler::HandleAdminDispelAllCommand),       "Dispels all negative (or positive w/ 1) auras on all players." },
         {"admin masssummon",              "z", 0, wrap(&ChatCommandHandler::HandleAdminMassSummonCommand),      "Summons all online players to you, use a/h for alliance/horde." },
@@ -65,13 +63,13 @@ CommandTableStorage::CommandTableStorage()
         {"battleground setscore",         "e", 1, wrap(&ChatCommandHandler::HandleBGSetScoreCommand),           "Sets bg score <Teamid> <Score>." },
         {"battleground setworldstate",    "e", 1, wrap(&ChatCommandHandler::HandleBGSetWorldStateCommand),      "Sets singe worldsate value." },
         {"battleground setworldstates",   "e", 1, wrap(&ChatCommandHandler::HandleBGSetWorldStatesCommand),     "Sets multipe worldstate values for start/end id" },
-        {"battleground start",            "e", 0, wrap(&ChatCommandHandler::HandleBGStartCommand),              "Starts current battleground match." },
+        {"battleground start",            "e", 0, wrap(&ChatCommandHandler::handleBGStartCommand),              "Starts current battleground match." },
 
         {"blockappear",                   "v", 0, wrap(&ChatCommandHandler::HandleBlockAppearCommand),          "Blocks appearance to your position." },
         {"blocksummon",                   "v", 0, wrap(&ChatCommandHandler::HandleBlockSummonCommand),          "Blocks summons to others position." },
 
         {"character",                     "0", 0 },
-        
+
         {"character add",                 "m", 0 },
         {"character add copper",          "m", 1, wrap(&ChatCommandHandler::HandleCharAddCopperCommand),        "Adds x copper to character." },
         {"character add silver",          "m", 1, wrap(&ChatCommandHandler::HandleCharAddSilverCommand),        "Adds x silver to character." },
@@ -80,13 +78,14 @@ CommandTableStorage::CommandTableStorage()
         {"character add honorkills",      "m", 1, wrap(&ChatCommandHandler::HandleCharAddHonorKillCommand),     "Adds x amount of honor kills" },
         {"character add item",            "m", 1, wrap(&ChatCommandHandler::HandleCharAddItemCommand),          "Adds item x count y" },
         {"character add itemset",         "m", 1, wrap(&ChatCommandHandler::HandleCharAddItemSetCommand),       "Adds item set to inv." },
-        
+        {"character add currency",        "m", 2, wrap(&ChatCommandHandler::HandleCharAddCurrencyCommand),      "Adds x amount of currency (by CurrencyTypes.dbc id) to character." },
+
         {"character set",                 "m", 0 },
         {"character set allexplored",     "m", 0, wrap(&ChatCommandHandler::HandleCharSetAllExploredCommand),   "Reveals the unexplored parts of the map." },
         {"character set gender",          "m", 1, wrap(&ChatCommandHandler::HandleCharSetGenderCommand),        "Changes gender of target. 0=male, 1=female." },
         {"character set itemsrepaired",   "n", 0, wrap(&ChatCommandHandler::HandleCharSetItemsRepairedCommand), "Sets all items repaired for selected player" },
         {"character set level",           "m", 1, wrap(&ChatCommandHandler::HandleCharSetLevelCommand),         "Sets level of selected target to <x>." },
-        {"character set name",            "m", 2, wrap(&ChatCommandHandler::HandleCharSetNameCommand),          "Renames character x to y." },
+        {"character set name",            "m", 2, wrap(&ChatCommandHandler::HandleCharSetNameCommand),          "Renames character x to y; Forever: x1 x2 to y1 y2." },
         {"character set phase",           "m", 1, wrap(&ChatCommandHandler::HandleCharSetPhaseCommand),         "Sets phase of selected player" },
         {"character set speed",           "m", 1, wrap(&ChatCommandHandler::HandleCharSetSpeedCommand),         "Sets speed of the selected target to <x>." },
         {"character set standing",        "m", 2, wrap(&ChatCommandHandler::HandleCharSetStandingCommand),      "Sets standing of faction x to y." },
@@ -96,7 +95,7 @@ CommandTableStorage::CommandTableStorage()
         {"character set customize",       "m", 1, wrap(&ChatCommandHandler::HandleCharSetCustomizeCommand),     "Allows char x to customize on next login" },
         {"character set factionchange",   "m", 1, wrap(&ChatCommandHandler::HandleCharSetFactionChangeCommand), "Allows char x to change the faction on next login" },
         {"character set racechange",      "m", 1, wrap(&ChatCommandHandler::HandleCharSetCustomizeCommand),     "Allows char x to change the race on next login" },
-        
+
         {"character list",                "m", 0 },
         {"character list skills",         "m", 0, wrap(&ChatCommandHandler::HandleCharListSkillsCommand),       "Lists all the skills from a player" },
         {"character list spells",         "m", 0, wrap(&ChatCommandHandler::handleCharListSpellsCommand),       "Lists all the spells from a player" },
@@ -104,7 +103,7 @@ CommandTableStorage::CommandTableStorage()
         {"character list items",          "m", 0, wrap(&ChatCommandHandler::HandleCharListItemsCommand),        "Lists items of selected Player" },
         {"character list kills",          "m", 0, wrap(&ChatCommandHandler::HandleCharListKillsCommand),        "Lists all kills of selected Player" },
         {"character list instances",      "z", 0, wrap(&ChatCommandHandler::HandleCharListInstanceCommand),     "Lists persistent instances of selected Player" },
-        
+
         {"character clearcooldowns",      "m", 0, wrap(&ChatCommandHandler::HandleCharClearCooldownsCommand),   "Clears all cooldowns for your class." },
         {"character demorph",             "m", 0, wrap(&ChatCommandHandler::HandleCharDeMorphCommand),          "Demorphs from morphed model." },
         {"character levelup",             "m", 1, wrap(&ChatCommandHandler::HandleCharLevelUpCommand),          "Player target will be levelup x levels" },
@@ -119,9 +118,7 @@ CommandTableStorage::CommandTableStorage()
         {"character resetreputation",     "n", 0, wrap(&ChatCommandHandler::HandleCharResetReputationCommand),  "Resets reputation to start levels." },
         {"character resetspells",         "n", 0, wrap(&ChatCommandHandler::HandleCharResetSpellsCommand),      "Resets all spells of selected player." },
         {"character resettalents",        "n", 0, wrap(&ChatCommandHandler::HandleCharResetTalentsCommand),     "Resets all talents of selected player." },
-#if VERSION_STRING >= TBC
         {"character resetskills",         "n", 0, wrap(&ChatCommandHandler::HandleCharResetSkillsCommand),      "Resets all skills." },
-#endif
         {"character removeitem",          "m", 1, wrap(&ChatCommandHandler::HandleCharRemoveItemCommand),       "Removes item x count y." },
         {"character advanceallskills",    "m", 0, wrap(&ChatCommandHandler::HandleAdvanceAllSkillsCommand),     "Advances all skills <x> points." },
 
@@ -155,11 +152,20 @@ CommandTableStorage::CommandTableStorage()
         {"debug setorientation",          "z", 0, wrap(&ChatCommandHandler::HandleSetOrientationCommand),           "Sets orientation on npc" },
         {"debug dumpmovement",            "d", 0, wrap(&ChatCommandHandler::HandleDebugDumpMovementCommand),        "Dumps the player's movement information to chat" },
         {"debug infront",                 "d", 0, wrap(&ChatCommandHandler::HandleDebugInFrontCommand),             "" },
+        {"debug offmesh",                 "d", 0, wrap(&ChatCommandHandler::HandleDebugOffMeshCommand),            "Captures your position as one end of a pathfinding off-mesh connection; run again at the other end to create and live-inject it. Optional radius arg on the closing call, .debug offmesh cancel to discard a pending start point." },
+        {"debug showpath",                "d", 0, wrap(&ChatCommandHandler::HandleDebugShowPathCommand),           "Calculates the path from your selected creature to you and spawns small (scale 0.25 by default, optional arg to override) temporary copies of it at every computed path point, so you can see exactly which mesh points would be used." },
         {"debug showreact",               "d", 0, wrap(&ChatCommandHandler::HandleShowReactionCommand),             "" },
         {"debug aimove",                  "d", 0, wrap(&ChatCommandHandler::HandleAIMoveCommand),                   "" },
         {"debug dist",                    "d", 0, wrap(&ChatCommandHandler::HandleDistanceCommand),                 "" },
         {"debug face",                    "d", 0, wrap(&ChatCommandHandler::HandleFaceCommand),                     "" },
         {"debug dumpstate",               "d", 0, wrap(&ChatCommandHandler::HandleDebugDumpState),                  "" },
+        {"debug mapstats",                "d", 0, wrap(&ChatCommandHandler::HandleDebugMapStats),                   "Shows registry, spatial, visibility and spawn manager counters." },
+        {"debug gridpos",                 "d", 0, wrap(&ChatCommandHandler::HandleDebugGridPosition),               "Shows current grid/cell and distance to the next boundaries." },
+        {"debug grid",                    "d", 0, wrap(&ChatCommandHandler::HandleDebugGrid),                       "Shows diagnostics for a grid ID; without an argument uses your current grid." },
+        {"debug objectvis",               "d", 0, wrap(&ChatCommandHandler::HandleDebugObjectVisibility),           "Shows visibility/spatial state for selected unit/gameobject." },
+        {"debug spawnaudit",              "d", 0, wrap(&ChatCommandHandler::HandleDebugSpawnAudit),                "Runs SpawnManager consistency audit and writes it to the server log." },
+        {"debug summoncreature",          "d", 1, wrap(&ChatCommandHandler::HandleDebugSummonCreature),             "Spawns an ephemeral creature summon. Usage: .debug summoncreature <entry> [noRespawn 0|1]" },
+        {"debug summongo",                "d", 1, wrap(&ChatCommandHandler::HandleDebugSummonGameObject),           "Spawns an ephemeral GameObject summon. Usage: .debug summongo <entry> [noRespawn 0|1]" },
         {"debug moveinfo",                "d", 0, wrap(&ChatCommandHandler::HandleDebugMoveInfo),                   "" },
         {"debug landwalk",                "d", 0, wrap(&ChatCommandHandler::HandleDebugLandWalk),                   "Sets landwalk move for unit" },
         {"debug waterwalk",               "d", 0, wrap(&ChatCommandHandler::HandleDebugWaterWalk),                  "Sets waterwal move for unit" },
@@ -220,19 +226,9 @@ CommandTableStorage::CommandTableStorage()
         {"gm logcomment",                 "1", 1, wrap(&ChatCommandHandler::HandleGMLogCommentCommand),           "Adds a comment to the GM log." },
 
         {"gmTicket",                      "0", 0 },
-#ifdef GM_TICKET_MY_MASTER_COMPATIBLE
         {"gmTicket get",                  "c", 0, wrap(&ChatCommandHandler::HandleGMTicketListCommand),           "Gets GM Ticket list." },
         {"gmTicket getId",                "c", 1, wrap(&ChatCommandHandler::HandleGMTicketGetByIdCommand),        "Gets GM Ticket by player name." },
         {"gmTicket delId",                "c", 1, wrap(&ChatCommandHandler::HandleGMTicketRemoveByIdCommand),     "Deletes GM Ticket by player name." },
-#else
-        {"gmTicket list",                 "c", 0, wrap(&ChatCommandHandler::HandleGMTicketListCommand),           "Lists all active GM Tickets." },
-        {"gmTicket get",                  "c", 1, wrap(&ChatCommandHandler::HandleGMTicketGetByIdCommand),        "Gets GM Ticket with ID x." },
-        {"gmTicket remove",               "c", 1, wrap(&ChatCommandHandler::HandleGMTicketRemoveByIdCommand),     "Removes GM Ticket with ID x." },
-        {"gmTicket deletepermanent",      "z", 1, wrap(&ChatCommandHandler::HandleGMTicketDeletePermanentCommand),"Deletes GM Ticket with ID x permanently." },
-        {"gmTicket assign",               "c", 2, wrap(&ChatCommandHandler::HandleGMTicketAssignToCommand),       "Assigns GM Ticket with id x to GM y." },
-        {"gmTicket release",              "c", 1, wrap(&ChatCommandHandler::HandleGMTicketReleaseCommand),        "Releases assigned GM Ticket with ID x." },
-        {"gmTicket comment",              "c", 2, wrap(&ChatCommandHandler::HandleGMTicketCommentCommand),        "Sets comment x to GM Ticket with ID y." },
-#endif
         {"gmTicket toggle",               "z", 0, wrap(&ChatCommandHandler::HandleGMTicketToggleTicketSystemStatusCommand), "Toggles the ticket system status." },
 
         {"gobject",                       "0", 0 },
@@ -250,26 +246,25 @@ CommandTableStorage::CommandTableStorage()
 
         {"gobject set",                   "o", 0 },
         {"gobject set animprogress",      "o", 1, wrap(&ChatCommandHandler::HandleGOSetAnimProgressCommand),      "Sets anim progress of selected GO" },
+        {"gobject customanim",            "o", 1, wrap(&ChatCommandHandler::HandleGOCustomAnimCommand),           "Plays custom anim <animId> on selected GO" },
         {"gobject set faction",           "o", 1, wrap(&ChatCommandHandler::HandleGOSetFactionCommand),           "Sets the faction of the GO" },
         {"gobject set flags",             "o", 1, wrap(&ChatCommandHandler::HandleGOSetFlagsCommand),             "Sets the flags of the GO" },
         {"gobject set overrides",         "o", 1, wrap(&ChatCommandHandler::HandleGOSetOverridesCommand),         "Sets override of selected GO" },
         {"gobject set phase",             "o", 1, wrap(&ChatCommandHandler::HandleGOSetPhaseCommand),             "Sets phase of selected GO" },
         {"gobject set scale",             "o", 1, wrap(&ChatCommandHandler::HandleGOSetScaleCommand),             "Sets scale of selected GO" },
         {"gobject set state",             "o", 1, wrap(&ChatCommandHandler::HandleGOSetStateCommand),             "Sets the state byte of the GO" },
-        {"gobject spawn",                 "o", 1, wrap(&ChatCommandHandler::HandleGOSpawnCommand),               "Spawns a GameObject by ID" },
+        {"gobject spawn",                 "o", 1, wrap(&ChatCommandHandler::HandleGOSpawnCommand),               "Spawns ephemeral GameObject; optional persistent=1 saves it. Usage: .gobject spawn <entry> [persistent 0|1]" },
 
-        {"gocreature",                    "v", 1, wrap(&ChatCommandHandler::HandleGoCreatureSpawnCommand),        "Teleports you to the creature with <spwn_id>." },
-        {"gogameobject",                  "v", 1, wrap(&ChatCommandHandler::HandleGoGameObjectSpawnCommand),      "Teleports you to the gameobject with <spawn_id>." },
-        {"gostartlocation",               "m", 1, wrap(&ChatCommandHandler::HandleGoStartLocationCommand),        "Teleports you to a starting location" },
-        {"gotrig",                        "v", 1, wrap(&ChatCommandHandler::HandleGoTriggerCommand),              "Teleports you to the areatrigger with <id>." },
-        {"gps",                           "0", 0, wrap(&ChatCommandHandler::HandleGPSCommand),                    "Shows position of targeted unit" },
+        {"gocreature",                    "v", 1, wrap(&ChatCommandHandler::HandleGoCreatureSpawnCommand),        "Teleports you to the creature with <spawn_id>."},
+        {"gogameobject",                  "v", 1, wrap(&ChatCommandHandler::HandleGoGameObjectSpawnCommand),      "Teleports you to the gameobject with <spawn_id>."},
+        {"gostartlocation",               "m", 1, wrap(&ChatCommandHandler::HandleGoStartLocationCommand),        "Teleports you to a starting location"},
+        {"gotrig",                        "v", 1, wrap(&ChatCommandHandler::HandleGoTriggerCommand),              "Teleports you to the areatrigger with <id>."},
+        {"gps",                           "0", 0, wrap(&ChatCommandHandler::HandleGPSCommand),                    "Shows position of targeted unit"},
 
         {"guild",                         "0", 0 },
         {"guild create",                  "m", 1, wrap(&ChatCommandHandler::HandleGuildCreateCommand),            "Creates a guild." },
         {"guild disband",                 "m", 0, wrap(&ChatCommandHandler::HandleGuildDisbandCommand),           "Disbands the guild of your target." },
-#if VERSION_STRING >= Cata
         {"guild info",                    "m", 0, wrap(&ChatCommandHandler::HandleGuildInfoCommand),              "Shows guild info of your target." },
-#endif
         {"guild join",                    "m", 1, wrap(&ChatCommandHandler::HandleGuildJoinCommand),              "Force selected player to join a guild by name" },
         {"guild listmembers",             "m", 1, wrap(&ChatCommandHandler::HandleGuildListMembersCommand),       "Lists guildmembers with ranks by guild name." },
         {"guild rename",                  "m", 1, wrap(&ChatCommandHandler::HandleRenameGuildCommand),            "Renames a guild." },
@@ -307,13 +302,11 @@ CommandTableStorage::CommandTableStorage()
         {"lookup skill",                  "l", 1, wrap(&ChatCommandHandler::HandleLookupSkillCommand),            "Looks up skill string x." },
 
         {"modify",                        "0", 0 },
-        {"modify hp",                     "m", 1, wrap(&ChatCommandHandler::HandleModifyHp),                      "Mods health points (HP) of selected target" },
-        {"modify mana",                   "m", 1, wrap(&ChatCommandHandler::HandleModifyMana),                    "Mods mana points (MP) of selected target." },
+        {"modify hp",                     "m", 1, wrap(&ChatCommandHandler::HandleModifyHp),                      "Mods health points of selected target" },
+        {"modify mana",                   "m", 1, wrap(&ChatCommandHandler::HandleModifyMana),                    "Mods mana points of selected target." },
         {"modify rage",                   "m", 1, wrap(&ChatCommandHandler::HandleModifyRage),                    "Mods rage points of selected target." },
         {"modify energy",                 "m", 1, wrap(&ChatCommandHandler::HandleModifyEnergy),                  "Mods energy points of selected target." },
-#if VERSION_STRING >= WotLK
         {"modify runicpower",             "m", 1, wrap(&ChatCommandHandler::HandleModifyRunicpower),              "Mods runic power points of selected target." },
-#endif
         {"modify strength",               "m", 1, wrap(&ChatCommandHandler::HandleModifyStrength),                "Mods strength value of the selected target." },
         {"modify agility",                "m", 1, wrap(&ChatCommandHandler::HandleModifyAgility),                 "Mods agility value of the selected target." },
         {"modify intelligence",           "m", 1, wrap(&ChatCommandHandler::HandleModifyIntelligence),            "Mods intelligence value of the selected target." },
@@ -334,9 +327,7 @@ CommandTableStorage::CommandTableStorage()
         {"modify flags",                  "m", 1, wrap(&ChatCommandHandler::HandleModifyFlags),                   "Mods flags of the selected target." },
         {"modify faction",                "m", 1, wrap(&ChatCommandHandler::HandleModifyFaction),                 "Mods faction template of the selected target." },
         {"modify dynamicflags",           "m", 1, wrap(&ChatCommandHandler::HandleModifyDynamicflags),            "Mods dynamic flags of the selected target." },
-#if VERSION_STRING < Cata
         {"modify happiness",              "m", 1, wrap(&ChatCommandHandler::HandleModifyHappiness),               "Mods happiness value of the selected target." },
-#endif
         {"modify boundingradius",         "m", 1, wrap(&ChatCommandHandler::HandleModifyBoundingradius),          "Mods bounding radius of the selected target." },
         {"modify combatreach",            "m", 1, wrap(&ChatCommandHandler::HandleModifyCombatreach),             "Mods combat reach of the selected target." },
         {"modify emotestate",             "m", 1, wrap(&ChatCommandHandler::HandleModifyEmotestate),              "Mods Unit emote state of the selected target." },
@@ -377,7 +368,7 @@ CommandTableStorage::CommandTableStorage()
         {"npc set standstate",            "m", 1, wrap(&ChatCommandHandler::HandleNpcSetStandstateCommand),       "Sets standstate for selected creature" },
         {"npc set entry",                 "m", 1, wrap(&ChatCommandHandler::HandleNpcChangeEntry),                "Sets a New Entry for selected creature" },
 
-        {"npc spawn",                     "n", 1, wrap(&ChatCommandHandler::HandleNpcSpawnCommand),               "Spawns NPC of entry <id>" },
+        {"npc spawn",                     "n", 1, wrap(&ChatCommandHandler::HandleNpcSpawnCommand),               "Spawns ephemeral NPC; optional persistent=1 saves it. Usage: .npc spawn <entry> [persistent 0|1]" },
         {"npc showtimers",                "m", 0, wrap(&ChatCommandHandler::HandleNpcShowTimersCommand),          "Shows timers for selected creature" },
         {"npc vendoradditem",             "n", 1, wrap(&ChatCommandHandler::HandleNpcVendorAddItemCommand),       "Adds item to vendor" },
         {"npc vendorremoveitem",          "n", 1, wrap(&ChatCommandHandler::HandleNpcVendorRemoveItemCommand),    "Removes item from vendor." },
@@ -431,9 +422,9 @@ CommandTableStorage::CommandTableStorage()
         {"server save",                   "s", 0, wrap(&ChatCommandHandler::HandleServerSaveCommand),             "Save targeted or named player." },
         {"server saveall",                "s", 0, wrap(&ChatCommandHandler::HandleServerSaveAllCommand),          "Save all online player." },
         {"server setmotd",                "m", 1, wrap(&ChatCommandHandler::HandleServerSetMotdCommand),          "Sets server MessageOfTheDay." },
-        {"server shutdown",               "z", 0, wrap(&ChatCommandHandler::HandleServerShutdownCommand),         "Initiates server shutdown in <x> seconds." },
+        {"server shutdown",               "z", 0, wrap(&ChatCommandHandler::handleServerShutdownCommand),         "Initiates server shutdown in <x> seconds." },
         {"server cancelshutdown",         "z", 0, wrap(&ChatCommandHandler::HandleServerCancelShutdownCommand),   "Cancels a Server Restart/Shutdown." },
-        {"server restart",                "z", 0, wrap(&ChatCommandHandler::HandleServerRestartCommand),          "Initiates server restart in <x> seconds." },
+        {"server restart",                "z", 0, wrap(&ChatCommandHandler::handleServerRestartCommand),          "Initiates server restart in <x> seconds." },
 
         {"server reloadtable",                      "m", 0 },
         {"server reloadtable gameobjects",          "z", 0, wrap(&ChatCommandHandler::HandleReloadGameobjectsCommand),       "Reload gameobjets" },
@@ -481,14 +472,12 @@ CommandTableStorage::CommandTableStorage()
         {"unroot",                        "b", 0, wrap(&ChatCommandHandler::HandleUnrootCommand),                 "Unroots selected target." },
 
         {"vehicle",                       "m", 0 },
-#ifdef FT_VEHICLES
         {"vehicle ejectpassenger",        "m", 1, wrap(&ChatCommandHandler::HandleVehicleEjectPassengerCommand),     "Ejects the passenger from the specified seat" },
         {"vehicle ejectallpassengers",    "m", 0, wrap(&ChatCommandHandler::HandleVehicleEjectAllPassengersCommand), "Ejects all passengers from the vehicle" },
         {"vehicle installaccessories",    "m", 0, wrap(&ChatCommandHandler::HandleVehicleInstallAccessoriesCommand), "Installs the accessories for the selected vehicle" },
         {"vehicle addpassenger",          "m", 1, wrap(&ChatCommandHandler::HandleVehicleAddPassengerCommand),       "Adds a new NPC passenger to the vehicle" },
-#endif
 
-        {"wannounce",                     "u", 1, wrap(&ChatCommandHandler::HandleWAnnounceCommand),              "Sends a widescreen announcement to all players." },
+        {"wannounce",                     "u", 1, wrap(&ChatCommandHandler::handleWAnnounceCommand),              "Sends a widescreen announcement to all players." },
 
         {"waypoint",                      "0", 0 },
         {"waypoint add",                  "w", 0, wrap(&ChatCommandHandler::HandleWayPointAddCommand),           "Add wp for selected creature at current pos." },
@@ -512,16 +501,16 @@ CommandTableStorage& CommandTableStorage::getInstance()
 
 void CommandTableStorage::loadOverridePermission()
 {
-    auto result = CharacterDatabase.Query("SELECT command_name, access_level FROM command_overrides");
+    auto result = CharacterDatabase.query("SELECT command_name, access_level FROM command_overrides");
     if (!result)
         return;
 
     do
     {
-        const char* command = result->Fetch()[0].asCString();
-        const char* level = result->Fetch()[1].asCString();
+        const char* command = result->fetch()[0].asCString();
+        const char* level = result->fetch()[1].asCString();
         overridePermission(command, level);
-    } while (result->NextRow());
+    } while (result->nextRow());
 }
 
 void CommandTableStorage::overridePermission(const char* command, const char* level)
@@ -530,7 +519,7 @@ void CommandTableStorage::overridePermission(const char* command, const char* le
         return;
 
     std::string strCommand = command;
-    
+
     AscEmu::Util::Strings::toLowerCase(strCommand);
 
     bool exists = false;

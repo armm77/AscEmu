@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -8,7 +8,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Movement/AbstractFollower.h"
 #include "Movement/MovementDefines.h"
 #include "Movement/MovementGenerator.h"
-#include "LocationVector.h"
+#include "Utilities/LocationVector.hpp"
 
 namespace Util
 {

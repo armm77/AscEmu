@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -7,6 +7,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/WorldSession.h"
 #include "Management/TaxiMgr.hpp"
 #include "Storage/MySQLDataStore.hpp"
+#include "Storage/WDB/WDBStores.hpp"
 #include "Server/Packets/CmsgTaxiQueryAvailableNodes.h"
 #include "Server/Packets/CmsgEnabletaxi.h"
 #include "Server/Packets/SmsgTaxinodeStatus.h"
@@ -15,6 +16,8 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgActivateTaxiReply.h"
 #include "Server/Packets/CmsgActivateTaxiExpress.h"
 #include "Server/Packets/CmsgActivateTaxi.h"
+
+#include <algorithm>
 #include "Movement/MovementManager.h"
 #include "Server/Packets/SmsgNewTaxiPath.h"
 #include "Movement/MovementGenerators/FlightPathMovementGenerator.h"
@@ -30,7 +33,9 @@ void WorldSession::sendTaxiStatus(WoWGuid guid)
     Creature* unit = player->getWorldMapCreature(guid.getRawGuid());
     if (!unit || unit->isHostileTo(player) || !unit->isTaxi())
     {
-        sLogger.failure("WorldSession::sendTaxiStatus Creature with guid - {} not found.", std::to_string(unit->getGuid()));
+        // unit can be null here - never dereference it for the log
+        sLogger.failure("WorldSession::sendTaxiStatus Creature with guid {} (high type {}) {} for player {}.", guid.getRawGuid(), static_cast<uint32_t>(guid.getHighType()),
+            unit == nullptr ? "not found" : "is no usable flight master", player->getGuidLow());
         return;
     }
 
@@ -39,7 +44,8 @@ void WorldSession::sendTaxiStatus(WoWGuid guid)
     if (nearest == 0)
         return;
 
-    SendPacket(SmsgTaxinodeStatus(guid.getRawGuid(), player->m_taxi->isTaximaskNodeKnown(nearest)).serialise().get());
+    SmsgTaxinodeStatus managedPacket(guid.getRawGuid(), player->m_taxi->isTaximaskNodeKnown(nearest), unit->GetMapId());
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::sendTaxiMenu(Creature* unit)
@@ -54,7 +60,15 @@ void WorldSession::sendTaxiMenu(Creature* unit)
         GetPlayer()->m_cheats.hasTaxiCheat = true; // Grimwing in Ebon Hold, special case. NOTE: Not perfect, Zul'Aman should not be included according to WoWhead, and I think taxicheat includes it.
 
     const auto& taxiMask = GetPlayer()->getTaxiData()->getTaxiMask(GetPlayer()->m_cheats.hasTaxiCheat);
-    SendPacket(SmsgShowTaxiNodes(unit->getGuid(), nearestNode, taxiMask).serialise().get());
+
+    uint32_t maskSize = static_cast<uint32_t>(getTaxiMaskSize(getClientProtocol().getContentExpansion()));
+
+    // The clients from 6.x on read as many mask bytes as their taxi nodes need
+    if (getClientProtocol().isMainlineAtLeast(WoW::Expansion::_WoD))
+        maskSize = std::min<uint32_t>(maskSize, sTaxiMgr.getHighestTaxiNodeId() / 8 + 1);
+
+    SmsgShowTaxiNodes managedPacket(unit->getGuid(), nearestNode, taxiMask, unit->GetMapId(), maskSize);
+    sendManagedPacket(managedPacket);
 
     GetPlayer()->m_cheats.hasTaxiCheat = lastTaxiCheaterState;
 }
@@ -88,8 +102,12 @@ bool WorldSession::sendLearnNewTaxiNode(Creature* unit)
 
     if (GetPlayer()->m_taxi->setTaximaskNode(curloc))
     {
-        SendPacket(SmsgNewTaxiPath().serialise().get());
-        SendPacket(SmsgTaxinodeStatus(unit->getGuid(), true).serialise().get());
+        SmsgNewTaxiPath managedPathPacket(static_cast<int32_t>(curloc));
+        sendManagedPacket(managedPathPacket);
+
+        SmsgTaxinodeStatus managedPacket(unit->getGuid(), true, unit->GetMapId());
+        sendManagedPacket(managedPacket);
+
         return true;
     }
 
@@ -100,14 +118,21 @@ void WorldSession::sendDiscoverNewTaxiNode(uint32_t nodeid)
 {
     if (GetPlayer()->m_taxi->setTaximaskNode(nodeid))
     {
-        GetPlayer()->sendPacket(SmsgNewTaxiPath().serialise().get());
+        SmsgNewTaxiPath managedPacket(static_cast<int32_t>(nodeid));
+        sendManagedPacket(managedPacket);
     }
+}
+
+void WorldSession::sendActivateTaxiReply(uint32_t error)
+{
+    SmsgActivateTaxiReply sendPacket(error);
+    sendManagedPacket(sendPacket);
 }
 
 void WorldSession::handleTaxiNodeStatusQueryOpcode(WorldPacket& recvPacket)
 {
     CmsgTaxinodeStatusQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     sLogger.debug("WORLD: Received CMSG_TAXINODE_STATUS_QUERY");
@@ -118,7 +143,7 @@ void WorldSession::handleTaxiNodeStatusQueryOpcode(WorldPacket& recvPacket)
 void WorldSession::handleTaxiQueryAvaibleNodesOpcode(WorldPacket& recvPacket)
 {
     CmsgTaxiQueryAvailableNodes srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     sLogger.debug("WORLD: Received CMSG_TAXIQUERYAVAILABLENODES");
@@ -127,7 +152,7 @@ void WorldSession::handleTaxiQueryAvaibleNodesOpcode(WorldPacket& recvPacket)
     Creature* unit = GetPlayer()->getCreatureWhenICanInteract(WoWGuid(srlPacket.creatureGuid), UNIT_NPC_FLAG_TAXI);
     if (!unit)
     {
-        SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_TaxiTooFarAway).serialise().get());
+        sendActivateTaxiReply(TaxiNodeError::ERR_TaxiTooFarAway);
         return;
     }
 
@@ -145,9 +170,8 @@ void WorldSession::handleTaxiQueryAvaibleNodesOpcode(WorldPacket& recvPacket)
 
 void WorldSession::handleEnabletaxiOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING > TBC
     CmsgEnabletaxi srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     sLogger.debug("WORLD: Received CMSG_ENABLETAXI");
@@ -156,7 +180,7 @@ void WorldSession::handleEnabletaxiOpcode(WorldPacket& recvPacket)
     Creature* unit = GetPlayer()->getCreatureWhenICanInteract(srlPacket.creatureGuid, UNIT_NPC_FLAG_TAXI);
     if (!unit)
     {
-        SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_TaxiTooFarAway).serialise().get());
+        sendActivateTaxiReply(TaxiNodeError::ERR_TaxiTooFarAway);
         return;
     }
 
@@ -166,29 +190,36 @@ void WorldSession::handleEnabletaxiOpcode(WorldPacket& recvPacket)
 
     // known taxi node case
     sendTaxiMenu(unit);
-#endif
 }
 
 void WorldSession::handleActivateTaxiOpcode(WorldPacket& recvPacket)
 {
     CmsgActivateTaxi srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_ACTIVATE_TAXI");
+    sLogger.debugOpcode("Received CMSG_ACTIVATE_TAXI.");
 
     Creature* npc = GetPlayer()->getCreatureWhenICanInteract(srlPacket.guid, UNIT_NPC_FLAG_TAXI);
     if (!npc)
     {
-        SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_TaxiTooFarAway).serialise().get());
+        sendActivateTaxiReply(TaxiNodeError::ERR_TaxiTooFarAway);
         return;
+    }
+
+    // 6.x and later send only the destination, the source is the node of the flight master
+    if (srlPacket.nodes[0] == 0)
+    {
+        srlPacket.nodes[0] = sTaxiMgr.getNearestTaxiNode(npc->GetPosition(), npc->GetMapId(), GetPlayer()->GetTeam());
+        if (srlPacket.nodes[0] == 0)
+            return;
     }
 
     if (!GetPlayer()->m_cheats.hasTaxiCheat)
     {
         if (!GetPlayer()->m_taxi->isTaximaskNodeKnown(srlPacket.nodes[0]) || !GetPlayer()->m_taxi->isTaximaskNodeKnown(srlPacket.nodes[1]))
         {
-            SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_TaxiNotVisited).serialise().get());
+            sendActivateTaxiReply(TaxiNodeError::ERR_TaxiNotVisited);
             return;
         }
     }
@@ -203,15 +234,15 @@ void WorldSession::handleActivateTaxiOpcode(WorldPacket& recvPacket)
 void WorldSession::handleMultipleActivateTaxiOpcode(WorldPacket& recvPacket)
 {
     CmsgActivateTaxiExpress srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_ACTIVATE_TAXI_EXPRESS");
+    sLogger.debugOpcode("Received CMSG_ACTIVATE_TAXI_EXPRESS.");
 
     Creature* npc = GetPlayer()->getCreatureWhenICanInteract(srlPacket.guid, UNIT_NPC_FLAG_TAXI);
     if (!npc)
     {
-        SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_TaxiTooFarAway).serialise().get());
+        sendActivateTaxiReply(TaxiNodeError::ERR_TaxiTooFarAway);
         return;
     }
     std::vector<uint32_t> nodes;
@@ -220,7 +251,7 @@ void WorldSession::handleMultipleActivateTaxiOpcode(WorldPacket& recvPacket)
     {
         if (!GetPlayer()->m_taxi->isTaximaskNodeKnown(srlPacket.pathParts[i]) && !GetPlayer()->m_cheats.hasTaxiCheat)
         {
-            SendPacket(SmsgActivateTaxiReply(TaxiNodeError::ERR_TaxiNotVisited).serialise().get());
+            sendActivateTaxiReply(TaxiNodeError::ERR_TaxiNotVisited);
             return;
         }
 
@@ -235,23 +266,22 @@ void WorldSession::handleMultipleActivateTaxiOpcode(WorldPacket& recvPacket)
 
 void WorldSession::handleMoveSplineDoneOpcode(WorldPacket& recvData)
 {
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "WORLD: Received CMSG_MOVE_SPLINE_DONE");
+    sLogger.debugOpcode("Received CMSG_MOVE_SPLINE_DONE.");
 
     WoWGuid guid;
     recvData >> guid;
 
-    MovementInfo movementInfo;  // used only for proper packet read
-    movementInfo.readMovementInfo(recvData, recvData.GetOpcode());
+    MovementInfo movementInfo; // used only for proper packet read
+    movementInfo.read(recvData, getClientProtocol());
 
-    recvData.read_skip<uint32_t>();   // spline id
+    recvData.readSkip<uint32_t>(); // spline id
 
-    uint32_t curDest = GetPlayer()->m_taxi->getTaxiDestination();
-    if (curDest)
+    if (uint32_t curDest = GetPlayer()->m_taxi->getTaxiDestination())
     {
         WDB::Structures::TaxiNodesEntry const* curDestNode = sTaxiNodesStore.lookupEntry(curDest);
 
         // far teleport case
-        if (curDestNode && curDestNode->mapid != GetPlayer()->GetMapId() && GetPlayer()->getMovementManager()->getCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
+        if (curDestNode && curDestNode->mapId != GetPlayer()->GetMapId() && GetPlayer()->getMovementManager()->getCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
         {
             if (FlightPathMovementGenerator* flight = dynamic_cast<FlightPathMovementGenerator*>(GetPlayer()->getMovementManager()->getCurrentMovementGenerator()))
             {
@@ -260,8 +290,8 @@ void WorldSession::handleMoveSplineDoneOpcode(WorldPacket& recvData)
                 WDB::Structures::TaxiPathNodeEntry const* node = flight->getPath()[flight->getCurrentNode()];
                 flight->skipCurrentNode();
 
-                GetPlayer()->m_taxi->setNodeAfterTeleport(node->NodeIndex);
-                GetPlayer()->safeTeleport(curDestNode->mapid, 0, LocationVector(node->x, node->y, node->z, GetPlayer()->GetOrientation()));
+                GetPlayer()->m_taxi->setNodeAfterTeleport(node->nodeIndex);
+                GetPlayer()->safeTeleport(curDestNode->mapId, 0, LocationVector(node->x, node->y, node->z, GetPlayer()->GetOrientation()));
             }
         }
     }

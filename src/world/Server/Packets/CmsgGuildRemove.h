@@ -1,31 +1,19 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
 
 namespace AscEmu::Packets
 {
     class CmsgGuildRemove : public ManagedPacket
     {
     public:
-#if VERSION_STRING < Cata
         std::string name;
 
-        CmsgGuildRemove() : CmsgGuildRemove("")
-        {
-        }
-
-        CmsgGuildRemove(std::string name) :
-            ManagedPacket(CMSG_GUILD_REMOVE, 1),
-            name(name)
-        {
-        }
-#else
         WoWGuid guid;
 
         CmsgGuildRemove() : CmsgGuildRemove(0)
@@ -33,42 +21,71 @@ namespace AscEmu::Packets
         }
 
         CmsgGuildRemove(WoWGuid guid) :
-            ManagedPacket(CMSG_GUILD_REMOVE, 8),
+            ManagedPacket(CMSG_GUILD_REMOVE, 0),
             guid(guid)
         {
         }
-#endif
 
     protected:
-        bool internalSerialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
-
         bool internalDeserialise(WorldPacket& packet) override
         {
-#if VERSION_STRING < Cata
-            packet >> name;
-#else
-            guid[6] = packet.readBit();
-            guid[5] = packet.readBit();
-            guid[4] = packet.readBit();
-            guid[0] = packet.readBit();
-            guid[1] = packet.readBit();
-            guid[3] = packet.readBit();
-            guid[7] = packet.readBit();
-            guid[2] = packet.readBit();
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                WoWGuid128 member;
+                packet >> member;
+                guid = WoWGuid::fromGuid128(member);
+                return true;
+            }
 
-            packet.ReadByteSeq(guid[2]);
-            packet.ReadByteSeq(guid[6]);
-            packet.ReadByteSeq(guid[5]);
-            packet.ReadByteSeq(guid[7]);
-            packet.ReadByteSeq(guid[1]);
-            packet.ReadByteSeq(guid[4]);
-            packet.ReadByteSeq(guid[3]);
-            packet.ReadByteSeq(guid[0]);
-#endif
-            return true;
+            if (m_protocol.expansion <= WoW::Expansion::_WotLK)
+            {
+                packet >> name;
+                return true;
+            }
+            else if (m_protocol.isMop())
+            {
+                guid[7] = packet.readBit();
+                guid[3] = packet.readBit();
+                guid[4] = packet.readBit();
+                guid[2] = packet.readBit();
+                guid[5] = packet.readBit();
+                guid[6] = packet.readBit();
+                guid[1] = packet.readBit();
+                guid[0] = packet.readBit();
+
+                packet.readByteSeq(guid[0]);
+                packet.readByteSeq(guid[2]);
+                packet.readByteSeq(guid[5]);
+                packet.readByteSeq(guid[6]);
+                packet.readByteSeq(guid[7]);
+                packet.readByteSeq(guid[1]);
+                packet.readByteSeq(guid[4]);
+                packet.readByteSeq(guid[3]);
+                return true;
+            }
+            else if (m_protocol.isCata())
+            {
+                guid[6] = packet.readBit();
+                guid[5] = packet.readBit();
+                guid[4] = packet.readBit();
+                guid[0] = packet.readBit();
+                guid[1] = packet.readBit();
+                guid[3] = packet.readBit();
+                guid[7] = packet.readBit();
+                guid[2] = packet.readBit();
+
+                packet.readByteSeq(guid[2]);
+                packet.readByteSeq(guid[6]);
+                packet.readByteSeq(guid[5]);
+                packet.readByteSeq(guid[7]);
+                packet.readByteSeq(guid[1]);
+                packet.readByteSeq(guid[4]);
+                packet.readByteSeq(guid[3]);
+                packet.readByteSeq(guid[0]);
+                return true;
+            }
+
+            return false;
         }
     };
 }

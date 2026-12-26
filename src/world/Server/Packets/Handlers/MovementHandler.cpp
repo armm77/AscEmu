@@ -1,17 +1,18 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "Logging/Logger.hpp"
 #include "Server/Packets/ManagedPacket.h"
+#include "Server/Packets/CmsgMoveInitActiveMoverComplete.h"
 #include "Server/Packets/CmsgSetActiveMover.h"
 #include "Server/Packets/MovementPacket.h"
 #include "Server/WorldSession.h"
 #include "Objects/Units/Creatures/Summons/SummonHandler.hpp"
 #include "Objects/Units/Players/Player.hpp"
 #include "Objects/Units/Creatures/Vehicle.hpp"
-#include "Map/Cells/CellHandlerDefines.hpp"
+#include "Map/Visibility/VisibilityTypes.hpp"
 #include "Objects/GameObject.h"
 #include "Server/Warden/SpeedDetector.h"
 #include "Management/ObjectMgr.hpp"
@@ -20,29 +21,79 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgMountspecialAnim.h"
 #include "Server/Packets/MsgMoveTeleportAck.h"
 #include "Server/Packets/SmsgNewWorld.h"
+#include "Server/Packets/SmsgPlayerMove.h"
 #include "Objects/Units/Creatures/Pet.h"
-#include "Server/OpcodeTable.hpp"
+#include "Version/VersionRegistry.hpp"
 #include "Spell/Definitions/AuraInterruptFlags.hpp"
 #include "Objects/Transporter.hpp"
 #include "Server/World.h"
 #include "Server/WorldSessionLog.hpp"
 #include "Spell/Spell.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
+#include "Utilities/MathConstants.hpp"
+#include "Server/PacketBroadcast.hpp"
 
 using namespace AscEmu::Packets;
+
+namespace
+{
+    void addPetToTransport(Player* player, Transporter* transport, const LocationVector& transportOffset)
+    {
+        if (!player || !transport)
+            return;
+
+        Pet* pet = player->getPet();
+        if (!pet || !pet->IsInWorld() || pet->getWorldMap() != player->getWorldMap())
+            return;
+
+        if (pet->GetTransport() == transport)
+            return;
+
+        if (pet->GetTransport())
+            pet->GetTransport()->RemovePassenger(pet);
+
+        // Put the pet onto the same local transport position as its owner.
+        // The transport will keep the pet in world-space from this point on.
+        transport->AddPassenger(pet, transportOffset);
+    }
+
+    void removePetFromTransport(Player* player, Transporter* transport)
+    {
+        if (!player || !transport)
+            return;
+
+        if (Pet* pet = player->getPet())
+        {
+            if (pet->GetTransport() == transport)
+                transport->RemovePassenger(pet);
+        }
+    }
+}
+
+void WorldSession::handleMoveInitActiveMoverCompleteOpcode(WorldPacket& recvPacket)
+{
+    CmsgMoveInitActiveMoverComplete srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    _player->handleInitActiveMoverComplete(srlPacket.ticks);
+}
 
 void WorldSession::handleSetActiveMoverOpcode(WorldPacket& recvPacket)
 {
     CmsgSetActiveMover srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (srlPacket.guid == m_MoverWoWGuid.getRawGuid())
         return;
 
-#if VERSION_STRING < Cata
-    #if VERSION_STRING > TBC
-    if (_player->getCharmGuid() != srlPacket.guid.getRawGuid() || _player->getGuid() != srlPacket.guid.getRawGuid())
+    // 4.x and later only confirm the mover the server has set
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return;
+
+    // 3.x: the mover is the player, its charm or its vehicle
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && _player->getCharmGuid() != srlPacket.guid.getRawGuid() && _player->getGuid() != srlPacket.guid.getRawGuid())
     {
         auto bad_packet = true;
         if (const auto vehicle = _player->getVehicle())
@@ -53,13 +104,57 @@ void WorldSession::handleSetActiveMoverOpcode(WorldPacket& recvPacket)
         if (bad_packet)
             return;
     }
-    #endif
 
     if (srlPacket.guid.getRawGuid() == 0)
         m_MoverWoWGuid.init(_player->getGuid());
     else
         m_MoverWoWGuid = srlPacket.guid;
-#endif
+}
+
+// Client tells us it skipped `timeSkipped` ms of its own movement clock (e.g. after a lag spike),
+// so we shift our tracked timestamp for the mover forward by the same amount and echo the skip to
+// everyone else who can see the mover, so their view of its movement clock stays in sync too.
+void WorldSession::handleMoveTimeSkippedOpcode(WorldPacket& recvPacket)
+{
+    uint64_t guid;
+    uint32_t timeSkipped;
+
+    if (getClientProtocol().expansion >= WoW::Expansion::_WoD)
+    {
+        WoWGuid128 moverGuid;
+        recvPacket >> moverGuid;
+        guid = WoWGuid::fromGuid128(moverGuid).getRawGuid();
+    }
+    else
+    {
+        recvPacket >> guid;
+    }
+    recvPacket >> timeSkipped;
+
+    Unit* mover = _player->m_controledUnit;
+    if (mover == nullptr || guid != mover->getGuid())
+        return;
+
+    mover->obj_movement_info.update_time += timeSkipped;
+
+    // 6.x: the skipped time is not forwarded to the other clients
+    if (getClientProtocol().isWoD())
+        return;
+
+    if (getClientProtocol().isLegion())
+    {
+        // the 128 bit guid of the mover is the same for every client of this version
+        WorldPacket data(MSG_MOVE_TIME_SKIPPED, 20);
+        data << mover->GetNewGUID().toGuid128(getClientProtocol().realmId, mover->GetMapId());
+        data << timeSkipped;
+        mover->sendMessageToSet(&data, false);
+        return;
+    }
+
+    WorldPacket data(MSG_MOVE_TIME_SKIPPED, 16);
+    data << WoWGuid(mover->getGuid());
+    data << timeSkipped;
+    mover->sendMessageToSet(&data, false);
 }
 
 void WorldSession::updatePlayerMovementVars(uint16_t opcode)
@@ -116,18 +211,21 @@ bool WorldSession::isHackDetectedInMovementData(uint16_t opcode)
     // Double Jump
     if (opcode == MSG_MOVE_JUMP && _player->m_isJumping)
     {
-        sCheatLog.writefromsession(this, "Detected jump hacking");
+        sCheatLog.writefromsession(this, "Detected jump hacking.");
         return true;
     }
 
     // Teleport
     // implement worldConfig.antiHack.isTeleportHackCheckEnabled
-    if (_player->m_position.Distance2DSq({ sessionMovementInfo.position.x, sessionMovementInfo.position.y }) > 3025.0f &&
+    if (_player->m_position.distance2DSq({ sessionMovementInfo.position.x, sessionMovementInfo.position.y }) > 3025.0f &&
         _player->getSpeedRate(TYPE_RUN, true) < 50.0f && !_player->obj_movement_info.transport_guid)
     {
-        sCheatLog.writefromsession(this, "Disconnected for teleport hacking. Player speed: %f, Distance traveled: %f",
-            _player->getSpeedRate(TYPE_RUN, true),
-            std::sqrt(_player->m_position.Distance2DSq({ sessionMovementInfo.position.x, sessionMovementInfo.position.y })));
+        sLogger.debug("isHackDetectedInMovementData() TELEPORT CHECK TRIGGERED distance={:.2f} speed={} storedTransportGuid={} incomingTransportGuid={}",
+            std::sqrt(_player->m_position.distance2DSq({ sessionMovementInfo.position.x, sessionMovementInfo.position.y })),
+            _player->getSpeedRate(TYPE_RUN, true), _player->obj_movement_info.transport_guid.getRawGuid(), sessionMovementInfo.transport_guid.getRawGuid());
+
+        sCheatLog.writefromsession(this, "Teleport exploit detected. Speed: {}. Distance traveled: {:.2f}.", _player->getSpeedRate(TYPE_RUN, true),
+                                          std::sqrt(_player->m_position.distance2DSq({ sessionMovementInfo.position.x, sessionMovementInfo.position.y })));
 
         return true;
     }
@@ -154,13 +252,17 @@ bool WorldSession::isHackDetectedInMovementData(uint16_t opcode)
 
 void WorldSession::handleMovementOpcodes(WorldPacket& recvData)
 {
+    // guard against movement packets being sent before the player is fully in world, or if we are the global update owner (which means we are not the mover)
+    if (_player == nullptr || !_player->IsInWorld() || IsGlobalUpdateOwner())
+        return;
+
     if (_player->isTransferPending() || _player->isOnTaxi() || _player->justDied())
         return;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     /// Set up some vars to simplify code. We use the internal opcode id for Multiversion support
     // Zyres: save the opcode here for better handling
-    const auto opcode = sOpcodeTables.getInternalIdForHex(recvData.GetOpcode());
+    const auto opcode = Version::opcodeIdForHex(recvData.getOpcode(), getClientProtocol());
 
     // Zyres: We (the player) controles the movement of us or another player/unit.
     // this is always initialise with the player, can be changed to any other unit.
@@ -173,26 +275,24 @@ void WorldSession::handleMovementOpcodes(WorldPacket& recvData)
     //////////////////////////////////////////////////////////////////////////////////////////
     /// read movement info from packet
     MovementInfo movementInfo;
-    recvData >> movementInfo;
+    movementInfo.read(recvData, getClientProtocol());
 
     // store the read movementInfo here. We will need it for other functions related to this handler (e.g. updatePlayerMovementVars)
     sessionMovementInfo = movementInfo;
 
     // Zyres: now we have the data from the movement packet. Check out if we are the mover, otherwise stop processing
-#if VERSION_STRING > TBC
-    // wotlk check
-    if (sessionMovementInfo.guid != mover->getGuid())
+    // the movement packet names its mover from 3.x on
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && sessionMovementInfo.guid != mover->getGuid())
         return;
-#endif
 
     //////////////////////////////////////////////////////////////////////////////////////////
     /// out of bounds check
     {
         bool out_of_bounds = false;
-        out_of_bounds = out_of_bounds || sessionMovementInfo.position.y < Map::Terrain::_minY;
-        out_of_bounds = out_of_bounds || sessionMovementInfo.position.y > Map::Terrain::_maxY;
-        out_of_bounds = out_of_bounds || sessionMovementInfo.position.x > Map::Terrain::_maxX;
-        out_of_bounds = out_of_bounds || sessionMovementInfo.position.x > Map::Terrain::_maxX;
+        out_of_bounds = out_of_bounds || sessionMovementInfo.position.y < visibility::Terrain::MinY;
+        out_of_bounds = out_of_bounds || sessionMovementInfo.position.y > visibility::Terrain::MaxY;
+        out_of_bounds = out_of_bounds || sessionMovementInfo.position.x > visibility::Terrain::MaxX;
+        out_of_bounds = out_of_bounds || sessionMovementInfo.position.x > visibility::Terrain::MaxX;
 
         if (out_of_bounds)
         {
@@ -221,14 +321,20 @@ void WorldSession::handleMovementOpcodes(WorldPacket& recvData)
 
     //////////////////////////////////////////////////////////////////////////////////////////
     /// hack detected?
-    if (isHackDetectedInMovementData(opcode))
+    // Player movement anti-cheat currently relies on player-specific state/position.
+    // A possessed creature is a different authoritative mover, so feeding its
+    // coordinates into the player checks can falsely reject perfectly valid movement
+    // (most notably the teleport-distance check against the player's stationary body).
+    if (mover == _player && isHackDetectedInMovementData(static_cast<uint16_t>(opcode)))
     {
         return;
     }
 
     //////////////////////////////////////////////////////////////////////////////////////////
     /// Lets update our internal save vars
-    updatePlayerMovementVars(opcode);
+    // These flags belong to Player itself. Do not derive them from a possessed unit.
+    if (mover == _player)
+        updatePlayerMovementVars(static_cast<uint16_t>(opcode));
 
     //////////////////////////////////////////////////////////////////////////////////////////
     /// Remove emote state if available
@@ -262,17 +368,19 @@ void WorldSession::handleMovementOpcodes(WorldPacket& recvData)
 
     //////////////////////////////////////////////////////////////////////////////////////////
     /// Transport position
-#if VERSION_STRING <= WotLK
-    if (movementInfo.hasMovementFlag(MOVEFLAG_TRANSPORT))
+    // before 4.x the transport flag tells that the mover is on a transport, later the transport guid
+    const bool usesTransportFlag = !WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata);
+    if (usesTransportFlag && movementInfo.hasMovementFlag(MOVEFLAG_TRANSPORT))
     {
         // if we boarded a transport, add us to it
         if (mover->isPlayer())
         {
             if (!mover->GetTransport())
             {
-                if (Transporter* transport = sTransportHandler.getTransporter(WoWGuid::getGuidLowPartFromUInt64(movementInfo.transport_guid)))
+                if (Transporter* transport = sTransportHandler.getTransporter(movementInfo.transport_guid))
                 {
-                    transport->AddPassenger(mover->ToPlayer());
+                    transport->AddPassenger(mover, sessionMovementInfo.transport_position);
+                    addPetToTransport(mover->ToPlayer(), transport, sessionMovementInfo.transport_position);
 
                     /* set variables */
                     mover->obj_movement_info.transport_time = sessionMovementInfo.transport_time;
@@ -282,12 +390,15 @@ void WorldSession::handleMovementOpcodes(WorldPacket& recvData)
                     mover->obj_movement_info.transport_position.o = sessionMovementInfo.transport_position.o;
                 }
             }
-            else if (mover->GetTransport() != sTransportHandler.getTransporter(WoWGuid::getGuidLowPartFromUInt64(movementInfo.transport_guid)))
+            else if (mover->GetTransport() != sTransportHandler.getTransporter(movementInfo.transport_guid))
             {
-                mover->GetTransport()->RemovePassenger(mover);
-                if (Transporter* transport = sTransportHandler.getTransporter(WoWGuid::getGuidLowPartFromUInt64(movementInfo.transport_guid)))
+                Transporter* oldTransport = mover->GetTransport();
+                removePetFromTransport(mover->ToPlayer(), oldTransport);
+                oldTransport->RemovePassenger(mover);
+                if (Transporter* transport = sTransportHandler.getTransporter(movementInfo.transport_guid))
                 {
-                    transport->AddPassenger(mover->ToPlayer());
+                    transport->AddPassenger(mover, sessionMovementInfo.transport_position);
+                    addPetToTransport(mover->ToPlayer(), transport, sessionMovementInfo.transport_position);
 
                     /* set variables */
                     mover->obj_movement_info.transport_time = sessionMovementInfo.transport_time;
@@ -306,16 +417,14 @@ void WorldSession::handleMovementOpcodes(WorldPacket& recvData)
             {
                 /* set variables */
                 mover->obj_movement_info.transport_time = sessionMovementInfo.transport_time;
-#if VERSION_STRING > TBC
-                mover->obj_movement_info.transport_seat = movementInfo.transport_seat;
-#endif
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                    mover->obj_movement_info.transport_seat = movementInfo.transport_seat;
                 mover->obj_movement_info.transport_position.x = sessionMovementInfo.transport_position.x;
                 mover->obj_movement_info.transport_position.y = sessionMovementInfo.transport_position.y;
                 mover->obj_movement_info.transport_position.z = sessionMovementInfo.transport_position.z;
                 mover->obj_movement_info.transport_position.o = sessionMovementInfo.transport_position.o;
             }
         }
-#ifdef FT_VEHICLES
         // Transports like Elevators
         if (!mover->GetTransport() && !mover->getVehicle())
         {
@@ -323,32 +432,29 @@ void WorldSession::handleMovementOpcodes(WorldPacket& recvData)
             if (!go || go->getOType() != GAMEOBJECT_TYPE_TRANSPORT)
                 movementInfo.removeMovementFlag(MOVEFLAG_TRANSPORT);
         }
-#else
-        // Transports like Elevators
-        if (!mover->GetTransport())
-        {
-            GameObject* go = mover->getWorldMapGameObject(movementInfo.transport_guid);
-            if (!go || go->getOType() != GAMEOBJECT_TYPE_TRANSPORT)
-                movementInfo.removeMovementFlag(MOVEFLAG_TRANSPORT);
-        }
-#endif
     }
-    else if (mover->ToPlayer() && mover->GetTransport()) // if we were on a transport, leave
+    else if (usesTransportFlag && mover->ToPlayer() && mover->GetTransport()) // if we were on a transport, leave
     {
-        mover->GetTransport()->RemovePassenger(mover);
+        Transporter* transport = mover->GetTransport();
+        removePetFromTransport(mover->ToPlayer(), transport);
+        transport->RemovePassenger(mover);
         movementInfo.clearTransportData();
     }
-#else
-    if (mover->isPlayer())
+    else if (!usesTransportFlag && mover->isPlayer())
     {
         // if we boarded a transport, add us to it
         if (movementInfo.transport_guid)
         {
+            sLogger.debug("MovementHandler transport_guid={} currentTransport={} lookedUpTransport={}",
+                movementInfo.transport_guid.getRawGuid(), mover->GetTransport() ? mover->GetTransport()->getGuid() : 0,
+                sTransportHandler.getTransporter(movementInfo.transport_guid.getLowGuid()) ? "found" : "NOT FOUND");
+
             if (!mover->GetTransport())
             {
-                if (Transporter* transport = sTransportHandler.getTransporter(WoWGuid::getGuidLowPartFromUInt64(movementInfo.transport_guid)))
+                if (Transporter* transport = sTransportHandler.getTransporter(movementInfo.transport_guid))
                 {
-                    transport->AddPassenger(mover->ToPlayer());
+                    transport->AddPassenger(mover, sessionMovementInfo.transport_position);
+                    addPetToTransport(mover->ToPlayer(), transport, sessionMovementInfo.transport_position);
 
                     /* set variables */
                     mover->obj_movement_info.transport_time = sessionMovementInfo.transport_time;
@@ -360,10 +466,13 @@ void WorldSession::handleMovementOpcodes(WorldPacket& recvData)
             }
             else if (mover->GetTransport()->getGuid() != movementInfo.transport_guid)
             {
-                mover->GetTransport()->RemovePassenger(mover);
-                if (Transporter* transport = sTransportHandler.getTransporter(WoWGuid::getGuidLowPartFromUInt64(movementInfo.transport_guid)))
+                Transporter* oldTransport = mover->GetTransport();
+                removePetFromTransport(mover->ToPlayer(), oldTransport);
+                oldTransport->RemovePassenger(mover);
+                if (Transporter* transport = sTransportHandler.getTransporter(movementInfo.transport_guid))
                 {
-                    transport->AddPassenger(mover->ToPlayer());
+                    transport->AddPassenger(mover, sessionMovementInfo.transport_position);
+                    addPetToTransport(mover->ToPlayer(), transport, sessionMovementInfo.transport_position);
 
                     /* set variables */
                     mover->obj_movement_info.transport_time = sessionMovementInfo.transport_time;
@@ -400,49 +509,46 @@ void WorldSession::handleMovementOpcodes(WorldPacket& recvData)
         else if (mover && mover->GetTransport())
         {
             // if we were on a transport, leave
-            mover->GetTransport()->RemovePassenger(mover);
+            Transporter* transport = mover->GetTransport();
+            removePetFromTransport(mover->ToPlayer(), transport);
+            transport->RemovePassenger(mover);
             movementInfo.clearTransportData();
             mover->obj_movement_info.clearTransportData();
         }
     }
-#endif
+
+    //////////////////////////////////////////////////////////////////////////////////////////
+    /// Update the authoritative server position before visibility routing/broadcast.
+    // For possessed units this also moves the SpatialIndex entry, transfers grid/cell
+    // ownership and refreshes the remote viewer before recipients are collected below.
+    mover->SetPosition(sessionMovementInfo.position.x, sessionMovementInfo.position.y,
+        sessionMovementInfo.position.z, sessionMovementInfo.position.o);
 
     //////////////////////////////////////////////////////////////////////////////////////////
     /// Breathing & Underwaterstate
-    _player->handleBreathing(sessionMovementInfo, this);
+    // These are player-body systems. Movement of a possessed creature must not modify
+    // the stationary controller's breathing/aura state.
+    if (mover == _player)
+    {
+        _player->handleBreathing(sessionMovementInfo, this);
 
-    //////////////////////////////////////////////////////////////////////////////////////////
-    /// Aura Interruption
-    _player->handleAuraInterruptForMovementFlags(sessionMovementInfo);
+        //////////////////////////////////////////////////////////////////////////////////////
+        /// Aura Interruption
+        _player->handleAuraInterruptForMovementFlags(sessionMovementInfo);
+    }
 
     //////////////////////////////////////////////////////////////////////////////////////////
     /// send our move to all inrange players
 
-#if VERSION_STRING >= Cata
-
-    WorldPacket data(SMSG_PLAYER_MOVE, recvData.size());
-    data << sessionMovementInfo;
-    mover->sendMessageToSet(&data, false);
-
-#elif VERSION_STRING == WotLK
-
-    WorldPacket data(opcode, recvData.size());
-    data << sessionMovementInfo;
-    mover->sendMessageToSet(&data, _player);
-
-#else // TBC and Classic
-
     // Zyres NOTE: versions older than WotLK do not send us the guid within the movement packet (needed for the packet send to other players)
     // but we should already received the active mover
-    sessionMovementInfo.guid = m_MoverWoWGuid;
+    if (getClientProtocol().expansion < WoW::Expansion::_WotLK)
+        sessionMovementInfo.guid = m_MoverWoWGuid;
 
-    WorldPacket data(opcode, recvData.size());
-    data << sessionMovementInfo;
-    mover->sendMessageToSet(&data, false);
+    // every receiver gets the layout of its own client version
+    SmsgPlayerMove managedPacket(sessionMovementInfo, true, static_cast<uint16_t>(opcode));
+    PacketBroadcast::sendToSet(*mover, managedPacket, false);
 
-#endif
-
-#ifdef FT_VEHICLES
     //////////////////////////////////////////////////////////////////////////////////////////
     /// Some vehicles allow the passenger to turn by himself
     if (Vehicle* vehicle = mover->getVehicle())
@@ -460,55 +566,64 @@ void WorldSession::handleMovementOpcodes(WorldPacket& recvData)
         }
         return;
     }
-#endif
-
-    //////////////////////////////////////////////////////////////////////////////////////////
-    /// Update our Server position
-    mover->SetPosition(sessionMovementInfo.position.x, sessionMovementInfo.position.y, sessionMovementInfo.position.z, sessionMovementInfo.position.o);
 }
 
 void WorldSession::handleAcknowledgementOpcodes(WorldPacket& recvPacket)
 {
-    sLogger.debug("Opcode {} ({}) received. This opcode is not known/implemented right now!",
-        sOpcodeTables.getNameForInternalId(recvPacket.GetOpcode()), recvPacket.GetOpcode());
+    const auto opcode = Version::opcodeIdForHex(recvPacket.getOpcode(), getClientProtocol());
+    switch (opcode)
+    {
+        case CMSG_MOVE_SET_CAN_FLY_ACK:
+        {
+            MovementInfo movementInfo;
+            movementInfo.read(recvPacket, getClientProtocol());
 
-    recvPacket.rfinish();
+            _player->obj_movement_info.flags = movementInfo.getMovementFlags();
+        } break;
+        case CMSG_MOVE_WATER_WALK_ACK:
+        case CMSG_FORCE_MOVE_ROOT_ACK:
+        case CMSG_FORCE_MOVE_UNROOT_ACK:
+        case CMSG_MOVE_FEATHER_FALL_ACK:
+        case CMSG_MOVE_HOVER_ACK:
+        {
+            // the client confirms a forced state, the packet layouts are known from 4.x on
+            if (getClientProtocol().expansion < WoW::Expansion::_Cata)
+            {
+                recvPacket.rfinish();
+                break;
+            }
+
+            MovementInfo movementInfo;
+            movementInfo.read(recvPacket, getClientProtocol());
+        } break;
+        default:
+        {
+            sLogger.debug("WorldSession::handleAcknowledgementOpcodes : Opcode {} ({}) received. This opcode is not known/implemented right now!",
+                Version::opcodeNameForHex(recvPacket.getOpcode(), getClientProtocol()), recvPacket.getOpcode());
+
+            recvPacket.rfinish();
+        }
+    }
 }
 
 void WorldSession::handleForceSpeedChangeAck(WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Cata
-    /* extract packet */
-    uint32_t unk1;
-    float  newspeed;
     Unit* mover = _player->m_controledUnit;
 
-    // continue parse packet
-
-    recvPacket >> unk1;                          // counter or moveEvent
-
     MovementInfo movementInfo;
-    recvPacket >> movementInfo;
+    movementInfo.read(recvPacket, getClientProtocol());
 
-    // now can skip not our packet
-    // TODO: following statement is always true -Appled
     if (movementInfo.getGuid() != mover->getGuid())
-    {
-        recvPacket.rfinish();                   // prevent warnings spam
         return;
-    }
 
-    recvPacket >> newspeed;
-    /*----------------*/
+    sLogger.debugOpcode("WorldSession::handleForceSpeedChangeAck: Counter {}, speed {} received.", movementInfo.counter, movementInfo.newSpeed);
 
     // client ACK send one packet for mounted/run case and need skip all except last from its
     // in other cases anti-cheat check can be fail in false case
     UnitSpeedType move_type;
     UnitSpeedType force_move_type;
 
-    static char const* move_type_name[MAX_SPEED_TYPE] = { "Walk", "Run", "RunBack", "Swim", "SwimBack", "TurnRate", "Flight", "FlightBack", "PitchRate" };
-
-    const auto opcode = sOpcodeTables.getInternalIdForHex(recvPacket.GetOpcode());
+    const auto opcode = Version::opcodeIdForHex(recvPacket.getOpcode(), getClientProtocol());
     switch (opcode)
     {
         case CMSG_FORCE_WALK_SPEED_CHANGE_ACK:          move_type = TYPE_WALK;          force_move_type = TYPE_WALK;        break;
@@ -521,7 +636,7 @@ void WorldSession::handleForceSpeedChangeAck(WorldPacket& recvPacket)
         case CMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE_ACK:   move_type = TYPE_FLY_BACK;      force_move_type = TYPE_FLY_BACK;    break;
         case CMSG_FORCE_PITCH_RATE_CHANGE_ACK:          move_type = TYPE_PITCH_RATE;    force_move_type = TYPE_PITCH_RATE;  break;
         default:
-            sLogger.failure("WorldSession::handleForceSpeedChangeAck: Unknown move type opcode: {}", recvPacket.GetOpcode());
+            sLogger.failure("WorldSession::handleForceSpeedChangeAck: Unknown move type opcode: {}", recvPacket.getOpcode());
             return;
     }
 
@@ -534,34 +649,28 @@ void WorldSession::handleForceSpeedChangeAck(WorldPacket& recvPacket)
             return;
     }
 
-    if (!_player->GetTransport() && std::fabs(_player->getSpeedRate(move_type, false) - newspeed) > 0.01f)
+    if (!_player->GetTransport() && std::fabs(_player->getSpeedRate(move_type, false) - movementInfo.newSpeed) > 0.01f)
     {
-        if (_player->getSpeedRate(move_type, false) > newspeed)         // must be greater - just correct
+        if (_player->getSpeedRate(move_type, false) > movementInfo.newSpeed) // must be greater - just correct
         {
             _player->setSpeedRate(move_type, _player->getSpeedRate(move_type, false), false);
         }
-        else                                                            // must be lesser - cheating
+        else // must be lesser - cheating
         {
             // handle something here
         }
     }
-#else // todo fix for cata / mop
-    sLogger.debug("Opcode {} ({}) received. This opcode is not known/implemented right now!",
-        sOpcodeTables.getNameForInternalId(recvPacket.GetOpcode()), recvPacket.GetOpcode());
-
-    recvPacket.rfinish();
-#endif
 }
 
 void WorldSession::handleWorldTeleportOpcode(WorldPacket& recvPacket)
 {
     CmsgWorldTeleport srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (!HasGMPermissions())
     {
-        SendNotification("You do not have permission to use this function.");
+        sendNotification("You do not have permission to use this function.");
         return;
     }
 
@@ -570,49 +679,178 @@ void WorldSession::handleWorldTeleportOpcode(WorldPacket& recvPacket)
 
 void WorldSession::handleMountSpecialAnimOpcode(WorldPacket& /*recvPacket*/)
 {
-    _player->sendMessageToSet(SmsgMountspecialAnim(_player->getGuid()).serialise().get(), true);
+    SmsgMountspecialAnim managedPacket(_player->getGuid());
+    PacketBroadcast::sendToSet(*_player, managedPacket, true);
+}
+
+bool WorldSession::recoverFailedWorldport(const char* reason)
+{
+    if (_player == nullptr)
+        return false;
+
+    _player->setTeleportState(Player::TeleportState::NONE);
+
+    const uint32_t failedMapId = _player->GetMapId();
+    const uint32_t failedInstanceId = _player->GetInstanceID();
+    const LocationVector failedPosition = _player->GetPosition();
+
+    if (_player->hasValidBGEntryPoint())
+    {
+        const LocationVector entryPosition = _player->getBGEntryPosition();
+        const uint32_t entryMapId = _player->getBGEntryMapId();
+        const uint32_t entryInstanceId = static_cast<uint32_t>(_player->getBGEntryInstanceId());
+
+        // Do not bounce forever if the recovery destination itself is
+        // the world that just failed to attach. MapId 0 is valid; only
+        // an all-zero location is considered an empty entry point.
+        const float entryDx = failedPosition.x - entryPosition.x;
+        const float entryDy = failedPosition.y - entryPosition.y;
+        const float entryDz = failedPosition.z - entryPosition.z;
+        const bool failedAtEntryPoint =
+            failedMapId == entryMapId &&
+            failedInstanceId == entryInstanceId &&
+            (entryDx * entryDx + entryDy * entryDy + entryDz * entryDz) < 0.01f;
+
+        if (!failedAtEntryPoint && _player->safeTeleport(entryMapId, entryInstanceId, entryPosition))
+        {
+            sLogger.failure("{} for player GUID {} MapId {} InstanceId {}. Returning player to BG/instance entry point MapId {} InstanceId {}.",
+                            reason, std::to_string(_player->getGuid()), failedMapId, failedInstanceId, entryMapId, entryInstanceId);
+            return true;
+        }
+    }
+
+    const uint32_t bindMapId = _player->getBindMapId();
+    const LocationVector bindPosition = _player->getBindPosition();
+
+    if ((failedMapId != bindMapId || failedInstanceId != 0) &&
+        _player->safeTeleport(bindMapId, 0, bindPosition))
+    {
+        sLogger.failure("{} for player GUID {} MapId {} InstanceId {}. Returning player to bind map {}.",
+                        reason, std::to_string(_player->getGuid()), failedMapId, failedInstanceId, bindMapId);
+        return true;
+    }
+
+    sLogger.failure("{} for player GUID {} MapId {} InstanceId {} and recovery also failed. Disconnecting.",
+                    reason, std::to_string(_player->getGuid()), failedMapId, failedInstanceId);
+    Disconnect();
+    return false;
 }
 
 void WorldSession::handleMoveWorldportAckOpcode(WorldPacket& /*recvPacket*/)
 {
-    _player->setTransferStatus(TRANSFER_NONE);
-    if (_player->IsInWorld())
+    if (_player == nullptr || _player->IsInWorld() || _player->m_teleportState.load() == Player::TeleportState::ATTACHING)
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_MOVE_WORLDPORT_ACK");
+    sLogger.debugOpcode("Received CMSG_MOVE_WORLDPORT_ACK.");
 
-    if (_player->GetTransport() && _player->GetMapId() != _player->GetTransport()->GetMapId())
+    // A transport can cross another map boundary before a slow client finishes
+    // the previous worldport. Follow the transport to its current map while
+    // preserving the transport-local passenger offset.
+    if (_player->hasTeleportTransport())
     {
-        const auto transporter = _player->GetTransport();
+        if (Transporter* transporter = sTransportHandler.getTransporter(_player->getTeleportTransportGuid()))
+        {
+            if (transporter->IsInWorld() && _player->GetMapId() != transporter->GetMapId())
+            {
+                LocationVector positionOnTransport = _player->getTeleportTransportOffset();
+                transporter->calculatePassengerPosition(
+                    positionOnTransport.x,
+                    positionOnTransport.y,
+                    positionOnTransport.z,
+                    &positionOnTransport.o);
 
-        const float transportPositionX = transporter->GetPositionX() + _player->GetTransOffsetX();
-        const float transportPositionY = transporter->GetPositionY() + _player->GetTransOffsetY();
-        const float transportPositionZ = transporter->GetPositionZ() + _player->GetTransOffsetZ();
+                _player->SetMapId(transporter->GetMapId());
+                _player->SetInstanceID(transporter->GetInstanceID());
+                _player->SetPosition(positionOnTransport);
 
-        const auto positionOnTransport = LocationVector(transportPositionX, transportPositionY, transportPositionZ, _player->GetOrientation());
+                SmsgNewWorld managedPacket(transporter->GetMapId(), positionOnTransport);
+                sendManagedPacket(managedPacket);
 
-        _player->SetMapId(transporter->GetMapId());
-        _player->SetPosition(transportPositionX, transportPositionY, transportPositionZ, _player->GetOrientation());
-
-        SendPacket(SmsgNewWorld(transporter->GetMapId(), positionOnTransport).serialise().get());
+                _player->resetTimeSync();
+                _player->sendTimeSync();
+                return;
+            }
+        }
     }
-    else
+
+    const auto mapInfo = sMySQLStore.getWorldMapInfo(_player->GetMapId());
+    if (mapInfo == nullptr || _player->GetMapId() >= MAX_NUM_MAPS)
     {
-        _player->m_teleportState = 2;
-        _player->AddToWorld();
+        recoverFailedWorldport("Invalid worldport destination");
+        return;
     }
 
-    _player->resetTimeSync();
-    _player->sendTimeSync();
+    WorldMap* world = sMapMgr.findWorldMap(_player->GetMapId(), _player->GetInstanceID());
+    if (world == nullptr)
+    {
+        recoverFailedWorldport("Worldport destination map not found");
+        return;
+    }
+
+    // Mark as pending so duplicate ACKs are ignored while queued
+    _player->m_teleportState.store(Player::TeleportState::ATTACHING);
+
+    const uint32_t accountId = GetAccountId();
+    const WoWGuid playerGuid = _player->getGuid();
+
+    world->queueMapTask([world, accountId, playerGuid]() // NOLINT(clang-diagnostic-padded)
+    {
+        WorldSession* session = sWorld.getSessionByAccountId(accountId);
+        if (session == nullptr)
+            return;
+
+        Player* plr = session->GetPlayer();
+        if (plr == nullptr || plr->getGuid() != playerGuid)
+            return;
+
+        // Rebind passenger on the target map thread
+        // Preserve the transport relationship across world transfers. Resolve the
+        // transport by the GUID saved with the teleport destination, restore the
+        // passenger relation and derive the player's world position from the
+        // transport's current transform before attaching the player to the target map.
+        if (plr->hasTeleportTransport())
+        {
+            Transporter* transporter = sTransportHandler.getTransporter(plr->getTeleportTransportGuid());
+            if (transporter && transporter->IsInWorld() && transporter->getWorldMap() == world)
+            {
+                const LocationVector transportOffset = plr->getTeleportTransportOffset();
+                transporter->RestorePassengerAfterTeleport(plr, transportOffset);
+
+                LocationVector worldPosition = transportOffset;
+                transporter->calculatePassengerPosition(
+                    worldPosition.x,
+                    worldPosition.y,
+                    worldPosition.z,
+                    &worldPosition.o);
+
+                plr->SetPosition(worldPosition);
+            }
+            else
+            {
+                sLogger.warning("Worldport transport rebind failed for player {}: transportGuid={} playerMap={} instance={}.",
+                                plr->getName(), plr->getTeleportTransportGuid().getRawGuid(), plr->GetMapId(), plr->GetInstanceID());
+            }
+        }
+
+        if (!world->onPlayerEnter(plr))
+        {
+            session->recoverFailedWorldport("Worldport attach failed");
+            return;
+        }
+
+        plr->setTeleportState(Player::TeleportState::NONE);
+        plr->setTransferStatus(TRANSFER_NONE);
+        plr->clearTeleportTransport();
+    });
 }
 
 void WorldSession::handleMoveTeleportAckOpcode(WorldPacket& recvPacket)
 {
     MsgMoveTeleportAck srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_MOVE_TELEPORT_ACK.");
+    sLogger.debugOpcode("Received CMSG_MOVE_TELEPORT_ACK.");
 
     if (srlPacket.guid.getRawGuid() == _player->getGuid())
     {
@@ -620,14 +858,16 @@ void WorldSession::handleMoveTeleportAckOpcode(WorldPacket& recvPacket)
         {
             if (!_player->isTransferPending())
             {
-                sCheatLog.writefromsession(this, "Used Teleporthack 1, disconnecting.");
+                sCheatLog.writefromsession(this, "Teleport exploit detected: missing transfer state. Player disconnected.");
+
                 Disconnect();
                 return;
             }
 
-            if (_player->m_position.Distance2DSq(_player->m_sentTeleportPosition) > 625.0f)
+            if (_player->m_position.distance2DSq(_player->m_sentTeleportPosition) > 625.0f)
             {
-                sCheatLog.writefromsession(this, "Used Teleporthack 2, disconnecting.");
+                sCheatLog.writefromsession(this, "Teleport exploit detected: position mismatch. DistanceSq: {:.2f}. Player disconnected.", _player->m_position.distance2DSq(_player->m_sentTeleportPosition));
+
                 Disconnect();
                 return;
             }
@@ -639,26 +879,29 @@ void WorldSession::handleMoveTeleportAckOpcode(WorldPacket& recvPacket)
         for (const auto& summon : _player->getSummonInterface()->getSummons())
         {
             if (!summon->isTotem())
-                summon->SetPosition(_player->GetPositionX() + 2, _player->GetPositionY() + 2, _player->GetPositionZ(), M_PI_FLOAT);
+                summon->SetPosition(_player->GetPositionX() + 2, _player->GetPositionY() + 2, _player->GetPositionZ(), AscEmu::Math::PiF);
         }
 
         if (_player->m_sentTeleportPosition.x != 999999.0f)
         {
             _player->m_position = _player->m_sentTeleportPosition;
-            _player->m_sentTeleportPosition.ChangeCoords({ 999999.0f, 999999.0f, 999999.0f });
+            _player->m_sentTeleportPosition.changeCoords({999999.0f, 999999.0f, 999999.0f});
         }
     }
 }
 
 void WorldSession::handleMoveNotActiveMoverOpcode(WorldPacket& recvPacket)
 {
+    if (_player == nullptr)
+        return;
+
     WoWGuid guid;
     recvPacket >> guid;
 
     if (guid == m_MoverWoWGuid)
         return;
 
-    if (guid != uint64_t(0) && guid == _player->getCharmGuid())
+    if (guid.getRawGuid() != 0 && guid == _player->getCharmGuid())
         m_MoverWoWGuid = guid;
     else
         m_MoverWoWGuid.init(_player->getGuid());

@@ -1,12 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
 
 namespace AscEmu::Packets
 {
@@ -28,16 +27,26 @@ namespace AscEmu::Packets
         }
 
     protected:
-        bool internalSerialise(WorldPacket& packet) override
-        {
-            packet << name << note;
-            return true;
-        }
-
         bool internalDeserialise(WorldPacket& packet) override
         {
-            packet >> name >> note;
-            return true;
+            // 6.x and later: the lengths of name and note, then both; the note takes 9 bits from 10.x on
+            if (m_protocol.expansion >= WoW::Expansion::_WoD)
+            {
+                const uint32_t nameLength = packet.readBits(9);
+                const uint32_t noteLength = packet.readBits(m_protocol.expansion >= WoW::Expansion::_Dragonflight ? 9 : 10);
+                packet.resetBitPos();
+                name = packet.readString(nameLength);
+                note = packet.readString(noteLength);
+                return true;
+            }
+
+            if (m_protocol.expansion >= WoW::Expansion::_Vanilla)
+            {
+                packet >> name >> note;
+                return true;
+            }
+
+            return false;
         }
     };
 }

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -38,8 +38,8 @@ protected:
 
     Unit* boneStormtarget;
     LocationVector coldflameLastPos;
-    uint64_t coldflameTarget;
-    std::vector<uint64_t> boneSpikeImmune;
+    WoWGuid coldflameTarget;
+    std::vector<WoWGuid> boneSpikeImmune;
 
     // Spells
     CreatureAISpells* boneSliceSpell;
@@ -157,7 +157,7 @@ public:
     SpellScriptEffectDamage doCalculateEffect(Spell* spell, uint8_t effIndex, int32_t* dmg) override;
     SpellCastResult onCanCast(Spell* spell, uint32_t* /*parameter1*/, uint32_t* /*parameter2*/) override;
     void filterEffectTargets(Spell* /*spell*/, uint8_t effectIndex, std::vector<uint64_t>* effectTargets) override;
-    void afterSpellEffect(Spell* spell, uint8_t effIndex) override;
+    void afterSpellEffect(Spell* spell, uint8_t effIndex, DamageInfo const& damageInfo) override;
 
     uint32_t targetCount;
 };

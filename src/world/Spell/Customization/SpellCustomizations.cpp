@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -800,10 +800,7 @@ void SpellMgr::setSpellEffectAmplitude(SpellInfo* sp)
 
         if (sp->getEffectApplyAuraName(i) == 0 &&
             (sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL
-#if VERSION_STRING >= TBC
-                || sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE
-#endif
-            ))
+                || sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE))
         {
             sp->setEffectAmplitude(1000, i);
 

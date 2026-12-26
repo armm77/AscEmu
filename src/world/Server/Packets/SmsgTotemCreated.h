@@ -1,13 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -40,6 +40,23 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                // slot, totem, duration, spell, 7.x: time modifier, cannot dismiss
+                packet << int8_t(slot);
+                packet << WoWGuid(guid).toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << int32_t(duration);
+                packet << int32_t(spellId);
+                if (m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+                {
+                    packet << float(1.0f);
+                    packet.writeBit(false);
+                    packet.flushBits();
+                }
+
+                return true;
+            }
+
             packet << slot << guid << duration << spellId;
             return true;
         }

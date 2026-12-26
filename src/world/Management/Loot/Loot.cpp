@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -11,10 +11,12 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Management/ItemProperties.hpp"
 #include "Management/ObjectMgr.hpp"
 #include "Objects/Units/Players/Player.hpp"
+#include "Server/Packets/SmsgLootClearMoney.h"
 #include "Server/Packets/SmsgLootRemoved.h"
 #include "Server/World.h"
 #include "Server/WorldSession.h"
 #include "Storage/MySQLDataStore.hpp"
+#include "Utilities/Random.hpp"
 #include <utility>
 
 using namespace AscEmu::Packets;
@@ -51,7 +53,7 @@ bool Loot::fillLoot(uint32_t lootId, LootTemplateMap const& tempelateStore, Play
         // Player allowed to Loot this Round
         roundRobinPlayer = lootOwner->getGuid();
 
-        for (uint8_t i = 0; i < group->GetSubGroupCount(); ++i)
+        for (uint32_t i = 0; i < group->GetSubGroupCount(); ++i)
         {
             if (group->GetSubGroup(i) != nullptr)
             {
@@ -63,11 +65,12 @@ bool Loot::fillLoot(uint32_t lootId, LootTemplateMap const& tempelateStore, Play
             }
         }
 
-        for (uint8_t i = 0; i < items.size(); ++i)
+        for (auto& item : items)
         {
-            if (items[i].itemproto)
-                if (items[i].itemproto->Quality < group->GetThreshold())
-                    items[i].is_underthreshold = true;
+            if (item.itemproto && item.itemproto->Quality < group->GetThreshold())
+            {
+                item.is_underthreshold = true;
+            }
         }
     }
     // ... for personal loot
@@ -122,6 +125,28 @@ void Loot::addLootItem(LootStoreItem const& item)
     }
 }
 
+void Loot::addLootCurrency(LootStoreItem const& item)
+{
+    LootCurrency currency;
+    currency.currencyId = item.itemId;
+    currency.count = Util::getRandomUInt(item.mincount, item.maxcount);
+
+    currencies.push_back(currency);
+}
+
+void Loot::lootCurrencyInSlot(uint8_t slot, Player* player)
+{
+    if (player == nullptr || slot >= currencies.size())
+        return;
+
+    auto& currency = currencies[slot];
+    if (currency.is_looted)
+        return;
+
+    currency.is_looted = true;
+    player->modifyCurrency(currency.currencyId, static_cast<int32_t>(currency.count));
+}
+
 void Loot::clear()
 {
     PlayerQuestItems.clear();
@@ -129,6 +154,7 @@ void Loot::clear()
     PlayersLooting.clear();
     items.clear();
     quest_items.clear();
+    currencies.clear();
     gold = 0;
     unlootedCount = 0;
     roundRobinPlayer = 0;
@@ -253,24 +279,33 @@ bool Loot::hasOverThresholdItem() const
 void Loot::itemRemoved(uint8_t lootIndex)
 {
     // notify all players that are looting this that the item was removed
-    for (auto playerGuid : PlayersLooting)
+    const auto looters = PlayersLooting;
+    for (auto playerGuid : looters)
     {
         if (const auto* player = sObjectMgr.getPlayer(playerGuid))
-            player->getSession()->SendPacket(SmsgLootRemoved(lootIndex).serialise().get());
+        {
+            // Mop and later identify the loot window by the guid of the looted object, 6.x and later also by the looter
+            SmsgLootRemoved managedPacket(lootIndex, player->getLootGuid(), player->getGuid());
+            player->getSession()->sendManagedPacket(managedPacket);
+        }
         else
+        {
             removeLooter(playerGuid);
+        }
     }
 }
 
 void Loot::moneyRemoved()
 {
     // notify all players that are looting this that the money was removed
-    for (auto playerGuid : PlayersLooting)
+    const auto looters = PlayersLooting;
+    for (auto playerGuid : looters)
     {
         if (const auto* player = sObjectMgr.getPlayer(playerGuid))
         {
-            WorldPacket data(SMSG_LOOT_CLEAR_MONEY, 0);
-            player->getSession()->SendPacket(&data);
+            // Mop identifies the loot window by the guid of the looted object
+            SmsgLootClearMoney managedPacket(player->getLootGuid());
+            player->getSession()->sendManagedPacket(managedPacket);
         }
         else
         {

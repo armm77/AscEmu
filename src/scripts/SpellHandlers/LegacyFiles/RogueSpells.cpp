@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2011 ArcEmu Team <http://www.ArcEmu.org/>
  *
@@ -116,46 +116,13 @@ bool CloakOfShadows(uint8_t /*effectIndex*/, Spell* s)
     if (!unitTarget || !unitTarget->isAlive())
         return false;
 
-    for (uint16_t j = AuraSlots::NEGATIVE_SLOT_START; j < AuraSlots::NEGATIVE_SLOT_END; ++j)
+    for (const auto& pAura : unitTarget->getNegativeAuraRange())
     {
-        auto pAura = unitTarget->getAuraWithAuraSlot(j);
         if (pAura != NULL
             && !(pAura->getSpellInfo()->getAttributes() & ATTRIBUTES_IGNORE_INVULNERABILITY)
             && pAura->getSpellInfo()->getFirstSchoolFromSchoolMask() != 0
-            )
+        )
             pAura->removeAura();
-    }
-
-    return true;
-}
-
-bool CheatDeath(uint8_t /*effectIndex*/, Aura* a, bool apply)
-{
-    Unit* u_target = a->getOwner();
-    Player* p_target = NULL;
-
-    if (u_target->isPlayer())
-        p_target = static_cast<Player*>(u_target);
-
-    if (p_target != NULL)
-    {
-        int32_t m = (int32_t)(8.0f * p_target->calcRating(CR_HIT_TAKEN_MELEE));
-        if (m > 90)
-            m = 90;
-
-        float val;
-
-        if (apply)
-        {
-            val = -m / 100.0f;
-        }
-        else
-        {
-            val = m / 100.0f;
-        }
-
-        for (uint32_t x = 0; x < 7; x++)
-            p_target->m_damageTakenPctMod[x] += val;
     }
 
     return true;
@@ -250,7 +217,6 @@ bool KillingSpreePeriodicDummy(uint8_t /*effectIndex*/, Aura* a, bool /*apply*/)
                 //SPELL_EFFECT_NORMALIZED_WEAPON_DMG and triggering 57842 with the same effect
                 p_target->castSpell(spellTarget, 57841, true);
             }
-
         }
     }
     return true;
@@ -272,35 +238,35 @@ bool KillingSpreeEffectDummy(uint8_t /*effectIndex*/, Spell* s)
 
 void SetupLegacyRogueSpells(ScriptMgr* mgr)
 {
-    mgr->register_dummy_spell(5938, &Shiv);
+    const bool isWowForever = (WoW::getServerExpansion() == WoW::Expansion::_WoWForever);
+    const bool isAtLeastTbc = WoW::isServerContentAtLeast(WoW::Expansion::_TBC);
+    const bool isAtLeastWotlk = WoW::isServerContentAtLeast(WoW::Expansion::_WotLK);
+
     mgr->register_dummy_spell(14185, &Preparation);
-    mgr->register_dummy_spell(30918, &ImprovedSprint);
 
-    mgr->register_dummy_spell(35729, &CloakOfShadows);
-
-    mgr->register_dummy_aura(45182, &CheatDeath);
-
-
-    uint32_t masterofsubtletyids[] =
+    if (isAtLeastTbc || isWowForever)
     {
-        31223,
-        31222,
-        31221,
-        0
-    };
-    mgr->register_dummy_aura(masterofsubtletyids, &MasterOfSubtlety);
+        mgr->register_dummy_spell(5938, &Shiv);
+        mgr->register_dummy_spell(30918, &ImprovedSprint);
+    }
 
-    uint32_t preyontheweakids[] =
+    if (isAtLeastTbc)
     {
-        51685,
-        51686,
-        51687,
-        51688,
-        51689,
-        0
-    };
-    mgr->register_dummy_aura(preyontheweakids, &PreyOnTheWeakPeriodicDummy);
+        mgr->register_dummy_spell(35729, &CloakOfShadows);
 
-    mgr->register_dummy_aura(51690, &KillingSpreePeriodicDummy);
-    mgr->register_dummy_spell(51690, &KillingSpreeEffectDummy);
+        uint32_t masterOfSubtletyIds[] = {31223, 31222, 31221, 0};
+        mgr->register_dummy_aura(masterOfSubtletyIds, &MasterOfSubtlety);
+    }
+
+    if (isAtLeastWotlk)
+    {
+        if (WoW::isServerContent(WoW::Expansion::_WotLK))
+        {
+            uint32_t preyOnTheWeakIds[] = {51685, 51686, 51687, 51688, 51689, 0};
+            mgr->register_dummy_aura(preyOnTheWeakIds, &PreyOnTheWeakPeriodicDummy);
+        }
+
+        mgr->register_dummy_aura(51690, &KillingSpreePeriodicDummy);
+        mgr->register_dummy_spell(51690, &KillingSpreeEffectDummy);
+    }
 }

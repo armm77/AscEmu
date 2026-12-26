@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -44,12 +44,12 @@ using namespace AscEmu::Packets;
 void WorldSession::handlePetAction(WorldPacket& recvPacket)
 {
     CmsgPetAction srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (srlPacket.guid.isUnit())
     {
-        const auto creature = _player->getWorldMapCreature(srlPacket.guid.getGuidLowPart());
+        const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
         if (creature == nullptr)
             return;
 
@@ -76,7 +76,7 @@ void WorldSession::handlePetAction(WorldPacket& recvPacket)
         return;
     }
 
-    const auto pet = _player->getWorldMapPet(srlPacket.guid.getGuidLowPart());
+    const auto pet = _player->getWorldMapPet(srlPacket.guid.getRawGuid());
     if (pet == nullptr)
         return;
 
@@ -211,7 +211,6 @@ void WorldSession::handlePetAction(WorldPacket& recvPacket)
                     summonedPet->getAIInterface()->enterEvadeMode();
 
                 summonedPet->getAIInterface()->setReactState(ReactStates(srlPacket.buttonData.parts.spellId));
-
             }
             break;
             default:
@@ -219,7 +218,8 @@ void WorldSession::handlePetAction(WorldPacket& recvPacket)
             break;
         }
 
-        SendPacket(SmsgPetActionSound(summonedPetGuid, 1).serialise().get());
+        SmsgPetActionSound managedPacket(summonedPetGuid, 1);
+        sendManagedPacket(managedPacket);
     }
 
     if (!alive_summon)
@@ -229,14 +229,16 @@ void WorldSession::handlePetAction(WorldPacket& recvPacket)
 void WorldSession::handlePetNameQuery(WorldPacket& recvPacket)
 {
     CmsgPetNameQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    const auto pet = _player->getWorldMapPet(srlPacket.guid.getGuidLowPart());
+    const auto pet = _player->getWorldMapPet(srlPacket.guid.getRawGuid());
     if (pet == nullptr)
         return;
 
-    SendPacket(SmsgPetNameQuery(srlPacket.petNumber, pet->getName(), pet->getPetNameTimestamp(), 0).serialise().get());
+    SmsgPetNameQuery managedPacket(srlPacket.petNumber, pet->getName(), pet->getPetNameTimestamp(), 0);
+    managedPacket.petGuid = srlPacket.guid;
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleStablePet(WorldPacket& /*recvPacket*/)
@@ -266,7 +268,8 @@ void WorldSession::handleStablePet(WorldPacket& /*recvPacket*/)
 
     if (!petId.has_value())
     {
-        SendPacket(SmsgStableResult(PetStableResult::Error).serialise().get());
+        SmsgStableResult managedPacket(PetStableResult::Error);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -275,14 +278,16 @@ void WorldSession::handleStablePet(WorldPacket& /*recvPacket*/)
     // Check if player has a free stable slot
     if (!foundSlot.has_value())
     {
-        SendPacket(SmsgStableResult(PetStableResult::Error).serialise().get());
+        SmsgStableResult managedPacket(PetStableResult::Error);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (!_player->tryPutPetToSlot(petId.value(), foundSlot.value()))
         return;
 
-    SendPacket(SmsgStableResult(PetStableResult::StableSuccess).serialise().get());
+    SmsgStableResult managedPacket(PetStableResult::StableSuccess);
+    sendManagedPacket(managedPacket);
 }
 
 static void performStableSlotSwap(Player* player, uint8_t petNumber)
@@ -315,20 +320,22 @@ static void performStableSlotSwap(Player* player, uint8_t petNumber)
 
     if (!currentPetSlot.has_value())
     {
-        player->sendPacket(SmsgStableResult(PetStableResult::Error).serialise().get());
+        SmsgStableResult managedPacket(PetStableResult::Error);
+        player->getSession()->sendManagedPacket(managedPacket);
         return;
     }
 
     if (!player->tryPutPetToSlot(petNumber, currentPetSlot.value()))
         return;
 
-    player->sendPacket(SmsgStableResult(PetStableResult::UnstableSuccess).serialise().get());
+    SmsgStableResult managedPacket(PetStableResult::UnstableSuccess);
+    player->getSession()->sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleUnstablePet(WorldPacket& recvPacket)
 {
     CmsgUnstablePet srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     // Check if player is actually performing a swap
@@ -336,12 +343,12 @@ void WorldSession::handleUnstablePet(WorldPacket& recvPacket)
     if (!foundSlot.has_value())
     {
         // Client sends unstable packet instead of swap packet if current pet is dismissed and player starts from stable slot
-        performStableSlotSwap(_player, srlPacket.petNumber);
+        performStableSlotSwap(_player, static_cast<uint8_t>(srlPacket.petNumber));
         return;
     }
     else
     {
-        if (!_player->tryPutPetToSlot(srlPacket.petNumber, foundSlot.value()))
+        if (!_player->tryPutPetToSlot(static_cast<uint8_t>(srlPacket.petNumber), foundSlot.value()))
             return;
 
         // If pet is taken from first stable slot, client automatically shifts next pet in stables to this first slot
@@ -364,46 +371,48 @@ void WorldSession::handleUnstablePet(WorldPacket& recvPacket)
     // Summon unstabled pet if pet is alive and player is able to summon it
     if (!_player->isPetRequiringTemporaryUnsummon())
     {
-        if (const auto petCache = _player->getPetCache(srlPacket.petNumber))
+        if (const auto petCache = _player->getPetCache(static_cast<uint8_t>(srlPacket.petNumber)))
         {
             if (petCache->alive)
                 _player->_spawnPet(petCache);
         }
     }
 
-    SendPacket(SmsgStableResult(PetStableResult::UnstableSuccess).serialise().get());
+    SmsgStableResult managedPacket(PetStableResult::UnstableSuccess);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleStableSwapPet(WorldPacket& recvPacket)
 {
     CmsgStableSwapPet srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     // Pet number in packet is always the pet that is in stables
-    performStableSlotSwap(_player, srlPacket.petNumber);
+    performStableSlotSwap(_player, static_cast<uint8_t>(srlPacket.petNumber));
 }
 
 void WorldSession::handleBuyStableSlot(WorldPacket& /*recvPacket*/)
 {
     uint32_t stable_cost = 0;
 
-#if VERSION_STRING < Cata
+    // the price table ends with 3.x
     const auto stableSlotPrices = sStableSlotPricesStore.lookupEntry(_player->getStableSlotCount() + 1);
 
     if (stableSlotPrices != nullptr)
-        stable_cost = stableSlotPrices->Price;
-#endif
+        stable_cost = stableSlotPrices->price;
 
     if (!_player->hasEnoughCoinage(stable_cost))
     {
-        SendPacket(SmsgStableResult(PetStableResult::NotEnoughMoney).serialise().get());
+        SmsgStableResult managedPacket(PetStableResult::NotEnoughMoney);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     _player->modCoinage(-static_cast<int32_t>(stable_cost));
 
-    SendPacket(SmsgStableResult(PetStableResult::BuySuccess).serialise().get());
+    SmsgStableResult managedPacket(PetStableResult::BuySuccess);
+    sendManagedPacket(managedPacket);
 
     _player->m_stableSlotCount++;
 }
@@ -411,7 +420,7 @@ void WorldSession::handleBuyStableSlot(WorldPacket& /*recvPacket*/)
 void WorldSession::handlePetSetActionOpcode(WorldPacket& recvPacket)
 {
     CmsgPetSetAction srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (srlPacket.srcSlot >= PET_MAX_ACTION_BAR_SLOT || srlPacket.dstSlot >= PET_MAX_ACTION_BAR_SLOT)
@@ -432,7 +441,7 @@ void WorldSession::handlePetSetActionOpcode(WorldPacket& recvPacket)
             if (button.parts.spellId == 0)
             {
                 // Emptied a slot
-                pet->setActionBarSlot(slot, 0, 0);
+                pet->setActionBarSlot(static_cast<uint8_t>(slot), 0, 0);
                 return;
             }
 
@@ -446,9 +455,9 @@ void WorldSession::handlePetSetActionOpcode(WorldPacket& recvPacket)
         {
             // Client seems to send sometimes weird data or packet structure is still not correct
             if (button.parts.state != PET_SPELL_STATE_SET_REACT && button.parts.state != PET_SPELL_STATE_SET_ACTION)
-                pet->setActionBarSlot(slot, 0, 0);
+                pet->setActionBarSlot(static_cast<uint8_t>(slot), 0, 0);
             else
-                pet->setActionBarSlot(slot, button.parts.spellId, button.parts.state);
+                pet->setActionBarSlot(static_cast<uint8_t>(slot), button.parts.spellId, button.parts.state);
         }
     };
 
@@ -461,23 +470,27 @@ void WorldSession::handlePetSetActionOpcode(WorldPacket& recvPacket)
 void WorldSession::handlePetRename(WorldPacket& recvPacket)
 {
     CmsgPetRename srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto pet = _player->getPet();
-    if (pet == nullptr || pet->getGuid() != srlPacket.guid.getRawGuid())
+    if (pet == nullptr)
         return;
 
-    const std::string newName = CharacterDatabase.EscapeString(srlPacket.name);
+    // Mop identifies the pet by petNumber instead of sending its guid
+    if (!_socket->getClientProtocol().isMop() && pet->getGuid() != srlPacket.guid.getRawGuid())
+        return;
+
+    const std::string newName = CharacterDatabase.escapeString(srlPacket.name);
 
     pet->rename(newName);
 
     pet->setSheathType(SHEATH_STATE_MELEE);
-#if VERSION_STRING == Classic
-    pet->removeUnitFlags(UNIT_FLAG_PET_CAN_BE_RENAMED);
-#else
-    pet->removePetFlags(PET_FLAG_CAN_BE_RENAMED);
-#endif
+    // 1.x keeps the rename permission in the unit flags
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        pet->removePetFlags(PET_FLAG_CAN_BE_RENAMED);
+    else
+        pet->removeUnitFlags(UNIT_FLAG_PET_CAN_BE_RENAMED);
 
     if (pet->getPlayerOwner() != nullptr)
     {
@@ -510,34 +523,39 @@ void WorldSession::handlePetAbandon(WorldPacket& /*recvPacket*/)
 void WorldSession::handlePetUnlearn(WorldPacket& recvPacket)
 {
     CmsgPetUnlearn srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto pet = _player->getPet();
     if (pet == nullptr || pet->getGuid() != srlPacket.guid.getRawGuid())
         return;
 
-#if VERSION_STRING < Mop
-    const uint32_t untrainCost = pet->getUntrainCost();
-    if (!_player->hasEnoughCoinage(untrainCost))
+    // 5.x resets for free
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
     {
-        sendBuyFailed(_player->getGuid(), 0, 2);
-        return;
+        const uint32_t untrainCost = pet->getUntrainCost();
+        if (!_player->hasEnoughCoinage(untrainCost))
+        {
+            sendBuyFailed(_player->getGuid(), 0, 2);
+            return;
+        }
+        _player->modCoinage(-static_cast<int32_t>(untrainCost));
     }
-    _player->modCoinage(-static_cast<int32_t>(untrainCost));
-#endif
 
     pet->WipeTalents();
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
-    pet->setPetTalentPoints(pet->getTotalTalentPoints());
-    pet->SendTalentsToOwner();
-#endif
+
+    // pet talent points exist in 3.x and 4.x
+    if (WoW::isServerExpansionBetween(WoW::Expansion::_WotLK, WoW::Expansion::_Cata))
+    {
+        pet->setPetTalentPoints(pet->getTotalTalentPoints());
+        pet->SendTalentsToOwner();
+    }
 }
 
 void WorldSession::handlePetSpellAutocast(WorldPacket& recvPacket)
 {
     CmsgPetSpellAutocast srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto pet = _player->getPet();
@@ -557,89 +575,30 @@ void WorldSession::handlePetSpellAutocast(WorldPacket& recvPacket)
 void WorldSession::handlePetCancelAura(WorldPacket& recvPacket)
 {
     CmsgPetCancelAura srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto spellInfo = sSpellMgr.getSpellInfo(srlPacket.spellId);
     if (spellInfo != nullptr && spellInfo->getAttributes() & static_cast<uint32_t>(ATTRIBUTES_CANT_CANCEL))
         return;
 
-    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getGuidLow());
-#ifdef FT_VEHICLES
-    if (creature != nullptr && (creature->getPlayerOwner() == _player  || _player->getVehicleKit() && _player->getVehicleKit()->isControler(_player)))
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
+    if (creature != nullptr && (creature->getPlayerOwner() == _player || (_player->getVehicleKit() && _player->getVehicleKit()->isControler(_player))))
         creature->removeAllAurasById(srlPacket.spellId);
-#else
-    if (creature != nullptr && (creature->getPlayerOwner() == _player))
-        creature->removeAllAurasById(srlPacket.spellId);
-#endif
 }
 
 void WorldSession::handlePetLearnTalent(WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Cata
-#if VERSION_STRING > TBC
     CmsgPetLearnTalent srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto pet = _player->getPet();
     if (pet == nullptr)
         return;
 
-    if (pet->getPetTalentPoints() < 1)
-        return;
-
-    const auto talent = sTalentStore.lookupEntry(srlPacket.talentId);
-    if (talent == nullptr)
-        return;
-
-    if (talent->DependsOn > 0)
-    {
-        const auto depends_talent = sTalentStore.lookupEntry(talent->DependsOn);
-        if (depends_talent == nullptr)
-            return;
-
-        bool req_ok = false;
-        for (unsigned int i : depends_talent->RankID)
-        {
-            if (i != 0)
-            {
-                if (pet->hasSpell(i))
-                {
-                    req_ok = true;
-                    break;
-                }
-            }
-        }
-        if (!req_ok)
-            return;
-    }
-
-    if (pet->getSpentTalentPoints() < (talent->Row * 3))
-        return;
-
-    const auto spellInfo = sSpellMgr.getSpellInfo(talent->RankID[srlPacket.talentCol]);
-    if (spellInfo != nullptr)
-    {
-        pet->addSpell(spellInfo);
-        pet->setPetTalentPoints(pet->getPetTalentPoints() - 1);
-    }
-
-    pet->SendTalentsToOwner();
-
-#endif
-#else
-
-#if VERSION_STRING < Mop
-    CmsgPetLearnTalent srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
-        return;
-
-    const auto pet = _player->getPet();
-    if (pet == nullptr)
-        return;
-
-    if (srlPacket.guid != pet->getGuid())
+    // 4.x checks the pet the client names
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && srlPacket.guid != pet->getGuid())
         return;
 
     if (pet->getPetTalentPoints() < 1)
@@ -649,14 +608,14 @@ void WorldSession::handlePetLearnTalent(WorldPacket& recvPacket)
     if (talentEntry == nullptr)
         return;
 
-    if (talentEntry->DependsOn > 0)
+    if (talentEntry->dependsOn > 0)
     {
-        WDB::Structures::TalentEntry const* depends_talent = sTalentStore.lookupEntry(talentEntry->DependsOn);
+        WDB::Structures::TalentEntry const* depends_talent = sTalentStore.lookupEntry(talentEntry->dependsOn);
         if (depends_talent == nullptr)
             return;
 
         bool req_ok = false;
-        for (unsigned int i : depends_talent->RankID)
+        for (unsigned int i : depends_talent->rankId)
         {
             if (i != 0)
             {
@@ -671,10 +630,10 @@ void WorldSession::handlePetLearnTalent(WorldPacket& recvPacket)
             return;
     }
 
-    if (pet->getSpentTalentPoints() < (talentEntry->Row * 3))
+    if (pet->getSpentTalentPoints() < (talentEntry->row * 3))
         return;
 
-    const auto spellInfo = sSpellMgr.getSpellInfo(talentEntry->RankID[srlPacket.talentCol]);
+    const auto spellInfo = sSpellMgr.getSpellInfo(talentEntry->rankId[srlPacket.talentCol]);
     if (spellInfo != nullptr)
     {
         pet->addSpell(spellInfo);
@@ -682,15 +641,12 @@ void WorldSession::handlePetLearnTalent(WorldPacket& recvPacket)
     }
 
     pet->SendTalentsToOwner();
-#endif
-#endif
 }
 
 void WorldSession::handleDismissCritter(WorldPacket& recvPacket)
 {
-#if VERSION_STRING > TBC
     CmsgDismissCritter srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (_player->getCritterGuid() == 0)
@@ -707,8 +663,7 @@ void WorldSession::handleDismissCritter(WorldPacket& recvPacket)
 
     const auto unit = _player->getWorldMapUnit(srlPacket.guid.getRawGuid());
     if (unit != nullptr)
-        unit->Delete();
+        unit->destroy();
 
     _player->setCritterGuid(0);
-#endif
 }

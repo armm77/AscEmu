@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -29,7 +29,7 @@ void SummonList::despawnEntry(uint32_t entry)
         else if (summon->getEntry() == entry)
         {
             i = _storage.erase(i);
-            summon->Despawn(1000, 0);
+            summon->despawn(1000, 0);
         }
         else
         {
@@ -45,7 +45,7 @@ void SummonList::despawnAll()
         Creature* summon = _creature->getWorldMapCreature(_storage.front());
         _storage.pop_front();
         if (summon)
-            summon->Despawn(1000, 0);
+            summon->despawn(1000, 0);
     }
 }
 
@@ -88,7 +88,7 @@ bool SummonList::hasEntry(uint32_t entry) const
     return false;
 }
 
-void SummonList::doAction(int32_t action, StorageType const& summons)
+void SummonList::doAction(int32_t action, StorageType const& /*summons*/)
 {
     for (uint64_t const& guid : _storage)
     {

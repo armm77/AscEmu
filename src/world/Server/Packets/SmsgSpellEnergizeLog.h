@@ -1,13 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -37,51 +36,95 @@ namespace AscEmu::Packets
     protected:
         bool internalSerialise(WorldPacket& packet) override
         {
-#if VERSION_STRING < Mop
-            packet << casterGuid << targetGuid << spellId << type << amount;
-#else
-            packet.writeBit(targetGuid[7]);
-            packet.writeBit(targetGuid[3]);
-            packet.writeBit(casterGuid[1]);
-            packet.writeBit(targetGuid[4]);
-            packet.writeBit(targetGuid[2]);
-            packet.writeBit(casterGuid[3]);
-            packet.writeBit(targetGuid[5]);
+            if (m_protocol.isWoD())
+            {
+                // caster, target, spell, power type, amount, log data
+                packet << casterGuid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << targetGuid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << int32_t(spellId);
+                packet << int32_t(type);
+                packet << int32_t(amount);
+                packet.writeBit(false);
+                packet.flushBits();
+                return true;
+            }
 
-            packet.writeBit(0);
+            if (m_protocol.isTheWarWithinOrLater())
+            {
+                // target, caster, spell, power type (8 bit in 11.x), amount, over energize, log data
+                packet << targetGuid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << casterGuid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << int32_t(spellId);
+                packet << int8_t(type);
+                packet << int32_t(amount);
+                packet << int32_t(0);
+                packet.writeBit(false);
+                packet.flushBits();
+                return true;
+            }
 
-            packet.writeBit(casterGuid[7]);
-            packet.writeBit(casterGuid[0]);
-            packet.writeBit(casterGuid[2]);
-            packet.writeBit(casterGuid[4]);
-            packet.writeBit(casterGuid[6]);
-            packet.writeBit(targetGuid[6]);
-            packet.writeBit(targetGuid[1]);
-            packet.writeBit(targetGuid[0]);
-            packet.writeBit(casterGuid[5]);
+            if (m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight())
+            {
+                // target, caster, spell, power type, amount, over energize, log data
+                packet << targetGuid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << casterGuid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << int32_t(spellId);
+                packet << int32_t(type);
+                packet << int32_t(amount);
+                packet << int32_t(0);
+                packet.writeBit(false);
+                packet.flushBits();
+                return true;
+            }
 
-            packet.WriteByteSeq(targetGuid[0]);
-            packet.WriteByteSeq(casterGuid[5]);
-            packet.WriteByteSeq(targetGuid[6]);
-            packet.WriteByteSeq(casterGuid[6]);
-            packet.WriteByteSeq(targetGuid[2]);
-            packet.WriteByteSeq(casterGuid[0]);
-            packet.WriteByteSeq(targetGuid[1]);
+            if (m_protocol.expansion < WoW::Expansion::_Mop)
+            {
+                packet << casterGuid << targetGuid << spellId << type << amount;
+            }
+            else // Mop
+            {
+                packet.writeBit(targetGuid[7]);
+                packet.writeBit(targetGuid[3]);
+                packet.writeBit(casterGuid[1]);
+                packet.writeBit(targetGuid[4]);
+                packet.writeBit(targetGuid[2]);
+                packet.writeBit(casterGuid[3]);
+                packet.writeBit(targetGuid[5]);
 
-            packet << amount;
+                packet.writeBit(0);
 
-            packet.WriteByteSeq(targetGuid[4]);
-            packet.WriteByteSeq(casterGuid[1]);
-            packet.WriteByteSeq(casterGuid[7]);
-            packet.WriteByteSeq(targetGuid[5]);
-            packet.WriteByteSeq(casterGuid[2]);
-            packet.WriteByteSeq(casterGuid[3]);
-            packet.WriteByteSeq(targetGuid[7]);
-            packet.WriteByteSeq(casterGuid[4]);
-            packet.WriteByteSeq(targetGuid[3]);
+                packet.writeBit(casterGuid[7]);
+                packet.writeBit(casterGuid[0]);
+                packet.writeBit(casterGuid[2]);
+                packet.writeBit(casterGuid[4]);
+                packet.writeBit(casterGuid[6]);
+                packet.writeBit(targetGuid[6]);
+                packet.writeBit(targetGuid[1]);
+                packet.writeBit(targetGuid[0]);
+                packet.writeBit(casterGuid[5]);
 
-            packet << spellId << type;
-#endif
+                packet.writeByteSeq(targetGuid[0]);
+                packet.writeByteSeq(casterGuid[5]);
+                packet.writeByteSeq(targetGuid[6]);
+                packet.writeByteSeq(casterGuid[6]);
+                packet.writeByteSeq(targetGuid[2]);
+                packet.writeByteSeq(casterGuid[0]);
+                packet.writeByteSeq(targetGuid[1]);
+
+                packet << amount;
+
+                packet.writeByteSeq(targetGuid[4]);
+                packet.writeByteSeq(casterGuid[1]);
+                packet.writeByteSeq(casterGuid[7]);
+                packet.writeByteSeq(targetGuid[5]);
+                packet.writeByteSeq(casterGuid[2]);
+                packet.writeByteSeq(casterGuid[3]);
+                packet.writeByteSeq(targetGuid[7]);
+                packet.writeByteSeq(casterGuid[4]);
+                packet.writeByteSeq(targetGuid[3]);
+
+                packet << spellId << type;
+            }
 
             return true;
         }

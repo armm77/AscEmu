@@ -1,19 +1,19 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "Server/Logon.h"
 #include "RealmManager.hpp"
 #include "Utilities/Util.hpp"
-#include <Threading/AEThreadPool.h>
+#include "Threading/ThreadPool.hpp"
 #include "Realm/RealmFlag.hpp"
 #include <Logging/Logger.hpp>
 #include "Server/Master.hpp"
-#include <WorldPacket.h>
+#include <Network/WorldPacket.hpp>
 #include <LogonCommServer/LogonCommServer.h>
 #include "Auth/AuthSocket.h"
-#include "Database/Database.h"
+#include "Database/Database.hpp"
 
 namespace AscEmu::Realm
 {
@@ -44,13 +44,13 @@ namespace AscEmu::Realm
 
     void RealmManager::loadRealms()
     {
-        const auto result = sLogonSQL->Query("SELECT id, password, status FROM realms");
+        const auto result = sLogonSQL->query("SELECT id, password, status FROM realms");
         if (result != nullptr)
         {
             do
             {
-                const auto field = result->Fetch();
-                const uint32_t realmCount = result->GetRowCount();
+                const auto field = result->fetch();
+                const uint32_t realmCount = result->getRowCount();
                 this->realms.reserve(realmCount);
 
                 auto realm = std::make_unique<Realm>();
@@ -60,9 +60,46 @@ namespace AscEmu::Realm
                 realm->lastPing = ::Util::TimeNow();
 
                 this->realms.emplace_back(std::move(realm));
-            } while (result->NextRow());
+            } while (result->nextRow());
         }
         sLogger.info("[RealmManager] Loaded {} realms.", static_cast<uint32_t>(this->realms.size()));
+    }
+
+    uint32_t RealmManager::getCharacterCount(uint32_t realmId, uint32_t accountId)
+    {
+        std::lock_guard lock(realmLock);
+        const Realm* realm = getRealmById(realmId);
+        if (realm == nullptr)
+            return 0;
+
+        const auto itr = realm->_characterMap.find(accountId);
+        return itr != realm->_characterMap.end() ? itr->second : 0u;
+    }
+
+    std::vector<RealmSummary> RealmManager::getRealmSummaries()
+    {
+        std::lock_guard lock(realmLock);
+        std::vector<RealmSummary> summaries;
+        summaries.reserve(this->realms.size());
+        for (const auto& realm : this->realms)
+            summaries.push_back({ realm->id, realm->status != 0, realm->name, realm->address });
+
+        return summaries;
+    }
+
+    bool RealmManager::sendPendingSession(const PendingWorldSession& session)
+    {
+        std::lock_guard lock(serverSocketLock);
+        for (LogonCommServerSocket* serverSocket : this->serverSockets)
+        {
+            if (serverSocket->authenticated == 0 || !serverSocket->server_ids.contains(session.realmId))
+                continue;
+
+            serverSocket->SendPendingSession(session);
+            return true;
+        }
+
+        return false;
     }
 
     Realm* RealmManager::getRealmById(uint32_t id) const
@@ -87,7 +124,7 @@ namespace AscEmu::Realm
 
             this->realms.push_back(std::move(realm));
 
-            sLogonSQL->Query("REPLACE INTO realms(id, status, status_change_time) VALUES(%u, %u, NOW())", status, uint32_t(realm_id));
+            sLogonSQL->query("REPLACE INTO realms(id, status, status_change_time) VALUES(%u, %u, NOW())", status, uint32_t(realm_id));
         }
         else
         {
@@ -97,7 +134,7 @@ namespace AscEmu::Realm
                     realm->status = status;
             }
 
-            sLogonSQL->Query("UPDATE realms SET status = %u WHERE id = %u", status, uint32_t(realm_id));
+            sLogonSQL->query("UPDATE realms SET status = %u WHERE id = %u", status, uint32_t(realm_id));
         }
     }
 
@@ -123,7 +160,7 @@ namespace AscEmu::Realm
             {
                 realm->status = 0;
                 sLogger.info("Realm {} status gets set to 0 (offline) since there was no ping the last 2 minutes ({}).", uint32_t(realm->id), ::Util::GetTimeDifferenceToNow(realm->lastPing));
-                sLogonSQL->Query("UPDATE realms SET status = 0 WHERE id = %u", uint32_t(realm->id));
+                sLogonSQL->query("UPDATE realms SET status = 0 WHERE id = %u", uint32_t(realm->id));
             }
         }
     }
@@ -208,7 +245,7 @@ namespace AscEmu::Realm
 
         *reinterpret_cast<uint16_t*>(&data.contents()[1]) = uint16_t(data.size() - 3);
 
-        authSocket->Send(static_cast<const uint8_t*>(data.contents()), uint32_t(data.size()));
+        authSocket->send(static_cast<const uint8_t*>(data.contents()), uint32_t(data.size()));
 
         std::list<LogonCommServerSocket*> server_sockets;
 
@@ -251,7 +288,7 @@ namespace AscEmu::Realm
 
                 commServerSocket->removed = true;
                 this->serverSockets.erase(commServerSocket);
-                commServerSocket->Disconnect();
+                commServerSocket->disconnect();
             }
         }
     }
@@ -266,10 +303,10 @@ namespace AscEmu::Realm
             auto it2 = logonCommServerSocket;
             ++logonCommServerSocket;
 
-            if (!sMasterLogon.IsServerAllowed(commServerSocket->GetRemoteAddress().s_addr))
+            if (!sMasterLogon.IsServerAllowed(commServerSocket->getRemoteAddress().s_addr))
             {
-                sLogger.log(Logging::Severity::INFO, Logging::MessageType::MAJOR, "[RealmManager] Disconnecting socket: {} due to it no longer being on an allowed IP.", commServerSocket->GetRemoteIP());
-                commServerSocket->Disconnect();
+                sLogger.log(Logging::Severity::INFO, Logging::MessageType::MAJOR, "[RealmManager] Disconnecting socket: {} due to it no longer being on an allowed IP.", commServerSocket->getRemoteIp());
+                commServerSocket->disconnect();
             }
         }
     }
@@ -282,9 +319,10 @@ namespace AscEmu::Realm
         if (realm != nullptr)
         {
             realm->flags = RealmFlag::OFFLINE | RealmFlag::INVALID;
+            realm->status = 0;
             realm->_characterMap.clear();
             sLogger.info("[RealmManager] Realm {} is now offline (socket close).", realm_id);
-            sLogonSQL->Query("UPDATE realms SET status = 0 WHERE id = %u", uint32_t(realm->id));
+            sLogonSQL->query("UPDATE realms SET status = 0 WHERE id = %u", uint32_t(realm->id));
         }
     }
 
@@ -322,5 +360,20 @@ namespace AscEmu::Realm
     {
         std::lock_guard lock(serverSocketLock);
         this->serverSockets.erase(sock);
+    }
+
+    uint32_t RealmManager::getBuildForIP(const std::string& ip) const
+    {
+        for (const auto& clientIP : m_clientIPs)
+        {
+            if (clientIP.ip == ip)
+                return clientIP.build;
+        }
+        return 0;
+    }
+
+    void RealmManager::addBuildForIP(const std::string& ip, uint32_t build)
+    {
+        m_clientIPs.push_back({ ip, build });
     }
 }

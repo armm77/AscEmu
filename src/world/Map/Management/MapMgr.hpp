@@ -1,11 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 #include "InstanceNumberGen.hpp"
 #include "Utilities/Util.hpp"
 #include "Map/Maps/InstanceDefines.hpp"
@@ -43,8 +43,10 @@ public:
 
     // Start for each row in worldmap_info an Instance
     void initialize();
+    // Continents are created before the script libraries are loaded - attach their map scripts afterwards
+    void loadContinentScripts();
     void initializeInstanceIds();
-    EnterState canPlayerEnter(uint32_t mapid, uint32_t minLevel, Player* player, bool loginCheck = false);
+    EnterState canPlayerEnter(uint32_t mapid, uint32_t minLevel, Player* player, bool loginCheck = false, uint32_t requestedInstanceId = 0);
     void shutdown();
     void removeInstance(uint32_t instanceId);
     void addMapToRemovePool(WorldMap const* map);
@@ -68,6 +70,7 @@ public:
 
     // Multi
     WorldMap* findWorldMap(uint32_t mapId, uint32_t instanceId) const;
+    bool isBattlegroundLoginValid(uint32_t mapId, uint32_t instanceId, PlayerTeam team);
 
     // InstanceId Generation
     UniqueNumberPool instanceIdPool;

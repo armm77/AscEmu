@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -38,7 +38,7 @@ public:
         if (pPlayer->isTeamHorde() && SpawnBaronAquanis == true) // Horde
         {
             // Spawn Baron Aquanis
-            _gameobject->getWorldMap()->getInterface()->spawnCreature(BlackfathomDeeps::CN_BARON_AQUANIS, LocationVector(-782.021f, -63.5876f, -45.0935f, -2.44346f), true, false, 0, 0);
+            _gameobject->getWorldMap()->getInterface()->spawnCreature(BlackfathomDeeps::CN_BARON_AQUANIS, LocationVector(-782.021f, -63.5876f, -45.0935f, -2.44346f));
             SpawnBaronAquanis = false;
         }
     }

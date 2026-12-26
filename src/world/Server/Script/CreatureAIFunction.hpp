@@ -1,13 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "CommonTypes.hpp"
-#include <cstdint>
+#include "Platform/SymbolVisibility.hpp"
 
+#include <cstdint>
 #include <functional>
 
 #include "AIUtils.hpp"
@@ -43,12 +43,12 @@ public:
 
     // Usages
     void setCount(uint32_t count);
-    const uint32_t getCount();
+    uint32_t getCount();
     void increaseCount();
     bool usesLeft();
 
     // Health
-    const bool isHpInPercentRange(float targetHp);
+    bool isHpInPercentRange(float targetHp);
 
     // Chances
     bool isChanceMeet(float rolled);

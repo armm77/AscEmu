@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2011 ArcEmu Team <http://www.ArcEmu.org/>
  *
@@ -74,7 +74,7 @@ bool HolyShock(uint8_t /*effectIndex*/, Spell* pSpell)
                 break;
             default: // Invalid case, spell handler is assigned to wrong spell
             {
-                DLLLogDetail("(Offensive) Holy Shock spell handler assigned to invalid spell id [%u]", pSpell->getSpellInfo()->getId());
+                DLLLogDetail("(Offensive) Holy Shock spell handler assigned to invalid spell id [{}]", pSpell->getSpellInfo()->getId());
                 return true;
             }
         }
@@ -107,143 +107,13 @@ bool HolyShock(uint8_t /*effectIndex*/, Spell* pSpell)
                 break;
             default: // Invalid case, spell handler is assigned to wrong spell
             {
-                DLLLogDetail("(Defensive) Holy Shock spell handler assigned to invalid spell id [%u]", pSpell->getSpellInfo()->getId());
+                DLLLogDetail("(Defensive) Holy Shock spell handler assigned to invalid spell id [{}]", pSpell->getSpellInfo()->getId());
                 return true;
             }
         }
     }
 
     caster->castSpell(target, spell_id, false);
-
-    return true;
-}
-
-bool JudgementLightWisdomJustice(uint8_t /*effectIndex*/, Spell* pSpell)
-{
-    Unit* target = pSpell->getUnitTarget();
-    if (target == nullptr)
-    {
-        return true;
-    }
-
-    Player* caster = pSpell->getPlayerCaster();
-    if (caster == nullptr)
-    {
-        return true;
-    }
-
-    // Search for a previous judgement casted by this caster. He can have only 1 judgement active at a time
-    uint32_t index = 0;
-    uint32_t judgements[] =
-    {
-        //SPELL_HASH_JUDGEMENT_OF_LIGHT,
-        20185,
-        20267,
-        20271,
-        28775,
-        57774,
-        //SPELL_HASH_JUDGEMENT_OF_WISDOM,
-        20186,
-        20268,
-        53408,
-        //SPELL_HASH_JUDGEMENT_OF_JUSTICE,
-        20184,
-        53407,
-        //SPELL_HASH_JUDGEMENT_OF_VENGEANCE,
-        31804,
-        //SPELL_HASH_JUDGEMENT_OF_CORRUPTION,
-        53733,
-        //SPELL_HASH_JUDGEMENT_OF_RIGHTEOUSNESS,
-        20187,
-        0
-    };
-
-    uint64_t prev_target = caster->getSingleTargetGuidForAura(judgements, &index);
-    if (prev_target)
-    {
-        Unit* t = caster->getWorldMap()->getUnit(prev_target);
-        if (t != nullptr)
-        {
-            t->removeAllAurasById(judgements[index]);
-        }
-
-        caster->removeSingleTargetGuidForAura(judgements[index]);
-    }
-
-    // Search for seal to unleash its energy
-    uint32_t seals[] = { 20375, 20165, 20164, 21084, 31801, 53736, 20166, 0 };
-
-    Aura* aura = caster->getAuraWithId(seals);
-    if (aura == nullptr)
-    {
-        return true;
-    }
-
-    uint32_t id = 0;
-    switch (aura->getSpellId())
-    {
-        case 20375:
-            id = 20467;
-            break;
-        case 20165:
-            id = 54158;
-            break;
-        case 20164:
-            id = 54158;
-            break;
-        case 21084:
-            id = 20187;
-            break;
-        case 31801:
-            id = aura->getSpellInfo()->getEffectBasePoints(2);
-            break;
-        case 53736:
-            id = aura->getSpellInfo()->getEffectBasePoints(2);
-            break;
-        case 20166:
-            id = 54158;
-            break;
-        default:
-        {
-            DLLLogDetail("JudgementLightWisdomJustice handler assigned to invalid spell id [%u]", pSpell->getSpellInfo()->getId());
-            return true;
-        }
-    }
-
-    caster->castSpell(target, id, true);
-
-    // Cast judgement spell
-    switch (pSpell->getSpellInfo()->getId())
-    {
-        // SPELL_HASH_JUDGEMENT_OF_JUSTICE:
-        case 20184:
-        case 53407:
-            id = 20184;
-            break;
-        // SPELL_HASH_JUDGEMENT_OF_LIGHT:
-        case 20185:
-        case 20267:
-        case 20271:
-        case 28775:
-        case 57774:
-            id = 20185;
-            break;
-        // SPELL_HASH_JUDGEMENT_OF_WISDOM:
-        case 20186:
-        case 20268:
-        case 53408:
-            id = 20186;
-            break;
-        default:
-        {
-            DLLLogDetail("JudgementLightWisdomJustice cast spell felt to invalid NameHash id [%u]", pSpell->getSpellInfo()->getId());
-            return true;
-        }
-    }
-
-    caster->castSpell(target, id, true);
-
-    caster->setSingleTargetGuidForAura(pSpell->getSpellInfo()->getId(), target->getGuid());
 
     return true;
 }
@@ -341,10 +211,6 @@ void SetupLegacyPaladinSpells(ScriptMgr* mgr)
 {
     uint32_t HolyShockIds[] = { 20473, 20929, 20930, 27174, 33072, 48824, 48825, 0 };
     mgr->register_dummy_spell(HolyShockIds, &HolyShock);
-
-    mgr->register_script_effect(20271, &JudgementLightWisdomJustice); //light
-    mgr->register_script_effect(53408, &JudgementLightWisdomJustice);
-    mgr->register_script_effect(53407, &JudgementLightWisdomJustice);
 
     mgr->register_script_effect(63521, &GuardedByTheLight);
 

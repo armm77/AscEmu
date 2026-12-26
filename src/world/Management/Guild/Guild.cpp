@@ -1,9 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "Guild.hpp"
+
+#include <algorithm>
 #include "GuildMgr.hpp"
 #include "GuildBankEventLog.hpp"
 #include "GuildEventLog.hpp"
@@ -19,6 +21,26 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgGuildInvite.h"
 #include "Server/Packets/SmsgGuildEvent.h"
 #include "Server/Packets/SmsgMessageChat.h"
+#include "Server/Packets/SmsgGuildRoster.h"
+#include "Server/Packets/SmsgGuildQueryResponse.h"
+#include "Server/Packets/SmsgGuildRank.h"
+#include "Server/Packets/SmsgGuildEventLogQueryResult.h"
+#include "Server/Packets/MsgGuildEventLogQuery.h"
+#include "Server/Packets/SmsgGuildNewsUpdate.h"
+#include "Server/Packets/SmsgGuildBankLogQueryResult.h"
+#include "Server/Packets/MsgGuildBankLogQuery.h"
+#include "Server/Packets/SmsgGuildPermissionsQueryResults.h"
+#include "Server/Packets/MsgGuildPermissions.h"
+#include "Server/Packets/SmsgCalendarCommandResult.h"
+#include "Server/Packets/SmsgCalendarFilterGuild.h"
+#include "Server/Packets/SmsgGuildBankList.h"
+#include "Server/Packets/SmsgGuildRanksUpdate.h"
+#include "Server/Packets/SmsgGuildXpGain.h"
+#include "Server/Packets/SmsgGuildXp.h"
+#include "Server/Packets/SmsgGuildReputationWeeklyCap.h"
+#include "Server/Packets/SmsgGuildChallengeUpdated.h"
+#include "Server/Packets/SmsgTurnInPetitionResults.h"
+#include "Server/PacketBroadcast.hpp"
 #include "Server/Script/ScriptMgr.hpp"
 #include "Server/Definitions.h"
 #include "Server/World.h"
@@ -27,16 +49,10 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Storage/WDB/WDBStores.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 
-#if VERSION_STRING >= Cata
 #include "Management/Guild/GuildFinderMgr.hpp"
-#endif
-
-#if VERSION_STRING >= Cata
 #include "Server/Packets/SmsgGuildBankMoneyWithdrawn.h"
 #include "Server/Packets/SmsgGuildMemberDailyReset.h"
-#else
 #include "Server/Packets/MsgGuildBankMoneyWithdrawn.h"
-#endif
 
 using namespace AscEmu::Packets;
 
@@ -44,21 +60,23 @@ Guild::Guild() : m_id(0), m_leaderGuid(0), m_createdDate(0), m_bankMoney(0),
     m_level(1), m_experience(0), m_todayExperience(0), mAccountsNumber(0),
     mEventLog(nullptr), mBankEventLog{ nullptr }, mNewsLog(nullptr)
 {
-    memset(&mBankEventLog, 0, (MAX_GUILD_BANK_TABS + 1) * sizeof(GuildLogHolder*));
+    // No memset needed: std::array of std::unique_ptr is automatically initialized with nullptr
+    // memset(&mBankEventLog, 0, (MAX_GUILD_BANK_TABS + 1) * sizeof(GuildLogHolder*));
 }
 
 inline uint32_t GetGuildBankTabPrice(uint8_t tabId)
 {
     // these prices are in gold units, not copper
-    static uint32_t const tabPrices[MAX_GUILD_BANK_TABS] = { 100, 250, 500, 1000, 2500, 5000 };
-    ASSERT(tabId < MAX_GUILD_BANK_TABS);
+    static uint32_t const tabPrices[MAX_GUILD_BANK_TABS] = {100, 250, 500, 1000, 2500, 5000, 10000, 20000};
+    ASSERT(tabId < getGuildBankMaxTabs());
 
     return tabPrices[tabId];
 }
 
 void Guild::sendGuildCommandResult(WorldSession* session, uint32_t guildCommand, std::string text, uint32_t error)
 {
-    session->SendPacket(SmsgGuildCommandResult(guildCommand, text, error).serialise().get());
+    SmsgGuildCommandResult managedPacket(guildCommand, text, error);
+    session->sendManagedPacket(managedPacket);
 }
 
 void Guild::sendGuildInvitePacket(WorldSession* session, std::string invitedName)
@@ -68,59 +86,64 @@ void Guild::sendGuildInvitePacket(WorldSession* session, std::string invitedName
 
     if (invitedPlayer == nullptr)
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_INVITE, invitedName, GC_ERROR_PLAYER_NOT_FOUND_S).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_INVITE, invitedName, GC_ERROR_PLAYER_NOT_FOUND_S);
+        session->sendManagedPacket(managedPacket);
         return;
     }
 
     if (guild == nullptr)
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_CREATE, "", GC_ERROR_PLAYER_NOT_IN_GUILD).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_CREATE, "", GC_ERROR_PLAYER_NOT_IN_GUILD);
+        session->sendManagedPacket(managedPacket);
         return;
     }
 
     if (invitedPlayer->getGuildId())
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_INVITE, invitedPlayer->getName(), GC_ERROR_ALREADY_IN_GUILD_S).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_INVITE, invitedPlayer->getName(), GC_ERROR_ALREADY_IN_GUILD_S);
+        session->sendManagedPacket(managedPacket);
         return;
     }
 
     if (invitedPlayer->getInvitedByGuildId())
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_INVITE, invitedPlayer->getName(), GC_ERROR_ALREADY_INVITED_TO_GUILD).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_INVITE, invitedPlayer->getName(), GC_ERROR_ALREADY_INVITED_TO_GUILD);
+        session->sendManagedPacket(managedPacket);
         return;
     }
 
     if (!session->GetPlayer()->getGuild()->_hasRankRight(session->GetPlayer()->getGuid(), GR_RIGHT_INVITE))
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_INVITE, "", GC_ERROR_PERMISSIONS).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_INVITE, "", GC_ERROR_PERMISSIONS);
+        session->sendManagedPacket(managedPacket);
         return;
     }
 
-    if (invitedPlayer->getTeam() != session->GetPlayer()->getTeam() && !session->GetPlayer()->getSession()->hasPermissions() && !worldConfig.player.isInterfactionGuildEnabled)
+    if (invitedPlayer->getTeam() != session->GetPlayer()->getTeam()
+        && !session->GetPlayer()->getSession()->hasPermissions()
+        && !worldConfig.player.isInterfactionGuildEnabled)
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_INVITE, "", GC_ERROR_NOT_ALLIED).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_INVITE, "", GC_ERROR_NOT_ALLIED);
+        session->sendManagedPacket(managedPacket);
         return;
     }
 
     const auto memberCount = guild->getMembersCount();
     if (worldConfig.guild.maxMembers > 0 && memberCount >= worldConfig.guild.maxMembers)
     {
-        session->SystemMessage("Your guild is full.");
+        session->systemMessage("Your guild is full.");
         return;
     }
 
-    session->SendPacket(SmsgGuildCommandResult(GC_TYPE_INVITE, invitedName, GC_ERROR_SUCCESS).serialise().get());
+    SmsgGuildCommandResult managedPacket(GC_TYPE_INVITE, invitedName, GC_ERROR_SUCCESS);
+    session->sendManagedPacket(managedPacket);
 
     guild->logEvent(GE_LOG_INVITE_PLAYER, session->GetPlayer()->getGuidLow(), invitedPlayer->getGuidLow());
     invitedPlayer->setInvitedByGuildId(guild->getId());
 
-#if VERSION_STRING < Cata
-    invitedPlayer->getSession()->SendPacket(SmsgGuildInvite(session->GetPlayer()->getName(), guild->getName()).serialise().get());
-
-#else
-    invitedPlayer->getSession()->SendPacket(SmsgGuildInvite(session->GetPlayer()->getName(), guild->getName(), guild->getLevel(),
-        guild->getEmblemInfo(), guild->getId(), guild->getGUID()).serialise().get());
-#endif
+    SmsgGuildInvite invitePacket(session->GetPlayer()->getName(), guild->getName(), guild->getLevel(),
+        guild->getEmblemInfo(), guild->getId(), guild->getGUID());
+    invitedPlayer->getSession()->sendManagedPacket(invitePacket);
 }
 
 Guild::~Guild() = default;
@@ -146,11 +169,11 @@ bool Guild::create(Player* pLeader, std::string const& name)
     m_todayExperience = 0;
     createLogHolders();
 
-    sLogger.debug("GUILD: creating guild {} for leader {} ({})", name, pLeader->getName(), WoWGuid::getGuidLowPartFromUInt64(m_leaderGuid));
+    sLogger.debug("GUILD: creating guild {} for leader {} ({})", name, pLeader->getName(), WoWGuid::getLowGuidFromRaw(m_leaderGuid));
 
-    CharacterDatabase.Execute("DELETE FROM guild_members WHERE guildId = %u", m_id);
+    CharacterDatabase.execute("DELETE FROM guild_members WHERE guildId = %u", m_id);
 
-    CharacterDatabase.Execute("INSERT INTO guilds (guildId, guildName, leaderGuid, emblemStyle, emblemColor, borderStyle, borderColor, backgroundColor,"
+    CharacterDatabase.execute("INSERT INTO guilds (guildId, guildName, leaderGuid, emblemStyle, emblemColor, borderStyle, borderColor, backgroundColor,"
         "guildInfo, motd, createdate, bankBalance, guildLevel, guildExperience, todayExperience) "
         "VALUES('%u', '%s', '%u', '%u', '%u', '%u', '%u', '%u', '%s', '%s', '%u', '%u', '%u', '0', '0')",
         m_id, name.c_str(), m_leaderGuid, m_emblemInfo.getStyle(), m_emblemInfo.getColor(), m_emblemInfo.getBorderStyle(),
@@ -162,9 +185,7 @@ bool Guild::create(Player* pLeader, std::string const& name)
 
     if (ret)
     {
-#if VERSION_STRING >= Cata
         broadcastEvent(GE_FOUNDER, 0, {});
-#endif
         sHookInterface.OnGuildCreate(pLeader, this);
     }
 
@@ -182,31 +203,29 @@ void Guild::disband()
         deleteMember(itr->second->getGUID(), true);
     }
 
-    CharacterDatabase.Execute("DELETE FROM guilds WHERE guildId = %u", m_id);
+    CharacterDatabase.execute("DELETE FROM guilds WHERE guildId = %u", m_id);
 
-    CharacterDatabase.Execute("DELETE FROM guild_ranks WHERE guildId = %u", m_id);
+    CharacterDatabase.execute("DELETE FROM guild_ranks WHERE guildId = %u", m_id);
 
-    CharacterDatabase.Execute("DELETE FROM guild_bank_tabs WHERE guildId = %u", m_id);
+    CharacterDatabase.execute("DELETE FROM guild_bank_tabs WHERE guildId = %u", m_id);
 
     deleteBankItems(true);
 
-    CharacterDatabase.Execute("DELETE FROM guild_bank_items WHERE guildId = %u", m_id);
+    CharacterDatabase.execute("DELETE FROM guild_bank_items WHERE guildId = %u", m_id);
 
-    CharacterDatabase.Execute("DELETE FROM guild_bank_rights WHERE guildId = %u", m_id);
+    CharacterDatabase.execute("DELETE FROM guild_bank_rights WHERE guildId = %u", m_id);
 
-    CharacterDatabase.Execute("DELETE FROM guild_logs WHERE guildId = %u", m_id);
+    CharacterDatabase.execute("DELETE FROM guild_logs WHERE guildId = %u", m_id);
 
-    CharacterDatabase.Execute("DELETE FROM guild_bank_logs WHERE guildId = %u", m_id);
-#if VERSION_STRING >= Cata
+    CharacterDatabase.execute("DELETE FROM guild_bank_logs WHERE guildId = %u", m_id);
     sGuildFinderMgr.deleteGuild(m_id);
-#endif
 
     sGuildMgr.removeGuild(m_id);
 }
 
 void Guild::saveGuildToDB()
 {
-    CharacterDatabase.Execute("UPDATE guilds SET guildLevel = '%u', guildExperience = '%llu', todayExperience = '%llu' WHERE guildId = %u",
+    CharacterDatabase.execute("UPDATE guilds SET guildLevel = '%u', guildExperience = '%llu', todayExperience = '%llu' WHERE guildId = %u",
         static_cast<uint32_t>(getLevel()), getExperience(), getTodayExperience(), getId());
 }
 
@@ -252,203 +271,94 @@ void Guild::onPlayerStatusChange(Player* player, uint32_t flag, bool state)
 
 void Guild::handleRoster(WorldSession* session)
 {
-#if VERSION_STRING < Cata
-    WorldPacket data(SMSG_GUILD_ROSTER, (4 + m_motd.length() + 1 + m_info.length() + 1 + 4 + _getRanksSize() * (4 + 4 + MAX_GUILD_BANK_TABS * (4 + 4)) + _guildMembersStore.size() * 50));
-    data << uint32_t(_guildMembersStore.size());
-    data << m_motd;
-    data << m_info;
-
-    data << uint32_t(_getRanksSize());
+    std::vector<GuildRosterRankData> ranks;
+    ranks.reserve(_guildRankInfoStore.size());
     for (auto ritr = _guildRankInfoStore.begin(); ritr != _guildRankInfoStore.end(); ++ritr)
     {
-        data << uint32_t(ritr->getRights());
-        if (ritr->getBankMoneyPerDay() == sizeof(uint32_t))
-            data << uint32_t(sizeof(uint32_t));
-        else
-            data << uint32_t(ritr->getBankMoneyPerDay());
+        GuildRosterRankData rankData;
+        rankData.rights = ritr->getRights();
+        rankData.bankMoneyPerDay = static_cast<uint32_t>(ritr->getBankMoneyPerDay());
 
-        for (uint8_t i = 0; i < MAX_GUILD_BANK_TABS; ++i)
+        for (uint8_t i = 0; i < getGuildBankMaxTabs(); ++i)
         {
-            data << uint32_t(ritr->getBankTabRights(i));
-            data << uint32_t(ritr->getBankTabSlotsPerDay(i));
+            rankData.bankTabRights[i] = static_cast<uint32_t>(ritr->getBankTabRights(i));
+            rankData.bankTabSlotsPerDay[i] = static_cast<uint32_t>(ritr->getBankTabSlotsPerDay(i));
         }
+
+        ranks.push_back(rankData);
     }
 
+    std::vector<GuildRosterMemberData> members;
+    members.reserve(_guildMembersStore.size());
     for (auto itr = _guildMembersStore.begin(); itr != _guildMembersStore.end(); ++itr)
     {
-        data << uint64_t(itr->second->getGUID())
-            << uint8_t(itr->second->getFlags())
-            << itr->second->getName()
-            << uint32_t(itr->second->getRankId())
-            << uint8_t(itr->second->getLevel())
-            << uint8_t(itr->second->getClass())
-            << uint8_t(0)
-            << uint32_t(itr->second->getZoneId());
-
-        if (!itr->second->getFlags())
-            data << float(float(::time(nullptr) - itr->second->getLogoutTime()) / static_cast<uint64_t>(DAY));
-
-        data << itr->second->getPublicNote();
-
-        if (_hasRankRight(session->GetPlayer()->getGuid(), GR_RIGHT_VIEWOFFNOTE))
-            data << itr->second->getOfficerNote();
-        else
-            data << "";
-    }
-
-    session->SendPacket(&data);
-#else
-    ByteBuffer memberData(100);
-    WorldPacket data(SMSG_GUILD_ROSTER, 100);
-    data.writeBits(m_motd.length(), 11);
-    data.writeBits(_guildMembersStore.size(), 18);
-
-    for (GuildMembersStore::const_iterator itr = _guildMembersStore.begin(); itr != _guildMembersStore.end(); ++itr)
-    {
         GuildMember* member = itr->second.get();
-        size_t pubNoteLength = member->getPublicNote().length();
-        size_t offNoteLength = member->getOfficerNote().length();
 
-        WoWGuid guid = member->getGUID();
-        data.writeBit(guid[3]);
-        data.writeBit(guid[4]);
-        data.writeBit(0);
-        data.writeBit(0);
-        data.writeBits(pubNoteLength, 8);
-        data.writeBits(offNoteLength, 8);
-        data.writeBit(guid[0]);
-        data.writeBits(member->getName().length(), 7);
-        data.writeBit(guid[1]);
-        data.writeBit(guid[2]);
-        data.writeBit(guid[6]);
-        data.writeBit(guid[5]);
-        data.writeBit(guid[7]);
-
-        memberData << uint8_t(member->getClass());
-        memberData << uint32_t(member->getTotalReputation());
-        memberData.WriteByteSeq(guid[0]);
-        memberData << uint64_t(member->getWeekActivity());
-        memberData << uint32_t(member->getRankId());
-        memberData << uint32_t(member->getAchievementPoints());
-
-        memberData << uint32_t(0);
-        memberData << uint32_t(0);
-        memberData << uint32_t(0);
-        memberData << uint32_t(0);
-        memberData << uint32_t(0);
-        memberData << uint32_t(0);
-
-        memberData.WriteByteSeq(guid[2]);
-        memberData << uint8_t(member->getFlags());
-        memberData << uint32_t(member->getZoneId());
-        memberData << uint64_t(member->getTotalActivity());
-        memberData.WriteByteSeq(guid[7]);
-        memberData << uint32_t(worldConfig.guild.maxRepPerWeek - member->getWeekReputation());
-
-        if (pubNoteLength)
+        GuildRosterMemberData memberData;
+        memberData.guid = member->getGUID();
+        memberData.flags = member->getFlags();
+        memberData.name = member->getName();
+        memberData.rankId = member->getRankId();
+        memberData.level = member->getLevel();
+        memberData.classId = member->getClass();
+        memberData.zoneId = member->getZoneId();
+        memberData.logoutTime = member->getLogoutTime();
+        memberData.isOnline = member->isOnline();
+        memberData.publicNote = member->getPublicNote();
+        memberData.officerNote = member->getOfficerNote();
+        memberData.totalReputation = member->getTotalReputation();
+        memberData.weekActivity = member->getWeekActivity();
+        memberData.achievementPoints = member->getAchievementPoints();
+        memberData.totalActivity = member->getTotalActivity();
+        memberData.weekReputationRemaining = worldConfig.guild.maxRepPerWeek - member->getWeekReputation();
+        if (const auto characterInfo = sObjectMgr.getCachedCharacterInfo(WoWGuid::getLowGuidFromRaw(member->getGUID())))
         {
-            memberData.WriteString(member->getPublicNote());
+            memberData.gender = characterInfo->gender;
+            memberData.race = characterInfo->race;
         }
 
-        memberData.WriteByteSeq(guid[3]);
-        memberData << uint8_t(member->getLevel());
-        memberData << int32_t(0);
-        memberData.WriteByteSeq(guid[5]);
-        memberData.WriteByteSeq(guid[4]);
-        memberData << uint8_t(0);
-        memberData.WriteByteSeq(guid[1]);
-        memberData << float(member->isOnline() ? 0.0f : float(::time(nullptr) - member->getLogoutTime()) / static_cast<uint64_t>(DAY));
-
-        if (offNoteLength)
-        {
-            memberData.WriteString(member->getOfficerNote());
-        }
-
-        memberData.WriteByteSeq(guid[6]);
-        memberData.WriteString(member->getName());
+        members.push_back(memberData);
     }
 
-    size_t infoLength = m_info.length();
-    data.writeBits(infoLength, 12);
+    const bool canSeeOfficerNote = _hasRankRight(session->GetPlayer()->getGuid(), GR_RIGHT_VIEWOFFNOTE);
 
-    data.flushBits();
-    data.append(memberData);
-
-    if (infoLength)
-    {
-        data.WriteString(m_info);
-    }
-
-    data.WriteString(m_motd);
-    data << uint32_t(mAccountsNumber);
-    data << uint32_t(worldConfig.guild.maxRepPerWeek);
-    data.appendPackedTime(m_createdDate);
-    data << uint32_t(0);
-
+    SmsgGuildRoster managedPacket(m_motd, m_info, ranks, members, canSeeOfficerNote, mAccountsNumber, worldConfig.guild.maxRepPerWeek, m_createdDate);
     if (session)
     {
-        sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_ROSTER {}", session->GetPlayer()->getName());
-        session->SendPacket(&data);
+        sLogger.debugOpcode("SMSG_GUILD_ROSTER {}", session->GetPlayer()->getName());
+        session->sendManagedPacket(managedPacket);
     }
     else
     {
-        sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_ROSTER [Broadcast]");
-        broadcastPacket(&data);
+        sLogger.debugOpcode("SMSG_GUILD_ROSTER [Broadcast]");
+        PacketBroadcast::sendFromGuild(*this, managedPacket);
     }
-#endif
 }
 
 void Guild::handleQuery(WorldSession* session)
 {
-    WorldPacket data(SMSG_GUILD_QUERY_RESPONSE, 8 * 32 + 200);
-
-#if VERSION_STRING >= Cata
-    data << uint64_t(getGUID());
-#else
-    data << uint32_t(m_id);
-#endif
-    data << m_name;
-
-    for (uint8_t i = 0; i < MAX_GUILD_RANKS; ++i)
+    std::vector<std::string> rankNames;
+    std::vector<uint32_t> rankIds;
+    rankNames.reserve(_getRanksSize());
+    rankIds.reserve(_getRanksSize());
+    for (uint8_t i = 0; i < _getRanksSize(); ++i)
     {
-        if (i < _getRanksSize())
-            data << _guildRankInfoStore[i].getName();
-        else
-            data << uint8_t(0);
-    }
-#if VERSION_STRING >= Cata
-    for (uint8_t i = 0; i < MAX_GUILD_RANKS; ++i)
-    {
-        if (i < _getRanksSize())
-            data << uint32_t(i);
-        else
-            data << uint32_t(0);
+        rankNames.push_back(_guildRankInfoStore[i].getName());
+        rankIds.push_back(_guildRankInfoStore[i].getId());
     }
 
-    for (uint8_t i = 0; i < MAX_GUILD_RANKS; ++i)
-    {
-        if (i < _getRanksSize())
-            data << uint32_t(_guildRankInfoStore[i].getId());
-        else
-            data << uint32_t(0);
-    }
-#endif
+    SmsgGuildQueryResponse managedPacket(getGUID(), m_id, m_name, rankNames, rankIds, m_emblemInfo);
+    if (session->GetPlayer() != nullptr)
+        managedPacket.playerGuid = session->GetPlayer()->getGuid();
+    session->sendManagedPacket(managedPacket);
 
-    m_emblemInfo.writeEmblemInfoToPacket(data);
-    data << uint32_t(_getRanksSize());
-
-    session->SendPacket(&data);
-
-    //sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_QUERY_RESPONSE {}", session->GetPlayer()->getName());
+    //sLogger.debugOpcode("SMSG_GUILD_QUERY_RESPONSE {}", session->GetPlayer()->getName());
 }
 
-#if VERSION_STRING >= Cata
 void Guild::sendGuildRankInfo(WorldSession* session) const
 {
-    ByteBuffer rankData(100);
-    WorldPacket data(SMSG_GUILD_RANK, 100);
-
-    data.writeBits(_getRanksSize(), 18);
+    std::vector<GuildRankData> ranks;
+    ranks.reserve(_getRanksSize());
 
     for (uint8_t i = 0; i < _getRanksSize(); ++i)
     {
@@ -458,34 +368,28 @@ void Guild::sendGuildRankInfo(WorldSession* session) const
             continue;
         }
 
-        data.writeBits(rankInfo->getName().length(), 7);
+        GuildRankData rankData;
+        rankData.id = rankInfo->getId();
+        rankData.name = rankInfo->getName();
 
-        rankData << uint32_t(rankInfo->getId());
-
-        for (uint8_t j = 0; j < MAX_GUILD_BANK_TABS; ++j)
+        for (uint8_t j = 0; j < getGuildBankMaxTabs(); ++j)
         {
-            rankData << uint32_t(rankInfo->getBankTabSlotsPerDay(j));
-            rankData << uint32_t(rankInfo->getBankTabRights(j));
+            rankData.tabSlotsPerDay[j] = static_cast<uint32_t>(rankInfo->getBankTabSlotsPerDay(j));
+            rankData.tabRights[j] = static_cast<uint32_t>(rankInfo->getBankTabRights(j));
         }
 
-        rankData << uint32_t(rankInfo->getBankMoneyPerDay());
-        rankData << uint32_t(rankInfo->getRights());
+        rankData.bankMoneyPerDay = static_cast<uint32_t>(rankInfo->getBankMoneyPerDay());
+        rankData.rights = rankInfo->getRights();
+        rankData.index = i;
 
-        if (rankInfo->getName().length())
-        {
-            rankData.WriteString(rankInfo->getName());
-        }
-
-        rankData << uint32_t(i);
+        ranks.push_back(rankData);
     }
 
-    data.flushBits();
-    data.append(rankData);
-    session->SendPacket(&data);
+    SmsgGuildRank managedPacket(_getRanksSize(), ranks);
+    session->sendManagedPacket(managedPacket);
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_RANK {}", session->GetPlayer()->getName());
+    sLogger.debugOpcode("SMSG_GUILD_RANK {}", session->GetPlayer()->getName());
 }
-#endif
 
 void Guild::handleSetMOTD(WorldSession* session, std::string const& motd)
 {
@@ -494,12 +398,13 @@ void Guild::handleSetMOTD(WorldSession* session, std::string const& motd)
 
     if (!_hasRankRight(session->GetPlayer()->getGuid(), GR_RIGHT_SETMOTD))
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_EDIT_MOTD, "", GC_ERROR_PERMISSIONS).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_EDIT_MOTD, "", GC_ERROR_PERMISSIONS);
+        session->sendManagedPacket(managedPacket);
     }
     else
     {
         m_motd = motd;
-        CharacterDatabase.Execute("UPDATE guilds SET motd = '%s' WHERE guildId = %u", CharacterDatabase.EscapeString(motd).c_str(), m_id);
+        CharacterDatabase.execute("UPDATE guilds SET motd = '%s' WHERE guildId = %u", CharacterDatabase.escapeString(motd).c_str(), m_id);
         broadcastEvent(GE_MOTD, 0, { motd });
     }
 }
@@ -512,7 +417,7 @@ void Guild::handleSetInfo(WorldSession* session, std::string const& info)
     if (_hasRankRight(session->GetPlayer()->getGuid(), GR_RIGHT_MODIFY_GUILD_INFO))
     {
         m_info = info;
-        CharacterDatabase.Execute("UPDATE guilds SET guildInfo = '%s' WHERE guildId = %u", info.c_str(), m_id);
+        CharacterDatabase.execute("UPDATE guilds SET guildInfo = '%s' WHERE guildId = %u", CharacterDatabase.escapeString(info).c_str(), m_id);
     }
 }
 
@@ -521,11 +426,13 @@ void Guild::handleSetEmblem(WorldSession* session, const EmblemInfo& emblemInfo)
     Player* player = session->GetPlayer();
     if (!isLeader(player))
     {
-        session->SendPacket(MsgSaveGuildEmblem(GEM_ERROR_NOTGUILDMASTER).serialise().get());
+        MsgSaveGuildEmblem managedPacket(GEM_ERROR_NOTGUILDMASTER);
+        session->sendManagedPacket(managedPacket);
     }
     else if (!player->hasEnoughCoinage(uint64_t(EMBLEM_PRICE)))
     {
-        session->SendPacket(MsgSaveGuildEmblem(GEM_ERROR_NOTENOUGHMONEY).serialise().get());
+        MsgSaveGuildEmblem managedPacket(GEM_ERROR_NOTENOUGHMONEY);
+        session->sendManagedPacket(managedPacket);
     }
     else
     {
@@ -533,7 +440,8 @@ void Guild::handleSetEmblem(WorldSession* session, const EmblemInfo& emblemInfo)
         m_emblemInfo = emblemInfo;
         m_emblemInfo.saveEmblemInfoToDB(m_id);
 
-        session->SendPacket(MsgSaveGuildEmblem(GEM_ERROR_SUCCESS).serialise().get());
+        MsgSaveGuildEmblem managedPacket(GEM_ERROR_SUCCESS);
+        session->sendManagedPacket(managedPacket);
         handleQuery(session);
     }
 }
@@ -543,7 +451,8 @@ void Guild::handleSetNewGuildMaster(WorldSession* session, std::string const& na
     Player* player = session->GetPlayer();
     if (!isLeader(player))
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_CHANGE_LEADER, "", GC_ERROR_PERMISSIONS).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_CHANGE_LEADER, "", GC_ERROR_PERMISSIONS);
+        session->sendManagedPacket(managedPacket);
     }
     else if (GuildMember* oldGuildMaster = getMember(player->getGuid()))
     {
@@ -554,6 +463,40 @@ void Guild::handleSetNewGuildMaster(WorldSession* session, std::string const& na
             broadcastEvent(GE_LEADER_CHANGED, 0, { session->GetPlayer()->getName(), name });
         }
     }
+}
+
+void Guild::handleReplaceGuildMaster(WorldSession* session)
+{
+    Player* player = session->GetPlayer();
+
+    GuildMember* newGuildMaster = getMember(player->getGuid());
+    if (newGuildMaster == nullptr)
+        return;
+
+    if (newGuildMaster->getRankId() > GR_MEMBER)
+    {
+        SmsgGuildCommandResult managedPacket(GC_TYPE_CHANGE_LEADER, "", GC_ERROR_PERMISSIONS);
+        session->sendManagedPacket(managedPacket);
+        return;
+    }
+
+    GuildMember* oldGuildMaster = getMember(m_leaderGuid);
+    if (oldGuildMaster == nullptr)
+        return;
+
+    if (oldGuildMaster->getLogoutTime() > static_cast<uint64_t>(time(nullptr) - (DAY * 90)))
+    {
+        SmsgGuildCommandResult managedPacket(GC_TYPE_CHANGE_LEADER, "", GC_ERROR_PERMISSIONS);
+        session->sendManagedPacket(managedPacket);
+        return;
+    }
+
+    const std::string oldGuildMasterName = oldGuildMaster->getName();
+    const std::string newGuildMasterName = newGuildMaster->getName();
+
+    setLeaderGuid(newGuildMaster);
+    oldGuildMaster->changeRank(_getLowestRankId());
+    broadcastEvent(GE_LEADER_CHANGED, 0, { oldGuildMasterName, newGuildMasterName });
 }
 
 void Guild::handleSetBankTabInfo(WorldSession* session, uint8_t tabId, std::string const& name, std::string const& icon)
@@ -573,7 +516,8 @@ void Guild::handleSetMemberNote(WorldSession* session, std::string const& note, 
 {
     if (!_hasRankRight(session->GetPlayer()->getGuid(), isPublic ? GR_RIGHT_EPNOTE : GR_RIGHT_EOFFNOTE))
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_PUBLIC_NOTE, "", GC_ERROR_PERMISSIONS).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_PUBLIC_NOTE, "", GC_ERROR_PERMISSIONS);
+        session->sendManagedPacket(managedPacket);
     }
     else if (GuildMember* member = getMember(guid))
     {
@@ -590,7 +534,8 @@ void Guild::handleSetRankInfo(WorldSession* session, uint8_t rankId, std::string
 {
     if (!isLeader(session->GetPlayer()))
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_CHANGE_RANK, "", GC_ERROR_PERMISSIONS).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_CHANGE_RANK, "", GC_ERROR_PERMISSIONS);
+        session->sendManagedPacket(managedPacket);
     }
     else if (GuildRankInfo* rankInfo = getRankInfo(rankId))
     {
@@ -617,13 +562,13 @@ void Guild::handleBuyBankTab(WorldSession* session, uint8_t tabId)
     if (member == nullptr)
         return;
 
-    if (_getPurchasedTabsSize() >= MAX_GUILD_BANK_TABS)
+    if (_getPurchasedTabsSize() >= getGuildBankMaxTabs())
         return;
 
     if (tabId != _getPurchasedTabsSize())
         return;
 
-    if (tabId < MAX_GUILD_BANK_TABS - 2)
+    if (tabId < getGuildBankMaxTabs() - 2)
     {
         uint32_t tabCost = _GetGuildBankTabPrice(tabId) * GOLD;
         if (tabCost == 0)
@@ -646,7 +591,7 @@ void Guild::handleAcceptMember(WorldSession* session)
     if (player == nullptr)
         return;
 
-    Player* leader = sObjectMgr.getPlayer(WoWGuid::getGuidLowPartFromUInt64(getLeaderGUID()));
+    Player* leader = sObjectMgr.getPlayer(WoWGuid::getLowGuidFromRaw(getLeaderGUID()));
     if (leader == nullptr)
         return;
 
@@ -662,11 +607,15 @@ void Guild::handleLeaveMember(WorldSession* session)
     if (isLeader(player))
     {
         if (_guildMembersStore.size() > 1)
-            session->SendPacket(SmsgGuildCommandResult(GC_TYPE_QUIT, "", GC_ERROR_LEADER_LEAVE).serialise().get());
-#if VERSION_STRING >= Cata
-        else if (getLevel() >= worldConfig.guild.undeletableLevel)
-            session->SendPacket(SmsgGuildCommandResult(GC_TYPE_QUIT, "", GC_ERROR_UNDELETABLE_DUE_TO_LEVEL).serialise().get());
-#endif
+        {
+            SmsgGuildCommandResult managedPacket(GC_TYPE_QUIT, "", GC_ERROR_LEADER_LEAVE);
+            session->sendManagedPacket(managedPacket);
+        }
+        else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && getLevel() >= worldConfig.guild.undeletableLevel)
+        {
+            SmsgGuildCommandResult managedPacket(GC_TYPE_QUIT, "", GC_ERROR_UNDELETABLE_DUE_TO_LEVEL);
+            session->sendManagedPacket(managedPacket);
+        }
         else
             disband();
     }
@@ -677,7 +626,8 @@ void Guild::handleLeaveMember(WorldSession* session)
         logEvent(GE_LOG_LEAVE_GUILD, player->getGuidLow());
         broadcastEvent(GE_LEFT, player->getGuid(), { player->getName() });
 
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_QUIT, m_name, GC_ERROR_SUCCESS).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_QUIT, m_name, GC_ERROR_SUCCESS);
+        session->sendManagedPacket(managedPacket);
     }
 }
 
@@ -687,7 +637,8 @@ void Guild::handleRemoveMember(WorldSession* session, uint64_t guid)
 
     if (!_hasRankRight(player->getGuid(), GR_RIGHT_REMOVE))
     {
-        session->SendPacket(SmsgGuildCommandResult(GC_TYPE_REMOVE, "", GC_ERROR_PERMISSIONS).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_REMOVE, "", GC_ERROR_PERMISSIONS);
+        session->sendManagedPacket(managedPacket);
     }
     else if (GuildMember* member = getMember(guid))
     {
@@ -695,21 +646,25 @@ void Guild::handleRemoveMember(WorldSession* session, uint64_t guid)
 
         if (member->isRank(GR_GUILDMASTER))
         {
-            session->SendPacket(SmsgGuildCommandResult(GC_TYPE_REMOVE, "", GC_ERROR_LEADER_LEAVE).serialise().get());
+            SmsgGuildCommandResult managedPacket(GC_TYPE_REMOVE, "", GC_ERROR_LEADER_LEAVE);
+            session->sendManagedPacket(managedPacket);
         }
         else
         {
             GuildMember const* memberMe = getMember(player->getGuid());
             if (memberMe == nullptr || member->isRankNotLower(memberMe->getRankId()))
             {
-                session->SendPacket(SmsgGuildCommandResult(GC_TYPE_REMOVE, name, GC_ERROR_RANK_TOO_HIGH_S).serialise().get());
+                SmsgGuildCommandResult managedPacket(GC_TYPE_REMOVE, name, GC_ERROR_RANK_TOO_HIGH_S);
+                session->sendManagedPacket(managedPacket);
             }
             else
             {
                 deleteMember(guid, false, true);
-                logEvent(GE_LOG_UNINVITE_PLAYER, player->getGuidLow(), WoWGuid::getGuidLowPartFromUInt64(guid));
+                logEvent(GE_LOG_UNINVITE_PLAYER, player->getGuidLow(), WoWGuid::getLowGuidFromRaw(guid));
                 broadcastEvent(GE_REMOVED, 0, { name, player->getName() });
-                session->SendPacket(SmsgGuildCommandResult(GC_TYPE_REMOVE, name, GC_ERROR_SUCCESS).serialise().get());
+
+                SmsgGuildCommandResult managedPacket(GC_TYPE_REMOVE, name, GC_ERROR_SUCCESS);
+                session->sendManagedPacket(managedPacket);
             }
         }
     }
@@ -722,7 +677,8 @@ void Guild::handleUpdateMemberRank(WorldSession* session, uint64_t guid, bool de
 
     if (!_hasRankRight(player->getGuid(), demote ? GR_RIGHT_DEMOTE : GR_RIGHT_PROMOTE))
     {
-        session->SendPacket(SmsgGuildCommandResult(type, "", GC_ERROR_PERMISSIONS).serialise().get());
+        SmsgGuildCommandResult managedPacket(type, "", GC_ERROR_PERMISSIONS);
+        session->sendManagedPacket(managedPacket);
     }
     else if (GuildMember* member = getMember(guid))
     {
@@ -730,7 +686,8 @@ void Guild::handleUpdateMemberRank(WorldSession* session, uint64_t guid, bool de
 
         if (member->isSamePlayer(player->getGuid()))
         {
-            session->SendPacket(SmsgGuildCommandResult(type, "", GC_ERROR_NAME_INVALID).serialise().get());
+            SmsgGuildCommandResult managedPacket(type, "", GC_ERROR_NAME_INVALID);
+            session->sendManagedPacket(managedPacket);
             return;
         }
 
@@ -741,13 +698,15 @@ void Guild::handleUpdateMemberRank(WorldSession* session, uint64_t guid, bool de
             {
                 if (member->isRankNotLower(rankId))
                 {
-                    session->SendPacket(SmsgGuildCommandResult(type, name, GC_ERROR_RANK_TOO_HIGH_S).serialise().get());
+                    SmsgGuildCommandResult managedPacket(type, name, GC_ERROR_RANK_TOO_HIGH_S);
+                    session->sendManagedPacket(managedPacket);
                     return;
                 }
 
                 if (member->getRankId() >= _getLowestRankId())
                 {
-                    session->SendPacket(SmsgGuildCommandResult(type, name, GC_ERROR_RANK_TOO_LOW_S).serialise().get());
+                    SmsgGuildCommandResult managedPacket(type, name, GC_ERROR_RANK_TOO_LOW_S);
+                    session->sendManagedPacket(managedPacket);
                     return;
                 }
             }
@@ -755,7 +714,8 @@ void Guild::handleUpdateMemberRank(WorldSession* session, uint64_t guid, bool de
             {
                 if (member->isRankNotLower(rankId + 1U))
                 {
-                    session->SendPacket(SmsgGuildCommandResult(type, name, GC_ERROR_RANK_TOO_HIGH_S).serialise().get());
+                    SmsgGuildCommandResult managedPacket(type, name, GC_ERROR_RANK_TOO_HIGH_S);
+                    session->sendManagedPacket(managedPacket);
                     return;
                 }
             }
@@ -764,16 +724,12 @@ void Guild::handleUpdateMemberRank(WorldSession* session, uint64_t guid, bool de
         const uint32_t newRankId = member->getRankId() + (demote ? 1 : -1);
         member->changeRank(static_cast<uint8_t>(newRankId));
 
-        logEvent(demote ? GE_LOG_DEMOTE_PLAYER : GE_LOG_PROMOTE_PLAYER, player->getGuidLow(), WoWGuid::getGuidLowPartFromUInt64(member->getGUID()), static_cast<uint8_t>(newRankId));
+        logEvent(demote ? GE_LOG_DEMOTE_PLAYER : GE_LOG_PROMOTE_PLAYER, player->getGuidLow(), WoWGuid::getLowGuidFromRaw(member->getGUID()), static_cast<uint8_t>(newRankId));
         broadcastEvent(demote ? GE_DEMOTION : GE_PROMOTION, 0, { player->getName(), name, getRankName(static_cast<uint8_t>(newRankId)) });
     }
 }
 
-#if VERSION_STRING >= Cata
-void Guild::handleSetMemberRank(WorldSession* session, uint64_t targetGuid, uint64_t setterGuid, uint32_t rank)
-#else
-void Guild::handleSetMemberRank(WorldSession* session, uint64_t targetGuid, uint64_t /*setterGuid*/, uint32_t rank)
-#endif
+void Guild::handleSetMemberRank(WorldSession* session, [[maybe_unused]] uint64_t targetGuid, [[maybe_unused]] uint64_t setterGuid, uint32_t rank)
 {
     Player* player = session->GetPlayer();
     if (player == nullptr)
@@ -794,19 +750,19 @@ void Guild::handleSetMemberRank(WorldSession* session, uint64_t targetGuid, uint
 
     if (!_hasRankRight(player->getGuid(), rights))
     {
-        session->SendPacket(SmsgGuildCommandResult(type, "", GC_ERROR_PERMISSIONS).serialise().get());
+        SmsgGuildCommandResult managedPacket(type, "", GC_ERROR_PERMISSIONS);
+        session->sendManagedPacket(managedPacket);
         return;
     }
 
     if (member->isSamePlayer(player->getGuid()))
     {
-        session->SendPacket(SmsgGuildCommandResult(type, "", GC_ERROR_NAME_INVALID).serialise().get());
+        SmsgGuildCommandResult managedPacket(type, "", GC_ERROR_NAME_INVALID);
+        session->sendManagedPacket(managedPacket);
         return;
     }
 
-#if VERSION_STRING >= Cata
     sendGuildRanksUpdate(setterGuid, targetGuid, rank);
-#endif
 }
 
 void Guild::handleAddNewRank(WorldSession* session, std::string const& name)
@@ -819,11 +775,7 @@ void Guild::handleAddNewRank(WorldSession* session, std::string const& name)
     {
         if (createRank(name, GR_RIGHT_GCHATLISTEN | GR_RIGHT_GCHATSPEAK))
         {
-#if VERSION_STRING >= Cata
             broadcastEvent(GE_RANK_CREATED, 0, {});
-#else
-            broadcastEvent(GE_RANK_UPDATED, 0, {});
-#endif
         }
     }
 }
@@ -838,9 +790,9 @@ void Guild::handleRemoveRank(WorldSession* session, uint8_t rankId)
     if (_getRanksSize() <= MIN_GUILD_RANKS || rankId >= _getRanksSize() || !isLeader(session->GetPlayer()))
         return;
 
-    CharacterDatabase.Execute("DELETE FROM guild_bank_rights WHERE rankId = %u AND guildId = %u", rankId, m_id);
+    CharacterDatabase.execute("DELETE FROM guild_bank_rights WHERE rankId = %u AND guildId = %u", rankId, m_id);
 
-    CharacterDatabase.Execute("DELETE FROM guild_ranks WHERE rankId = %u AND guildId = %u", rankId, m_id);
+    CharacterDatabase.execute("DELETE FROM guild_ranks WHERE rankId = %u AND guildId = %u", rankId, m_id);
 
     _guildRankInfoStore.erase(_guildRankInfoStore.begin() + rankId);
 
@@ -920,26 +872,27 @@ void Guild::handleGuildPartyRequest(WorldSession* session)
     if (!isMember(player->getGuid()) || !group)
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_PARTY_STATE_RESPONSE {}", session->GetPlayer()->getName());
+    sLogger.debugOpcode("SMSG_GUILD_PARTY_STATE_RESPONSE {}", session->GetPlayer()->getName());
 }
 
 void Guild::sendEventLog(WorldSession* session) const
 {
-#if VERSION_STRING >= Cata
-    WorldPacket data(SMSG_GUILD_EVENT_LOG_QUERY_RESULT, 1 + mEventLog->getSize() * (1 + 8 + 4));
-#else
-    WorldPacket data(MSG_GUILD_EVENT_LOG_QUERY, 1 + mEventLog->getSize() * (1 + 8 + 4));
-#endif
-    mEventLog->writeLogHolderPacket(data);
-    session->SendPacket(&data);
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        SmsgGuildEventLogQueryResult managedPacket(mEventLog.get());
+        session->sendManagedPacket(managedPacket);
+    }
+    else
+    {
+        MsgGuildEventLogQuery managedPacket(mEventLog.get());
+        session->sendManagedPacket(managedPacket);
+    }
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_EVENT_LOG_QUERY_RESULT {}", session->GetPlayer()->getName());
+    sLogger.debugOpcode("SMSG_GUILD_EVENT_LOG_QUERY_RESULT {}", session->GetPlayer()->getName());
 }
 
-#if VERSION_STRING >= Cata
 void Guild::sendNewsUpdate(WorldSession* session)
 {
-    uint32_t size = mNewsLog->getSize();
     GuildLog* logs = mNewsLog->getGuildLog();
 
     if (logs == nullptr)
@@ -947,54 +900,29 @@ void Guild::sendNewsUpdate(WorldSession* session)
         return;
     }
 
-    WorldPacket data(SMSG_GUILD_NEWS_UPDATE, (21 + size * (26 + 8)) / 8 + (8 + 6 * 4) * size);
-    data.writeBits(size, 21);
-
-    for (GuildLog::const_iterator itr = logs->begin(); itr != logs->end(); ++itr)
-    {
-        data.writeBits(0, 26);
-        WoWGuid guid = static_cast<GuildNewsLogEntry*>(itr->get())->getPlayerGuid();
-
-        data.writeBit(guid[7]);
-        data.writeBit(guid[0]);
-        data.writeBit(guid[6]);
-        data.writeBit(guid[5]);
-        data.writeBit(guid[4]);
-        data.writeBit(guid[3]);
-        data.writeBit(guid[1]);
-        data.writeBit(guid[2]);
-    }
-
-    data.flushBits();
+    std::vector<GuildNewsEntryData> entries;
+    entries.reserve(logs->size());
 
     for (GuildLog::const_iterator itr = logs->begin(); itr != logs->end(); ++itr)
     {
         GuildNewsLogEntry* news = static_cast<GuildNewsLogEntry*>(itr->get());
-        WoWGuid guid = news->getPlayerGuid();
-        data.WriteByteSeq(guid[5]);
 
-        data << uint32_t(news->getFlags());
-        data << uint32_t(news->getValue());
-        data << uint32_t(0);
+        GuildNewsEntryData entry;
+        entry.playerGuid = news->getPlayerGuid();
+        entry.flags = news->getFlags();
+        entry.value = news->getValue();
+        entry.guid = news->getGUID();
+        entry.type = static_cast<uint32_t>(news->getType());
+        entry.timestamp = static_cast<time_t>(news->getTimestamp());
 
-        data.WriteByteSeq(guid[7]);
-        data.WriteByteSeq(guid[6]);
-        data.WriteByteSeq(guid[2]);
-        data.WriteByteSeq(guid[3]);
-        data.WriteByteSeq(guid[0]);
-        data.WriteByteSeq(guid[4]);
-        data.WriteByteSeq(guid[1]);
-
-        data << uint32_t(news->getGUID());
-        data << uint32_t(news->getType());
-        data.appendPackedTime(news->getTimestamp());
+        entries.push_back(entry);
     }
 
-    session->SendPacket(&data);
+    SmsgGuildNewsUpdate managedPacket(entries);
+    session->sendManagedPacket(managedPacket);
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_NEWS_UPDATE {}", session->GetPlayer()->getName());
+    sLogger.debugOpcode("SMSG_GUILD_NEWS_UPDATE {}", session->GetPlayer()->getName());
 }
-#endif
 
 void Guild::sendBankLog(WorldSession* session, uint8_t tabId) const
 {
@@ -1002,19 +930,18 @@ void Guild::sendBankLog(WorldSession* session, uint8_t tabId) const
     {
         GuildLogHolder const* log = mBankEventLog[tabId].get();
 
-#if VERSION_STRING >= Cata
-        WorldPacket data(SMSG_GUILD_BANK_LOG_QUERY_RESULT, log->getSize() * (4 * 4 + 1) + 1 + 1);
-        data.writeBit(getLevel() >= 5 && tabId == MAX_GUILD_BANK_TABS);
-        log->writeLogHolderPacket(data);
-        data << uint32_t(tabId);
-#else
-        WorldPacket data(MSG_GUILD_BANK_LOG_QUERY, log->getSize() * (4 * 4 + 1) + 1 + 1);
-        data << uint8_t(tabId);
-        log->writeLogHolderPacket(data);
-#endif
-        session->SendPacket(&data);
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        {
+            SmsgGuildBankLogQueryResult managedPacket(tabId, getLevel() >= 5 && tabId == MAX_GUILD_BANK_TABS, log);
+            session->sendManagedPacket(managedPacket);
+        }
+        else
+        {
+            MsgGuildBankLogQuery managedPacket(tabId, log);
+            session->sendManagedPacket(managedPacket);
+        }
 
-        sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_BANK_LOG_QUERY_RESULT {} TabId: {}", session->GetPlayer()->getName(), tabId);
+        sLogger.debugOpcode("SMSG_GUILD_BANK_LOG_QUERY_RESULT {} TabId: {}", session->GetPlayer()->getName(), tabId);
     }
 }
 
@@ -1032,30 +959,24 @@ void Guild::sendPermissions(WorldSession* session) const
 
     uint8_t rankId = member->getRankId();
 
-#if VERSION_STRING >= Cata
-    WorldPacket data(SMSG_GUILD_PERMISSIONS_QUERY_RESULTS, 4 * 15 + 1);
-    data << uint32_t(rankId);
-    data << uint32_t(_getPurchasedTabsSize());
-    data << uint32_t(getRankRights(rankId));
-    data << uint32_t(getMemberRemainingMoney(member));
-    data.writeBits(MAX_GUILD_BANK_TABS, 23);
-#else
-    WorldPacket data(MSG_GUILD_PERMISSIONS, 4 * 15 + 1);
-    data << uint32_t(rankId);
-    data << uint32_t(getRankRights(rankId));
-    data << uint32_t(getMemberRemainingMoney(member));
-    data << uint8_t(_getPurchasedTabsSize());
-#endif
+    std::vector<std::pair<uint32_t, uint32_t>> tabs;
+    tabs.reserve(getGuildBankMaxTabs());
+    for (uint8_t tabId = 0; tabId < getGuildBankMaxTabs(); ++tabId)
+        tabs.emplace_back(static_cast<uint32_t>(getRankBankTabRights(rankId, tabId)), static_cast<uint32_t>(getMemberRemainingSlots(member, tabId)));
 
-    for (uint8_t tabId = 0; tabId < MAX_GUILD_BANK_TABS; ++tabId)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        data << uint32_t(getRankBankTabRights(rankId, tabId));
-        data << uint32_t(getMemberRemainingSlots(member, tabId));
+        SmsgGuildPermissionsQueryResults managedPacket(rankId, _getPurchasedTabsSize(), getRankRights(rankId), static_cast<uint32_t>(getMemberRemainingMoney(member)),
+            static_cast<uint32_t>(getRankBankMoneyPerDay(rankId)), tabs);
+        session->sendManagedPacket(managedPacket);
+    }
+    else
+    {
+        MsgGuildPermissions managedPacket(rankId, getRankRights(rankId), static_cast<uint32_t>(getMemberRemainingMoney(member)), _getPurchasedTabsSize(), tabs);
+        session->sendManagedPacket(managedPacket);
     }
 
-    session->SendPacket(&data);
-
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_PERMISSIONS_QUERY_RESULTS {} Rank: {}", session->GetPlayer()->getName(), rankId);
+    sLogger.debugOpcode("SMSG_GUILD_PERMISSIONS_QUERY_RESULTS {} Rank: {}", session->GetPlayer()->getName(), rankId);
 }
 
 void Guild::sendMoneyInfo(WorldSession* session) const
@@ -1066,37 +987,51 @@ void Guild::sendMoneyInfo(WorldSession* session) const
 
     const int32_t amount = getMemberRemainingMoney(member);
 
-#if VERSION_STRING >= Cata
-    session->SendPacket(SmsgGuildBankMoneyWithdrawn(amount).serialise().get());
-#else
-    session->SendPacket(MsgGuildBankMoneyWithdrawn(amount).serialise().get());
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        SmsgGuildBankMoneyWithdrawn managedPacket(amount);
+        session->sendManagedPacket(managedPacket);
+    }
+    else
+    {
+        MsgGuildBankMoneyWithdrawn managedPacket(amount);
+        session->sendManagedPacket(managedPacket);
+    }
 }
 
 void Guild::sendLoginInfo(WorldSession* session)
 {
-    session->SendPacket(SmsgGuildEvent(GE_MOTD, { m_motd }, 0).serialise().get());
+    {
+        SmsgGuildEvent managedPacket(GE_MOTD, { m_motd }, 0);
+        session->sendManagedPacket(managedPacket);
+    }
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_EVENT {} MOTD", session->GetPlayer()->getName());
+    sLogger.debugOpcode("SMSG_GUILD_EVENT {} MOTD", session->GetPlayer()->getName());
 
     Player* player = session->GetPlayer();
 
-#if VERSION_STRING < Cata
-    sendBankList(session, 0, false, true);
-
-    handleRoster(session);
-    broadcastEvent(GE_SIGNED_ON, player->getGuid(), { player->getName() });
-
-    if (GuildMember* member = getMember(player->getGuid()))
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        member->setStats(player);
-        member->addFlag(GEM_STATUS_ONLINE);
+        sendBankList(session, 0, false, true);
+
+        handleRoster(session);
+        broadcastEvent(GE_SIGNED_ON, player->getGuid(), { player->getName() });
+
+        if (GuildMember* member = getMember(player->getGuid()))
+        {
+            member->setStats(player);
+            member->addFlag(GEM_STATUS_ONLINE);
+        }
+        return;
     }
-#else
+
     sendGuildRankInfo(session);
     broadcastEvent(GE_SIGNED_ON, player->getGuid(), { player->getName() });
 
-    session->SendPacket(SmsgGuildMemberDailyReset().serialise().get());
+    {
+        SmsgGuildMemberDailyReset managedPacket;
+        session->sendManagedPacket(managedPacket);
+    }
 
     if (worldConfig.guild.levelingEnabled == false)
         return;
@@ -1117,7 +1052,6 @@ void Guild::sendLoginInfo(WorldSession* session)
         member->setStats(player);
         member->addFlag(GEM_STATUS_ONLINE);
     }
-#endif
 }
 
 bool Guild::loadGuildFromDB(Field* fields)
@@ -1132,19 +1066,12 @@ bool Guild::loadGuildFromDB(Field* fields)
     m_motd = fields[9].asCString();
     m_createdDate = time_t(fields[10].asUint32());
     m_bankMoney = fields[11].asUint64();
-#if VERSION_STRING >= Cata
     m_level = fields[12].asUint8();
     m_experience = fields[13].asUint64();
     m_todayExperience = fields[14].asUint64();
 
     uint8_t purchasedTabs = fields[15].asUint8();
-#else
-    uint8_t purchasedTabs = fields[12].asUint8();
-#endif
-    if (purchasedTabs > MAX_GUILD_BANK_TABS)
-    {
-        purchasedTabs = MAX_GUILD_BANK_TABS;
-    }
+    purchasedTabs = std::min(purchasedTabs, getGuildBankMaxTabs());
 
     _guildBankTabsStore.resize(purchasedTabs);
     for (uint8_t i = 0; i < purchasedTabs; ++i)
@@ -1172,7 +1099,7 @@ bool Guild::loadMemberFromDB(Field* fields, Field* fields2)
     auto member = std::make_unique<GuildMember>(m_id, WoWGuid(lowguid, 0, HIGHGUID_TYPE_PLAYER).getRawGuid(), fields[2].asUint8());
     if (!member->loadGuildMembersFromDB(fields, fields2))
     {
-        CharacterDatabase.Execute("DELETE FROM guild_members WHERE guildId = %u", lowguid);
+        CharacterDatabase.execute("DELETE FROM guild_members WHERE playerid = %u", lowguid);
         return false;
     }
 
@@ -1340,7 +1267,8 @@ void Guild::broadcastToGuild(WorldSession* session, bool officerOnly, std::strin
                 if (player->getSession() && _hasRankRight(player->getGuid(), officerOnly ? GR_RIGHT_OFFCHATLISTEN : GR_RIGHT_GCHATLISTEN) &&
                     !player->isIgnored(session->GetPlayer()->getGuidLow()))
                 {
-                    player->getSession()->SendPacket(SmsgMessageChat(officerOnly ? CHAT_MSG_OFFICER : CHAT_MSG_GUILD, language, 0, msg).serialise().get());
+                    SmsgMessageChat messagePacket(officerOnly ? CHAT_MSG_OFFICER : CHAT_MSG_GUILD, language, 0, msg, 0, "", 0, "", 0, 0, getGUID());
+                    player->getSession()->sendManagedPacket(messagePacket);
                 }
             }
         }
@@ -1358,7 +1286,8 @@ void Guild::broadcastAddonToGuild(WorldSession* session, bool officerOnly, std::
                 if (player->getSession() && _hasRankRight(player->getGuid(), officerOnly ? GR_RIGHT_OFFCHATLISTEN : GR_RIGHT_GCHATLISTEN) &&
                     !player->isIgnored(session->GetPlayer()->getGuidLow()))
                 {
-                    player->getSession()->SendPacket(SmsgMessageChat(officerOnly ? CHAT_MSG_OFFICER : CHAT_MSG_GUILD, CHAT_MSG_ADDON, 0, msg).serialise().get());
+                    SmsgMessageChat messagePacket(officerOnly ? CHAT_MSG_OFFICER : CHAT_MSG_GUILD, CHAT_MSG_ADDON, 0, msg, 0, "", 0, "", 0, 0, getGUID());
+                    player->getSession()->sendManagedPacket(messagePacket);
                 }
             }
         }
@@ -1390,13 +1319,9 @@ void Guild::broadcastPacket(WorldPacket* packet) const
     }
 }
 
-void Guild::massInviteToEvent([[maybe_unused]]WorldSession* session, [[maybe_unused]]uint32_t minLevel, [[maybe_unused]]uint32_t maxLevel, [[maybe_unused]]uint32_t minRank)
+void Guild::massInviteToEvent(WorldSession* session, uint32_t minLevel, uint32_t maxLevel, uint32_t minRank)
 {
-#if VERSION_STRING > TBC
-    uint32_t count = 0;
-
-    WorldPacket data(SMSG_CALENDAR_FILTER_GUILD);
-    data << uint32_t(count);
+    std::vector<SmsgCalendarFilterGuildEntry> guilds;
 
     for (auto itr = _guildMembersStore.begin(); itr != _guildMembersStore.end(); ++itr)
     {
@@ -1405,16 +1330,23 @@ void Guild::massInviteToEvent([[maybe_unused]]WorldSession* session, [[maybe_unu
 
         if (member->getGUID() != session->GetPlayer()->getGuid() && level >= minLevel && level <= maxLevel && member->isRankNotLower(static_cast<uint8_t>(minRank)))
         {
-            data.appendPackGUID(member->getGUID());
-            data << uint8_t(0);
-            ++count;
+            SmsgCalendarFilterGuildEntry entry;
+            entry.guid = member->getGUID();
+            entry.level = static_cast<uint8_t>(level);
+            guilds.push_back(entry);
         }
     }
 
-    data.put<uint32_t>(0, count);
+    // the planner takes at most the invite limit of an event
+    if (guilds.size() > CALENDAR_MAX_INVITES)
+    {
+        SmsgCalendarCommandResult result(CALENDAR_ERROR_INVITES_EXCEEDED);
+        session->sendManagedPacket(result);
+        return;
+    }
 
-    session->SendPacket(&data);
-#endif
+    SmsgCalendarFilterGuild managedPacket(guilds);
+    session->sendManagedPacket(managedPacket);
 }
 
 bool Guild::addMember(uint64_t guid, uint8_t rankId)
@@ -1422,7 +1354,7 @@ bool Guild::addMember(uint64_t guid, uint8_t rankId)
     WoWGuid wGuid;
     wGuid.init(guid);
 
-    Player* player = sObjectMgr.getPlayer(wGuid.getGuidLowPart());
+    Player* player = sObjectMgr.getPlayer(wGuid.getCounter());
     if (player)
     {
         if (player->getGuildId() != 0)
@@ -1430,15 +1362,15 @@ bool Guild::addMember(uint64_t guid, uint8_t rankId)
     }
     else
     {
-        if (auto result = CharacterDatabase.Query("SELECT guildId, playerGuid FROM guild_members WHERE playerid = %u", WoWGuid::getGuidLowPartFromUInt64(guid)))
+        if (auto result = CharacterDatabase.query("SELECT guildId, playerGuid FROM guild_members WHERE playerid = %u", WoWGuid::getLowGuidFromRaw(guid)))
         {
-            Field* fields = result->Fetch();
+            Field* fields = result->fetch();
             if (fields[0].asUint32() != 0)
                 return false;
         }
     }
 
-    uint32_t lowguid = wGuid.getGuidLow();
+    uint32_t lowguid = wGuid.getLowGuid();
 
     if (rankId == GUILD_RANK_NONE)
         rankId = _getLowestRankId();
@@ -1452,9 +1384,7 @@ bool Guild::addMember(uint64_t guid, uint8_t rankId)
         player->setGuildId(m_id);
         player->setInvitedByGuildId(0);
         player->setGuildRank(rankId);
-#if VERSION_STRING >= Cata
         player->setGuildLevel(getLevel());
-#endif
         sendLoginInfo(player->getSession());
         name = player->getName();
     }
@@ -1482,15 +1412,14 @@ bool Guild::addMember(uint64_t guid, uint8_t rankId)
 
     memberPtr->saveGuildMembersToDB(false);
 
-    CharacterDatabase.Execute("INSERT INTO guild_members_withdraw VALUES(%u, 0, 0, 0, 0, 0, 0, 0, 0, 0)", m_id);
+    // the withdraw row belongs to the member, not to the guild
+    CharacterDatabase.execute("REPLACE INTO guild_members_withdraw VALUES(%u, 0, 0, 0, 0, 0, 0, 0, 0, 0)", lowguid);
 
     updateAccountsNumber();
 
     logEvent(GE_LOG_JOIN_GUILD, lowguid);
     broadcastEvent(GE_JOINED, guid, { name });
-#if VERSION_STRING >= Cata
     sGuildFinderMgr.removeAllMembershipRequestsFromPlayer(lowguid);
-#endif
     sHookInterface.OnGuildJoin(player, this);
 
     return true;
@@ -1498,7 +1427,7 @@ bool Guild::addMember(uint64_t guid, uint8_t rankId)
 
 void Guild::deleteMember(uint64_t guid, bool isDisbanding, bool /*isKicked*/)
 {
-    uint32_t lowguid = WoWGuid::getGuidLowPartFromUInt64(guid);
+    uint32_t lowguid = WoWGuid::getLowGuidFromRaw(guid);
     Player* player = sObjectMgr.getPlayer(lowguid);
 
     if (m_leaderGuid == guid && !isDisbanding)
@@ -1537,7 +1466,6 @@ void Guild::deleteMember(uint64_t guid, bool isDisbanding, bool /*isKicked*/)
     {
         player->setGuildId(0);
         player->setGuildRank(0);
-#if VERSION_STRING >= Cata
         player->setGuildLevel(0);
 
         for (uint32_t i = 0; i < sGuildPerkSpellsStore.getNumRows(); ++i)
@@ -1550,10 +1478,10 @@ void Guild::deleteMember(uint64_t guid, bool isDisbanding, bool /*isKicked*/)
                 }
             }
         }
-#endif
     }
 
-    CharacterDatabase.Execute("DELETE FROM guild_members WHERE guildId = %u", lowguid);
+    CharacterDatabase.execute("DELETE FROM guild_members WHERE playerid = %u", lowguid);
+    CharacterDatabase.execute("DELETE FROM guild_members_withdraw WHERE guid = %u", lowguid);
 
     if (!isDisbanding)
         updateAccountsNumber();
@@ -1575,7 +1503,7 @@ bool Guild::changeMemberRank(uint64_t guid, uint8_t newRank)
 
 bool Guild::isMember(uint64_t guid) const
 {
-    auto itr = _guildMembersStore.find(WoWGuid::getGuidLowPartFromUInt64(guid));
+    auto itr = _guildMembersStore.find(WoWGuid::getLowGuidFromRaw(guid));
     return itr != _guildMembersStore.end();
 }
 
@@ -1585,6 +1513,9 @@ void Guild::setBankTabText(uint8_t tabId, std::string const& text)
     {
         pTab->setText(text);
         pTab->sendText(this, nullptr);
+        // the 5.x client gets its own text changed event, the older ones send the text on request
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+            broadcastEvent(GE_BANK_TEXT_CHANGED, 0, { std::to_string(tabId) });
     }
 }
 
@@ -1602,9 +1533,9 @@ void Guild::createNewBankTab()
     uint8_t tabId = _getPurchasedTabsSize();
     _guildBankTabsStore.emplace_back(std::make_unique<GuildBankTab>(m_id, tabId));
 
-    CharacterDatabase.Execute("DELETE FROM guild_bank_tabs WHERE guildId = %u AND tabId = %u", m_id, static_cast<uint32_t>(tabId));
+    CharacterDatabase.execute("DELETE FROM guild_bank_tabs WHERE guildId = %u AND tabId = %u", m_id, static_cast<uint32_t>(tabId));
 
-    CharacterDatabase.Execute("INSERT INTO guild_bank_tabs VALUES(%u, %u, '', '', '')", m_id, static_cast<uint32_t>(tabId));
+    CharacterDatabase.execute("INSERT INTO guild_bank_tabs VALUES(%u, %u, '', '', '')", m_id, static_cast<uint32_t>(tabId));
 
     ++tabId;
     for (auto itr = _guildRankInfoStore.begin(); itr != _guildRankInfoStore.end(); ++itr)
@@ -1613,8 +1544,8 @@ void Guild::createNewBankTab()
 
 void Guild::createDefaultGuildRanks()
 {
-    CharacterDatabase.Execute("DELETE FROM guild_ranks WHERE guildId = %u", m_id);
-    CharacterDatabase.Execute("DELETE FROM guild_bank_rights WHERE guildId = %u", m_id);
+    CharacterDatabase.execute("DELETE FROM guild_ranks WHERE guildId = %u", m_id);
+    CharacterDatabase.execute("DELETE FROM guild_bank_rights WHERE guildId = %u", m_id);
 
     createRank("GuildMaster", GR_RIGHT_ALL);
     createRank("Officer", GR_RIGHT_ALL);
@@ -1682,7 +1613,7 @@ bool Guild::modifyBankMoney(uint64_t amount, bool add)
         m_bankMoney -= amount;
     }
 
-    CharacterDatabase.Execute("UPDATE guild SET bankBalance = %llu WHERE guildId = %u", m_bankMoney, m_id);
+    CharacterDatabase.execute("UPDATE guild SET bankBalance = %llu WHERE guildId = %u", m_bankMoney, m_id);
 
     return true;
 }
@@ -1695,7 +1626,7 @@ void Guild::setLeaderGuid(GuildMember* pLeader)
     m_leaderGuid = pLeader->getGUID();
     pLeader->changeRank(GR_GUILDMASTER);
 
-    CharacterDatabase.Execute("UPDATE guild SET leaderGuid = '%u' WHERE guildId = %u", WoWGuid::getGuidLowPartFromUInt64(m_leaderGuid), m_id);
+    CharacterDatabase.execute("UPDATE guild SET leaderGuid = '%u' WHERE guildId = %u", WoWGuid::getLowGuidFromRaw(m_leaderGuid), m_id);
 }
 
 void Guild::setRankBankMoneyPerDay(uint8_t rankId, uint32_t moneyPerDay)
@@ -1842,95 +1773,112 @@ void Guild::logBankEvent(GuildBankEventLogTypes eventType, uint8_t tabId, uint32
 
 void Guild::broadcastEvent(GuildEvents guildEvent, uint64_t guid, std::vector<std::string> vars) const
 {
-    broadcastPacket(SmsgGuildEvent(guildEvent, vars, guid).serialise().get());
+    SmsgGuildEvent packet(guildEvent, vars, guid);
+    packet.bankMoney = m_bankMoney;
+    PacketBroadcast::sendFromGuild(*this, packet);
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_EVENT: {} ({})", _GetGuildEventString(guildEvent), guildEvent);
+    sLogger.debugOpcode("SMSG_GUILD_EVENT: {} ({})", _GetGuildEventString(guildEvent), guildEvent);
 }
 
-#if VERSION_STRING < Cata
-void Guild::sendBankList(WorldSession* session, uint8_t tabId, bool /*withContent*/, bool /*withTabInfo*/) const
-{
-    bool sendAllSlots = true;
-
-    WorldPacket data(SMSG_GUILD_BANK_LIST, 500);
-    data << uint64_t(m_bankMoney);
-    data << uint8_t(tabId);
-    size_t rempos = data.wpos();
-    data << uint32_t(0);
-    data << uint8_t(sendAllSlots);
-
-    if (!tabId)
-    {
-        data << uint8_t(_getPurchasedTabsSize());                  // Number of tabs
-        for (uint8_t i = 0; i < _getPurchasedTabsSize(); ++i)
-        {
-            data << _guildBankTabsStore[i]->getName();
-            data << _guildBankTabsStore[i]->getIcon();
-        }
-    }
-
-    const auto tab = getBankTab(tabId);
-    if (!tab)
-        data << uint8_t(0);
-    else if (sendAllSlots)
-        tab->writeInfoPacket(data);
-    else
-        data << uint8_t(0);
-
-    if (session)
-    {
-        int32_t numSlots = 0;
-        if (GuildMember const* member = getMember(session->GetPlayer()->getGuid()))
-            numSlots = getRankBankTabSlotsPerDay(member->getRankId(), tabId);
-        data.put<uint32_t>(rempos, numSlots);
-        session->SendPacket(&data);
-    }
-    else
-    {
-        for (auto itr = _guildMembersStore.begin(); itr != _guildMembersStore.end(); ++itr)
-        {
-            if (!memberHasTabRights(itr->second->getGUID(), tabId, GB_RIGHT_VIEW_TAB))
-                continue;
-
-            Player* player =  sObjectMgr.getPlayer(itr->second->getName().c_str(), true);
-            if (!player)
-                continue;
-
-            uint32_t numSlots = getRankBankTabSlotsPerDay(itr->second->getRankId(), tabId);
-            data.put<uint32_t>(rempos, numSlots);
-            player->getSession()->SendPacket(&data);
-        }
-    }
-#else
 void Guild::sendBankList(WorldSession* session, uint8_t tabId, bool withContent, bool withTabInfo) const
 {
+    // the list of the server expansion: whole tab up to wotlk, bit packed from cata on
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        const bool sendAllSlots = true;
+        const bool wholeTabInfo = !tabId;
+        const auto tab = getBankTab(tabId);
+
+        std::vector<GuildBankListTabInfo> tabInfo;
+        if (wholeTabInfo)
+        {
+            tabInfo.reserve(_getPurchasedTabsSize());
+            for (uint8_t i = 0; i < _getPurchasedTabsSize(); ++i)
+                tabInfo.push_back({ _guildBankTabsStore[i]->getName(), _guildBankTabsStore[i]->getIcon() });
+        }
+
+        SmsgGuildBankList managedPacket(m_bankMoney, tabId, 0, sendAllSlots, wholeTabInfo, 21, tab, {}, tabInfo, {});
+
+        if (session)
+        {
+            int32_t numSlots = 0;
+            if (GuildMember const* member = getMember(session->GetPlayer()->getGuid()))
+                numSlots = getRankBankTabSlotsPerDay(member->getRankId(), tabId);
+            managedPacket.remainingSlots = static_cast<uint32_t>(numSlots);
+            session->sendManagedPacket(managedPacket);
+        }
+        else
+        {
+            for (auto itr = _guildMembersStore.begin(); itr != _guildMembersStore.end(); ++itr)
+            {
+                if (!memberHasTabRights(itr->second->getGUID(), tabId, GB_RIGHT_VIEW_TAB))
+                    continue;
+
+                Player* player =  sObjectMgr.getPlayer(itr->second->getName().c_str(), true);
+                if (!player)
+                    continue;
+
+                managedPacket.remainingSlots = static_cast<uint32_t>(getRankBankTabSlotsPerDay(itr->second->getRankId(), tabId));
+                player->getSession()->sendManagedPacket(managedPacket);
+            }
+        }
+        return;
+    }
+
+    if (WoW::isServerExpansion(WoW::Expansion::_Cata))
+    {
+        GuildMember const* member = getMember(session->GetPlayer()->getGuid());
+        if (member == nullptr)
+            return;
+
+        std::vector<GuildBankListItemSlot> items;
+        if (withContent && memberHasTabRights(session->GetPlayer()->getGuid(), tabId, GB_RIGHT_VIEW_TAB))
+        {
+            if (GuildBankTab const* tab = getBankTab(tabId))
+            {
+                for (uint8_t slotId = 0; slotId < MAX_GUILD_BANK_SLOTS; ++slotId)
+                {
+                    if (Item* tabItem = tab->getItem(slotId))
+                    {
+                        GuildBankListItemSlot item;
+                        item.slotId = slotId;
+                        item.entry = tabItem->getEntry();
+                        item.stackCount = tabItem->getStackCount();
+                        item.randomPropertiesId = tabItem->getRandomPropertiesId();
+                        item.propertySeed = tabItem->getPropertySeed();
+
+                        for (uint32_t ench = 0; ench < MAX_ENCHANTMENT_SLOT; ++ench)
+                        {
+                            if (uint32_t enchantId = tabItem->getEnchantmentId(static_cast<uint8_t>(EnchantmentSlot(ench))))
+                                item.enchants.emplace_back(enchantId, ench);
+                        }
+
+                        items.push_back(std::move(item));
+                    }
+                }
+            }
+        }
+
+        std::vector<GuildBankListTabInfo> tabInfo;
+        if (withTabInfo)
+        {
+            tabInfo.reserve(_getPurchasedTabsSize());
+            for (uint8_t i = 0; i < _getPurchasedTabsSize(); ++i)
+                tabInfo.push_back({ _guildBankTabsStore[i]->getName(), _guildBankTabsStore[i]->getIcon() });
+        }
+
+        SmsgGuildBankList managedPacket(m_bankMoney, tabId, static_cast<uint32_t>(getMemberRemainingSlots(member, tabId)),
+            false, withTabInfo, 22, nullptr, {}, tabInfo, items);
+
+        session->sendManagedPacket(managedPacket);
+        return;
+    }
+
     GuildMember const* member = getMember(session->GetPlayer()->getGuid());
     if (member == nullptr)
         return;
 
-    ByteBuffer tabData;
-
-    WorldPacket data(SMSG_GUILD_BANK_LIST, 500);
-    data.writeBit(0);
-
-    uint32_t itemCount = 0;
-    if (withContent && memberHasTabRights(session->GetPlayer()->getGuid(), tabId, GB_RIGHT_VIEW_TAB))
-    {
-        if (GuildBankTab const* tab = getBankTab(tabId))
-        {
-            for (uint8_t slotId = 0; slotId < MAX_GUILD_BANK_SLOTS; ++slotId)
-            {
-                if (tab->getItem(slotId))
-                {
-                    ++itemCount;
-                }
-            }
-        }
-    }
-
-    data.writeBits(itemCount, 20);
-    data.writeBits(withTabInfo ? _getPurchasedTabsSize() : 0, 22);
-
+    std::vector<GuildBankListItemSlot> items;
     if (withContent && memberHasTabRights(session->GetPlayer()->getGuid(), tabId, GB_RIGHT_VIEW_TAB))
     {
         if (GuildBankTab const* tab = getBankTab(tabId))
@@ -1939,141 +1887,54 @@ void Guild::sendBankList(WorldSession* session, uint8_t tabId, bool withContent,
             {
                 if (Item* tabItem = tab->getItem(slotId))
                 {
-                    data.writeBit(0);
+                    GuildBankListItemSlot item;
+                    item.slotId = slotId;
+                    item.entry = tabItem->getEntry();
+                    item.spellCharges = static_cast<uint32_t>(abs(tabItem->getSpellCharges(0)));
+                    item.stackCount = tabItem->getStackCount();
+                    item.randomPropertiesId = tabItem->getRandomPropertiesId();
+                    item.propertySeed = tabItem->getPropertySeed();
 
-                    uint32_t enchants = 0;
                     for (uint32_t ench = 0; ench < MAX_ENCHANTMENT_SLOT; ++ench)
                     {
                         if (uint32_t enchantId = tabItem->getEnchantmentId(static_cast<uint8_t>(EnchantmentSlot(ench))))
-                        {
-                            tabData << uint32_t(enchantId);
-                            tabData << uint32_t(ench);
-                            ++enchants;
-                        }
+                            item.enchants.emplace_back(enchantId, ench);
                     }
 
-                    data.writeBits(enchants, 23);
-
-                    tabData << uint32_t(0);
-                    tabData << uint32_t(0);
-                    tabData << uint32_t(0);
-                    tabData << uint32_t(tabItem->getStackCount());
-                    tabData << uint32_t(slotId);
-                    tabData << uint32_t(0);
-                    tabData << uint32_t(tabItem->getEntry());
-                    tabData << uint32_t(tabItem->getRandomPropertiesId());
-                    tabData << uint32_t(abs(0));
-                    tabData << uint32_t(tabItem->getPropertySeed());
+                    items.push_back(std::move(item));
                 }
             }
         }
     }
 
+    std::vector<GuildBankListTabInfo> tabInfo;
     if (withTabInfo)
     {
+        tabInfo.reserve(_getPurchasedTabsSize());
         for (uint8_t i = 0; i < _getPurchasedTabsSize(); ++i)
-        {
-            data.writeBits(_guildBankTabsStore[i]->getIcon().length(), 9);
-            data.writeBits(_guildBankTabsStore[i]->getName().length(), 7);
-        }
+            tabInfo.push_back({ _guildBankTabsStore[i]->getName(), _guildBankTabsStore[i]->getIcon() });
     }
 
-    data.flushBits();
+    SmsgGuildBankList managedPacket(m_bankMoney, tabId, static_cast<uint32_t>(getMemberRemainingSlots(member, tabId)),
+        false, withTabInfo, 21, nullptr, {}, tabInfo, items);
+    managedPacket.withContent = withContent;
 
-    if (withTabInfo)
-    {
-        for (uint8_t i = 0; i < _getPurchasedTabsSize(); ++i)
-        {
-            data.WriteString(_guildBankTabsStore[i]->getIcon());
-            data << uint32_t(i);
-            data.WriteString(_guildBankTabsStore[i]->getName());
-        }
-    }
-
-    data << uint64_t(m_bankMoney);
-    if (tabData.size())
-    {
-        data.append(tabData);
-    }
-
-    data << uint32_t(tabId);
-    data << uint32_t(getMemberRemainingSlots(member, tabId));
-
-    session->SendPacket(&data);
-#endif
+    session->sendManagedPacket(managedPacket);
 }
 
-#if VERSION_STRING >= Cata
+
 void Guild::sendGuildRanksUpdate(uint64_t setterGuid, uint64_t targetGuid, uint32_t rank)
 {
-    WoWGuid tarGuid = targetGuid;
-    WoWGuid setGuid = setterGuid;
-
     GuildMember* member = getMember(targetGuid);
     ASSERT(member);
 
-    WorldPacket data(SMSG_GUILD_RANKS_UPDATE, 100);
-    data.writeBit(setGuid[7]);
-    data.writeBit(setGuid[2]);
-
-    data.writeBit(tarGuid[2]);
-
-    data.writeBit(setGuid[1]);
-
-    data.writeBit(tarGuid[1]);
-    data.writeBit(tarGuid[7]);
-    data.writeBit(tarGuid[0]);
-    data.writeBit(tarGuid[5]);
-    data.writeBit(tarGuid[4]);
-
-    data.writeBit(rank < member->getRankId());
-
-    data.writeBit(setGuid[5]);
-    data.writeBit(setGuid[0]);
-
-    data.writeBit(tarGuid[6]);
-
-    data.writeBit(setGuid[3]);
-    data.writeBit(setGuid[6]);
-
-    data.writeBit(tarGuid[3]);
-
-    data.writeBit(setGuid[4]);
-
-    data.flushBits();
-
-    data << uint32_t(rank);
-
-    data.WriteByteSeq(setGuid[3]);
-
-    data.WriteByteSeq(tarGuid[7]);
-
-    data.WriteByteSeq(setGuid[6]);
-    data.WriteByteSeq(setGuid[2]);
-
-    data.WriteByteSeq(tarGuid[5]);
-    data.WriteByteSeq(tarGuid[0]);
-
-    data.WriteByteSeq(setGuid[7]);
-    data.WriteByteSeq(setGuid[5]);
-
-    data.WriteByteSeq(tarGuid[2]);
-    data.WriteByteSeq(tarGuid[1]);
-
-    data.WriteByteSeq(setGuid[0]);
-    data.WriteByteSeq(setGuid[4]);
-    data.WriteByteSeq(setGuid[1]);
-
-    data.WriteByteSeq(tarGuid[3]);
-    data.WriteByteSeq(tarGuid[6]);
-    data.WriteByteSeq(tarGuid[4]);
-
-    broadcastPacket(&data);
+    SmsgGuildRanksUpdate managedPacket(setterGuid, targetGuid, rank, rank < member->getRankId());
+    PacketBroadcast::sendFromGuild(*this, managedPacket);
 
     member->changeRank(static_cast<uint8_t>(rank));
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_RANKS_UPDATE target: {}, issuer: {}, rankId: {}",
-        WoWGuid::getGuidLowPartFromUInt64(targetGuid), WoWGuid::getGuidLowPartFromUInt64(setterGuid), rank);
+    sLogger.debugOpcode("SMSG_GUILD_RANKS_UPDATE target: {}, issuer: {}, rankId: {}",
+        WoWGuid::getLowGuidFromRaw(targetGuid), WoWGuid::getLowGuidFromRaw(setterGuid), rank);
 }
 
 void Guild::giveXP(uint32_t xp, Player* source)
@@ -2087,9 +1948,8 @@ void Guild::giveXP(uint32_t xp, Player* source)
     if (getLevel() >= UNCAPPED_GUILD_LEVEL)
         xp = std::min(xp, worldConfig.guild.maxXpPerDay - uint32_t(m_todayExperience));
 
-    WorldPacket data(SMSG_GUILD_XP_GAIN, 8);
-    data << uint64_t(xp);
-    source->getSession()->SendPacket(&data);
+    SmsgGuildXpGain managedPacket(xp);
+    source->getSession()->sendManagedPacket(managedPacket);
 
     m_experience += xp;
     m_todayExperience += xp;
@@ -2135,25 +1995,21 @@ void Guild::giveXP(uint32_t xp, Player* source)
 
 void Guild::sendGuildXP(WorldSession* session) const
 {
-    WorldPacket data(SMSG_GUILD_XP, 40);
-    data << uint64_t(/*member ? member->getTotalActivity() :*/ 0);
-    data << uint64_t(sGuildMgr.getXPForGuildLevel(getLevel()) - getExperience());
-    data << uint64_t(getTodayExperience());
-    data << uint64_t(/*member ? member->getWeeklyActivity() :*/ 0);
-    data << uint64_t(getExperience());
+    GuildMember const* member = getMember(session->GetPlayer()->getGuid());
 
-    session->SendPacket(&data);
+    SmsgGuildXp managedPacket(getExperience(), member ? member->getWeekActivity() : 0, member ? member->getTotalActivity() : 0,
+        sGuildMgr.getXPForGuildLevel(getLevel()) - getExperience());
+    session->sendManagedPacket(managedPacket);
 }
 
 void Guild::sendGuildReputationWeeklyCap(WorldSession* session, uint32_t reputation) const
 {
     uint32_t cap = worldConfig.guild.maxRepPerWeek - reputation;
 
-    WorldPacket data(SMSG_GUILD_REPUTATION_WEEKLY_CAP, 4);
-    data << uint32_t(cap);
-    session->SendPacket(&data);
+    SmsgGuildReputationWeeklyCap managedPacket(cap);
+    session->sendManagedPacket(managedPacket);
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_REPUTATION_WEEKLY_CAP {}: Left: {}", session->GetPlayer()->getName(), cap);
+    sLogger.debugOpcode("SMSG_GUILD_REPUTATION_WEEKLY_CAP {}: Left: {}", session->GetPlayer()->getName(), cap);
 }
 
 void Guild::resetTimes(bool weekly)
@@ -2164,34 +2020,37 @@ void Guild::resetTimes(bool weekly)
         itr->second->resetValues(weekly);
         if (Player* player = itr->second->getPlayerByGuid(itr->second->getGUID()))
         {
-            player->getSession()->SendPacket(SmsgGuildMemberDailyReset().serialise().get());
+            SmsgGuildMemberDailyReset managedPacket;
+            player->getSession()->sendManagedPacket(managedPacket);
         }
     }
 }
 
 void Guild::addGuildNews(uint8_t type, uint64_t guid, uint32_t flags, uint32_t value)
 {
-    uint32_t lowGuid = WoWGuid::getGuidLowPartFromUInt64(guid);
+    uint32_t lowGuid = WoWGuid::getLowGuidFromRaw(guid);
     auto newsHolder = std::make_unique<GuildNewsLogEntry>(m_id, mNewsLog->getNextGUID(), GuildNews(type), lowGuid, flags, value);
 
     const auto* news = newsHolder.get();
     mNewsLog->addEvent(std::move(newsHolder));
 
-    WorldPacket data(SMSG_GUILD_NEWS_UPDATE, 7 + 32);
-    data.writeBits(1, 21);
-    ByteBuffer buffer;
-    news->writeGuildLogPacket(data, buffer);
+    GuildNewsEntryData entry;
+    entry.playerGuid = news->getPlayerGuid();
+    entry.flags = news->getFlags();
+    entry.value = news->getValue();
+    entry.guid = news->getGUID();
+    entry.type = static_cast<uint32_t>(news->getType());
+    entry.timestamp = static_cast<time_t>(news->getTimestamp());
 
-    broadcastPacket(&data);
+    SmsgGuildNewsUpdate managedPacket(std::vector<GuildNewsEntryData>{ entry });
+    PacketBroadcast::sendFromGuild(*this, managedPacket);
 }
-#endif
 
 bool Guild::hasAchieved(uint32_t /*achievementId*/) const
 {
     return false;
 }
 
-#if VERSION_STRING >= Cata
 void Guild::handleNewsSetSticky(WorldSession* session, uint32_t newsId, bool sticky)
 {
     GuildLog* logs = mNewsLog->getGuildLog();
@@ -2210,45 +2069,31 @@ void Guild::handleNewsSetSticky(WorldSession* session, uint32_t newsId, bool sti
 
     sLogger.debug("HandleNewsSetSticky: {} chenged newsId {} sticky to {}", session->GetPlayer()->getName(), newsId, sticky);
 
-    WorldPacket data(SMSG_GUILD_NEWS_UPDATE, 7 + 32);
-    data.writeBits(1, 21);
-    ByteBuffer buffer;
-    news->writeGuildLogPacket(data, buffer);
+    GuildNewsEntryData entry;
+    entry.playerGuid = news->getPlayerGuid();
+    entry.flags = news->getFlags();
+    entry.value = news->getValue();
+    entry.guid = news->getGUID();
+    entry.type = static_cast<uint32_t>(news->getType());
+    entry.timestamp = static_cast<time_t>(news->getTimestamp());
 
-    session->SendPacket(&data);
+    SmsgGuildNewsUpdate managedPacket(std::vector<GuildNewsEntryData>{ entry });
+    session->sendManagedPacket(managedPacket);
 }
 
 void Guild::handleGuildRequestChallengeUpdate(WorldSession* session)
 {
-    WorldPacket data(SMSG_GUILD_CHALLENGE_UPDATED, 4 * 4 * 5);
-
-    for (int i = 0; i < 4; ++i)
-        data << uint32_t(guildChallengeXPReward[i]);
-
-    for (int i = 0; i < 4; ++i)
-        data << uint32_t(guildChallengeGoldReward[i]);
-
-    for (int i = 0; i < 4; ++i)
-        data << uint32_t(guildChallengesPerWeek[i]);
-
-    for (int i = 0; i < 4; ++i)
-        data << uint32_t(guildChallengeMaxLevelGoldReward[i]);
-
-    for (int i = 0; i < 4; ++i)
-        data << uint32_t(0);
-
-    session->SendPacket(&data);
+    SmsgGuildChallengeUpdated managedPacket;
+    session->sendManagedPacket(managedPacket);
 }
-#endif
 
 void Guild::sendTurnInPetitionResult(WorldSession* pClient, uint32_t result)
 {
     if (pClient == nullptr)
         return;
 
-    WorldPacket data(SMSG_TURN_IN_PETITION_RESULTS, 4);
-    data << result;
-    pClient->SendPacket(&data);
+    SmsgTurnInPetitionResults managedPacket(result);
+    pClient->sendManagedPacket(managedPacket);
 }
 
 void Guild::swapItems(Player* player, uint8_t tabId, uint8_t slotId, uint8_t destTabId, uint8_t destSlotId, uint32_t splitedAmount)
@@ -2412,152 +2257,181 @@ void Guild::swapItemsWithInventory(Player* player, bool toChar, uint8_t tabId, u
 
 void Guild::_sendBankContentUpdate(uint8_t tabId, SlotIds slots, bool sendAllSlots) const
 {
-#if VERSION_STRING < Cata
-    WorldPacket data(SMSG_GUILD_BANK_LIST, 500);
-    data << uint64_t(m_bankMoney);
-    data << uint8_t(tabId);
-    size_t rempos = data.wpos();
-    data << uint32_t(0);
-    data << uint8_t(sendAllSlots);
-
-    if (!tabId && sendAllSlots)
+    // the content update of the server expansion: whole tab up to wotlk, bit packed from cata on
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        data << uint8_t(_getPurchasedTabsSize());                  // Number of tabs
-        for (uint8_t i = 0; i < _getPurchasedTabsSize(); ++i)
+        const bool withTabInfo = !tabId && sendAllSlots;
+        const auto tab = getBankTab(tabId);
+
+        std::vector<GuildBankListTabInfo> tabInfo;
+        if (withTabInfo)
         {
-            data << _guildBankTabsStore[i]->getName();
-            data << _guildBankTabsStore[i]->getIcon();
+            tabInfo.reserve(_getPurchasedTabsSize());
+            for (uint8_t i = 0; i < _getPurchasedTabsSize(); ++i)
+                tabInfo.push_back({ _guildBankTabsStore[i]->getName(), _guildBankTabsStore[i]->getIcon() });
         }
+
+        SmsgGuildBankList managedPacket(m_bankMoney, tabId, 0, sendAllSlots, withTabInfo, 21, tab, slots, tabInfo, {});
+
+        for (auto itr = _guildMembersStore.begin(); itr != _guildMembersStore.end(); ++itr)
+        {
+            if (!memberHasTabRights(itr->second->getGUID(), tabId, GB_RIGHT_VIEW_TAB))
+                continue;
+
+            Player* player = sObjectMgr.getPlayer(itr->second->getName().c_str(), true);
+            if (!player)
+                continue;
+
+            managedPacket.remainingSlots = static_cast<uint32_t>(getRankBankTabSlotsPerDay(itr->second->getRankId(), tabId));
+            player->getSession()->sendManagedPacket(managedPacket);
+        }
+        return;
     }
 
-    const auto tab = getBankTab(tabId);
-    if (!tab)
-        data << uint8_t(0);
-    else if (sendAllSlots)
-        tab->writeInfoPacket(data);
-    else if (!slots.empty())
+    if (WoW::isServerExpansion(WoW::Expansion::_Cata))
     {
-        data << uint8_t(slots.size());
-        for (auto itr = slots.begin(); itr != slots.end(); ++itr)
-            tab->writeSlotPacket(data, *itr, false);
+        if (GuildBankTab const* guildBankTab = getBankTab(tabId))
+        {
+            std::vector<GuildBankListItemSlot> items;
+
+            if (sendAllSlots)
+            {
+                items.reserve(MAX_GUILD_BANK_SLOTS);
+                for (uint8_t slotId = 0; slotId < MAX_GUILD_BANK_SLOTS; ++slotId)
+                {
+                    if (const auto tab = getBankTab(tabId))
+                    {
+                        Item* tabItem = tab->getItem(slotId);
+
+                        GuildBankListItemSlot item;
+                        item.slotId = slotId;
+                        item.entry = tabItem ? tabItem->getEntry() : 0;
+                        item.stackCount = tabItem ? tabItem->getStackCount() : 0;
+                        item.randomPropertiesId = tabItem ? tabItem->getRandomPropertiesId() : 0;
+                        item.propertySeed = tabItem ? tabItem->getPropertySeed() : 0;
+
+                        if (tabItem)
+                        {
+                            for (uint32_t enchSlot = 0; enchSlot < MAX_ENCHANTMENT_SLOT; ++enchSlot)
+                            {
+                                if (uint32_t enchantId = tabItem->getEnchantmentId(static_cast<uint8_t>(EnchantmentSlot(enchSlot))))
+                                    item.enchants.emplace_back(enchantId, enchSlot);
+                            }
+                        }
+
+                        items.push_back(std::move(item));
+                    }
+                }
+            }
+            else
+            {
+                items.reserve(slots.size());
+                for (auto itr = slots.begin(); itr != slots.end(); ++itr)
+                {
+                    Item* tabItem = guildBankTab->getItem(*itr);
+
+                    GuildBankListItemSlot item;
+                    item.slotId = *itr;
+                    item.entry = tabItem ? tabItem->getEntry() : 0;
+                    item.stackCount = tabItem ? tabItem->getStackCount() : 0;
+                    item.randomPropertiesId = tabItem ? tabItem->getRandomPropertiesId() : 0;
+                    item.propertySeed = tabItem ? tabItem->getPropertySeed() : 0;
+
+                    if (tabItem)
+                    {
+                        for (uint32_t enchSlot = 0; enchSlot < MAX_ENCHANTMENT_SLOT; ++enchSlot)
+                        {
+                            if (uint32_t enchantId = tabItem->getEnchantmentId(static_cast<uint8_t>(EnchantmentSlot(enchSlot))))
+                                item.enchants.emplace_back(enchantId, enchSlot);
+                        }
+                    }
+
+                    items.push_back(std::move(item));
+                }
+            }
+
+            SmsgGuildBankList managedPacket(m_bankMoney, tabId, 0, sendAllSlots, false, 22, nullptr, {}, {}, items);
+
+            for (GuildMembersStore::const_iterator itr = _guildMembersStore.begin(); itr != _guildMembersStore.end(); ++itr)
+            {
+                if (memberHasTabRights(itr->second->getGUID(), tabId, GB_RIGHT_VIEW_TAB))
+                {
+                    if (Player* player = itr->second->getPlayerByGuid(itr->second->getGUID()))
+                    {
+                        managedPacket.remainingSlots = static_cast<uint32_t>(getMemberRemainingSlots(itr->second.get(), tabId));
+                        player->getSession()->sendManagedPacket(managedPacket);
+                    }
+                }
+            }
+
+            sLogger.debugOpcode("SMSG_GUILD_BANK_LIST");
+        }
+        return;
     }
-    else
-        data << uint8_t(0);
 
-    for (auto itr = _guildMembersStore.begin(); itr != _guildMembersStore.end(); ++itr)
-    {
-        if (!memberHasTabRights(itr->second->getGUID(), tabId, GB_RIGHT_VIEW_TAB))
-            continue;
-
-        Player* player = sObjectMgr.getPlayer(itr->second->getName().c_str(), true);
-        if (!player)
-            continue;
-
-        uint32_t numSlots = getRankBankTabSlotsPerDay(itr->second->getRankId(), tabId);
-        data.put<uint32_t>(rempos, numSlots);
-        player->getSession()->SendPacket(&data);
-    }
-#else
     if (GuildBankTab const* guildBankTab = getBankTab(tabId))
     {
-        ByteBuffer tabData;
-        WorldPacket data(SMSG_GUILD_BANK_LIST, 1200);
-        data.writeBit(0);
-
-        if (sendAllSlots)
-            data.writeBits(MAX_GUILD_BANK_SLOTS, 20);
-        else
-            data.writeBits(slots.size(), 20);
-
-        data.writeBits(0, 22);
+        std::vector<GuildBankListItemSlot> items;
 
         if (sendAllSlots)
         {
+            items.reserve(MAX_GUILD_BANK_SLOTS);
             for (uint8_t slotId = 0; slotId < MAX_GUILD_BANK_SLOTS; ++slotId)
             {
                 if (const auto tab = getBankTab(tabId))
                 {
                     Item* tabItem = tab->getItem(slotId);
 
-                    data.writeBit(0);
+                    GuildBankListItemSlot item;
+                    item.slotId = slotId;
+                    item.entry = tabItem ? tabItem->getEntry() : 0;
+                    item.spellCharges = tabItem ? static_cast<uint32_t>(abs(tabItem->getSpellCharges(0))) : 0;
+                    item.stackCount = tabItem ? tabItem->getStackCount() : 0;
+                    item.randomPropertiesId = tabItem ? tabItem->getRandomPropertiesId() : 0;
+                    item.propertySeed = tabItem ? tabItem->getPropertySeed() : 0;
 
-                    uint32_t enchantCount = 0;
                     if (tabItem)
                     {
                         for (uint32_t enchSlot = 0; enchSlot < MAX_ENCHANTMENT_SLOT; ++enchSlot)
                         {
                             if (uint32_t enchantId = tabItem->getEnchantmentId(static_cast<uint8_t>(EnchantmentSlot(enchSlot))))
-                            {
-                                tabData << uint32_t(enchantId);
-                                tabData << uint32_t(enchSlot);
-                                ++enchantCount;
-                            }
+                                item.enchants.emplace_back(enchantId, enchSlot);
                         }
                     }
 
-                    data.writeBits(enchantCount, 23);
-
-                    tabData << uint32_t(0);
-                    tabData << uint32_t(0);
-                    tabData << uint32_t(0);
-                    tabData << uint32_t(tabItem ? tabItem->getStackCount() : 0);
-                    tabData << uint32_t(slotId);
-                    tabData << uint32_t(0);
-                    tabData << uint32_t(tabItem ? tabItem->getEntry() : 0);
-                    tabData << uint32_t(tabItem ? tabItem->getRandomPropertiesId() : 0);
-                    tabData << uint32_t(tabItem ? 0 : 0); // @todo add Spell Charges
-                    tabData << uint32_t(tabItem ? tabItem->getPropertySeed() : 0);
+                    items.push_back(std::move(item));
                 }
             }
         }
         else
         {
+            items.reserve(slots.size());
             for (auto itr = slots.begin(); itr != slots.end(); ++itr)
             {
-                data.writeBit(0);
-
                 Item* tabItem = guildBankTab->getItem(*itr);
-                uint32_t enchantCount = 0;
+
+                GuildBankListItemSlot item;
+                item.slotId = *itr;
+                item.entry = tabItem ? tabItem->getEntry() : 0;
+                item.spellCharges = tabItem ? static_cast<uint32_t>(abs(tabItem->getSpellCharges(0))) : 0;
+                item.stackCount = tabItem ? tabItem->getStackCount() : 0;
+                item.randomPropertiesId = tabItem ? tabItem->getRandomPropertiesId() : 0;
+                item.propertySeed = tabItem ? tabItem->getPropertySeed() : 0;
+
                 if (tabItem)
                 {
                     for (uint32_t enchSlot = 0; enchSlot < MAX_ENCHANTMENT_SLOT; ++enchSlot)
                     {
                         if (uint32_t enchantId = tabItem->getEnchantmentId(static_cast<uint8_t>(EnchantmentSlot(enchSlot))))
-                        {
-                            tabData << uint32_t(enchantId);
-                            tabData << uint32_t(enchSlot);
-                            ++enchantCount;
-                        }
+                            item.enchants.emplace_back(enchantId, enchSlot);
                     }
                 }
 
-                data.writeBits(enchantCount, 23);
-
-                tabData << uint32_t(0);
-                tabData << uint32_t(0);
-                tabData << uint32_t(0);
-                tabData << uint32_t(tabItem ? tabItem->getStackCount() : 0);
-                tabData << uint32_t(*itr);
-                tabData << uint32_t(0);
-                tabData << uint32_t(tabItem ? tabItem->getEntry() : 0);
-                tabData << uint32_t(tabItem ? tabItem->getRandomPropertiesId() : 0);
-                tabData << uint32_t(tabItem ? 0 : 0); // @todo add Spell Charges
-                tabData << uint32_t(tabItem ? tabItem->getPropertySeed() : 0);
+                items.push_back(std::move(item));
             }
         }
 
-        data.flushBits();
-
-        data << uint64_t(m_bankMoney);
-        if (tabData.size())
-        {
-            data.append(tabData);
-        }
-
-        data << uint32_t(tabId);
-
-        size_t rempos = data.wpos();
-        data << uint32_t(0);
+        SmsgGuildBankList managedPacket(m_bankMoney, tabId, 0, sendAllSlots, false, 21, nullptr, {}, {}, items);
 
         for (GuildMembersStore::const_iterator itr = _guildMembersStore.begin(); itr != _guildMembersStore.end(); ++itr)
         {
@@ -2565,15 +2439,14 @@ void Guild::_sendBankContentUpdate(uint8_t tabId, SlotIds slots, bool sendAllSlo
             {
                 if (Player* player = itr->second->getPlayerByGuid(itr->second->getGUID()))
                 {
-                    data.put<uint32_t>(rempos, uint32_t(getMemberRemainingSlots(itr->second.get(), tabId)));
-                    player->getSession()->SendPacket(&data);
+                    managedPacket.remainingSlots = static_cast<uint32_t>(getMemberRemainingSlots(itr->second.get(), tabId));
+                    player->getSession()->sendManagedPacket(managedPacket);
                 }
             }
         }
 
-        sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "SMSG_GUILD_BANK_LIST");
+        sLogger.debugOpcode("SMSG_GUILD_BANK_LIST");
     }
-#endif
 }
 
 Guild::GuildMember::GuildMember(uint32_t guildId, uint64_t guid, uint8_t rankId) : mGuildId(guildId), mGuid(guid), mZoneId(0), mLevel(0), mClass(0),
@@ -2607,13 +2480,13 @@ bool Guild::GuildMember::checkStats() const
 {
     if (mLevel < 1)
     {
-        sLogger.failure("Player (GUID: {}) has a broken data in field `characters`.`level`, deleting him from guild!", WoWGuid::getGuidLowPartFromUInt64(mGuid));
+        sLogger.failure("Player (GUID: {}) has a broken data in field `characters`.`level`, deleting him from guild!", WoWGuid::getLowGuidFromRaw(mGuid));
         return false;
     }
 
     if (mClass < 1 || mClass >= 12)
     {
-        sLogger.failure("Player (GUID: {}) has a broken data in field `characters`.`class`, deleting him from guild!", WoWGuid::getGuidLowPartFromUInt64(mGuid));
+        sLogger.failure("Player (GUID: {}) has a broken data in field `characters`.`class`, deleting him from guild!", WoWGuid::getLowGuidFromRaw(mGuid));
         return false;
     }
 
@@ -2627,7 +2500,7 @@ void Guild::GuildMember::setPublicNote(std::string const& publicNote)
 
     mPublicNote = publicNote;
 
-    CharacterDatabase.Execute("UPDATE guild_members SET publicNote = '%s' WHERE playerid = %u", publicNote.c_str(), WoWGuid::getGuidLowPartFromUInt64(mGuid));
+    CharacterDatabase.execute("UPDATE guild_members SET publicNote = '%s' WHERE playerid = %u", publicNote.c_str(), WoWGuid::getLowGuidFromRaw(mGuid));
 }
 
 void Guild::GuildMember::setOfficerNote(std::string const& officerNote)
@@ -2637,7 +2510,7 @@ void Guild::GuildMember::setOfficerNote(std::string const& officerNote)
 
     mOfficerNote = officerNote;
 
-    CharacterDatabase.Execute("UPDATE guild_members SET officerNote = '%s' WHERE playerid = %u", officerNote.c_str(), WoWGuid::getGuidLowPartFromUInt64(mGuid));
+    CharacterDatabase.execute("UPDATE guild_members SET officerNote = '%s' WHERE playerid = %u", officerNote.c_str(), WoWGuid::getLowGuidFromRaw(mGuid));
 }
 
 void Guild::GuildMember::setZoneId(uint32_t id)
@@ -2695,8 +2568,8 @@ bool Guild::GuildMember::loadGuildMembersFromDB(Field* fields, Field* fields2)
 
     if (!mZoneId)
     {
-        sLogger.failure("Player (GUID: {}) has broken zone-data", WoWGuid::getGuidLowPartFromUInt64(mGuid));
-        mZoneId = sObjectMgr.getPlayer(WoWGuid::getGuidLowPartFromUInt64(mGuid))->getZoneId();
+        sLogger.failure("Player (GUID: {}) has broken zone-data", WoWGuid::getLowGuidFromRaw(mGuid));
+        mZoneId = sObjectMgr.getPlayer(WoWGuid::getLowGuidFromRaw(mGuid))->getZoneId();
     }
 
     resetFlags();
@@ -2706,8 +2579,8 @@ bool Guild::GuildMember::loadGuildMembersFromDB(Field* fields, Field* fields2)
 
 void Guild::GuildMember::saveGuildMembersToDB(bool /*_delete*/) const
 {
-    CharacterDatabase.Execute("REPLACE INTO guild_members VALUES (%u, %u, %u, '%s', '%s')",
-        mGuildId, WoWGuid::getGuidLowPartFromUInt64(mGuid), static_cast<uint32_t>(mRankId), mPublicNote.c_str(), mOfficerNote.c_str());
+    CharacterDatabase.execute("REPLACE INTO guild_members VALUES (%u, %u, %u, '%s', '%s')",
+        mGuildId, WoWGuid::getLowGuidFromRaw(mGuid), static_cast<uint32_t>(mRankId), mPublicNote.c_str(), mOfficerNote.c_str());
 }
 
 uint64_t Guild::GuildMember::getGUID() const
@@ -2804,10 +2677,10 @@ void Guild::GuildMember::changeRank(uint8_t newRank)
 {
     mRankId = newRank;
 
-    if (Player* player = sObjectMgr.getPlayer(WoWGuid::getGuidLowPartFromUInt64(mGuid)))
+    if (Player* player = sObjectMgr.getPlayer(WoWGuid::getLowGuidFromRaw(mGuid)))
         player->setGuildRank(newRank);
 
-    CharacterDatabase.Execute("UPDATE guild_members SET guildRank = '%u' WHERE playerid = %u", static_cast<uint32_t>(newRank), WoWGuid::getGuidLowPartFromUInt64(mGuid));
+    CharacterDatabase.execute("UPDATE guild_members SET guildRank = '%u' WHERE playerid = %u", static_cast<uint32_t>(newRank), WoWGuid::getLowGuidFromRaw(mGuid));
 }
 
 void Guild::GuildMember::updateLogoutTime()
@@ -2834,8 +2707,8 @@ void Guild::GuildMember::updateBankWithdrawValue(uint8_t tabId, uint32_t amount)
 {
     mBankWithdraw[tabId] += amount;
 
-    CharacterDatabase.Execute("REPLACE INTO guild_members_withdraw VALUES('%u', '%u', '%u', '%u', '%u', '%u', '%u', '%u', '%u', '%u')",
-        WoWGuid::getGuidLowPartFromUInt64(mGuid),
+    CharacterDatabase.execute("REPLACE INTO guild_members_withdraw VALUES('%u', '%u', '%u', '%u', '%u', '%u', '%u', '%u', '%u', '%u')",
+        WoWGuid::getLowGuidFromRaw(mGuid),
         mBankWithdraw[0], mBankWithdraw[1], mBankWithdraw[2], mBankWithdraw[3], mBankWithdraw[4],
         mBankWithdraw[5], mBankWithdraw[6], 0, 0);
 }
@@ -2862,5 +2735,5 @@ int32_t Guild::GuildMember::getBankWithdrawValue(uint8_t tabId) const
 
 Player* Guild::GuildMember::getPlayerByGuid(uint64_t m_guid)
 {
-    return sObjectMgr.getPlayer(WoWGuid::getGuidLowPartFromUInt64(m_guid));
+    return sObjectMgr.getPlayer(WoWGuid::getLowGuidFromRaw(m_guid));
 }

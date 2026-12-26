@@ -1,12 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "LuaGlobalFunctions.hpp"
+#include "Server/ClientProtocol.hpp"
+#include "Map/Management/SpawnManager.hpp"
 
-#include "Common.hpp"
-#include "git_version.hpp"
+#include "BuildInfo.hpp"
 #include "LUAEngine.hpp"
 #include "LuaGlobal.hpp"
 #include "LuaMacros.h"
@@ -59,12 +60,13 @@ int LuaGlobalFunctions::PerformIngameSpawn(lua_State* L)
                 return 0;
 
             //int32_t instanceid = static_cast<int32_t>(luaL_optinteger(L, 13, mapMgr->GetInstanceID()));
-            Creature* pCreature = mapMgr->createCreature(entry);
-            pCreature->Load(p, x, y, z, o);
+            Creature* pCreature = mapMgr->getSpawnManager().createCreature(entry, LocationVector(x, y, z, o));
+            if (!pCreature)
+                return 0;
             pCreature->setFaction(faction);
-            pCreature->setVirtualItemSlotId(MELEE, equip1);
-            pCreature->setVirtualItemSlotId(OFFHAND, equip2);
-            pCreature->setVirtualItemSlotId(RANGED, equip3);
+            pCreature->setVirtualItemSlotOrDisplayId(MELEE, equip1);
+            pCreature->setVirtualItemSlotOrDisplayId(OFFHAND, equip2);
+            pCreature->setVirtualItemSlotOrDisplayId(RANGED, equip3);
             pCreature->setPhase(PHASE_SET, 1);
             pCreature->m_noRespawn = true;
             pCreature->AddToWorld(mapMgr);
@@ -84,8 +86,9 @@ int LuaGlobalFunctions::PerformIngameSpawn(lua_State* L)
             if (!mapMgr)
                 return 0;
 
-            GameObject* go = mapMgr->createGameObject(entry);
-            go->create(entry, mapMgr, 0, LocationVector(x, y, z, o), QuaternionData(), GO_STATE_CLOSED);
+            GameObject* go = mapMgr->getSpawnManager().createGameObject(entry, LocationVector(x, y, z, o));
+            if (!go)
+                return 0;
             go->Phase(PHASE_SET, 1);
             go->setScale(((float)faction) / 100.0f);
 
@@ -127,7 +130,7 @@ int LuaGlobalFunctions::GetPlayer(lua_State* L)
     return 1;
 }
 
-int LuaGlobalFunctions::GetLUAEngine(lua_State* L)  //also mapped to GetLuaEngine()
+int LuaGlobalFunctions::GetLUAEngine(lua_State* L) //also mapped to GetLuaEngine()
 {
     lua_pushstring(L, ENGINE_NAME);
     return 1;
@@ -141,55 +144,61 @@ int LuaGlobalFunctions::logcol(lua_State* L)
 
 int LuaGlobalFunctions::WorldDBQuery(lua_State* L)
 {
-    // TODO: possibly needs rewrite of LuaEngine to handle unique_ptr<T> -Appled
-
-    /*const char* qStr = luaL_checkstring(L, 1);
-    //uint32_t fID = static_cast<uint32_t>(luaL_optinteger(L, 2, 0)); //column
-    //uint32_t rID = static_cast<uint32_t>(luaL_optinteger(L, 3, 0)); //row
-    if (!qStr)
+    const char* qStr = luaL_checkstring(L, 1);
+    if (qStr == nullptr)
         return 0;
-    auto result = WorldDatabase.Query(qStr);
+
+    auto result = WorldDatabase.query(qStr);
+    if (result == nullptr)
+        return 0;
+
     lua_settop(L, 0);
-    PUSH_SQLRESULT(L, result);*/
+    PUSH_SQLRESULT(L, std::move(result));
     return 1;
 }
 
 int LuaGlobalFunctions::CharDBQuery(lua_State* L)
 {
-    // TODO: possibly needs rewrite of LuaEngine to handle unique_ptr<T> -Appled
-
-    /*const char* qStr = luaL_checkstring(L, 1);
-    //uint32_t fID = static_cast<uint32_t>(luaL_optinteger(L, 2, 0)); //column
-    //uint32_t rID = static_cast<uint32_t>(luaL_optinteger(L, 3, 0)); //row
-    if (!qStr)
+    const char* qStr = luaL_checkstring(L, 1);
+    if (qStr == nullptr)
         return 0;
-    auto result = CharacterDatabase.Query(qStr);
+
+    auto result = CharacterDatabase.query(qStr);
+    if (result == nullptr)
+        return 0;
+
     lua_settop(L, 0);
-    PUSH_SQLRESULT(L, result);*/
+    PUSH_SQLRESULT(L, std::move(result));
     return 1;
 }
 
 int LuaGlobalFunctions::WorldDBQueryTable(lua_State* L)
 {
-    // TODO: possibly needs rewrite of LuaEngine to handle unique_ptr<T> -Appled
+    const char* qStr = luaL_checkstring(L, 1);
+    if (qStr == nullptr)
+        return 0;
 
-    /*const char* qStr = luaL_checkstring(L, 1);
+    auto result = WorldDatabase.query(qStr);
+    if (result == nullptr)
+        return 0;
+
     lua_newtable(L);
-    if (!qStr) return 0;
-    auto result = WorldDatabase.Query(qStr);
-    PUSH_SQLRESULT(L, result);*/
+    PUSH_SQLRESULT(L, std::move(result));
     return 1;
 }
 
 int LuaGlobalFunctions::CharDBQueryTable(lua_State* L)
 {
-    // TODO: possibly needs rewrite of LuaEngine to handle unique_ptr<T> -Appled
+    const char* qStr = luaL_checkstring(L, 1);
+    if (qStr == nullptr)
+        return 0;
 
-    /*const char* qStr = luaL_checkstring(L, 1);
+    auto result = CharacterDatabase.query(qStr);
+    if (result == nullptr)
+        return 0;
+
     lua_newtable(L);
-    if (!qStr) return 0;
-    auto result = CharacterDatabase.Query(qStr);
-    PUSH_SQLRESULT(L, result);*/
+    PUSH_SQLRESULT(L, std::move(result));
     return 1;
 }
 
@@ -211,7 +220,7 @@ int LuaGlobalFunctions::SendWorldMessage(lua_State* L)
     return 0;
 }
 
-int LuaGlobalFunctions::ReloadTable(lua_State* L)
+int LuaGlobalFunctions::ReloadTable(lua_State* /*L*/)
 {
     //const char* TableName = luaL_checkstring(L, 1);
     //if (AscEmu::Util::Strings::isEqual(TableName, "spell_disable"))
@@ -283,13 +292,13 @@ int LuaGlobalFunctions::Rehash(lua_State* /*L*/)
 
 int LuaGlobalFunctions::GetClientVersion(lua_State* L)
 {
-    lua_pushinteger(L, VERSION_STRING);
+    lua_pushinteger(L, WoW::getDBDataBuildExpansion(WoW::getServerExpansion()));
     return 1;
 }
 
 int LuaGlobalFunctions::GetAERevision(lua_State* L)
 {
-    lua_pushstring(L, AE_BUILD_HASH);
+    lua_pushstring(L, BuildInfo::hash.c_str());
     return 1;
 }
 
@@ -571,7 +580,7 @@ int LuaGlobalFunctions::HasTimedEventInTable(lua_State* L)
 }
 int LuaGlobalFunctions::GetPlatform(lua_State* L)
 {
-    lua_pushliteral(L, AE_PLATFORM);
+    lua_pushstring(L, BuildInfo::platform.c_str());
     return 1;
 }
 int LuaGlobalFunctions::NumberToGUID(lua_State* L)
@@ -644,7 +653,7 @@ int LuaGlobalFunctions::GetInstanceCreature(lua_State* L)
     {
         WoWGuid wowGuid;
         wowGuid.init(guid);
-        pCreature = pInstance->getCreature(wowGuid.getGuidLowPart());
+        pCreature = pInstance->getCreature(wowGuid);
     }
     else
         pCreature = pInstance->getSqlIdCreature(spawnId);

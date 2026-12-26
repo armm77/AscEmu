@@ -1,12 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include <sstream>
 
-#include "Common.hpp"
-#include "git_version.hpp"
+#include "BuildInfo.hpp"
+#include "Server/PacketBroadcast.hpp"
 #include "Chat/ChatDefines.hpp"
 #include "Chat/ChatCommandHandler.hpp"
 #include "Chat/CommandTableStorage.hpp"
@@ -17,15 +17,17 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/World.h"
 #include "Server/WorldSession.h"
 #include "Server/WorldSessionLog.hpp"
-#include "Server/WorldSocket.h"
+#include "Server/WorldSocket.hpp"
 #include "Server/Packets/SmsgServerMessage.h"
 #include "Server/Script/ScriptMgr.hpp"
 #include "Storage/MySQLDataStore.hpp"
-#include "Threading/LegacyThreading.h"
 #include "Utilities/Util.hpp"
+#include "Threading/ThreadPool.hpp"
 
 #include <openssl/opensslv.h>
 #include <openssl/crypto.h>
+
+using namespace AscEmu::Packets;
 
 //.server info
 bool ChatCommandHandler::HandleServerInfoCommand(const char* /*args*/, WorldSession* m_session)
@@ -55,20 +57,21 @@ bool ChatCommandHandler::HandleServerInfoCommand(const char* /*args*/, WorldSess
 
     uint32_t active_sessions = uint32_t(sWorld.getSessionCount());
 
-    greenSystemMessage(m_session, "Info: |r{}AscEmu {}/{}-{}-{} {}(www.ascemu.org)", MSG_COLOR_WHITE, AE_BUILD_HASH, CONFIG, AE_PLATFORM, AE_ARCHITECTURE, MSG_COLOR_LIGHTBLUE);
+    greenSystemMessage(m_session, "Info: |r{}AscEmu {}/{}-{}-{} {}(www.ascemu.org)", MSG_COLOR_WHITE,
+        BuildInfo::hash, BuildInfo::config, BuildInfo::platform, BuildInfo::architecture, MSG_COLOR_LIGHTBLUE);
     greenSystemMessage(m_session, "Using {}/Library {}", OPENSSL_VERSION_TEXT, SSLeay_version(SSLEAY_VERSION));
     greenSystemMessage(m_session, "Uptime: |r{}", sWorld.getWorldUptimeString().c_str());
-    greenSystemMessage(m_session, "Active Branch: |r{}", AE_BUILD_BRANCH);
+    greenSystemMessage(m_session, "Active Branch: |r{}", BuildInfo::branch);
     greenSystemMessage(m_session, "Active Sessions: |r{}", active_sessions);
     greenSystemMessage(m_session, "Current GMs: |r{} GMs", online_gm);
     greenSystemMessage(m_session, "Current Players: |r{} ({} Peak)", online_gm > 0 ? (online_count - online_gm) : online_count, sWorld.getPeakSessionCount());
-    greenSystemMessage(m_session, "Active Thread Count: |r{}", ThreadPool.GetActiveThreadCount());
-    greenSystemMessage(m_session, "Free Thread Count: |r{}", ThreadPool.GetFreeThreadCount());
+    greenSystemMessage(m_session, "Active Thread Count: |r{}", sMaster().getThreadPool().activeWorkerCount());
+    greenSystemMessage(m_session, "Queued Thread Count: |r{}", sMaster().getThreadPool().queuedTaskCount());
     greenSystemMessage(m_session, "Average Latency: |r{}ms", online_count > 0 ? (latency_avg / online_count) : latency_avg);
     greenSystemMessage(m_session, "CPU Usage: {}%", sWorld.getCPUUsage());
     greenSystemMessage(m_session, "RAM Usage: {} MB", sWorld.getRAMUsage());
-    greenSystemMessage(m_session, "SQL Query Cache Size (World): |r{} queries delayed", WorldDatabase.GetQueueSize());
-    greenSystemMessage(m_session, "SQL Query Cache Size (Character): |r{} queries delayed", CharacterDatabase.GetQueueSize());
+    greenSystemMessage(m_session, "SQL Query Cache Size (World): |r{} queries delayed", WorldDatabase.getQueuedTaskCount());
+    greenSystemMessage(m_session, "SQL Query Cache Size (Character): |r{} queries delayed", CharacterDatabase.getQueuedTaskCount());
     greenSystemMessage(m_session, "Socket Count: |r{}", sSocketMgr.GetSocketCount());
 
     return true;
@@ -151,7 +154,7 @@ bool ChatCommandHandler::HandleServerSaveAllCommand(const char* /*args*/, WorldS
 
     sWorld.sendMessageToOnlineGms(teamAnnounce.str());
 
-    sGMLog.writefromsession(m_session, "saved all online players");
+    sGMLog.writefromsession(m_session, "Saved all online players.");
 
     return true;
 }
@@ -166,43 +169,38 @@ bool ChatCommandHandler::HandleServerSetMotdCommand(const char* args, WorldSessi
         return true;
     }
 
-    greenSystemMessage(m_session, "Motd has been set to: {}", args);
-    sGMLog.writefromsession(m_session, "Set MOTD to %s", args);
+    greenSystemMessage(m_session, "Motd has been set to: {}.", args);
+    sGMLog.writefromsession(m_session, "Set MOTD to {}.", args);
     worldConfig.setMessageOfTheDay(args);
 
     return true;
 }
 
 //.server shutdown
-bool ChatCommandHandler::HandleServerShutdownCommand(const char* args, WorldSession* m_session)
+bool ChatCommandHandler::handleServerShutdownCommand(std::string_view args, WorldSession* m_session)
 {
-    uint32_t shutdowntime;
-    if (!args)
-        shutdowntime = 30;
-    else
-        shutdowntime = std::stoul(args);
+    uint32_t shutdowntime = 30;
+
+    if (!args.empty())
+        shutdowntime = static_cast<uint32_t>(std::stoul(std::string(args)));
 
     if (shutdowntime < 30)
         shutdowntime = 30;
 
-    std::stringstream teamAnnounce;
-    teamAnnounce << MSG_COLOR_RED << "[Team]" << MSG_COLOR_GREEN << " |Hplayer:" << m_session->GetPlayer()->getName().c_str();
-    teamAnnounce << "|h[" << m_session->GetPlayer()->getName().c_str() << "]|h:" << MSG_COLOR_YELLOW << " initiated server shutdown timer " << shutdowntime << " sec";
+    const auto& playerName = m_session->GetPlayer()->getName();
 
-    sWorld.sendMessageToOnlineGms(teamAnnounce.str());
+    const auto teamAnnounce = fmt::format("{}[Team]{} |Hplayer:{}|h[{}]|h:{} initiated server shutdown timer {} sec.",
+        MSG_COLOR_RED, MSG_COLOR_GREEN, playerName, playerName, MSG_COLOR_YELLOW, shutdowntime);
 
-    sGMLog.writefromsession(m_session, "initiated server shutdown timer %u sec", shutdowntime);
+    sWorld.sendMessageToOnlineGms(teamAnnounce);
 
-    std::stringstream worldAnnounce;
-    worldAnnounce << "Server is shutting down in " << shutdowntime << " seconds.";
+    sGMLog.writefromsession(m_session, "Initiated server shutdown timer {} sec...", shutdowntime);
+    const auto worldAnnounce = fmt::format("Server is shutting down in {} seconds.", shutdowntime);
 
-    sWorld.sendMessageToAll(worldAnnounce.str());
-    sWorld.sendAreaTriggerMessage(worldAnnounce.str());
+    sWorld.sendMessageToAll(worldAnnounce);
+    sWorld.sendAreaTriggerMessage(worldAnnounce);
 
-    shutdowntime *= 1000;
-    sMaster.m_ShutdownTimer = shutdowntime;
-    sMaster.m_ShutdownEvent = true;
-    sMaster.m_restartEvent = false;
+    sMaster().triggerShutdown(shutdowntime * 1000, false);
 
     return true;
 }
@@ -210,14 +208,14 @@ bool ChatCommandHandler::HandleServerShutdownCommand(const char* args, WorldSess
 //.server cancelshutdown
 bool ChatCommandHandler::HandleServerCancelShutdownCommand(const char* /*args*/, WorldSession* m_session)
 {
-    if (!sMaster.m_ShutdownEvent)
+    if (!sMaster().isShutdownActive())
     {
         redSystemMessage(m_session, "There is no Shutdown/Restart to cancel!");
         return true;
     }
 
     std::stringstream teamAnnounce;
-    if (sMaster.m_restartEvent)
+    if (sMaster().isRestartActive())
     {
         teamAnnounce << MSG_COLOR_RED << "[Team]" << MSG_COLOR_GREEN << " |Hplayer:" << m_session->GetPlayer()->getName().c_str();
         teamAnnounce << "|h[" << m_session->GetPlayer()->getName().c_str() << "]|h:" << MSG_COLOR_YELLOW << " canceled server restart!";
@@ -227,48 +225,43 @@ bool ChatCommandHandler::HandleServerCancelShutdownCommand(const char* /*args*/,
         teamAnnounce << MSG_COLOR_RED << "[Team]" << MSG_COLOR_GREEN << " |Hplayer:" << m_session->GetPlayer()->getName().c_str();
         teamAnnounce << "|h[" << m_session->GetPlayer()->getName().c_str() << "]|h:" << MSG_COLOR_YELLOW << " canceled server shutdown!";
     }
-    
+
     sWorld.sendMessageToOnlineGms(teamAnnounce.str());
-    sGMLog.writefromsession(m_session, "canceled server shutdown");
+    sGMLog.writefromsession(m_session, "Canceled server shutdown.");
 
-    sWorld.sendGlobalMessage(AscEmu::Packets::SmsgServerMessage(sMaster.m_restartEvent ? SERVER_MSG_RESTART_CANCELLED : SERVER_MSG_SHUTDOWN_CANCELLED).serialise().get());
+    SmsgServerMessage packet(sMaster().isRestartActive() ? SERVER_MSG_RESTART_CANCELLED : SERVER_MSG_SHUTDOWN_CANCELLED);
+    PacketBroadcast::sendFromWorld(sWorld, packet);
 
-    sMaster.m_ShutdownTimer = 5000;
-    sMaster.m_ShutdownEvent = false;
-    sMaster.m_restartEvent = false;
+    sMaster().cancelShutdown();
 
     return true;
 }
 
 //.server restart
-bool ChatCommandHandler::HandleServerRestartCommand(const char* args, WorldSession* m_session)
+bool ChatCommandHandler::handleServerRestartCommand(std::string_view args, WorldSession* m_session)
 {
-    uint32_t shutdowntime;
-    if (!args)
-        shutdowntime = 30;
-    else
-        shutdowntime = std::stoul(args);
+    uint32_t shutdowntime = 30;
+
+    if (!args.empty())
+        shutdowntime = static_cast<uint32_t>(std::stoul(std::string(args)));
 
     if (shutdowntime < 30)
         shutdowntime = 30;
 
-    std::stringstream teamAnnounce;
-    teamAnnounce << MSG_COLOR_RED << "[Team]" << MSG_COLOR_GREEN << " |Hplayer:" << m_session->GetPlayer()->getName().c_str() << "|h[" << m_session->GetPlayer()->getName().c_str();
-    teamAnnounce << "]|h:" << MSG_COLOR_YELLOW << " initiated server restart timer " << shutdowntime << " sec";
+    const auto& playerName = m_session->GetPlayer()->getName();
 
-    sWorld.sendMessageToOnlineGms(teamAnnounce.str());
-    sGMLog.writefromsession(m_session, "initiated server restart timer %u sec", shutdowntime);
+    const auto teamAnnounce = fmt::format("{}[Team]{} |Hplayer:{}|h[{}]|h:{} initiated server restart timer {} sec...", 
+        MSG_COLOR_RED, MSG_COLOR_GREEN, playerName, playerName, MSG_COLOR_YELLOW, shutdowntime);
 
-    std::stringstream worldAnnounce;
-    worldAnnounce << "Server is restarting in " << shutdowntime << " seconds.";
+    sWorld.sendMessageToOnlineGms(teamAnnounce);
 
-    sWorld.sendMessageToAll(worldAnnounce.str());
-    sWorld.sendAreaTriggerMessage(worldAnnounce.str());
+    sGMLog.writefromsession(m_session, "Initiated server restart timer {} sec...", shutdowntime);
+    const auto worldAnnounce = fmt::format("Server is restarting in {} seconds.", shutdowntime);
 
-    shutdowntime *= 1000;
-    sMaster.m_ShutdownTimer = shutdowntime;
-    sMaster.m_ShutdownEvent = true;
-    sMaster.m_restartEvent = true;
+    sWorld.sendMessageToAll(worldAnnounce);
+    sWorld.sendAreaTriggerMessage(worldAnnounce);
+
+    sMaster().triggerShutdown(shutdowntime * 1000, true);
 
     return true;
 }

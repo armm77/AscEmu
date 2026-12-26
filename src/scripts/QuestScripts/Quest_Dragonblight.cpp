@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2008-2015 Sun++ Team <http://www.sunplusplus.info>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
@@ -63,11 +63,18 @@ class WrathGateQuestCinema : public QuestScript
 public:
     void OnQuestComplete(Player* mTarget, QuestLogEntry* /*qLogEntry*/) override
     {
-#if VERSION_STRING > TBC
-        // send packet for movie
-        uint32_t id = 14;
-        mTarget->sendMovie(id);
-#endif
+        if (mTarget == nullptr)
+        {
+            return;
+        }
+
+        // Wrath Gate cinematic since Wrath of the Lich King expansion
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            // send packet for movie
+            uint32_t id = 14;
+            mTarget->sendMovie(id);
+        }
     }
 };
 

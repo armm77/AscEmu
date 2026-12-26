@@ -1,15 +1,15 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
+#include "Platform/SymbolVisibility.hpp"
+
 #include <list>
 #include <memory>
 #include <string>
-
-#include "CommonTypes.hpp"
 
 class Field;
 class Player;
@@ -87,6 +87,7 @@ public:
     void deleteAllRemovedGMTickets();
     GM_Ticket* getGMTicket(uint64_t ticketGuid);
     GM_Ticket* getGMTicketByPlayer(uint64_t playerGuid);
+    uint32_t getOldestOpenTicketTimestamp();
 
     GmTicketList m_ticketList;
 

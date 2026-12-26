@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -8,6 +8,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Management/Charter.hpp"
 #include "Management/ItemInterface.h"
 #include "Server/Packets/CmsgGuildQuery.h"
+#include "Server/Packets/CmsgQueryGuildXp.h"
 #include "Server/Packets/SmsgGuildCommandResult.h"
 #include "Server/Packets/CmsgGuildInvite.h"
 #include "Management/Guild/GuildMgr.hpp"
@@ -51,49 +52,76 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/World.h"
 #include "Server/WorldSession.h"
 #include "Server/Packets/CmsgGuildBankQueryText.h"
+#include "Server/Packets/MsgQueryGuildBankText.h"
 #include "Server/Script/HookInterface.hpp"
 #include "Storage/WorldStrings.h"
 
-#if VERSION_STRING < Cata
 #include "Server/Packets/SmsgGuildInfo.h"
 #include "Server/Packets/CmsgGuildSetPublicNote.h"
 #include "Server/Packets/CmsgGuildSetOfficerNote.h"
-#include "Server/Packets/MsgQueryGuildBankText.h"
-#else
-#include "Server/Packets/CmsgGuildBankQueryText.h"
 #include "Server/Packets/CmsgGuildDelRank.h"
 #include "Server/Packets/CmsgGuildSetNote.h"
-#endif
-
-#if VERSION_STRING >= Cata
 #include "Management/Guild/GuildFinderMgr.hpp"
-#endif
+#include "Server/Packets/SmsgGuildMaxDailyXp.h"
+#include "Server/Packets/SmsgGuildRewardsList.h"
+#include "Server/Packets/SmsgLfGuildBrowseUpdated.h"
+#include "Server/Packets/SmsgLfGuildMembershipListUpdated.h"
+#include "Server/Packets/SmsgLfGuildRecruitListUpdated.h"
+#include "Server/Packets/SmsgLfGuildPostUpdated.h"
+#include "Server/Packets/CmsgGuildAssignMemberRank.h"
+#include "Server/Packets/CmsgGuildQueryRanks.h"
+#include "Server/Packets/CmsgGuildRequestPartyState.h"
+#include "Server/Packets/CmsgGuildRequestMaxDailyXp.h"
+#include "Server/Packets/CmsgQueryGuildRewards.h"
+#include "Server/Packets/CmsgGuildQueryNews.h"
+#include "Server/Packets/CmsgGuildNewsUpdateSticky.h"
+#include "Server/Packets/CmsgReplaceGuildMaster.h"
+#include "Server/Packets/CmsgAutoDeclineGuildInvites.h"
+#include "Server/Packets/CmsgLfGuildAddRecruit.h"
+#include "Server/Packets/CmsgLfGuildBrowse.h"
+#include "Server/Packets/CmsgLfGuildDeclineRecruit.h"
+#include "Server/Packets/CmsgLfGuildGetRecruits.h"
+#include "Server/Packets/CmsgLfGuildRemoveRecruit.h"
+#include "Server/Packets/CmsgLfGuildSetGuildPost.h"
+
+#include "Server/Packets/CmsgGuildBankMoveItem.h"
+#include "Version/VersionRegistry.hpp"
 
 using namespace AscEmu::Packets;
+
+// up to 3.x the client names the member, later it sends the guid
+static bool guildMemberOfPacket(std::string const& name, uint64_t& guid)
+{
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return true;
+
+    const auto targetPlayerInfo = sObjectMgr.getCachedCharacterInfoByName(name);
+    if (targetPlayerInfo == nullptr)
+        return false;
+
+    guid = targetPlayerInfo->guid;
+    return true;
+}
 
 void WorldSession::handleGuildQuery(WorldPacket& recvPacket)
 {
     CmsgGuildQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto guild = sGuildMgr.getGuildById(uint32_t(srlPacket.guildId));
     if (guild == nullptr)
         return;
 
-#if VERSION_STRING < Cata
-    guild->handleQuery(this);
-#else
-
-    if (guild->isMember(srlPacket.playerGuid))
+    // 4.x and later ask with the member whose guild they want
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) || guild->isMember(srlPacket.playerGuid))
         guild->handleQuery(this);
-#endif
 }
 
 void WorldSession::handleInviteToGuild(WorldPacket& recvPacket)
 {
     CmsgGuildInvite srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
@@ -102,32 +130,39 @@ void WorldSession::handleInviteToGuild(WorldPacket& recvPacket)
 
 void WorldSession::handleGuildInfo(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING < Cata
+    // answered up to 3.x
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return;
+
     if (const auto guild = _player->getGuild())
-        SendPacket(SmsgGuildInfo(guild->getName(), guild->getCreatedDate(), guild->getMembersCount(), guild->getAccountCount()).serialise().get());
-#endif
+    {
+        SmsgGuildInfo managedPacket(guild->getName(), guild->getCreatedDate(), guild->getMembersCount(), guild->getAccountCount());
+        sendManagedPacket(managedPacket);
+    }
 }
 
 void WorldSession::handleSaveGuildEmblem(WorldPacket& recvPacket)
 {
     MsgSaveGuildEmblem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     sLogger.debug("MSG_SAVE_GUILD_EMBLEM {}: vendorGuid: {} style: {}, color: {}, borderStyle: {}, borderColor: {}, backgroundColor: {}",
-        _player->getName(), srlPacket.guid.getGuidLow(), srlPacket.emblemInfo.getStyle(), srlPacket.emblemInfo.getColor(),
+        _player->getName(), srlPacket.guid.getLowGuid(), srlPacket.emblemInfo.getStyle(), srlPacket.emblemInfo.getColor(),
         srlPacket.emblemInfo.getBorderStyle(), srlPacket.emblemInfo.getBorderColor(), srlPacket.emblemInfo.getBackgroundColor());
 
     Guild* guild = _player->getGuild();
     if (guild == nullptr)
     {
-        SendPacket(MsgSaveGuildEmblem(GEM_ERROR_NOGUILD).serialise().get());
+        MsgSaveGuildEmblem managedPacket(GEM_ERROR_NOGUILD);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (guild->getLeaderGUID() != _player->getGuid())
     {
-        SendPacket(MsgSaveGuildEmblem(GEM_ERROR_NOTGUILDMASTER).serialise().get());
+        MsgSaveGuildEmblem managedPacket(GEM_ERROR_NOTGUILDMASTER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -150,9 +185,14 @@ void WorldSession::handleGuildDecline(WorldPacket& /*recvPacket*/)
 void WorldSession::handleGuildRoster(WorldPacket& /*recvPacket*/)
 {
     if (Guild* guild = _player->getGuild())
+    {
         guild->handleRoster(this);
+    }
     else
-        SendPacket(SmsgGuildCommandResult(GC_TYPE_ROSTER, "", GC_ERROR_PLAYER_NOT_IN_GUILD).serialise().get());
+    {
+        SmsgGuildCommandResult managedPacket(GC_TYPE_ROSTER, "", GC_ERROR_PLAYER_NOT_IN_GUILD);
+        sendManagedPacket(managedPacket);
+    }
 }
 
 void WorldSession::handleGuildLeave(WorldPacket& /*recvPacket*/)
@@ -182,7 +222,7 @@ void WorldSession::handleGuildPermissions(WorldPacket& /*recvPacket*/)
 void WorldSession::handleGuildBankBuyTab(WorldPacket& recvPacket)
 {
     CmsgGuildBankBuyTab srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
@@ -192,7 +232,7 @@ void WorldSession::handleGuildBankBuyTab(WorldPacket& recvPacket)
 void WorldSession::handleGuildBankLogQuery(WorldPacket& recvPacket)
 {
     MsgGuildBankLogQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
@@ -202,23 +242,24 @@ void WorldSession::handleGuildBankLogQuery(WorldPacket& recvPacket)
 void WorldSession::handleSetGuildBankText(WorldPacket& recvPacket)
 {
     CmsgSetGuildBankText srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
-        guild->setBankTabText(srlPacket.tabId, srlPacket.text);
+        guild->setBankTabText(static_cast<uint8_t>(srlPacket.tabId), srlPacket.text);
 }
 
 void WorldSession::handleGuildLeader(WorldPacket& recvPacket)
 {
     CmsgGuildLeader srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto targetPlayerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.name);
     if (targetPlayerInfo == nullptr)
     {
-        SendPacket(SmsgGuildCommandResult(GC_TYPE_CREATE, srlPacket.name, GC_ERROR_PLAYER_NOT_FOUND_S).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_CREATE, srlPacket.name, GC_ERROR_PLAYER_NOT_FOUND_S);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -229,7 +270,7 @@ void WorldSession::handleGuildLeader(WorldPacket& recvPacket)
 void WorldSession::handleGuildMotd(WorldPacket& recvPacket)
 {
     CmsgGuildMotd srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
@@ -239,7 +280,7 @@ void WorldSession::handleGuildMotd(WorldPacket& recvPacket)
 void WorldSession::handleGuildAddRank(WorldPacket& recvPacket)
 {
     CmsgGuildAddRank srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
@@ -249,7 +290,7 @@ void WorldSession::handleGuildAddRank(WorldPacket& recvPacket)
 void WorldSession::handleSetGuildInfo(WorldPacket& recvPacket)
 {
     CmsgGuildInfoText srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
@@ -259,68 +300,50 @@ void WorldSession::handleSetGuildInfo(WorldPacket& recvPacket)
 void WorldSession::handleGuildRemove(WorldPacket& recvPacket)
 {
     CmsgGuildRemove srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-#if VERSION_STRING < Cata
-    const auto targetPlayerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.name);
-    if (targetPlayerInfo == nullptr)
+    uint64_t targetGuid = srlPacket.guid;
+    if (!guildMemberOfPacket(srlPacket.name, targetGuid))
         return;
 
     if (Guild* guild = _player->getGuild())
-        guild->handleRemoveMember(this, targetPlayerInfo->guid);
-#else
-    if (Guild* guild = _player->getGuild())
-        guild->handleRemoveMember(this, srlPacket.guid);
-
-#endif
+        guild->handleRemoveMember(this, targetGuid);
 }
 
 void WorldSession::handleGuildPromote(WorldPacket& recvPacket)
 {
     CmsgGuildPromote srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-#if VERSION_STRING < Cata
-    const auto targetPlayerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.name);
-    if (targetPlayerInfo == nullptr)
+    uint64_t targetGuid = srlPacket.guid;
+    if (!guildMemberOfPacket(srlPacket.name, targetGuid))
         return;
 
     if (Guild* guild = _player->getGuild())
-        guild->handleUpdateMemberRank(this, targetPlayerInfo->guid, false);
-#else
-    if (Guild* guild = _player->getGuild())
-        guild->handleUpdateMemberRank(this, srlPacket.guid, false);
-
-#endif
+        guild->handleUpdateMemberRank(this, targetGuid, false);
 }
 
 void WorldSession::handleGuildDemote(WorldPacket& recvPacket)
 {
     CmsgGuildDemote srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-#if VERSION_STRING < Cata
-    const auto targetPlayerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.name);
-    if (targetPlayerInfo == nullptr)
+    uint64_t targetGuid = srlPacket.guid;
+    if (!guildMemberOfPacket(srlPacket.name, targetGuid))
         return;
 
     if (Guild* guild = _player->getGuild())
-        guild->handleUpdateMemberRank(this, targetPlayerInfo->guid, true);
-#else
-    if (Guild* guild = _player->getGuild())
-        guild->handleUpdateMemberRank(this, srlPacket.guid, true);
-#endif
+        guild->handleUpdateMemberRank(this, targetGuid, true);
 }
 
 
 void WorldSession::handleGuildSetPublicNote(WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Cata
     CmsgGuildSetPublicNote srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto targetPlayerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.targetName);
@@ -329,14 +352,12 @@ void WorldSession::handleGuildSetPublicNote(WorldPacket& recvPacket)
 
     if (Guild* guild = _player->getGuild())
         guild->handleSetMemberNote(this, srlPacket.note, targetPlayerInfo->guid, true);
-#endif
 }
 
 void WorldSession::handleGuildSetOfficerNote(WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Cata
     CmsgGuildSetOfficerNote srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto targetPlayerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.targetName);
@@ -345,40 +366,40 @@ void WorldSession::handleGuildSetOfficerNote(WorldPacket& recvPacket)
 
     if (Guild* guild = _player->getGuild())
         guild->handleSetMemberNote(this, srlPacket.note, targetPlayerInfo->guid, false);
-#endif
 }
 
 void WorldSession::handleGuildSetNoteOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
     CmsgGuildSetNote srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
         guild->handleSetMemberNote(this, srlPacket.note, srlPacket.guid, srlPacket.isPublic);
-#endif
 }
 
 void WorldSession::handleGuildDelRank(WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Cata
-    if (Guild* guild = _player->getGuild())
-        guild->handleRemoveLowestRank(this);
-#else
+    // up to 3.x the lowest rank goes, the packet is empty
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        if (Guild* guild = _player->getGuild())
+            guild->handleRemoveLowestRank(this);
+        return;
+    }
+
     CmsgGuildDelRank srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
         guild->handleRemoveRank(this, static_cast<uint8_t>(srlPacket.rankId));
-#endif
 }
 
 void WorldSession::handleGuildBankWithdrawMoney(WorldPacket& recvPacket)
 {
     CmsgGuildBankWithdrawMoney srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
@@ -388,7 +409,7 @@ void WorldSession::handleGuildBankWithdrawMoney(WorldPacket& recvPacket)
 void WorldSession::handleGuildBankDepositMoney(WorldPacket& recvPacket)
 {
     CmsgGuildBankDepositMoney srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     //\todo HasGold requires an uint32_t
@@ -397,10 +418,31 @@ void WorldSession::handleGuildBankDepositMoney(WorldPacket& recvPacket)
             guild->handleMemberDepositMoney(this, srlPacket.money);
 }
 
+// 7.x and later: one request per guild bank action
+void WorldSession::handleGuildBankMoveItemOpcode(WorldPacket& recvPacket)
+{
+    Guild* guild = _player->getGuild();
+    if (guild == nullptr)
+    {
+        recvPacket.rfinish();
+        return;
+    }
+
+    const auto opcode = Version::opcodeIdForHex(recvPacket.getOpcode(), getClientProtocol());
+    CmsgGuildBankMoveItem srlPacket(static_cast<uint16_t>(opcode));
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    if (srlPacket.bankToBank)
+        guild->swapItems(_player, srlPacket.tabId, srlPacket.slotId, srlPacket.destTabId, srlPacket.destSlotId, srlPacket.splitedAmount);
+    else
+        guild->swapItemsWithInventory(_player, srlPacket.toChar, srlPacket.tabId, srlPacket.slotId, srlPacket.playerBag, srlPacket.playerSlotId, srlPacket.splitedAmount);
+}
+
 void WorldSession::handleGuildBankUpdateTab(WorldPacket& recvPacket)
 {
     CmsgGuildBankUpdateTab srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (!srlPacket.tabName.empty() && !srlPacket.tabIcon.empty())
@@ -418,7 +460,7 @@ void WorldSession::handleGuildBankSwapItems(WorldPacket& recvPacket)
     }
 
     CmsgGuildBankSwapItems srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (srlPacket.bankToBank)
@@ -430,32 +472,28 @@ void WorldSession::handleGuildBankSwapItems(WorldPacket& recvPacket)
 
 void WorldSession::handleGuildBankQueryText(WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Cata
     MsgQueryGuildBankText srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
         guild->sendBankTabText(this, srlPacket.tabId);
-#endif
 }
 
 void WorldSession::handleQueryGuildBankTabText(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
     CmsgGuildBankQueryText srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
         guild->sendBankTabText(this, srlPacket.tabId);
-#endif
 }
 
 void WorldSession::handleGuildBankQueryTab(WorldPacket& recvPacket)
 {
     CmsgGuildBankQueryTab srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     Guild* guild = _player->getGuild();
@@ -466,35 +504,32 @@ void WorldSession::handleGuildBankQueryTab(WorldPacket& recvPacket)
     if (pTab == nullptr)
         return;
 
-#if VERSION_STRING < Cata
-    guild->sendBankList(this, srlPacket.tabId, false, true);
-#else
-    guild->sendBankList(this, srlPacket.tabId, true, false);
-#endif
+    // 4.x and later get the content of the tab, the clients before its info
+    const bool withContent = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata);
+    guild->sendBankList(this, srlPacket.tabId, withContent, !withContent);
 }
 
 void WorldSession::handleGuildBankerActivate(WorldPacket& recvPacket)
 {
     CmsgGuildBankerActivate srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    const auto gameObject = _player->getWorldMap()->getGameObject(srlPacket.guid.getGuidLow());
+    const auto gameObject = _player->getWorldMapGameObject(srlPacket.guid.getRawGuid());
     if (gameObject == nullptr)
         return;
 
     Guild* guild = _player->getGuild();
     if (guild == nullptr)
     {
-        SendPacket(SmsgGuildCommandResult(GC_TYPE_VIEW_TAB, "", GC_ERROR_PLAYER_NOT_IN_GUILD).serialise().get());
+        SmsgGuildCommandResult managedPacket(GC_TYPE_VIEW_TAB, "", GC_ERROR_PLAYER_NOT_IN_GUILD);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-#if VERSION_STRING < Cata
-    guild->sendBankList(this, 0, false, false);
-#else
-    guild->sendBankList(this, 0, true, true);
-#endif
+    // 4.x and later get content and tab info at once
+    const bool withAll = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata);
+    guild->sendBankList(this, 0, withAll, withAll);
 }
 
 void WorldSession::handleGuildBankMoneyWithdrawn(WorldPacket& /*recvPacket*/)
@@ -506,7 +541,7 @@ void WorldSession::handleGuildBankMoneyWithdrawn(WorldPacket& /*recvPacket*/)
 void WorldSession::handleGuildSetRank(WorldPacket& recvPacket)
 {
     CmsgGuildSetRank srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (Guild* guild = _player->getGuild())
@@ -517,42 +552,47 @@ void WorldSession::handleGuildSetRank(WorldPacket& recvPacket)
 void WorldSession::handleCharterShowSignatures(WorldPacket& recvPacket)
 {
     CmsgPetitionShowSignatures srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (const auto charter = sObjectMgr.getCharterByItemGuid(srlPacket.itemGuid))
-        _player->getSession()->SendPacket(SmsgPetitionShowSignatures(srlPacket.itemGuid, charter->getLeaderGuid(), charter->getId(), charter->getSignatureCount(),
-            charter->getAvailableSlots(), charter->getSignatures()).serialise().get());
+    {
+        SmsgPetitionShowSignatures managedPacket(srlPacket.itemGuid, charter->getLeaderGuid(), charter->getId(),
+            charter->getSignatureCount(), charter->getAvailableSlots(), charter->getSignatures());
+        _player->getSession()->sendManagedPacket(managedPacket);
+    }
 }
 
 void WorldSession::handleCharterOffer(WorldPacket& recvPacket)
 {
     CmsgOfferPetition srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    Player* pTarget = _player->getWorldMap()->getPlayer(srlPacket.playerGuid.getGuidLow());
+    Player* pTarget = _player->getWorldMapPlayer(srlPacket.playerGuid.getRawGuid());
     const auto pCharter = sObjectMgr.getCharterByItemGuid(srlPacket.itemGuid);
     if (pCharter == nullptr)
     {
-        SendNotification(_player->getSession()->LocalizedWorldSrv(ServerString::SS_ITEM_NOT_FOUND));
+        sendNotification(_player->getSession()->localizedWorldSrv(ServerString::SS_ITEM_NOT_FOUND));
         return;
     }
 
     if (pTarget == nullptr || pTarget->getTeam() != _player->getTeam() || (pTarget == _player && !worldConfig.player.isInterfactionGuildEnabled))
     {
-        SendNotification(_player->getSession()->LocalizedWorldSrv(ServerString::SS_TARGET_WRONG_FACTION));
+        sendNotification(_player->getSession()->localizedWorldSrv(ServerString::SS_TARGET_WRONG_FACTION));
         return;
     }
 
     if (!pTarget->canSignCharter(pCharter, _player))
     {
-        SendNotification(_player->getSession()->LocalizedWorldSrv(ServerString::SS_CANNOT_SIGN_MORE_REASONS));
+        sendNotification(_player->getSession()->localizedWorldSrv(ServerString::SS_CANNOT_SIGN_MORE_REASONS));
         return;
     }
 
-    pTarget->getSession()->SendPacket(SmsgPetitionShowSignatures(srlPacket.itemGuid, pCharter->getLeaderGuid(), pCharter->getId(), pCharter->getSignatureCount(),
-        pCharter->getAvailableSlots(), pCharter->getSignatures()).serialise().get());
+    SmsgPetitionShowSignatures managedPacket(srlPacket.itemGuid, pCharter->getLeaderGuid(), pCharter->getId(),
+        pCharter->getSignatureCount(), pCharter->getAvailableSlots(), pCharter->getSignatures());
+
+    pTarget->getSession()->sendManagedPacket(managedPacket);
 }
 
 namespace PetitionSignResult
@@ -567,17 +607,18 @@ namespace PetitionSignResult
 void WorldSession::handleCharterSign(WorldPacket& recvPacket)
 {
     CmsgPetitionSign srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (const auto charter = sObjectMgr.getCharterByItemGuid(srlPacket.itemGuid))
     {
-        for (const uint32_t playerGuid : charter->getSignatures())
+        for (const auto& playerGuid : charter->getSignatures())
         {
             if (playerGuid == _player->getGuid())
             {
-                SendNotification(_player->getSession()->LocalizedWorldSrv(ServerString::SS_ALREADY_SIGNED_CHARTER));
-                SendPacket(SmsgPetitionSignResult(srlPacket.itemGuid, _player->getGuid(), PetitionSignResult::AlreadySigned).serialise().get());
+                sendNotification(_player->getSession()->localizedWorldSrv(ServerString::SS_ALREADY_SIGNED_CHARTER));
+                SmsgPetitionSignResult managedPacket(srlPacket.itemGuid, _player->getGuid(), PetitionSignResult::AlreadySigned);
+                sendManagedPacket(managedPacket);
                 return;
             }
         }
@@ -585,39 +626,46 @@ void WorldSession::handleCharterSign(WorldPacket& recvPacket)
         if (charter->isFull())
             return;
 
-        charter->addSignature(_player->getGuidLow());
+        charter->addSignature(_player->GetNewGUID());
         charter->saveToDB();
         _player->m_charters[charter->getCharterType()] = charter;
         _player->saveToDB(false);
 
-        Player* player = _player->getWorldMap()->getPlayer(charter->getLeaderGuid());
+        // todo aaron02 maprework
+        Player* player = _player->getWorldMapPlayer(charter->getLeaderGuid().getRawGuid());
         if (player == nullptr)
             return;
 
-        player->sendPacket(SmsgPetitionSignResult(srlPacket.itemGuid, _player->getGuid(), PetitionSignResult::OK).serialise().get());
-        SendPacket(SmsgPetitionSignResult(srlPacket.itemGuid, uint64_t(charter->getLeaderGuid()), PetitionSignResult::OK).serialise().get());
+        SmsgPetitionSignResult managedSigneePacket(srlPacket.itemGuid, _player->getGuid(), PetitionSignResult::OK);
+        player->getSession()->sendManagedPacket(managedSigneePacket);
+
+        SmsgPetitionSignResult managedPacket(srlPacket.itemGuid, charter->getLeaderGuid().getRawGuid(), PetitionSignResult::OK);
+        sendManagedPacket(managedPacket);
     }
 }
 
 void WorldSession::handleCharterDecline(WorldPacket& recvPacket)
 {
     MsgPetitionDecline srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     auto const charter = sObjectMgr.getCharterByItemGuid(srlPacket.itemGuid);
     if (charter == nullptr)
         return;
 
-    Player* player = sObjectMgr.getPlayer(charter->getLeaderGuid());
-    if (player)
-        player->getSession()->SendPacket(MsgPetitionDecline(_player->getGuid()).serialise().get());
+    Player* player = sObjectMgr.getPlayer(charter->getLeaderGuid().getLowGuid());
+    if (player && player->getSession())
+    {
+        MsgPetitionDecline managedPacket(_player->getGuid());
+        player->getSession()->sendManagedPacket(managedPacket);
+    }
 }
 
 void WorldSession::handleCharterRename(WorldPacket& recvPacket)
 {
     MsgPetitionRename srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     auto const charter1 = sObjectMgr.getCharterByItemGuid(srlPacket.itemGuid);
@@ -628,7 +676,7 @@ void WorldSession::handleCharterRename(WorldPacket& recvPacket)
     auto charter = sObjectMgr.getCharterByName(srlPacket.name, static_cast<CharterTypes>(charter1->getCharterType()));
     if (charter || guild)
     {
-        SendNotification("That name is in use by another guild.");
+        sendNotification("That name is in use by another guild.");
         return;
     }
 
@@ -636,13 +684,14 @@ void WorldSession::handleCharterRename(WorldPacket& recvPacket)
     charter->setGuildName(srlPacket.name);
     charter->saveToDB();
 
-    SendPacket(MsgPetitionRename(srlPacket.itemGuid, srlPacket.name).serialise().get());
+    MsgPetitionRename managedPacket(srlPacket.itemGuid, srlPacket.name);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleCharterTurnInCharter(WorldPacket& recvPacket)
 {
     CmsgTurnInPetition srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto charter = sObjectMgr.getCharterByItemGuid(srlPacket.itemGuid);
@@ -692,13 +741,13 @@ void WorldSession::handleCharterTurnInCharter(WorldPacket& recvPacket)
                 break;
 
             default:
-                SendNotification("Chartertype not allowed for Arena");
+                sendNotification("Chartertype not allowed for Arena");
                 return;
         }
 
         if (_player->getArenaTeam(charter->getCharterType() - 1U) != nullptr)
         {
-            systemMessage(LocalizedWorldSrv(ServerString::SS_ALREADY_ARENA_TEAM));
+            systemMessage(localizedWorldSrv(ServerString::SS_ALREADY_ARENA_TEAM));
             return;
         }
 
@@ -720,13 +769,13 @@ void WorldSession::handleCharterTurnInCharter(WorldPacket& recvPacket)
             sObjectMgr.updateArenaTeamRankings();
 
             // set up the members
-            for (const uint32_t playerGuid : charter->getSignatures())
+            for (const auto& playerGuid : charter->getSignatures())
             {
-                if (const auto info = sObjectMgr.getCachedCharacterInfo(playerGuid))
+                if (const auto info = sObjectMgr.getCachedCharacterInfo(playerGuid.getLowGuid()))
                 {
                     if (arenaTeam->addMember(info))
                     {
-                        if (const auto arenaMember = sObjectMgr.getPlayer(playerGuid))
+                        if (const auto arenaMember = sObjectMgr.getPlayer(playerGuid.getLowGuid()))
                             arenaMember->setArenaTeam(arenaTeam->m_type, arenaTeam);
                     }
                 }
@@ -736,7 +785,6 @@ void WorldSession::handleCharterTurnInCharter(WorldPacket& recvPacket)
             _player->m_charters[charter->getCharterType()] = nullptr;
             charter->destroy();
         }
-        
     }
 
     Guild::sendTurnInPetitionResult(this, PETITION_ERROR_OK);
@@ -745,21 +793,24 @@ void WorldSession::handleCharterTurnInCharter(WorldPacket& recvPacket)
 void WorldSession::handleCharterQuery(WorldPacket& recvPacket)
 {
     CmsgPetitionQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (auto const charter = sObjectMgr.getCharterByItemGuid(srlPacket.itemGuid))
-        SendPacket(SmsgPetitionQueryResponse(srlPacket.charterId, charter->getLeaderGuid(),
-            charter->getGuildName(), charter->getCharterType(), charter->getAvailableSlots()).serialise().get());
+    {
+        SmsgPetitionQueryResponse managedPacket(srlPacket.charterId, charter->getLeaderGuid().getRawGuid(),
+            charter->getGuildName(), charter->getCharterType(), charter->getAvailableSlots());
+        sendManagedPacket(managedPacket);
+    }
 }
 
 void WorldSession::handleCharterBuy(WorldPacket& recvPacket)
 {
     CmsgPetitionBuy srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    Creature* creature = _player->getWorldMap()->getCreature(srlPacket.creatureGuid.getGuidLowPart());
+    Creature* creature = _player->getWorldMapCreature(srlPacket.creatureGuid.getRawGuid());
     if (!creature)
     {
         Disconnect();
@@ -774,32 +825,32 @@ void WorldSession::handleCharterBuy(WorldPacket& recvPacket)
         const auto arena_type = static_cast<uint8_t>(srlPacket.arenaIndex - 1);
         if (_player->getArenaTeam(arena_type))
         {
-            SendNotification(_player->getSession()->LocalizedWorldSrv(ServerString::SS_ALREADY_ARENA_TEAM));
+            sendNotification(_player->getSession()->localizedWorldSrv(ServerString::SS_ALREADY_ARENA_TEAM));
             return;
         }
 
         const auto arenaTeam = sObjectMgr.getArenaTeamByName(srlPacket.name, arena_type);
         if (arenaTeam != nullptr)
         {
-           systemMessage(_player->getSession()->LocalizedWorldSrv(ServerString::SS_PETITION_NAME_ALREADY_USED));
+           systemMessage(_player->getSession()->localizedWorldSrv(ServerString::SS_PETITION_NAME_ALREADY_USED));
             return;
         }
 
         if (sObjectMgr.getCharterByName(srlPacket.name, static_cast<CharterTypes>(srlPacket.arenaIndex)))
         {
-            systemMessage(_player->getSession()->LocalizedWorldSrv(ServerString::SS_PETITION_NAME_ALREADY_USED));
+            systemMessage(_player->getSession()->localizedWorldSrv(ServerString::SS_PETITION_NAME_ALREADY_USED));
             return;
         }
 
         if (_player->m_charters[srlPacket.arenaIndex])
         {
-            SendNotification(_player->getSession()->LocalizedWorldSrv(ServerString::SS_ALREADY_ARENA_CHARTER));
+            sendNotification(_player->getSession()->localizedWorldSrv(ServerString::SS_ALREADY_ARENA_CHARTER));
             return;
         }
 
         if (_player->getLevel() < PLAYER_ARENA_MIN_LEVEL)
         {
-            SendNotification("You must be at least level %u to buy Arena charter", PLAYER_ARENA_MIN_LEVEL);
+            sendNotification("You must be at least level {} to buy Arena charter", PLAYER_ARENA_MIN_LEVEL);
             return;
         }
 
@@ -808,7 +859,7 @@ void WorldSession::handleCharterBuy(WorldPacket& recvPacket)
 
         if (!_player->hasEnoughCoinage(costs[arena_type]))
         {
-            SendNotification("You do not have enough gold to purchase this charter");
+            sendNotification("You do not have enough gold to purchase this charter");
             return;
         }
 
@@ -832,7 +883,7 @@ void WorldSession::handleCharterBuy(WorldPacket& recvPacket)
         {
             auto item = sObjectMgr.createItem(item_ids[arena_type], _player);
 
-            auto const charter = sObjectMgr.createCharter(_player->getGuidLow(), static_cast<CharterTypes>(srlPacket.arenaIndex));
+            auto const charter = sObjectMgr.createCharter(_player->GetNewGUID(), static_cast<CharterTypes>(srlPacket.arenaIndex));
             if (item == nullptr || charter == nullptr)
                 return;
 
@@ -856,7 +907,7 @@ void WorldSession::handleCharterBuy(WorldPacket& recvPacket)
             charter->saveToDB();
 
             _player->sendItemPushResultPacket(false, true, false, _player->getItemInterface()->LastSearchItemBagSlot(),
-                _player->getItemInterface()->LastSearchItemSlot(), 1, itemRawPtr->getEntry(), itemRawPtr->getPropertySeed(), itemRawPtr->getRandomPropertiesId(), itemRawPtr->getStackCount());
+                _player->getItemInterface()->LastSearchItemSlot(), 1, itemRawPtr->getEntry(), itemRawPtr->getPropertySeed(), itemRawPtr->getRandomPropertiesId(), itemRawPtr->getStackCount(), itemRawPtr->getGuid());
 
             _player->modCoinage(-static_cast<int32_t>(costs[arena_type]));
             _player->m_charters[srlPacket.arenaIndex] = charter;
@@ -875,13 +926,13 @@ void WorldSession::handleCharterBuy(WorldPacket& recvPacket)
         auto const charter = sObjectMgr.getCharterByName(srlPacket.name, CHARTER_TYPE_GUILD);
         if (guild != nullptr || charter != nullptr)
         {
-            SendNotification(_player->getSession()->LocalizedWorldSrv(ServerString::SS_GUILD_NAME_ALREADY_IN_USE));
+            sendNotification(_player->getSession()->localizedWorldSrv(ServerString::SS_GUILD_NAME_ALREADY_IN_USE));
             return;
         }
 
         if (_player->m_charters[CHARTER_TYPE_GUILD])
         {
-            SendNotification(_player->getSession()->LocalizedWorldSrv(ServerString::SS_ALREADY_GUILD_CHARTER));
+            sendNotification(_player->getSession()->localizedWorldSrv(ServerString::SS_ALREADY_GUILD_CHARTER));
             return;
         }
 
@@ -907,7 +958,7 @@ void WorldSession::handleCharterBuy(WorldPacket& recvPacket)
 
             auto item = sObjectMgr.createItem(CharterEntry::Guild, _player);
 
-            auto const guildCharter = sObjectMgr.createCharter(_player->getGuidLow(), CHARTER_TYPE_GUILD);
+            auto const guildCharter = sObjectMgr.createCharter(_player->GetNewGUID(), CHARTER_TYPE_GUILD);
             if (item == nullptr || guildCharter == nullptr)
                 return;
 
@@ -931,7 +982,7 @@ void WorldSession::handleCharterBuy(WorldPacket& recvPacket)
             guildCharter->saveToDB();
 
             _player->sendItemPushResultPacket(false, true, false, _player->getItemInterface()->LastSearchItemBagSlot(),
-                _player->getItemInterface()->LastSearchItemSlot(), 1, itemRawPtr->getEntry(), itemRawPtr->getPropertySeed(), itemRawPtr->getRandomPropertiesId(), itemRawPtr->getStackCount());
+                _player->getItemInterface()->LastSearchItemSlot(), 1, itemRawPtr->getEntry(), itemRawPtr->getPropertySeed(), itemRawPtr->getRandomPropertiesId(), itemRawPtr->getStackCount(), itemRawPtr->getGuid());
 
             _player->m_charters[CHARTER_TYPE_GUILD] = guildCharter;
             _player->modCoinage(-1000);
@@ -942,134 +993,49 @@ void WorldSession::handleCharterBuy(WorldPacket& recvPacket)
 
 void WorldSession::handleGuildAssignRankOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    WoWGuid targetGuid;
-    WoWGuid setterGuid;
+    CmsgGuildAssignMemberRank srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    uint32_t rankId;
-    recvPacket >> rankId;
-
-    targetGuid[1] = recvPacket.readBit();
-    targetGuid[7] = recvPacket.readBit();
-
-    setterGuid[4] = recvPacket.readBit();
-    setterGuid[2] = recvPacket.readBit();
-
-    targetGuid[4] = recvPacket.readBit();
-    targetGuid[5] = recvPacket.readBit();
-    targetGuid[6] = recvPacket.readBit();
-
-    setterGuid[1] = recvPacket.readBit();
-    setterGuid[7] = recvPacket.readBit();
-
-    targetGuid[2] = recvPacket.readBit();
-    targetGuid[3] = recvPacket.readBit();
-    targetGuid[0] = recvPacket.readBit();
-
-    setterGuid[6] = recvPacket.readBit();
-    setterGuid[3] = recvPacket.readBit();
-    setterGuid[0] = recvPacket.readBit();
-    setterGuid[5] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(targetGuid[0]);
-
-    recvPacket.ReadByteSeq(setterGuid[1]);
-    recvPacket.ReadByteSeq(setterGuid[3]);
-    recvPacket.ReadByteSeq(setterGuid[5]);
-
-    recvPacket.ReadByteSeq(targetGuid[7]);
-    recvPacket.ReadByteSeq(targetGuid[3]);
-
-    recvPacket.ReadByteSeq(setterGuid[0]);
-
-    recvPacket.ReadByteSeq(targetGuid[1]);
-
-    recvPacket.ReadByteSeq(setterGuid[6]);
-
-    recvPacket.ReadByteSeq(targetGuid[2]);
-    recvPacket.ReadByteSeq(targetGuid[5]);
-    recvPacket.ReadByteSeq(targetGuid[4]);
-
-    recvPacket.ReadByteSeq(setterGuid[2]);
-    recvPacket.ReadByteSeq(setterGuid[4]);
-
-    recvPacket.ReadByteSeq(targetGuid[6]);
-
-    recvPacket.ReadByteSeq(setterGuid[7]);
+    // Mop no longer sends the setter guid on the wire - the client always means "me".
+    const auto protocol = _socket->getClientProtocol();
+    const WoWGuid setterGuid = protocol.isMop() || protocol.expansion >= WoW::Expansion::_WoD ? _player->GetNewGUID() : srlPacket.setterGuid;
 
     sLogger.debug("CMSG_GUILD_ASSIGN_MEMBER_RANK {}: Target: {} Rank: {}, Issuer: {}",
-        _player->getName(), WoWGuid::getGuidLowPartFromUInt64(targetGuid), rankId, WoWGuid::getGuidLowPartFromUInt64(setterGuid));
+        _player->getName(), WoWGuid::getLowGuidFromRaw(srlPacket.targetGuid), srlPacket.rankId, WoWGuid::getLowGuidFromRaw(setterGuid));
 
     if (Guild* guild = _player->getGuild())
-        guild->handleSetMemberRank(this, targetGuid, setterGuid, rankId);
-#endif
+        guild->handleSetMemberRank(this, srlPacket.targetGuid, setterGuid, srlPacket.rankId);
 }
 
 void WorldSession::handleGuildQueryRanksOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    WoWGuid guildGuid;
+    CmsgGuildQueryRanks srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    guildGuid[2] = recvPacket.readBit();
-    guildGuid[3] = recvPacket.readBit();
-    guildGuid[0] = recvPacket.readBit();
-    guildGuid[6] = recvPacket.readBit();
-    guildGuid[4] = recvPacket.readBit();
-    guildGuid[7] = recvPacket.readBit();
-    guildGuid[5] = recvPacket.readBit();
-    guildGuid[1] = recvPacket.readBit();
+    sLogger.debug("CMSG_GUILD_QUERY_RANKS {}: Guild: {}", _player->getName(), srlPacket.guildGuid.getLowGuid());
 
-    recvPacket.ReadByteSeq(guildGuid[3]);
-    recvPacket.ReadByteSeq(guildGuid[4]);
-    recvPacket.ReadByteSeq(guildGuid[5]);
-    recvPacket.ReadByteSeq(guildGuid[7]);
-    recvPacket.ReadByteSeq(guildGuid[1]);
-    recvPacket.ReadByteSeq(guildGuid[0]);
-    recvPacket.ReadByteSeq(guildGuid[6]);
-    recvPacket.ReadByteSeq(guildGuid[2]);
-
-    sLogger.debug("CMSG_GUILD_QUERY_RANKS {}: Guild: {}", _player->getName(), WoWGuid::getGuidLowPartFromUInt64(guildGuid));
-
-    if (Guild* guild = sGuildMgr.getGuildById(WoWGuid::getGuidLowPartFromUInt64(guildGuid)))
+    if (Guild* guild = sGuildMgr.getGuildById(WoWGuid::getLowGuidFromRaw(srlPacket.guildGuid)))
     {
         if (guild->isMember(_player->getGuid()))
             guild->sendGuildRankInfo(this);
     }
-#endif
 }
 
 void WorldSession::handleGuildRequestChallengeUpdate(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING >= Cata
     if (Guild* guild = _player->getGuild())
         guild->handleGuildRequestChallengeUpdate(this);
-#endif
 }
 
 void WorldSession::handleGuildQueryXPOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    WoWGuid guildGuid;
+    CmsgQueryGuildXp srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    guildGuid[2] = recvPacket.readBit();
-    guildGuid[1] = recvPacket.readBit();
-    guildGuid[0] = recvPacket.readBit();
-    guildGuid[5] = recvPacket.readBit();
-    guildGuid[4] = recvPacket.readBit();
-    guildGuid[7] = recvPacket.readBit();
-    guildGuid[6] = recvPacket.readBit();
-    guildGuid[3] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(guildGuid[7]);
-    recvPacket.ReadByteSeq(guildGuid[2]);
-    recvPacket.ReadByteSeq(guildGuid[3]);
-    recvPacket.ReadByteSeq(guildGuid[6]);
-    recvPacket.ReadByteSeq(guildGuid[1]);
-    recvPacket.ReadByteSeq(guildGuid[5]);
-    recvPacket.ReadByteSeq(guildGuid[0]);
-    recvPacket.ReadByteSeq(guildGuid[4]);
-
-    uint32_t guildId = WoWGuid::getGuidLowPartFromUInt64(guildGuid);
+    uint32_t guildId = srlPacket.guildGuid.getLowGuid();
 
     sLogger.debug("CMSG_QUERY_GUILD_XP {}: guildId: {}", _player->getName(), guildId);
 
@@ -1078,251 +1044,131 @@ void WorldSession::handleGuildQueryXPOpcode(WorldPacket& recvPacket)
         if (guild->isMember(_player->getGuid()))
             guild->sendGuildXP(this);
     }
-#endif
 }
 
 void WorldSession::handleGuildRequestPartyState(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    WoWGuid guildGuid;
+    CmsgGuildRequestPartyState srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    guildGuid[0] = recvPacket.readBit();
-    guildGuid[6] = recvPacket.readBit();
-    guildGuid[7] = recvPacket.readBit();
-    guildGuid[3] = recvPacket.readBit();
-    guildGuid[5] = recvPacket.readBit();
-    guildGuid[1] = recvPacket.readBit();
-    guildGuid[2] = recvPacket.readBit();
-    guildGuid[4] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(guildGuid[6]);
-    recvPacket.ReadByteSeq(guildGuid[3]);
-    recvPacket.ReadByteSeq(guildGuid[2]);
-    recvPacket.ReadByteSeq(guildGuid[1]);
-    recvPacket.ReadByteSeq(guildGuid[5]);
-    recvPacket.ReadByteSeq(guildGuid[0]);
-    recvPacket.ReadByteSeq(guildGuid[7]);
-    recvPacket.ReadByteSeq(guildGuid[4]);
-
-    uint32_t guildId = WoWGuid::getGuidLowPartFromUInt64(guildGuid);
+    const uint32_t guildId = WoWGuid::getLowGuidFromRaw(srlPacket.guildGuid);
 
     if (Guild* guild = sGuildMgr.getGuildById(guildId))
         guild->handleGuildPartyRequest(this);
-#endif
 }
 
 void WorldSession::handleGuildRequestMaxDailyXP(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    WoWGuid guid;
+    CmsgGuildRequestMaxDailyXp srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    guid[0] = recvPacket.readBit();
-    guid[3] = recvPacket.readBit();
-    guid[5] = recvPacket.readBit();
-    guid[1] = recvPacket.readBit();
-    guid[4] = recvPacket.readBit();
-    guid[6] = recvPacket.readBit();
-    guid[7] = recvPacket.readBit();
-    guid[2] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(guid[7]);
-    recvPacket.ReadByteSeq(guid[4]);
-    recvPacket.ReadByteSeq(guid[3]);
-    recvPacket.ReadByteSeq(guid[5]);
-    recvPacket.ReadByteSeq(guid[1]);
-    recvPacket.ReadByteSeq(guid[2]);
-    recvPacket.ReadByteSeq(guid[6]);
-    recvPacket.ReadByteSeq(guid[0]);
-
-    uint32_t guildId = WoWGuid::getGuidLowPartFromUInt64(guid);
+    const uint32_t guildId = WoWGuid::getLowGuidFromRaw(srlPacket.guildGuid);
 
     if (Guild* guild = sGuildMgr.getGuildById(guildId))
     {
         if (guild->isMember(_player->getGuid()))
         {
-            WorldPacket data(SMSG_GUILD_MAX_DAILY_XP, 8);
-            data << uint64_t(worldConfig.guild.maxXpPerDay);
-            SendPacket(&data);
+            SmsgGuildMaxDailyXp managedPacket(worldConfig.guild.maxXpPerDay);
+            sendManagedPacket(managedPacket);
         }
     }
-#endif
 }
 
 void WorldSession::handleAutoDeclineGuildInvites(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    uint8_t enable;
-    recvPacket >> enable;
+    CmsgAutoDeclineGuildInvites srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    bool enabled = enable > 0 ? true : false;
-
-    if (enabled)
+    if (srlPacket.enable)
         _player->addPlayerFlags(PLAYER_FLAG_DECLINE_GUILD_INVITES);
     else
         _player->removePlayerFlags(PLAYER_FLAG_DECLINE_GUILD_INVITES);
-#endif
 }
 
 void WorldSession::handleGuildRewardsQueryOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    recvPacket.read_skip<uint32_t>();
+    CmsgQueryGuildRewards srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
     if (sGuildMgr.getGuildById(_player->getGuildId()))
     {
         std::vector<GuildReward> const& rewards = sGuildMgr.getGuildRewards();
 
-        WorldPacket data(SMSG_GUILD_REWARDS_LIST, 3 + rewards.size() * (4 + 4 + 4 + 8 + 4 + 4));
-        data.writeBits(rewards.size(), 21);
-        data.flushBits();
-
-        for (uint32_t i = 0; i < rewards.size(); ++i)
-        {
-            data << uint32_t(rewards[i].standing);
-            data << int32_t(rewards[i].racemask);
-            data << uint32_t(rewards[i].entry);
-            data << uint64_t(rewards[i].price);
-            data << uint32_t(0);
-            data << uint32_t(rewards[i].achievementId);
-        }
-        data << uint32_t(time(nullptr));
-
-        SendPacket(&data);
+        SmsgGuildRewardsList managedPacket(rewards);
+        sendManagedPacket(managedPacket);
     }
-#endif
 }
 
 void WorldSession::handleGuildQueryNewsOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    recvPacket.read_skip<uint32_t>();
+    CmsgGuildQueryNews srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
     if (Guild* guild = _player->getGuild())
         guild->sendNewsUpdate(this);
-#endif
 }
 
 void WorldSession::handleGuildNewsUpdateStickyOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    uint32_t newsId;
-    recvPacket >> newsId;
-
-    WoWGuid guid;
-    guid[2] = recvPacket.readBit();
-    guid[4] = recvPacket.readBit();
-    guid[3] = recvPacket.readBit();
-    guid[0] = recvPacket.readBit();
-
-    bool isSticky = recvPacket.readBit();
-
-    guid[6] = recvPacket.readBit();
-    guid[7] = recvPacket.readBit();
-    guid[1] = recvPacket.readBit();
-    guid[5] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(guid[6]);
-    recvPacket.ReadByteSeq(guid[2]);
-    recvPacket.ReadByteSeq(guid[1]);
-    recvPacket.ReadByteSeq(guid[0]);
-    recvPacket.ReadByteSeq(guid[5]);
-    recvPacket.ReadByteSeq(guid[3]);
-    recvPacket.ReadByteSeq(guid[7]);
-    recvPacket.ReadByteSeq(guid[4]);
+    CmsgGuildNewsUpdateSticky srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
     if (Guild* guild = _player->getGuild())
-        guild->handleNewsSetSticky(this, newsId, isSticky);
-#endif
+        guild->handleNewsSetSticky(this, srlPacket.newsId, srlPacket.isSticky);
 }
 
 void WorldSession::handleGuildSetGuildMaster(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    const auto nameLength = static_cast<uint8_t>(recvPacket.readBits(7));
-
-    recvPacket.readBit();
-
-    const auto playerName = recvPacket.ReadString(nameLength);
+    CmsgReplaceGuildMaster srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
     if (Guild* guild = _player->getGuild())
-        guild->handleSetNewGuildMaster(this, playerName);
-#endif
+        guild->handleReplaceGuildMaster(this);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // GuildFinder
 void WorldSession::handleGuildFinderAddRecruit(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
     if (sGuildFinderMgr.getAllMembershipRequestsForPlayer(_player->getGuidLow()).size() == 10)
         return;
 
-    uint32_t classRoles = 0;
-    uint32_t availability = 0;
-    uint32_t guildInterests = 0;
-
-    recvPacket >> classRoles;
-    recvPacket >> guildInterests;
-    recvPacket >> availability;
-
-    WoWGuid guid;
-
-    guid[3] = recvPacket.readBit();
-    guid[0] = recvPacket.readBit();
-    guid[6] = recvPacket.readBit();
-    guid[1] = recvPacket.readBit();
-
-    uint16_t commentLength = static_cast<uint16_t>(recvPacket.readBits(11));
-
-    guid[5] = recvPacket.readBit();
-    guid[4] = recvPacket.readBit();
-    guid[7] = recvPacket.readBit();
-
-    uint8_t nameLength = static_cast<uint8_t>(recvPacket.readBits(7));
-
-    guid[2] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(guid[4]);
-    recvPacket.ReadByteSeq(guid[5]);
-
-    std::string comment = recvPacket.ReadString(commentLength);
-    std::string playerName = recvPacket.ReadString(nameLength);
-
-    recvPacket.ReadByteSeq(guid[7]);
-    recvPacket.ReadByteSeq(guid[2]);
-    recvPacket.ReadByteSeq(guid[0]);
-    recvPacket.ReadByteSeq(guid[6]);
-    recvPacket.ReadByteSeq(guid[1]);
-    recvPacket.ReadByteSeq(guid[3]);
-
-    uint32_t guildLowGuid = WoWGuid::getGuidLowPartFromUInt64(uint64_t(guid));
-
-    if (!(classRoles & GUILDFINDER_ALL_ROLES) || classRoles > GUILDFINDER_ALL_ROLES)
+    CmsgLfGuildAddRecruit srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    if (!(availability & AVAILABILITY_ALWAYS) || availability > AVAILABILITY_ALWAYS)
+    const uint32_t guildLowGuid = WoWGuid::getLowGuidFromRaw(uint64_t(srlPacket.guid));
+
+    if (!(srlPacket.classRoles & GUILDFINDER_ALL_ROLES) || srlPacket.classRoles > GUILDFINDER_ALL_ROLES)
         return;
 
-    if (!(guildInterests & ALL_INTERESTS) || guildInterests > ALL_INTERESTS)
+    if (!(srlPacket.availability & AVAILABILITY_ALWAYS) || srlPacket.availability > AVAILABILITY_ALWAYS)
         return;
 
-    MembershipRequest request = MembershipRequest(_player->getGuidLow(), guildLowGuid, availability, classRoles, guildInterests, comment, time(nullptr));
+    if (!(srlPacket.guildInterests & ALL_INTERESTS) || srlPacket.guildInterests > ALL_INTERESTS)
+        return;
+
+    MembershipRequest request = MembershipRequest(_player->getGuidLow(), guildLowGuid, srlPacket.availability, srlPacket.classRoles, srlPacket.guildInterests, srlPacket.comment, time(nullptr));
     sGuildFinderMgr.addMembershipRequest(guildLowGuid, request);
-#endif
 }
 
 void WorldSession::handleGuildFinderBrowse(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    uint32_t classRoles = 0;
-    uint32_t availability = 0;
-    uint32_t guildInterests = 0;
-    uint32_t playerLevel = 0;
+    CmsgLfGuildBrowse srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    recvPacket >> classRoles;
-    recvPacket >> availability;
-    recvPacket >> guildInterests;
-    recvPacket >> playerLevel;
+    const uint32_t classRoles = srlPacket.classRoles;
+    const uint32_t availability = srlPacket.availability;
+    const uint32_t guildInterests = srlPacket.guildInterests;
+    const uint32_t playerLevel = srlPacket.playerLevel;
 
     if (!(classRoles & GUILDFINDER_ALL_ROLES) || classRoles > GUILDFINDER_ALL_ROLES)
         return;
@@ -1340,205 +1186,97 @@ void WorldSession::handleGuildFinderBrowse(WorldPacket& recvPacket)
 
     LFGuildPlayer settings(player->getGuidLow(), static_cast<uint8_t>(classRoles), static_cast<uint8_t>(availability), static_cast<uint8_t>(guildInterests), ANY_FINDER_LEVEL);
     LFGuildStore guildList = sGuildFinderMgr.getGuildsMatchingSetting(settings, player->getTeam());
-    uint32_t guildCount = static_cast<uint32_t>(guildList.size());
 
-    if (guildCount == 0)
-    {
-        WorldPacket packet(SMSG_LF_GUILD_BROWSE_UPDATED, 0);
-        player->sendPacket(&packet);
-        return;
-    }
-
-    ByteBuffer bufferData(65 * guildCount);
-    WorldPacket data(SMSG_LF_GUILD_BROWSE_UPDATED, 3 + guildCount * 65);
-    data.writeBits(guildCount, 19);
+    std::vector<SmsgLfGuildBrowseEntry> guildEntries;
+    guildEntries.reserve(guildList.size());
 
     for (LFGuildStore::const_iterator itr = guildList.begin(); itr != guildList.end(); ++itr)
     {
         LFGuildSettings guildSettings = itr->second;
         Guild* guild = sGuildMgr.getGuildById(itr->first);
 
-        WoWGuid guildGUID = guild->getGUID();
+        SmsgLfGuildBrowseEntry entry;
+        entry.guildGuid = guild->getGUID();
+        entry.name = guild->getName();
+        entry.comment = guildSettings.getComment();
+        entry.emblemColor = guild->getEmblemInfo().getColor();
+        entry.emblemBorderStyle = guild->getEmblemInfo().getBorderStyle();
+        entry.emblemStyle = guild->getEmblemInfo().getStyle();
+        entry.emblemBackgroundColor = guild->getEmblemInfo().getBackgroundColor();
+        entry.emblemBorderColor = guild->getEmblemInfo().getBorderColor();
+        entry.level = guild->getLevel();
+        entry.interests = guildSettings.getInterests();
+        entry.availability = guildSettings.getAvailability();
+        entry.classRoles = guildSettings.getClassRoles();
+        entry.membersCount = guild->getMembersCount();
+        entry.hasRequest = sGuildFinderMgr.hasRequest(player->getGuidLow(), guild->getId());
 
-        data.writeBit(guildGUID[7]);
-        data.writeBit(guildGUID[5]);
-
-        data.writeBits(guild->getName().size(), 8);
-
-        data.writeBit(guildGUID[0]);
-
-        data.writeBits(guildSettings.getComment().size(), 11);
-
-        data.writeBit(guildGUID[4]);
-        data.writeBit(guildGUID[1]);
-        data.writeBit(guildGUID[2]);
-        data.writeBit(guildGUID[6]);
-        data.writeBit(guildGUID[3]);
-
-        bufferData << uint32_t(guild->getEmblemInfo().getColor());
-        bufferData << uint32_t(guild->getEmblemInfo().getBorderStyle());
-        bufferData << uint32_t(guild->getEmblemInfo().getStyle());
-
-        bufferData.WriteString(guildSettings.getComment());
-
-        bufferData << uint8_t(0);
-
-        bufferData.WriteByteSeq(guildGUID[5]);
-
-        bufferData << uint32_t(guildSettings.getInterests());
-
-        bufferData.WriteByteSeq(guildGUID[6]);
-        bufferData.WriteByteSeq(guildGUID[4]);
-
-        bufferData << uint32_t(guild->getLevel());
-
-        bufferData.WriteString(guild->getName());
-
-        bufferData << uint32_t(0); // Achievment
-
-        bufferData.WriteByteSeq(guildGUID[7]);
-
-        bufferData << uint8_t(sGuildFinderMgr.hasRequest(player->getGuidLow(), guild->getId()));
-
-        bufferData.WriteByteSeq(guildGUID[2]);
-        bufferData.WriteByteSeq(guildGUID[0]);
-
-        bufferData << uint32_t(guildSettings.getAvailability());
-
-        bufferData.WriteByteSeq(guildGUID[1]);
-
-        bufferData << uint32_t(guild->getEmblemInfo().getBackgroundColor());
-        bufferData << uint32_t(0);
-        bufferData << uint32_t(guild->getEmblemInfo().getBorderColor());
-        bufferData << uint32_t(guildSettings.getClassRoles());
-
-        bufferData.WriteByteSeq(guildGUID[3]);
-        bufferData << uint32_t(guild->getMembersCount());
+        guildEntries.push_back(entry);
     }
 
-    data.flushBits();
-    data.append(bufferData);
-
-    player->sendPacket(&data);
-#endif
+    SmsgLfGuildBrowseUpdated managedPacket(guildEntries);
+    player->getSession()->sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleGuildFinderDeclineRecruit(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    WoWGuid playerGuid;
-
-    playerGuid[1] = recvPacket.readBit();
-    playerGuid[4] = recvPacket.readBit();
-    playerGuid[5] = recvPacket.readBit();
-    playerGuid[2] = recvPacket.readBit();
-    playerGuid[6] = recvPacket.readBit();
-    playerGuid[7] = recvPacket.readBit();
-    playerGuid[0] = recvPacket.readBit();
-    playerGuid[3] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(playerGuid[5]);
-    recvPacket.ReadByteSeq(playerGuid[7]);
-    recvPacket.ReadByteSeq(playerGuid[2]);
-    recvPacket.ReadByteSeq(playerGuid[3]);
-    recvPacket.ReadByteSeq(playerGuid[4]);
-    recvPacket.ReadByteSeq(playerGuid[1]);
-    recvPacket.ReadByteSeq(playerGuid[0]);
-    recvPacket.ReadByteSeq(playerGuid[6]);
+    CmsgLfGuildDeclineRecruit srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
     WoWGuid wowGuid;
-    wowGuid.init(playerGuid);
+    wowGuid.init(srlPacket.playerGuid);
 
     if (!wowGuid.isPlayer())
         return;
 
-    sGuildFinderMgr.removeMembershipRequest(wowGuid.getGuidLowPart(), _player->getGuildId());
-#endif
+    sGuildFinderMgr.removeMembershipRequest(wowGuid.getCounter(), _player->getGuildId());
 }
 
 void WorldSession::handleGuildFinderGetApplications(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING >= Cata
     std::list<MembershipRequest> applicatedGuilds = sGuildFinderMgr.getAllMembershipRequestsForPlayer(_player->getGuidLow());
-    uint32_t applicationsCount = static_cast<uint32_t>(applicatedGuilds.size());
-    WorldPacket data(SMSG_LF_GUILD_MEMBERSHIP_LIST_UPDATED, 7 + 54 * applicationsCount);
-    data.writeBits(applicationsCount, 20);
 
-    if (applicationsCount > 0)
+    std::vector<SmsgLfGuildMembershipEntry> applications;
+    applications.reserve(applicatedGuilds.size());
+
+    for (std::list<MembershipRequest>::const_iterator itr = applicatedGuilds.begin(); itr != applicatedGuilds.end(); ++itr)
     {
-        ByteBuffer bufferData(54 * applicationsCount);
-        for (std::list<MembershipRequest>::const_iterator itr = applicatedGuilds.begin(); itr != applicatedGuilds.end(); ++itr)
-        {
-            Guild* guild = sGuildMgr.getGuildById(itr->getGuildId());
-            LFGuildSettings guildSettings = sGuildFinderMgr.getGuildSettings(itr->getGuildId());
-            MembershipRequest request = *itr;
+        Guild* guild = sGuildMgr.getGuildById(itr->getGuildId());
+        LFGuildSettings guildSettings = sGuildFinderMgr.getGuildSettings(itr->getGuildId());
+        MembershipRequest request = *itr;
 
-            WoWGuid guildGuid = guild->getGUID();
+        SmsgLfGuildMembershipEntry entry;
+        entry.guildGuid = guild->getGUID();
+        entry.name = guild->getName();
+        entry.comment = request.getComment();
+        entry.availability = guildSettings.getAvailability();
+        entry.classRoles = guildSettings.getClassRoles();
+        entry.interests = guildSettings.getInterests();
+        entry.submitTime = request.getSubmitTime();
+        entry.expiryTime = request.getExpiryTime();
 
-            data.writeBit(guildGuid[1]);
-            data.writeBit(guildGuid[0]);
-            data.writeBit(guildGuid[5]);
-
-            data.writeBits(request.getComment().size(), 11);
-
-            data.writeBit(guildGuid[3]);
-            data.writeBit(guildGuid[7]);
-            data.writeBit(guildGuid[4]);
-            data.writeBit(guildGuid[6]);
-            data.writeBit(guildGuid[2]);
-
-            data.writeBits(guild->getName().size(), 8);
-
-            bufferData.WriteByteSeq(guildGuid[2]);
-
-            bufferData.WriteString(request.getComment());
-
-            bufferData.WriteByteSeq(guildGuid[5]);
-
-            bufferData.WriteString(guild->getName());
-
-            bufferData << uint32_t(guildSettings.getAvailability());
-            bufferData << uint32_t(request.getExpiryTime() - time(nullptr));
-
-            bufferData.WriteByteSeq(guildGuid[0]);
-            bufferData.WriteByteSeq(guildGuid[6]);
-            bufferData.WriteByteSeq(guildGuid[3]);
-            bufferData.WriteByteSeq(guildGuid[7]);
-
-            bufferData << uint32_t(guildSettings.getClassRoles());
-
-            bufferData.WriteByteSeq(guildGuid[4]);
-            bufferData.WriteByteSeq(guildGuid[1]);
-
-            bufferData << uint32_t(time(nullptr) - request.getSubmitTime());
-            bufferData << uint32_t(guildSettings.getInterests());
-        }
-
-        data.flushBits();
-        data.append(bufferData);
+        applications.push_back(entry);
     }
-    data << uint32_t(10 - sGuildFinderMgr.countRequestsFromPlayer(_player->getGuidLow()));
 
-    _player->sendPacket(&data);
-#endif
+    SmsgLfGuildMembershipListUpdated managedPacket(applications, 10 - sGuildFinderMgr.countRequestsFromPlayer(_player->getGuidLow()));
+    _player->getSession()->sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleGuildFinderGetRecruits(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    uint32_t unkTime = 0;
-    recvPacket >> unkTime;
+    CmsgLfGuildGetRecruits srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
     Player* player = _player;
     if (!player->getGuildId())
         return;
 
     std::vector<MembershipRequest> recruitsList = sGuildFinderMgr.getAllMembershipRequestsForGuild(player->getGuildId());
-    uint32_t recruitCount = static_cast<uint32_t>(recruitsList.size());
 
-    ByteBuffer dataBuffer(53 * recruitCount);
-    WorldPacket data(SMSG_LF_GUILD_RECRUIT_LIST_UPDATED, 7 + 26 * recruitCount + 53 * recruitCount);
-    data.writeBits(recruitCount, 20);
+    std::vector<SmsgLfGuildRecruitEntry> recruitEntries;
+    recruitEntries.reserve(recruitsList.size());
 
     for (std::vector<MembershipRequest>::const_iterator itr = recruitsList.begin(); itr != recruitsList.end(); ++itr)
     {
@@ -1546,61 +1284,28 @@ void WorldSession::handleGuildFinderGetRecruits(WorldPacket& recvPacket)
         WoWGuid playerGuid(request.getPlayerGUID(), 0, HIGHGUID_TYPE_PLAYER);
 
         const auto* info = sObjectMgr.getCachedCharacterInfo(request.getPlayerGUID());
-        std::string name = info->name;
 
-        data.writeBits(request.getComment().size(), 11);
+        SmsgLfGuildRecruitEntry entry;
+        entry.playerGuid = playerGuid;
+        entry.name = info->name;
+        entry.comment = request.getComment();
+        entry.level = static_cast<int32_t>(info->lastLevel);
+        entry.availability = request.getAvailability();
+        entry.classRoles = request.getClassRoles();
+        entry.interests = request.getInterests();
+        entry.playerClass = info->cl;
+        entry.submitTime = request.getSubmitTime();
+        entry.expiryTime = request.getExpiryTime();
 
-        data.writeBit(playerGuid[2]);
-        data.writeBit(playerGuid[4]);
-        data.writeBit(playerGuid[3]);
-        data.writeBit(playerGuid[7]);
-        data.writeBit(playerGuid[0]);
-
-        data.writeBits(name.size(), 7);
-
-        data.writeBit(playerGuid[5]);
-        data.writeBit(playerGuid[1]);
-        data.writeBit(playerGuid[6]);
-
-        dataBuffer.WriteByteSeq(playerGuid[4]);
-
-        dataBuffer << int32_t(time(nullptr) <= request.getExpiryTime());
-
-        dataBuffer.WriteByteSeq(playerGuid[3]);
-        dataBuffer.WriteByteSeq(playerGuid[0]);
-        dataBuffer.WriteByteSeq(playerGuid[1]);
-
-        dataBuffer << int32_t(info->lastLevel);
-
-        dataBuffer.WriteByteSeq(playerGuid[6]);
-        dataBuffer.WriteByteSeq(playerGuid[7]);
-        dataBuffer.WriteByteSeq(playerGuid[2]);
-
-        dataBuffer << int32_t(time(nullptr) - request.getSubmitTime());
-        dataBuffer << int32_t(request.getAvailability());
-        dataBuffer << int32_t(request.getClassRoles());
-        dataBuffer << int32_t(request.getInterests());
-        dataBuffer << int32_t(request.getExpiryTime() - time(nullptr));
-
-        dataBuffer.WriteString(name);
-        dataBuffer.WriteString(request.getComment());
-
-        dataBuffer << int32_t(info->cl);
-
-        dataBuffer.WriteByteSeq(playerGuid[5]);
+        recruitEntries.push_back(entry);
     }
 
-    data.flushBits();
-    data.append(dataBuffer);
-    data << uint32_t(time(nullptr));
-
-    player->sendPacket(&data);
-#endif
+    SmsgLfGuildRecruitListUpdated managedPacket(recruitEntries);
+    player->getSession()->sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleGuildFinderPostRequest(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING >= Cata
     Player* player = _player;
     if (!player->getGuildId())
         return;
@@ -1614,80 +1319,35 @@ void WorldSession::handleGuildFinderPostRequest(WorldPacket& /*recvPacket*/)
 
     LFGuildSettings settings = sGuildFinderMgr.getGuildSettings(player->getGuildId());
 
-    WorldPacket data(SMSG_LF_GUILD_POST_UPDATED, 35);
-    data.writeBit(isGuildMaster);
-
-    if (isGuildMaster)
-    {
-        data.writeBits(settings.getComment().size(), 11);
-
-        data.writeBit(settings.isListed());
-
-        data << uint32_t(settings.getLevel());
-
-        data.WriteString(settings.getComment());
-
-        data << uint32_t(0);
-
-        data << uint32_t(settings.getAvailability());
-        data << uint32_t(settings.getClassRoles());
-        data << uint32_t(settings.getInterests());
-    }
-    else
-    {
-        data.flushBits();
-    }
-
-    player->getSession()->SendPacket(&data);
-#endif
+    SmsgLfGuildPostUpdated managedPacket(isGuildMaster, settings.isListed(), settings.getLevel(), settings.getComment(),
+        settings.getAvailability(), settings.getClassRoles(), settings.getInterests());
+    player->getSession()->sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleGuildFinderRemoveRecruit(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    WoWGuid guildGuid;
+    CmsgLfGuildRemoveRecruit srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    guildGuid[0] = recvPacket.readBit();
-    guildGuid[4] = recvPacket.readBit();
-    guildGuid[3] = recvPacket.readBit();
-    guildGuid[5] = recvPacket.readBit();
-    guildGuid[7] = recvPacket.readBit();
-    guildGuid[6] = recvPacket.readBit();
-    guildGuid[2] = recvPacket.readBit();
-    guildGuid[1] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(guildGuid[4]);
-    recvPacket.ReadByteSeq(guildGuid[0]);
-    recvPacket.ReadByteSeq(guildGuid[3]);
-    recvPacket.ReadByteSeq(guildGuid[6]);
-    recvPacket.ReadByteSeq(guildGuid[5]);
-    recvPacket.ReadByteSeq(guildGuid[1]);
-    recvPacket.ReadByteSeq(guildGuid[2]);
-    recvPacket.ReadByteSeq(guildGuid[7]);
-
-    sGuildFinderMgr.removeMembershipRequest(WoWGuid::getGuidLowPartFromUInt64(_player->getGuid()), WoWGuid::getGuidLowPartFromUInt64(guildGuid));
-#endif
+    sGuildFinderMgr.removeMembershipRequest(WoWGuid::getLowGuidFromRaw(_player->getGuid()), WoWGuid::getLowGuidFromRaw(srlPacket.guildGuid));
 }
 
 void WorldSession::handleGuildFinderSetGuildPost(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    uint32_t classRoles = 0;
-    uint32_t availability = 0;
-    uint32_t guildInterests = 0;
-    uint32_t level = 0;
+    CmsgLfGuildSetGuildPost srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    recvPacket >> level;
-    recvPacket >> availability;
-    recvPacket >> guildInterests;
-    recvPacket >> classRoles;
+    uint32_t classRoles = srlPacket.classRoles;
+    uint32_t availability = srlPacket.availability;
+    uint32_t guildInterests = srlPacket.guildInterests;
+    uint32_t level = srlPacket.level;
+    bool listed = srlPacket.listed;
+    std::string& comment = srlPacket.comment;
 
     if (level == 0)
         level = ANY_FINDER_LEVEL;
-
-    uint32_t length = recvPacket.readBits(11);
-    bool listed = recvPacket.readBit();
-    std::string comment = recvPacket.ReadString(length);
 
     if (!(classRoles & GUILDFINDER_ALL_ROLES) || classRoles > GUILDFINDER_ALL_ROLES)
         return;
@@ -1713,5 +1373,4 @@ void WorldSession::handleGuildFinderSetGuildPost(WorldPacket& recvPacket)
 
     LFGuildSettings settings(listed, player->getTeam(), player->getGuildId(), static_cast<uint8_t>(classRoles), static_cast<uint8_t>(availability), static_cast<uint8_t>(guildInterests), static_cast<uint8_t>(level), comment);
     sGuildFinderMgr.setGuildSettings(player->getGuildId(), settings);
-#endif
 }

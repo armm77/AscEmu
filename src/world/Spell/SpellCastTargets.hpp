@@ -1,11 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "LocationVector.h"
+#include "Utilities/LocationVector.hpp"
+#include "WoWGuid.hpp"
 
 #include <cstdint>
 #include <string>
@@ -17,12 +18,11 @@ class SpellCastTargets
 private:
     uint32_t m_targetMask = 0;
 
-    uint64_t m_gameObjectTargetGuid = 0;
-    uint64_t m_unitTargetGuid = 0;
-    uint64_t m_itemTargetGuid = 0;
-    // todo: transporter guids on source/destination
-    uint64_t unkuint64_1 = 0;
-    uint64_t unkuint64_2 = 0;
+    WoWGuid m_gameObjectTargetGuid = WoWGuid();
+    WoWGuid m_unitTargetGuid = WoWGuid();
+    WoWGuid m_itemTargetGuid = WoWGuid();
+    WoWGuid m_transportSourceGuid = WoWGuid();
+    WoWGuid m_transportDestinationGuid = WoWGuid();
 
     LocationVector m_source = LocationVector();
     LocationVector m_destination = LocationVector();
@@ -34,11 +34,10 @@ private:
 public:
     SpellCastTargets() = default;
     SpellCastTargets(uint64_t unitTarget);
-    SpellCastTargets(WorldPacket& data, uint64_t caster);
     SpellCastTargets& operator=(const SpellCastTargets& target);
     ~SpellCastTargets();
 
-    void read(WorldPacket& data, uint64_t caster);
+    void read(WorldPacket& data);
     void write(WorldPacket& data) const;
 
     bool isEmpty() const;
@@ -50,15 +49,24 @@ public:
     void setTargetMask(uint32_t mask);
     void addTargetMask(uint32_t mask);
 
+    void setStringTarget(const std::string& str);
+    std::string getStringTarget() const;
+
     uint64_t getGameObjectTargetGuid() const;
     uint64_t getUnitTargetGuid() const;
     uint64_t getItemTargetGuid() const;
+
+    uint64_t getTransportSourceGuid() const;
     LocationVector getSource() const;
+
+    uint64_t getTransportDestinationGuid() const;
     LocationVector getDestination() const;
 
     void setGameObjectTarget(uint64_t guid);
     void setUnitTarget(uint64_t guid);
     void setItemTarget(uint64_t guid);
+    void setTransportSourceGuid(uint64_t guid);
     void setSource(LocationVector source);
+    void setTransportDestinationGuid(uint64_t guid);
     void setDestination(LocationVector destination);
 };

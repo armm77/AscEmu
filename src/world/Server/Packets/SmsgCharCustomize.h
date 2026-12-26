@@ -1,19 +1,18 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include "Server/CharacterErrors.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
     class SmsgCharCustomize : public ManagedPacket
     {
-#if VERSION_STRING > TBC
     public:
         uint8_t result;
         uint64_t guid = 0;
@@ -40,9 +39,12 @@ namespace AscEmu::Packets
     protected:
         bool internalSerialise(WorldPacket& packet) override
         {
+            if (m_protocol.expansion <= WoW::Expansion::_TBC)
+                return false;
+
             if (result != 0)
             {
-                packet << result;
+                packet << toClientCharacterErrorCode(result, m_protocol);
             }
             else
             {
@@ -52,10 +54,6 @@ namespace AscEmu::Packets
             return true;
         }
 
-        bool internalDeserialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
-#endif
+        bool internalDeserialise(WorldPacket& /*packet*/) override { return false; }
     };
 }

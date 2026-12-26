@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2008-2015 Sun++ Team <http://www.sunplusplus.info>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
@@ -21,6 +21,7 @@
  */
 
 #include "Setup.h"
+#include "Map/Management/SpawnManager.hpp"
 #include "Management/QuestLogEntry.hpp"
 #include "Management/Gossip/GossipMenu.hpp"
 #include "Management/Gossip/GossipScript.hpp"
@@ -48,7 +49,7 @@ public:
 
         Player* plr = static_cast<Player*>(mKiller);
 
-        Creature* ct = plr->getWorldMap()->createAndSpawnCreature(12144, getCreature()->GetPosition());
+        Creature* ct = plr->getWorldMap()->getSpawnManager().spawnCreature(12144, getCreature()->GetPosition());
         if (ct != nullptr)
             ct->Despawn(1 * 60 * 1000, 0);
     }

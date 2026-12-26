@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -45,39 +45,39 @@ Arena::Arena(WorldMap* _worldMap, uint32_t _id, uint32_t _levelGroup, uint32_t _
 
     switch (_arenaType)
     {
-    case BattlegroundDef::TYPE_ARENA_5V5:
-        m_arenateamtype = 2;
-        break;
-    case BattlegroundDef::TYPE_ARENA_3V3:
-        m_arenateamtype = 1;
-        break;
-    case BattlegroundDef::TYPE_ARENA_2V2:
-        m_arenateamtype = 0;
-        break;
-    default:
-        m_arenateamtype = 0;
-        break;
+        case BattlegroundDef::TYPE_ARENA_5V5:
+            m_arenateamtype = 2;
+            break;
+        case BattlegroundDef::TYPE_ARENA_3V3:
+            m_arenateamtype = 1;
+            break;
+        case BattlegroundDef::TYPE_ARENA_2V2:
+            m_arenateamtype = 0;
+            break;
+        default:
+            m_arenateamtype = 0;
+            break;
     }
 
     switch (m_mapMgr->getBaseMap()->getMapId())
     {
-    case 559:
-        m_zoneId = 3698;
-        break;
-    case 562:
-        m_zoneId = 3702;
-        break;
-    case 572:
-        m_zoneId = 3968;
-        break;
-    case 617:
-        m_zoneId = 4378;
-        break;
-    case 618:
-        m_zoneId = 4408;
-        break;
-    default:
-        break;
+        case 559:
+            m_zoneId = 3698;
+            break;
+        case 562:
+            m_zoneId = 3702;
+            break;
+        case 572:
+            m_zoneId = 3968;
+            break;
+        case 617:
+            m_zoneId = 4378;
+            break;
+        case 618:
+            m_zoneId = 4408;
+            break;
+        default:
+            break;
     }
 }
 
@@ -188,9 +188,9 @@ void Arena::OnAddPlayer(Player* _player)
     _player->m_deathVision = true;
 
     // remove all buffs (exclude talents, include flasks)
-    for (uint16_t x = AuraSlots::REMOVABLE_SLOT_START; x < AuraSlots::REMOVABLE_SLOT_END; x++)
+    for (const auto& aur : _player->getRemovableAuraRange())
     {
-        if (auto* const aur = _player->getAuraWithAuraSlot(x))
+        if (aur != nullptr)
         {
             if (!aur->getSpellInfo()->getDurationIndex() && aur->getSpellInfo()->getAttributesExC() & ATTRIBUTESEXC_CAN_PERSIST_AND_CASTED_WHILE_DEAD)
                 continue;
@@ -289,9 +289,14 @@ void Arena::HookOnPlayerDeath(Player* _player)
 
 void Arena::OnCreate()
 {
-    // push gates into world
-    for (std::set<GameObject*>::iterator itr = m_gates.begin(); itr != m_gates.end(); ++itr)
-        (*itr)->PushToWorld(m_mapMgr);
+    // Push gates through SpawnManager so lifecycle/grid bookkeeping stays consistent.
+    for (GameObject* gate : m_gates)
+    {
+        if (!gate || gate->IsInWorld())
+            continue;
+
+        m_mapMgr->getSpawnManager().pushToWorld(gate);
+    }
 }
 
 void Arena::HookOnShadowSight()
@@ -458,7 +463,7 @@ void Arena::HookOnAreaTrigger(Player* _player, uint32_t id)
                 s->prepare(&targets);
 
                 // despawn the gameobject (not delete!)
-                m_buffs[buffslot]->despawn(0, 30 /*BUFF_RESPAWN_TIME*/);
+                m_buffs[buffslot]->despawn(0, 30 * 1000 /*BUFF_RESPAWN_TIME*/);
             }
         }
     }

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -95,7 +95,7 @@ enum MenuItemOptions
     AUCTIONEER,                         // GI_ "I would like to make a bid."
     INNKEEPER,                          // GI_ "Make this inn your home."
     BANKER,                             // GI_ "I would like to check my deposit box."
-    // GI_ "Bring me back to life."
+    SPIRITHEALER,                       // GI_ "Bring me back to life."
     // GI_ "How do I create a guild/arena team?"
     TABARD = 20,                        // GI_ "I want to create a guild crest."
     BATTLEMASTER,                       // GI_ "I would like to go to the battleground."

@@ -1,70 +1,49 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-//////////////////////////////////////////////////////////////////////////////////////////
-// IS_INSTANCE
-//
-// \param
-//
-// Vanilla = 600 - untested
-// The Burning Crusade = 600 - untested
-// Wrath of the Lich King = 800
-// Cataclysm = 975
-// Mists of Pandaria = 975 - untested
-// Warlords of Draenor = untested
-// Legion = untested
-//
-//////////////////////////////////////////////////////////////////////////////////////////
+constexpr bool isInstance(uint32_t mapId) noexcept
+{
+    if (mapId <= 1)
+        return false; // 0 = Eastern Kingdoms, 1 = Kalimdor
 
-#if VERSION_STRING == Classic
-    #define IS_INSTANCE(a) ((a > 1))                                                         // Classic WoW
-#elif VERSION_STRING == TBC
-    #define IS_INSTANCE(a) ((a > 1) && (a != 530))                                           // The Burning Crusade
-#elif VERSION_STRING == WotLK
-    #define IS_INSTANCE(a) ((a > 1) && (a != 530) && (a != 571))                             // Wrath of the Lich King
-#elif VERSION_STRING == Cata
-    #define IS_INSTANCE(a) ((a > 1) && (a != 530) && (a != 571) && (a != 637))               // Cataclysm
-#elif VERSION_STRING == Mop
-    #define IS_INSTANCE(a) ((a > 1) && (a != 530) && (a != 571) && (a != 637) && (a != 860)) //  Mists of Pandaria (untested)
-#endif
+    switch (mapId)
+    {
+        // Open continents (Classic to The War Within / Midnight)
+        case 530: // Outland (TBC)
+        case 571: // Northrend (WotLK)
+        case 637: // Abyssal Depths / Gilneas / Kezan (Cata)
+        case 860: // Wandering Isle (MoP)
+        case 870: // Pandaria (MoP)
+        case 1116: // Draenor (WoD)
+        case 1220: // Broken Isles (Legion)
+        case 1642: // Zandalar (BfA)
+        case 1643: // Kul Tiras (BfA)
+        case 1669: // Argus (Legion)
+        case 1718: // Nazjatar (BfA)
+        case 2175: // Shadowlands
+        case 2222: // Zereth Mortis (Shadowlands)
+        case 2444: // Dragon Isles (Dragonflight)
+        case 2454: // Zaralek Cavern (Dragonflight)
+        case 2548: // Emerald Dream (Dragonflight)
+        case 2552: // Khaz Algar (The War Within / Midnight)
+            return false;
+        default:
+            return true;
+    }
+}
 
-//////////////////////////////////////////////////////////////////////////////////////////
-// MAX_NUM_MAPS
-//
-// \param Max maps 
-//
-// Vanilla = 600 - untested
-// The Burning Crusade = 600 - untested
-// Wrath of the Lich King = 800
-// Cataclysm = 975
-// Mists of Pandaria = 975 - untested
-// Warlords of Draenor = untested
-// Legion = untested
-//
-//////////////////////////////////////////////////////////////////////////////////////////
+inline constexpr uint32_t MAX_NUM_MAPS = 3106; // Maximum value for all expansions
 
-#if VERSION_STRING == Classic
-    #define MAX_NUM_MAPS 600
-#elif VERSION_STRING == TBC
-    #define MAX_NUM_MAPS 600
-#elif VERSION_STRING == WotLK
-    #define MAX_NUM_MAPS 800
-#elif VERSION_STRING == Cata
-    #define MAX_NUM_MAPS 975
-#elif VERSION_STRING == Mop
-    #define MAX_NUM_MAPS 975 // up
-#endif
-
-#define CREATURE_SPAWNS_FIELDCOUNT 32
-#define GO_SPAWNS_FIELDCOUNT 17
+#define CREATURE_SPAWNS_FIELDCOUNT 33
+#define GO_SPAWNS_FIELDCOUNT 18
 
 #define MAP_CELL_DEFAULT_UNLOAD_TIME 300
 #define MAKE_CELL_EVENT(x, y) (((x) * 1000) + 200 + y)
-#define DECODE_CELL_EVENT(dest_x, dest_y, ev) (dest_x) = ((ev - 200) / 1000); (dest_y) = ((ev - 200) % 1000);
+// #define DECODE_CELL_EVENT(dest_x, dest_y, ev) (dest_x) = ((ev - 200) / 1000); (dest_y) = ((ev - 200) % 1000);
 
 #define GO_GUID_RECYCLE_INTERVAL 2048 /// client will cache GO positions. Using same guid for same client will make GO appear at wrong possition so we try to avoid assigning same guid
 

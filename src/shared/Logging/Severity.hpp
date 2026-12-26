@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -7,7 +7,7 @@ This file is released under the MIT license. See README-MIT for more information
 
 namespace AscEmu::Logging
 {
-    enum Severity
+    enum class Severity : uint8_t
     {
         NONE,
         INFO,
@@ -20,7 +20,7 @@ namespace AscEmu::Logging
         FATAL
     };
 
-    enum DebugFlags
+    enum DebugFlags : uint32_t
     {
         LF_NONE         = 0x000,
         LF_OPCODE       = 0x001,
@@ -34,7 +34,9 @@ namespace AscEmu::Logging
         LF_AURA_EFF     = 0x100,
         LF_SCRIPT_MGR   = 0x200,
         LF_DB_TABLES    = 0x400,
+        LF_MOVE         = 0x800,
+        LF_CREATURE_AI = 0x1000,
 
-        LF_ALL          = 0x800 - 0x001
+        LF_ALL          = 0x2000 - 0x001
     };
 }

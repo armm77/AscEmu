@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -107,7 +107,7 @@ public:
     explicit FactionInvisible(Creature* pCreature) : CreatureAIScript(pCreature)
     {
         // 0 = all (default), 1 = horde, 2 = alliance
-        switch (getCreature()->spawnid)
+        switch (getCreature()->getSpawnId())
         {
             case 128959:
             case 129859:
@@ -131,6 +131,6 @@ void SetupCityDalaran(ScriptMgr* mgr)
     mgr->register_creature_script(29255, &SunreaversMageGuard::Create);
 
     // Neutral Masters
-    uint32_t FactionVisibleIds[] = { 31852, 31851, 32335, 32336, 32206, 32207,  0 };
-    mgr->register_creature_script(FactionVisibleIds, &FactionInvisible::Create);
+    constexpr uint32_t factionVisibleIds[] = {31852, 31851, 32335, 32336, 32206, 32207};
+    mgr->registerCreatureScript(factionVisibleIds, &FactionInvisible::Create);
 }

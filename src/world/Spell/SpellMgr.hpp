@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -11,6 +11,9 @@ This file is released under the MIT license. See README-MIT for more information
 
 #include <memory>
 #include <ranges>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace WDB::Structures
 {
@@ -28,7 +31,7 @@ struct SpellArea
     uint32_t questStart;        // Quest id if casted on accepting quest
     uint32_t questEnd;          // If not 0, spell won't be casted (and removed if applied) if the quest id given here has been completed
     int32_t auraSpell;          // If negative, spell won't be casted if player has this aura id. If positive, spell won't be casted if player does not have this aura id
-    uint32_t raceMask;          // Can only be applied to certain races (bitmask)
+    uint64_t raceMask;          // Can only be applied to certain races (bitmask)
     Gender gender;              // Can only be applied to either gender
     bool questStartCanActive;   // If true, aura is applied on quest start. If false, aura is applied on quest complete?
     bool autoCast;              // If true, then aura is auto applied at entering area
@@ -49,6 +52,7 @@ using SpellRequiredMapRange = std::ranges::subrange<SpellRequiredMap::const_iter
 using SpellsRequiringSpellMapRange = std::ranges::subrange<SpellsRequiringSpellMap::const_iterator>;
 using SkillSkillAbilityMapRange = std::ranges::subrange<SkillSkillAbilityMap::const_iterator>;
 using SpellSkillAbilityMapRange = std::ranges::subrange<SpellSkillAbilityMap::const_iterator>;
+using CalculatedCoefficients = std::unordered_multimap<uint32_t/*spellid*/, uint8_t/*effIndex*/>;
 
 typedef std::map<uint32_t, std::unique_ptr<SpellTargetConstraint>> SpellTargetConstraintMap;
 
@@ -64,7 +68,6 @@ typedef std::pair<SpellAreaForAreaMap::const_iterator, SpellAreaForAreaMap::cons
 // This class loads spells from Spell.dbc and stores them as SpellInfo objects
 class SERVER_DECL SpellMgr
 {
-private:
     SpellMgr();
     ~SpellMgr();
 
@@ -81,6 +84,7 @@ public:
 
     void loadSpellDataFromDatabase();
     void calculateSpellCoefficients();
+
     // Legacy scripts
     void loadSpellScripts();
 
@@ -105,6 +109,8 @@ public:
     void reloadSpellDisabled();
 
     // Skills
+    // the skill effects a spell carries beyond the effects the spell info holds: skill line and step
+    std::vector<std::pair<uint16_t, uint16_t>> const& getExtraSkillSteps(uint32_t spellId) const;
     // Returns skill ability entries by spell id
     SpellSkillAbilityMapRange getSkillEntryRangeForSpell(uint32_t spellId) const;
     // Returns skill ability entries by skill id
@@ -113,7 +119,7 @@ public:
     WDB::Structures::SkillLineAbilityEntry const* getFirstSkillEntryForSpell(uint32_t spellId, Player const* forPlayer = nullptr) const;
 
     SpellTargetConstraint const* getSpellTargetConstraintForSpell(uint32_t spellId) const;
-    
+
     // Spell area maps
     SpellAreaMapBounds getSpellAreaMapBounds(uint32_t spellId) const;
     SpellAreaForAreaMapBounds getSpellAreaForAreaMapBounds(uint32_t areaId) const;
@@ -127,15 +133,18 @@ public:
 
     SpellInfo const* getSpellInfo(const uint32_t spellId) const;
     SpellInfo const* getSpellInfoByDifficulty(const uint32_t spellDifficultyId, const uint8_t difficulty) const;
+    // Returns SpellInfo of the same rank as originalSpell from providedSpell
+    // If originalSpell or providedSpell has no ranks, returns providedSpell
+    // Returns nullptr if either originalSpell or providedSpell does not exist
+    // Returns nullptr as well if providedSpell has no same rank
+    SpellInfo const* getEquivalentSpellRankFor(SpellInfo const* originalSpell, SpellInfo const* providedSpell) const;
     SpellInfoMap const* getSpellInfoMap() const { return &mSpellInfoMapStore; }
 
 private:
     // DBC files
     void loadSpellInfoData();
     void loadSkillLineAbilityMap();
-#if VERSION_STRING < Mop
     void loadTalentRanks();
-#endif
 
     // Database tables
     void loadSpellCoefficientOverride();
@@ -148,8 +157,9 @@ private:
     void loadSpellDisabled();
     void loadSpellRanks();
 
-    // Calculates spell power coefficient
+    // Calculates spell power coefficient (Classic - TBC)
     void setSpellCoefficient(SpellInfo* sp);
+    CalculatedCoefficients m_calculatedCoefficients;
 
     // Custom setters (defined in SpellCustomizations.cpp)
     void setSpellEffectAmplitude(SpellInfo* sp);
@@ -184,6 +194,7 @@ private:
     SpellAreaForQuestMap mSpellAreaForQuestEndMap;
 
     SpellInfoMap mSpellInfoMapStore;
+    std::unordered_map<uint32_t, std::vector<std::pair<uint16_t, uint16_t>>> mExtraSkillSteps;
 
     SpellInfo* getMutableSpellInfo(const uint32_t spellId) const;
 

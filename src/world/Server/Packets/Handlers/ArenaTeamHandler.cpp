@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -28,22 +28,24 @@ using namespace AscEmu::Packets;
 void WorldSession::handleArenaTeamQueryOpcode(WorldPacket& recvPacket)
 {
     CmsgArenaTeamQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (auto arenaTeam = sObjectMgr.getArenaTeamById(srlPacket.teamId))
     {
-        SendPacket(SmsgArenaTeamQueryResponse(arenaTeam->m_id, arenaTeam->m_name,
-            arenaTeam->getPlayersPerTeam(), arenaTeam->m_emblem).serialise().get());
+        SmsgArenaTeamQueryResponse managedPacket(arenaTeam->m_id, arenaTeam->m_name,
+            arenaTeam->getPlayersPerTeam(), arenaTeam->m_emblem);
+        sendManagedPacket(managedPacket);
 
-        SendPacket(SmsgArenaTeamStats(arenaTeam->m_id, arenaTeam->m_stats).serialise().get());
+        SmsgArenaTeamStats teamStatsPacket(arenaTeam->m_id, arenaTeam->m_stats);
+        sendManagedPacket(teamStatsPacket);
     }
 }
 
 void WorldSession::handleArenaTeamAddMemberOpcode(WorldPacket& recvPacket)
 {
     CmsgArenaTeamInvite srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     auto arenaTeam = sObjectMgr.getArenaTeamById(srlPacket.teamId);
@@ -59,49 +61,53 @@ void WorldSession::handleArenaTeamAddMemberOpcode(WorldPacket& recvPacket)
     auto player = sObjectMgr.getPlayer(srlPacket.playerName.c_str(), false);
     if (player == nullptr)
     {
-        SystemMessage("Player `%s` is non-existent or not online.", srlPacket.playerName.c_str());
+        systemMessage("Player `{}` is non-existent or not online.", srlPacket.playerName);
         return;
     }
 
     if (arenaTeam->m_leader != _player->getGuidLow())
     {
-        SystemMessage("You are not the captain of this arena team.");
+        systemMessage("You are not the captain of this arena team.");
         return;
     }
 
     if (player->getLevel() < PLAYER_ARENA_MIN_LEVEL)
     {
-        SystemMessage("Player must be level %u to join an arena team.", PLAYER_ARENA_MIN_LEVEL);
+        systemMessage("Player must be level {} to join an arena team.", PLAYER_ARENA_MIN_LEVEL);
         return;
     }
 
     if (player->getArenaTeam(arenaTeam->m_type) != nullptr)
     {
-        SystemMessage("That player is already in an arena team of this type.");
+        systemMessage("That player is already in an arena team of this type.");
         return;
     }
 
     if (player->getInviteArenaTeamId() != 0)
     {
-        SystemMessage("That player is already invited to an arena team");
+        systemMessage("That player is already invited to an arena team");
         return;
     }
 
     if (player->getTeam() != _player->getTeam() && !HasGMPermissions())
     {
-        SystemMessage("That player is a member of a different faction.");
+        systemMessage("That player is a member of a different faction.");
         return;
     }
 
     player->setInviteArenaTeamId(_player->getArenaTeam(arenaTeam->m_type)->m_id);
 
-    player->sendPacket(SmsgArenaTeamInvite(_player->getName(), _player->getArenaTeam(arenaTeam->m_type)->m_name).serialise().get());
+    if (player->getSession())
+    {
+        SmsgArenaTeamInvite managedPacket(_player->getName(), _player->getArenaTeam(arenaTeam->m_type)->m_name);
+        player->getSession()->sendManagedPacket(managedPacket);
+    }
 }
 
 void WorldSession::handleArenaTeamRemoveMemberOpcode(WorldPacket& recvPacket)
 {
     CmsgArenaTeamRemove srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     auto arenaTeam = sObjectMgr.getArenaTeamById(srlPacket.teamId);
@@ -115,37 +121,35 @@ void WorldSession::handleArenaTeamRemoveMemberOpcode(WorldPacket& recvPacket)
 
     if ((arenaTeam = _player->getArenaTeam(slot)) == nullptr)
     {
-        SystemMessage("You are not in an arena team of this type.");
+        systemMessage("You are not in an arena team of this type.");
         return;
     }
 
     if (arenaTeam->m_leader != _player->getGuidLow())
     {
-        SystemMessage("You are not the leader of this team.");
+        systemMessage("You are not the leader of this team.");
         return;
     }
 
     const auto playerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.playerName);
     if (playerInfo == nullptr)
     {
-        SystemMessage("That player cannot be found.");
+        systemMessage("That player cannot be found.");
         return;
     }
 
     if (!arenaTeam->isMember(playerInfo->guid))
     {
-        SystemMessage("That player is not in your arena team.");
+        systemMessage("That player is not in your arena team.");
         return;
     }
 
     if (arenaTeam->removeMember(playerInfo))
     {
-        char buffer[1024];
-        snprintf(buffer, 1024, "%s was removed from the arena team '%s'.", playerInfo->name.c_str(), arenaTeam->m_name.c_str());
+        std::string message = fmt::format("{} was removed from the arena team '{}'", playerInfo->name, arenaTeam->m_name);
+        arenaTeam->sendMessagePacket(message);
 
-        arenaTeam->sendPacket(SmsgMessageChat(SystemMessagePacket(buffer)).serialise().get());
-
-        SystemMessage("Removed %s from the arena team '%s'.", playerInfo->name.c_str(), arenaTeam->m_name.c_str());
+        systemMessage("Removed {} from the arena team '{}'.", playerInfo->name, arenaTeam->m_name);
     }
 }
 
@@ -153,26 +157,26 @@ void WorldSession::handleArenaTeamInviteAcceptOpcode(WorldPacket& /*recvPacket*/
 {
     if (_player->getInviteArenaTeamId() == 0)
     {
-        SystemMessage("You have not been invited into another arena team.");
+        systemMessage("You have not been invited into another arena team.");
         return;
     }
 
     auto arenaTeam = sObjectMgr.getArenaTeamById(_player->getInviteArenaTeamId());
     if (arenaTeam == nullptr)
     {
-        SystemMessage("That arena team no longer exists.");
+        systemMessage("That arena team no longer exists.");
         return;
     }
 
     if (arenaTeam->m_memberCount >= arenaTeam->m_slots)
     {
-        SystemMessage("That team is now full.");
+        systemMessage("That team is now full.");
         return;
     }
 
     if (_player->getArenaTeam(arenaTeam->m_type) != nullptr)
     {
-        SystemMessage("You have already been in an arena team of that size.");
+        systemMessage("You have already been in an arena team of that size.");
         return;
     }
 
@@ -180,14 +184,12 @@ void WorldSession::handleArenaTeamInviteAcceptOpcode(WorldPacket& /*recvPacket*/
     {
         _player->setArenaTeam(arenaTeam->m_type, arenaTeam);
 
-        char buffer[1024];
-        snprintf(buffer, 1024, "%s joined the arena team, '%s'.", _player->getName().c_str(), arenaTeam->m_name.c_str());
-
-        arenaTeam->sendPacket(SmsgMessageChat(SystemMessagePacket(buffer)).serialise().get());
+        std::string message = fmt::format("{} joined the arena team, '{}'", _player->getName(), arenaTeam->m_name);
+        arenaTeam->sendMessagePacket(message);
     }
     else
     {
-        SendNotification("Internal error.");
+        sendNotification("Internal error.");
     }
 }
 
@@ -195,7 +197,7 @@ void WorldSession::handleArenaTeamInviteDenyOpcode(WorldPacket& /*recvPacket*/)
 {
     if (_player->getInviteArenaTeamId() == 0)
     {
-        SystemMessage("You were not invited.");
+        systemMessage("You were not invited.");
         return;
     }
 
@@ -204,13 +206,13 @@ void WorldSession::handleArenaTeamInviteDenyOpcode(WorldPacket& /*recvPacket*/)
         return;
 
     if (const auto player = sObjectMgr.getPlayer(team->m_leader))
-        player->getSession()->SystemMessage("%s denied your arena team invitation for %s.", _player->getName().c_str(), team->m_name.c_str());
+        player->getSession()->systemMessage("{} denied your arena team invitation for {}.", _player->getName(), team->m_name);
 }
 
 void WorldSession::handleArenaTeamLeaveOpcode(WorldPacket& recvPacket)
 {
     CmsgArenaTeamLeave srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     auto arenaTeam = sObjectMgr.getArenaTeamById(srlPacket.teamId);
@@ -222,7 +224,7 @@ void WorldSession::handleArenaTeamLeaveOpcode(WorldPacket& recvPacket)
 
     if ((arenaTeam = _player->getArenaTeam(arenaTeam->m_type)) == nullptr)
     {
-        SystemMessage("You are not in an arena team of this type.");
+        systemMessage("You are not in an arena team of this type.");
         return;
     }
 
@@ -234,25 +236,23 @@ void WorldSession::handleArenaTeamLeaveOpcode(WorldPacket& recvPacket)
 
     if (arenaTeam->m_leader == _player->getGuidLow())
     {
-        SystemMessage("You cannot leave the team yet, promote someone else to captain first.");
+        systemMessage("You cannot leave the team yet, promote someone else to captain first.");
         return;
     }
 
     if (arenaTeam->removeMember(_player->m_playerInfo))
     {
-        char buffer[1024];
-        snprintf(buffer, 1024, "%s left the arena team, '%s'.", _player->getName().c_str(), arenaTeam->m_name.c_str());
+        std::string message = fmt::format("{} left the arena team, '{}'", _player->getName(), arenaTeam->m_name);
+        arenaTeam->sendMessagePacket(message);
 
-        arenaTeam->sendPacket(SmsgMessageChat(SystemMessagePacket(buffer)).serialise().get());
-
-        SystemMessage("You have left the arena team, '%s'.", arenaTeam->m_name.c_str());
+        systemMessage("You have left the arena team, '{}'.", arenaTeam->m_name);
     }
 }
 
 void WorldSession::handleArenaTeamDisbandOpcode(WorldPacket& recvPacket)
 {
     CmsgArenaTeamDisband srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     auto arenaTeam = sObjectMgr.getArenaTeamById(srlPacket.teamId);
@@ -264,13 +264,13 @@ void WorldSession::handleArenaTeamDisbandOpcode(WorldPacket& recvPacket)
 
     if ((arenaTeam = _player->getArenaTeam(arenaTeam->m_type)) == nullptr)
     {
-        SystemMessage("You are not in an arena team of this type.");
+        systemMessage("You are not in an arena team of this type.");
         return;
     }
 
     if (arenaTeam->m_leader != _player->getGuidLow())
     {
-        SystemMessage("You aren't the captain of this team.");
+        systemMessage("You are not the captain of this team.");
         return;
     }
 
@@ -280,7 +280,7 @@ void WorldSession::handleArenaTeamDisbandOpcode(WorldPacket& recvPacket)
 void WorldSession::handleArenaTeamPromoteOpcode(WorldPacket& recvPacket)
 {
     CmsgArenaTeamLeader srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     auto arenaTeam = sObjectMgr.getArenaTeamById(srlPacket.teamId);
@@ -297,26 +297,26 @@ void WorldSession::handleArenaTeamPromoteOpcode(WorldPacket& recvPacket)
 
     if ((arenaTeam = _player->getArenaTeam(slot)) == nullptr)
     {
-        SystemMessage("You are not in an arena team of this type.");
+        systemMessage("You are not in an arena team of this type.");
         return;
     }
 
     if (arenaTeam->m_leader != _player->getGuidLow())
     {
-        SystemMessage("You aren't the captain of this team.");
+        systemMessage("You are not the captain of this team.");
         return;
     }
 
     const auto playerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.playerName);
     if (playerInfo == nullptr)
     {
-        SystemMessage("That player cannot be found.");
+        systemMessage("That player cannot be found.");
         return;
     }
 
     if (!arenaTeam->isMember(playerInfo->guid))
     {
-        SystemMessage("That player is not a member of your arena team.");
+        systemMessage("That player is not a member of your arena team.");
         return;
     }
 
@@ -326,26 +326,28 @@ void WorldSession::handleArenaTeamPromoteOpcode(WorldPacket& recvPacket)
 void WorldSession::handleArenaTeamRosterOpcode(WorldPacket& recvPacket)
 {
     CmsgArenaTeamRoster srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (auto arenaTeam = sObjectMgr.getArenaTeamById(srlPacket.teamId))
     {
         const auto memberList = arenaTeam->getRoosterMembers();
-        SendPacket(SmsgArenaTeamRooster(arenaTeam->m_id, static_cast<uint32_t>(memberList.size()), arenaTeam->getPlayersPerTeam(), memberList).serialise().get());
+
+        SmsgArenaTeamRooster managedPacket(arenaTeam->m_id, static_cast<uint32_t>(memberList.size()),
+            arenaTeam->getPlayersPerTeam(), memberList);
+        sendManagedPacket(managedPacket);
     }
 }
 
 void WorldSession::handleInspectArenaStatsOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING != Classic
     MsgInspectArenaTeams srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_INSPECT_ARENA_STATS: {} (guidLow)", srlPacket.guid.getGuidLow());
+    sLogger.debugOpcode("Received CMSG_INSPECT_ARENA_STATS: {} (guidLow).", srlPacket.guid.getLowGuid());
 
-    const auto player = _player->getWorldMap()->getPlayer(srlPacket.guid.getGuidLow());
+    const auto player = _player->getWorldMapPlayer(srlPacket.guid.getRawGuid());
     if (player == nullptr)
         return;
 
@@ -360,13 +362,16 @@ void WorldSession::handleInspectArenaStatsOpcode(WorldPacket& recvPacket)
             const auto arenaTeam = sObjectMgr.getArenaTeamById(teamId);
             if (arenaTeam != nullptr)
             {
+                const auto member = arenaTeam->getMemberByGuid(player->getGuidLow());
+
                 tempList.playerGuid = player->getGuid();
-                tempList.teamType = arenaTeam->m_type;
+                tempList.slot = offset;
                 tempList.teamId = arenaTeam->m_id;
                 tempList.teamRating = arenaTeam->m_stats.rating;
-                tempList.playedWeek = arenaTeam->m_stats.played_week;
-                tempList.wonWeek = arenaTeam->m_stats.won_week;
-                tempList.playedSeason = arenaTeam->m_stats.played_season;
+                tempList.seasonGames = arenaTeam->m_stats.played_season;
+                tempList.seasonWins = arenaTeam->m_stats.won_season;
+                tempList.memberSeasonGames = member != nullptr ? member->Played_ThisSeason : 0;
+                tempList.memberPersonalRating = member != nullptr ? member->PersonalRating : 0;
 
                 arenaTeamList.push_back(tempList);
             }
@@ -374,6 +379,8 @@ void WorldSession::handleInspectArenaStatsOpcode(WorldPacket& recvPacket)
     }
 
     if (!arenaTeamList.empty())
-        SendPacket(MsgInspectArenaTeams(0, arenaTeamList).serialise().get());
-#endif
+    {
+        MsgInspectArenaTeams sendPacket(0, arenaTeamList);
+        sendManagedPacket(sendPacket);
+    }
 }

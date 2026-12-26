@@ -1,8 +1,9 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
+#include "Map/Maps/BaseMap.hpp"
 #include "LUAEngine.hpp"
 #include "Server/Script/ScriptMgr.hpp"
 #include "Server/Script/ScriptSetup.hpp"
@@ -26,7 +27,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Item.hpp"
 #include "Spell/Spell.hpp"
 #include "Spell/SpellAura.hpp"
-#include "CommonFilesystem.hpp"
+#include "Utilities/CommonFilesystem.hpp"
 
 #ifdef __APPLE__
 #undef check
@@ -71,7 +72,7 @@ void report(lua_State* L)
     while (count > 0)
     {
         const char* msg = lua_tostring(L, -1);
-        DLLLogDetail(msg);
+        DLLLogDetail(fmt::runtime(msg));
         lua_pop(L, 1);
         count--;
     }
@@ -81,7 +82,7 @@ LuaEngine::LuaEngine() : lu(nullptr) {}
 
 void LuaEngine::ScriptLoadDir(const std::string Dirname, LUALoadScripts* pak)
 {
-    DLLLogDetail("LuaEngine : Scanning Directory %s", Dirname.c_str());
+    DLLLogDetail("LuaEngine : Scanning Directory {}", Dirname);
 
     if (!fs::exists(Dirname))
     {
@@ -116,24 +117,24 @@ void LuaEngine::LoadScripts()
         const auto errorCode = luaL_loadfile(lu, itr.c_str());
         if (errorCode)
         {
-            DLLLogDetail("loading %s failed.(could not load). Error code %i", itr.c_str(), errorCode);
+            DLLLogDetail("loading {} failed.(could not load). Error code {}", itr, errorCode);
             report(lu);
         }
         else
         {
             if (errorCode != lua_pcall(lu, 0, 0, 0))
             {
-                DLLLogDetail("%s failed.(could not run). Error code %i", itr.c_str(), errorCode);
+                DLLLogDetail("{} failed.(could not run). Error code {}", itr, errorCode);
                 report(lu);
             }
             else
             {
-                DLLLogDetail("LuaEngine : loaded %s", itr.c_str());
+                DLLLogDetail("LuaEngine : loaded {}", itr);
             }
         }
         cntUncomp++;
     }
-    DLLLogDetail("LuaEngine : Loaded %u Lua scripts.", cntUncomp);
+    DLLLogDetail("LuaEngine : Loaded {} Lua scripts.", cntUncomp);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -337,6 +338,11 @@ void LuaEngine::PushSqlResult(QueryResult* res, lua_State* L)
         ArcLuna<QueryResult>::push(lu, res, true);
     else
         ArcLuna<QueryResult>::push(L, res, true);
+}
+
+void LuaEngine::PushSqlResult(std::unique_ptr<QueryResult> res, lua_State* L)
+{
+    PushSqlResult(res.release(), L);
 }
 
 void LuaEngine::PushAura(Aura* aura, lua_State* L)
@@ -1831,7 +1837,7 @@ public:
 
         LuaGlobal::instance()->m_onLoadInfo.push_back(getCreature()->GetMapId());
         LuaGlobal::instance()->m_onLoadInfo.push_back(iid);
-        LuaGlobal::instance()->m_onLoadInfo.push_back(wowGuid.getGuidLowPart());
+        LuaGlobal::instance()->m_onLoadInfo.push_back(wowGuid.getCounter());
     }
 
     void OnReachWP(uint32_t iWaypointId, bool bForwards)
@@ -3366,7 +3372,7 @@ void LuaEngine::Restart()
 
         if (mgr != nullptr)
         {
-            Creature* unit = mgr->getCreature(*(itr + 2));
+            Creature* unit = mgr->findCreatureByLow32(*(itr + 2));
             if (unit != nullptr && unit->IsInWorld() && unit->GetScript() != nullptr)
                 unit->GetScript()->OnLoad();
         }

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -9,8 +9,11 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/CmsgLootRelease.h"
 #include "Server/Packets/SmsgLootReleaseResponse.h"
 #include "Server/Packets/CmsgAutostoreLootItem.h"
+#include "Server/Packets/CmsgLootCurrency.h"
 #include "Server/Packets/CmsgLootMasterGive.h"
 #include "Server/WorldSession.h"
+
+#include <algorithm>
 #include "Objects/GameObject.h"
 #include "Map/Management/MapMgr.hpp"
 #include "WoWGuid.hpp"
@@ -30,23 +33,28 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Script/HookInterface.hpp"
 #include "Spell/Spell.hpp"
 #include "Storage/MySQLDataStore.hpp"
+#include "Server/PacketBroadcast.hpp"
+#include "Version/ObjectLayout.hpp"
+
+using Version::ObjectField;
+using Version::UnitField;
 
 using namespace AscEmu::Packets;
 
 Loot* WorldSession::getItemLootFromHighGuidType(WoWGuid wowGuid)
 {
-    switch(wowGuid.getHigh())
+    switch(wowGuid.getHighType())
     {
         case HighGuid::Unit:
         {
-            if (auto creature = _player->getWorldMap()->getCreature(wowGuid.getGuidLowPart()))
+            if (auto creature = _player->getWorldMapCreature(wowGuid.getRawGuid()))
                 return &creature->loot;
 
             return nullptr;
         }
         case HighGuid::GameObject:
         {
-            if (auto gameObject = _player->getWorldMap()->getGameObject(wowGuid.getGuidLowPart()))
+            if (auto gameObject = _player->getWorldMapGameObject(wowGuid.getRawGuid()))
             {
                 if (gameObject->IsLootable())
                     return &dynamic_cast<GameObject_Lootable*>(gameObject)->loot;
@@ -63,7 +71,7 @@ Loot* WorldSession::getItemLootFromHighGuidType(WoWGuid wowGuid)
         }
         case HighGuid::Player:
         {
-            if (auto player = _player->getWorldMap()->getPlayer(wowGuid.getGuidLowPart()))
+            if (auto player = _player->getWorldMapPlayer(wowGuid.getRawGuid()))
                 return &player->loot;
 
             return nullptr;
@@ -78,7 +86,7 @@ Loot* WorldSession::getItemLootFromHighGuidType(WoWGuid wowGuid)
 void WorldSession::handleAutostoreLootItemOpcode(WorldPacket& recvPacket)
 {
     CmsgAutostoreLootItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     _player->interruptSpell();
@@ -96,13 +104,13 @@ void WorldSession::handleAutostoreLootItemOpcode(WorldPacket& recvPacket)
 
     if (wowGuid.isUnit())
     {
-        lootCreature = _player->getWorldMap()->getCreature(wowGuid.getGuidLowPart());
+        lootCreature = _player->getWorldMapCreature(wowGuid.getRawGuid());
         if (lootCreature == nullptr)
             return;
     }
     else if (wowGuid.isGameObject())
     {
-        lootGameObject = _player->getWorldMap()->getGameObject(wowGuid.getGuidLowPart());
+        lootGameObject = _player->getWorldMapGameObject(wowGuid.getRawGuid());
         if (lootGameObject == nullptr)
             return;
     }
@@ -114,31 +122,57 @@ void WorldSession::handleAutostoreLootItemOpcode(WorldPacket& recvPacket)
     }
     else if (wowGuid.isPlayer())
     {
-        const auto player = _player->getWorldMap()->getPlayer(wowGuid.getGuidLowPart());
+        const auto player = _player->getWorldMapPlayer(wowGuid.getRawGuid());
         if (player == nullptr)
             return;
     }
 
-    // Add item
-    auto item = _player->storeNewLootItem(srlPacket.slot, loot);
+    // One packet may ask for several slots (6.x and later: auto loot sends the whole window at once). Each slot is
+    // taken once; a slot of a list that is already gone is passed over without the "already looted" error, which is
+    // only sent when nothing of the packet could be taken (a single request keeps the old behaviour).
+    const bool several = srlPacket.slots.size() > 1;
+    std::vector<uint8_t> taken;
+    bool skipped = false;
+    for (const uint8_t slot : srlPacket.slots)
+    {
+        if (std::find(taken.begin(), taken.end(), slot) != taken.end())
+            continue;
 
-    if (!item)
+        if (several && loot->lootItemInSlot(slot, _player) == nullptr)
+        {
+            skipped = true;
+            continue;
+        }
+
+        auto item = _player->storeNewLootItem(slot, loot);
+        // blocked or no room in the bags: the error is sent, the rest would fail alike
+        if (!item)
+            break;
+
+        taken.push_back(slot);
+
+        ItemProperties const* proto = sMySQLStore.getItemProperties(item->getEntry());
+
+        if (lootGameObject)
+        {
+            if (lootGameObject->GetScript())
+                lootGameObject->GetScript()->OnLootTaken(_player, proto);
+        }
+        else if (lootCreature)
+        {
+            if (lootCreature->IsInWorld() && lootCreature->isCreature() && lootCreature->GetScript())
+                lootCreature->GetScript()->OnLootTaken(_player, proto);
+        }
+
+        sHookInterface.OnLoot(_player, lootCreature, 0, item->getEntry());
+    }
+
+    if (taken.empty())
+    {
+        if (skipped)
+            _player->getItemInterface()->buildInventoryChangeError(nullptr, nullptr, INV_ERR_ALREADY_LOOTED);
         return;
-
-    ItemProperties const* proto = sMySQLStore.getItemProperties(item->getEntry());
-
-    if (lootGameObject)
-    {
-        if (lootGameObject->GetScript())
-            lootGameObject->GetScript()->OnLootTaken(_player, proto);
     }
-    else if (lootCreature)
-    {
-        if (lootCreature->IsInWorld() && lootCreature->isCreature() && lootCreature->GetScript())
-            lootCreature->GetScript()->OnLootTaken(_player, proto);
-    }
-
-    sHookInterface.OnLoot(_player, lootCreature, 0, item->getEntry());
 
     if (lootGameObject && lootGameObject->getEntry() == GO_FISHING_BOBBER)
     {
@@ -147,27 +181,43 @@ void WorldSession::handleAutostoreLootItemOpcode(WorldPacket& recvPacket)
             count += itemFromLoot.count;
 
         if (!count)
-            lootGameObject->expireAndDelete();
+            lootGameObject->destroy();
     }
 
     if (loot->isLooted() && wowGuid.isItem())
         _player->getSession()->doLootRelease(wowGuid);
 }
 
+void WorldSession::handleLootCurrencyOpcode(WorldPacket& recvPacket)
+{
+    CmsgLootCurrency srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    WoWGuid wowGuid;
+    wowGuid.init(_player->getLootGuid());
+
+    auto loot = getItemLootFromHighGuidType(wowGuid);
+    if (loot == nullptr)
+        return;
+
+    loot->lootCurrencyInSlot(srlPacket.slot, _player);
+}
+
 Loot* WorldSession::getMoneyLootFromHighGuidType(WoWGuid wowGuid)
 {
-    switch (wowGuid.getHigh())
+    switch (wowGuid.getHighType())
     {
         case HighGuid::Unit:
         {
-            if (auto creature = _player->getWorldMap()->getCreature(wowGuid.getGuidLowPart()))
+            if (auto creature = _player->getWorldMapCreature(wowGuid.getRawGuid()))
                 return &creature->loot;
 
             return nullptr;
         }
         case HighGuid::GameObject:
         {
-            if (auto gameObject = _player->getWorldMap()->getGameObject(wowGuid.getGuidLowPart()))
+            if (auto gameObject = _player->getWorldMapGameObject(wowGuid.getRawGuid()))
             {
                 if (gameObject->IsLootable())
                     return &dynamic_cast<GameObject_Lootable*>(gameObject)->loot;
@@ -184,14 +234,14 @@ Loot* WorldSession::getMoneyLootFromHighGuidType(WoWGuid wowGuid)
         }
         case HighGuid::Player:
         {
-            if (auto player = _player->getWorldMap()->getPlayer(wowGuid.getGuidLowPart()))
+            if (auto player = _player->getWorldMapPlayer(wowGuid.getRawGuid()))
                 return &player->loot;
 
             return nullptr;
         }
         case HighGuid::Corpse:
         {
-            if (auto corpse = sObjectMgr.getCorpseByGuid(wowGuid.getGuidLowPart()))
+            if (auto corpse = (_player->getWorldMap() ? _player->getWorldMap()->getRegistry().getCorpse(wowGuid) : nullptr))
                 return &corpse->loot;
 
             return nullptr;
@@ -218,14 +268,14 @@ void WorldSession::handleLootMoneyOpcode(WorldPacket& /*recvPacket*/)
 
     if (wowGuid.isUnit())
     {
-        Creature* pCreature = _player->getWorldMap()->getCreature(wowGuid.getGuidLowPart());
+        Creature* pCreature = _player->getWorldMapCreature(wowGuid.getRawGuid());
         if (!pCreature)
             return;
         pt = pCreature;
     }
     else if (wowGuid.isPlayer())
     {
-        Player* pPlayer = _player->getWorldMap()->getPlayer(wowGuid.getGuidLowPart());
+        Player* pPlayer = _player->getWorldMapPlayer(wowGuid.getRawGuid());
         if (!pPlayer)
             return;
 
@@ -243,7 +293,7 @@ void WorldSession::handleLootMoneyOpcode(WorldPacket& /*recvPacket*/)
 
     // Delete container if empty
     if (loot->isLooted() && wowGuid.isItem())
-        _player->getSession()->doLootRelease(wowGuid);
+        doLootRelease(wowGuid);
 
     if (!_player->isInGroup())
     {
@@ -256,10 +306,10 @@ void WorldSession::handleLootMoneyOpcode(WorldPacket& /*recvPacket*/)
             else
             {
                 _player->modCoinage(money);
-                _player->getSession()->SendPacket(SmsgLootMoneyNotify(money, 1).serialise().get());
-#if VERSION_STRING > TBC
+
+                SmsgLootMoneyNotify managedPacket(money, 1);
+                sendManagedPacket(managedPacket);
                 _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LOOT_MONEY, money);
-#endif
             }
             sHookInterface.OnLoot(_player, pt, money, 0);
         }
@@ -300,11 +350,11 @@ void WorldSession::handleLootMoneyOpcode(WorldPacket& /*recvPacket*/)
                 else
                 {
                     player->modCoinage(sharedMoney);
-                    player->getSession()->SendPacket(SmsgLootMoneyNotify(sharedMoney, groupMembers.size() <= 1).serialise().get());
 
-#if VERSION_STRING > TBC
+                    SmsgLootMoneyNotify managedPacket(sharedMoney, groupMembers.size() <= 1);
+                    player->getSession()->sendManagedPacket(managedPacket);
+
                     player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LOOT_MONEY, sharedMoney);
-#endif
                 }
             }
         }
@@ -314,7 +364,7 @@ void WorldSession::handleLootMoneyOpcode(WorldPacket& /*recvPacket*/)
 void WorldSession::handleLootOpcode(WorldPacket& recvPacket)
 {
     CmsgLoot srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (_player->isDead())
@@ -351,7 +401,8 @@ void WorldSession::handleLootOpcode(WorldPacket& recvPacket)
                 }
                 group->Unlock();
 
-                group->SendPacketToAll(SmsgLootMasterList(onlineGroupMembers).serialise().get());
+                SmsgLootMasterList managedPacket(onlineGroupMembers);
+                PacketBroadcast::sendFromGroup(*group, managedPacket);
             }
         }
     }
@@ -361,7 +412,7 @@ void WorldSession::handleLootOpcode(WorldPacket& recvPacket)
 void WorldSession::handleLootReleaseOpcode(WorldPacket& recvPacket)
 {
     CmsgLootRelease srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (uint64_t lguid = GetPlayer()->getLootGuid())
@@ -374,7 +425,8 @@ void WorldSession::doLootRelease(WoWGuid lguid)
     Player* player = GetPlayer();
     Loot* loot = nullptr;
 
-    SendPacket(SmsgLootReleaseResponse(lguid.getRawGuid(), 1).serialise().get());
+    SmsgLootReleaseResponse managedPacket(lguid.getRawGuid(), 1, player->getGuid());
+    sendManagedPacket(managedPacket);
 
     _player->setLootGuid(0);
     _player->removeUnitFlags(UNIT_FLAG_LOOTING);
@@ -385,7 +437,7 @@ void WorldSession::doLootRelease(WoWGuid lguid)
 
     if (lguid.isGameObject())
     {
-        GameObject* go = GetPlayer()->getWorldMap()->getGameObject(lguid.getGuidLowPart());
+        GameObject* go = GetPlayer()->getWorldMapGameObject(lguid.getRawGuid());
         if (auto gameObjectLootable = dynamic_cast<GameObject_Lootable*>(go))
         {
             // Remove our Guid
@@ -434,7 +486,7 @@ void WorldSession::doLootRelease(WoWGuid lguid)
     }
     else if (lguid.isCorpse())        // ONLY remove insignia at BG
     {
-        auto* corpse = sObjectMgr.getCorpseByGuid(lguid.getGuidLow());
+        auto* corpse = _player->getWorldMap() ? _player->getWorldMap()->getRegistry().getCorpse(lguid) : nullptr;
         if (!corpse || !corpse->IsWithinDistInMap(_player, 5.0f))
             return;
 
@@ -465,7 +517,7 @@ void WorldSession::doLootRelease(WoWGuid lguid)
     }
     else if (lguid.isPlayer())
     {
-        if (auto lootablePlayer = sObjectMgr.getPlayer(lguid.getGuidLow()))
+        if (auto lootablePlayer = sObjectMgr.getPlayer(lguid.getLowGuid()))
         {
             lootablePlayer->m_lootableOnCorpse = false;
             lootablePlayer->loot.items.clear();
@@ -474,7 +526,7 @@ void WorldSession::doLootRelease(WoWGuid lguid)
     }
     else
     {
-        if (Creature* creature = GetPlayer()->getWorldMap()->getCreature(lguid.getGuidLowPart()))
+        if (Creature* creature = GetPlayer()->getWorldMapCreature(lguid.getRawGuid()))
         {
             // Remove roundrobin and make Lootable for evryone in our group
             creature->loot.roundRobinPlayer = 0;
@@ -483,22 +535,27 @@ void WorldSession::doLootRelease(WoWGuid lguid)
             if (creature->loot.isLooted())
             {
                 // Make creature no Longer Lootable we have no more loot left
-                for (auto players : creature->getInRangePlayersSet())
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
                 {
-                    Player* plr = players->ToPlayer();
-                    if (creature->isTaggedByPlayerOrItsGroup(plr))
+                    // Mop+: the flag is the creature's own persistent state (Creature::die sets it), and from BfA on a field
+                    // update writes the object's current values whatever value is passed - so clear it on the creature itself
+                    creature->removeDynamicFlags(U_DYN_FLAG_LOOTABLE);
+                }
+                else
+                {
+                    for (auto players : creature->getInRangePlayersSet())
                     {
-#if VERSION_STRING < Mop
-                        creature->BuildFieldUpdatePacket(plr, getOffsetForStructuredField(WoWUnit, dynamic_flags), 0);
-#else
-                        creature->BuildFieldUpdatePacket(plr, getOffsetForStructuredField(WoWObject, dynamic_field), 0);
-#endif
+                        Player* plr = players->ToPlayer();
+                        if (creature->isTaggedByPlayerOrItsGroup(plr))
+                        {
+                            creature->BuildFieldUpdatePacket(plr, Version::unitDynamicFlagsIndex(), 0);
+                        }
                     }
                 }
 
                 // Make our Creature Skinnable when possible
                 if (!creature->Skinned && sLootMgr.isSkinnable(creature->getEntry()))
-                    creature->BuildFieldUpdatePacket(_player, getOffsetForStructuredField(WoWUnit, unit_flags), UNIT_FLAG_SKINNABLE);
+                    creature->BuildFieldUpdatePacket(_player, Version::layouts().unit.index(UnitField::UnitFlags), UNIT_FLAG_SKINNABLE);
             }
             else
             {
@@ -524,13 +581,13 @@ void WorldSession::doLootRelease(WoWGuid lguid)
 void WorldSession::handleLootMasterGiveOpcode(WorldPacket& recvPacket)
 {
     CmsgLootMasterGive srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (_player->getGroup() == nullptr || _player->getGroup()->GetLooter() != _player->getPlayerInfo())
         return;
 
-    auto player = _player->getWorldMap()->getPlayer(srlPacket.playerGuid.getGuidLow());
+    auto player = _player->getWorldMapPlayer(srlPacket.playerGuid.getRawGuid());
     if (player == nullptr)
         return;
 
@@ -545,7 +602,7 @@ void WorldSession::handleLootMasterGiveOpcode(WorldPacket& recvPacket)
 
     if (lootGuid.isUnit())
     {
-        creature = _player->getWorldMap()->getCreature(srlPacket.creatureGuid.getGuidLowPart());
+        creature = _player->getWorldMapCreature(srlPacket.creatureGuid.getRawGuid());
         if (creature == nullptr)
             return;
 
@@ -553,7 +610,7 @@ void WorldSession::handleLootMasterGiveOpcode(WorldPacket& recvPacket)
     }
     else if (lootGuid.isGameObject())
     {
-        auto gameObject = _player->getWorldMap()->getGameObject(srlPacket.creatureGuid.getGuidLowPart());
+        auto gameObject = _player->getWorldMapGameObject(srlPacket.creatureGuid.getRawGuid());
         if (gameObject == nullptr)
             return;
 

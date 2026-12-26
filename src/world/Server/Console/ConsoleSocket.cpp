@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -7,17 +7,17 @@ This file is released under the MIT license. See README-MIT for more information
 #include "ConsoleAuthMgr.h"
 #include "BaseConsole.h"
 #include "Server/LogonCommClient/LogonCommHandler.h"
-#include "Network/Network.h"
+#include "Network/Network.hpp"
 #include "Utilities/Strings.hpp"
 
 ConsoleSocket::ConsoleSocket(SOCKET iFd) :
     Socket(iFd, 10000, 1000),
+    isWebClient(false),
     mInputBufferLength(ConsoleDefines::localBuffer),
     mInputBufferPosition(0),
     mConsoleSocketState(ConsoleDefines::RemoteConsoleState::WaitForUsername),
-    mFailedLoginCount(0),
     mRequestId(0),
-    isWebClient(false)
+    mFailedLoginCount(0)
 {
     mInputBuffer = std::make_unique<char[]>(ConsoleDefines::localBuffer);
     mRemoteConsole = std::make_unique<RemoteConsole>(this);
@@ -35,17 +35,17 @@ ConsoleSocket::~ConsoleSocket()
 //////////////////////////////////////////////////////////////////////////////////////////
 // virtual functions (Socket)
 
-void ConsoleSocket::OnConnect()
+void ConsoleSocket::onConnect()
 {
     sendLoginMessage();
 }
 
-void ConsoleSocket::OnRead()
+void ConsoleSocket::onRead()
 {
     handleConsoleInput();
 }
 
-void ConsoleSocket::OnDisconnect()
+void ConsoleSocket::onDisconnect()
 {
     closeRemoteConnection();
 }
@@ -65,7 +65,7 @@ void ConsoleSocket::handleConsoleInput()
     uint32_t readLength = (uint32_t)readBuffer.GetSize();
     if ((readLength + mInputBufferPosition) >= mInputBufferLength)
     {
-        Disconnect();
+        disconnect();
         return;
     }
 
@@ -73,7 +73,7 @@ void ConsoleSocket::handleConsoleInput()
     mInputBufferPosition += readLength;
 
     char* inputChar = strchr(mInputBuffer.get(), '\n');
-    while (inputChar != NULL)
+    while (inputChar != nullptr)
     {
         uint32_t inputLength = (uint32_t)((inputChar + 1) - mInputBuffer.get());
         if (*(inputChar - 1) == '\r')
@@ -88,42 +88,39 @@ void ConsoleSocket::handleConsoleInput()
             switch (mConsoleSocketState)
             {
                 case ConsoleDefines::RemoteConsoleState::WaitForUsername:
-                {
-                    mConsoleAuthName = std::string(mInputBuffer.get());
-                    mRemoteConsole->Write("password: ");
-                    mConsoleSocketState = ConsoleDefines::RemoteConsoleState::WaitForPassword;
-
-                } break;
+                    {
+                        mConsoleAuthName = std::string(mInputBuffer.get());
+                        mRemoteConsole->Write("password: ");
+                        mConsoleSocketState = ConsoleDefines::RemoteConsoleState::WaitForPassword;
+                    } break;
                 case ConsoleDefines::RemoteConsoleState::WaitForPassword:
-                {
-                    mConsoleAuthPassword = std::string(mInputBuffer.get());
-                    mRemoteConsole->Write("\r\nAttempting to authenticate. Please wait.\r\n");
+                    {
+                        mConsoleAuthPassword = std::string(mInputBuffer.get());
+                        mRemoteConsole->Write("\r\nAttempting to authenticate. Please wait.\r\n");
 
-                    mRequestId = sConsoleAuthMgr.getGeneratedId();
-                    sConsoleAuthMgr.addRequestIdSocket(mRequestId, this);
+                        mRequestId = sConsoleAuthMgr.getGeneratedId();
+                        sConsoleAuthMgr.addRequestIdSocket(mRequestId, this);
 
-                    testConsoleLogin(mConsoleAuthName, mConsoleAuthPassword, mRequestId);
-
-                } break;
+                        testConsoleLogin(mConsoleAuthName, mConsoleAuthPassword, mRequestId);
+                    } break;
                 case ConsoleDefines::RemoteConsoleState::UserLoggedIn:
-                {
-                    if (AscEmu::Util::Strings::isEqual(mInputBuffer.get(), "quit"))
                     {
-                        Disconnect();
-                        break;
-                    }
+                        if (AscEmu::Util::Strings::isEqual(mInputBuffer.get(), "quit"))
+                        {
+                            disconnect();
+                            break;
+                        }
 
-                    if (AscEmu::Util::Strings::isEqual(mInputBuffer.get(), "webclient"))
-                    {
-                        isWebClient = true;
-                        break;
+                        if (AscEmu::Util::Strings::isEqual(mInputBuffer.get(), "webclient"))
+                        {
+                            isWebClient = true;
+                            break;
+                        }
                     }
-                }
                 default:
-                {
-                    processConsoleInput(mRemoteConsole.get(), mInputBuffer.get(), isWebClient);
-
-                } break;
+                    {
+                        processConsoleInput(mRemoteConsole.get(), mInputBuffer.get(), isWebClient);
+                    } break;
             }
         }
 
@@ -172,7 +169,7 @@ void ConsoleSocket::getConsoleAuthResult(bool result)
         }
         else
         {
-            Disconnect();
+            disconnect();
         }
     }
     else

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -36,10 +36,9 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Script/HookInterface.hpp"
 #include "Storage/WDB/WDBStores.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
+#include "Server/PacketBroadcast.hpp"
 
-#if VERSION_STRING >= Cata
 #include "Spell/SpellAura.hpp"
-#endif
 
 using namespace AscEmu::Packets;
 
@@ -47,7 +46,7 @@ bool WorldSession::isSessionMuted()
 {
     if (m_muted && m_muted >= static_cast<uint32_t>(UNIXTIME))
     {
-        SystemMessage("Your voice is currently muted by a moderator.");
+        systemMessage("Your voice is currently muted by a moderator.");
         return true;
     }
 
@@ -68,8 +67,7 @@ bool WorldSession::isFloodProtectionTriggered()
         {
             if (worldConfig.chat.enableSendFloodProtectionMessage)
             {
-                _player->broadcastMessage("Your message has triggered serverside flood protection. You can speak again in %ld seconds.",
-                    floodTime - UNIXTIME);
+                _player->broadcastMessage("Your message has triggered serverside flood protection. You can speak again in {} seconds.", floodTime - UNIXTIME);
             }
             return true;
         }
@@ -78,66 +76,60 @@ bool WorldSession::isFloodProtectionTriggered()
     return false;
 }
 
-static const uint16_t LanguageSkills[NUM_LANGUAGES] =
+std::vector<LanguageSkillSpell> languageSpellSkillStore =
 {
-    0,          // UNIVERSAL        0x00
-    109,        // ORCISH           0x01
-    113,        // DARNASSIAN       0x02
-    115,        // TAURAHE          0x03
-    0,          // -                0x04
-    0,          // -                0x05
-    111,        // DWARVISH         0x06
-    98,         // COMMON           0x07
-    139,        // DEMON TONGUE     0x08
-    140,        // TITAN            0x09
-    137,        // THALSSIAN        0x0A
-    138,        // DRACONIC         0x0B
-    0,          // KALIMAG          0x0C
-    313,        // GNOMISH          0x0D
-    315,        // TROLL            0x0E
-    0,          // -                0x0F
-    0,          // -                0x10
-    0,          // -                0x11
-    0,          // -                0x12
-    0,          // -                0x13
-    0,          // -                0x14
-    0,          // -                0x15
-    0,          // -                0x16
-    0,          // -                0x17
-    0,          // -                0x18
-    0,          // -                0x19
-    0,          // -                0x1A
-    0,          // -                0x1B
-    0,          // -                0x1C
-    0,          // -                0x1D
-    0,          // -                0x1E
-    0,          // -                0x1F
-    0,          // -                0x20
-    673,        // GUTTERSPEAK      0x21
-    0,          // -                0x22
-    759,        // DRAENEI          0x23
-#if VERSION_STRING >= Cata
-    0,          // ZOMBIE           0x24
-    0,          // GNOMISH_BINAR    0x25
-    0,          // GOBLIN_BINARY    0x26
-    791,        // WORGEN           0x27
-    792,        // GOBLIN           0x28
-#endif
+     { LANG_ADDON,               0,                                   0 }
+    ,{ LANG_UNIVERSAL,           0,                                   0 }
+    ,{ LANG_ORCISH,              SKILL_LANG_ORCISH,                 669 }
+    ,{ LANG_DARNASSIAN,          SKILL_LANG_DARNASSIAN,             671 }
+    ,{ LANG_TAURAHE,             SKILL_LANG_TAURAHE,                670 }
+    ,{ LANG_DWARVISH,            SKILL_LANG_DWARVEN,                672 }
+    ,{ LANG_COMMON,              SKILL_LANG_COMMON,                 668 }
+    ,{ LANG_DEMONIC,             SKILL_LANG_DEMON_TONGUE,           815 }
+    ,{ LANG_TITAN,               SKILL_LANG_TITAN,                  816 }
+    ,{ LANG_THELASSIAN,          SKILL_LANG_THALASSIAN,             813 }
+    ,{ LANG_DRACONIC,            SKILL_LANG_DRACONIC,               814 }
+    ,{ LANG_KALIMAG,             SKILL_LANG_OLD_TONGUE,             817 }
+    ,{ LANG_GNOMISH,             SKILL_LANG_GNOMISH,               7340 }
+    ,{ LANG_TROLL,               SKILL_LANG_TROLL,                 7341 }
+    ,{ LANG_GUTTERSPEAK,         SKILL_LANG_GUTTERSPEAK,          17737 }
+    ,{ LANG_DRAENEI,             SKILL_LANG_DRAENEI,              29932 }
+    ,{ LANG_ZOMBIE,              0,                                   0 }
+    ,{ LANG_GNOMISH_BINARY,      0,                                   0 }
+    ,{ LANG_GOBLIN_BINARY,       0,                                   0 }
+    ,{ LANG_WORGEN,              SKILL_LANG_GILNEAN,              69270 }
+    ,{ LANG_GOBLIN,              SKILL_LANG_GOBLIN,               69269 }
+    ,{ LANG_PANDAREN_NEUTRAL,    SKILL_LANG_PANDAREN_NEUTRAL,    108127 }
+    ,{ LANG_PANDAREN_ALLIANCE,   SKILL_LANG_PANDAREN_ALLIANCE,   108130 }
+    ,{ LANG_PANDAREN_HORDE,      SKILL_LANG_PANDAREN_HORDE,      108131 }
 };
+
+LanguageSkillSpell getLanguageSkillSpell(uint8_t language)
+{
+    for (const auto& languageSkillSpell : languageSpellSkillStore)
+    {
+        if (languageSkillSpell.languageId == language)
+            return languageSkillSpell;
+    }
+    return {LANG_UNIVERSAL, 0, 0};
+}
 
 void WorldSession::handleMessageChatOpcode(WorldPacket& recvPacket)
 {
     CmsgMessageChat srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     auto messageLanguage = srlPacket.language;
     auto player_can_speak_language = true;
 
-    if (messageLanguage != LANG_ADDON)
+    if (messageLanguage != static_cast<uint32_t>(LANG_ADDON))
     {
-        if (const auto language_skill = LanguageSkills[messageLanguage])
-            player_can_speak_language = _player->hasSkillLine(language_skill);
+        if (messageLanguage <= languageSpellSkillStore.size())
+        {
+            if (auto languageSkill = getLanguageSkillSpell(static_cast<uint8_t>(messageLanguage)).skillId)
+                player_can_speak_language = _player->hasSkillLine(static_cast<uint16_t>(languageSkill));
+        }
 
         if (worldConfig.player.isInterfactionChatEnabled)
         {
@@ -169,13 +161,13 @@ void WorldSession::handleMessageChatOpcode(WorldPacket& recvPacket)
         case CHAT_MSG_YELL:
         case CHAT_MSG_WHISPER:
         case CHAT_MSG_CHANNEL:
-        {
-            if (m_muted >= static_cast<uint32_t>(UNIXTIME))
             {
-                SystemMessage("You are currently muted by a moderator.");
-                return;
-            }
-        } break;
+                if (m_muted >= static_cast<uint32_t>(UNIXTIME))
+                {
+                    systemMessage("You are currently muted by a moderator.");
+                    return;
+                }
+            } break;
         default:
             break;
     }
@@ -191,7 +183,7 @@ void WorldSession::handleMessageChatOpcode(WorldPacket& recvPacket)
 
     if (g_chatFilter->isBlockedOrReplaceWord(srlPacket.message))
     {
-        SystemMessage("Your chat message was blocked by a server-side filter.");
+        systemMessage("Your chat message was blocked by a server-side filter.");
         return;
     }
 
@@ -219,7 +211,9 @@ void WorldSession::handleMessageChatOpcode(WorldPacket& recvPacket)
         case CHAT_MSG_EMOTE:
         {
             // TODO Verify "strange gestures" for xfaction
-            _player->sendMessageToSet(SmsgMessageChat(CHAT_MSG_EMOTE, messageLanguage, gmFlag, srlPacket.message, _player->getGuid()).serialise().get(), true, true);
+            SmsgMessageChat messagePacket(CHAT_MSG_EMOTE, messageLanguage, gmFlag, srlPacket.message, _player->getGuid());
+            PacketBroadcast::sendToSet(*_player, messagePacket, true, true);
+
             sLogger.info("[emote] {}: {}", _player->getName(), srlPacket.message);
         } break;
         case CHAT_MSG_SAY:
@@ -227,7 +221,8 @@ void WorldSession::handleMessageChatOpcode(WorldPacket& recvPacket)
             if (!player_can_speak_language)
                 break;
 
-            _player->sendMessageToSet(SmsgMessageChat(CHAT_MSG_SAY, messageLanguage, gmFlag, srlPacket.message, _player->getGuid()).serialise().get(), true);
+            SmsgMessageChat messagePacket(CHAT_MSG_SAY, messageLanguage, gmFlag, srlPacket.message, _player->getGuid());
+            PacketBroadcast::sendToSet(*_player, messagePacket, true);
         } break;
         case CHAT_MSG_PARTY:
         case CHAT_MSG_PARTY_LEADER:
@@ -238,28 +233,28 @@ void WorldSession::handleMessageChatOpcode(WorldPacket& recvPacket)
             if (!player_can_speak_language)
                 break;
 
-#if VERSION_STRING >= Cata
-            // Use correct type for group/raid leader
-            if (srlPacket.type == CHAT_MSG_PARTY || srlPacket.type == CHAT_MSG_RAID)
+            // 4.x and later: the server picks the type of the group/raid leader
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && (srlPacket.type == CHAT_MSG_PARTY || srlPacket.type == CHAT_MSG_RAID))
             {
                 if (auto const group = _player->getGroup())
                     if (group->GetLeader() == _player->getPlayerInfo())
                         srlPacket.type = srlPacket.type == CHAT_MSG_PARTY ? CHAT_MSG_PARTY_LEADER : CHAT_MSG_RAID_LEADER;
             }
-#endif
 
-            const auto send_packet = SmsgMessageChat(static_cast<uint8_t>(srlPacket.type), messageLanguage, gmFlag, srlPacket.message, _player->getGuid()).serialise();
+            const uint64_t groupGuidForChat = _player->getGroup() ? WoWGuid(_player->getGroup()->GetID(), 0, HIGHGUID_TYPE_GROUP).getRawGuid() : 0;
+            SmsgMessageChat send_packet(static_cast<uint8_t>(srlPacket.type), messageLanguage, gmFlag, srlPacket.message, _player->getGuid(), "", 0, "", 0, groupGuidForChat);
 
             if (auto const group = _player->getGroup())
             {
-                if (srlPacket.type == CHAT_MSG_PARTY || srlPacket.type == CHAT_MSG_PARTY_LEADER && group->isRaid())
+                if (srlPacket.type == CHAT_MSG_PARTY || (srlPacket.type == CHAT_MSG_PARTY_LEADER && group->isRaid()))
                 {
                     if (auto* const subgroup = group->GetSubGroup(_player->getSubGroupSlot()))
                     {
                         group->Lock();
                         for (auto group_member : subgroup->getGroupMembers())
                             if (Player* loggedInPlayer = sObjectMgr.getPlayer(group_member->guid))
-                                loggedInPlayer->sendPacket(send_packet.get());
+                                if (loggedInPlayer->getSession())
+                                    loggedInPlayer->getSession()->sendManagedPacket(send_packet);
                         group->Unlock();
                     }
                 }
@@ -272,7 +267,8 @@ void WorldSession::handleMessageChatOpcode(WorldPacket& recvPacket)
                             group->Lock();
                             for (auto group_member : sub_group->getGroupMembers())
                                 if (Player* loggedInPlayer = sObjectMgr.getPlayer(group_member->guid))
-                                    loggedInPlayer->sendPacket(send_packet.get());
+                                if (loggedInPlayer->getSession())
+                                    loggedInPlayer->getSession()->sendManagedPacket(send_packet);
                             group->Unlock();
                         }
                     }
@@ -295,8 +291,8 @@ void WorldSession::handleMessageChatOpcode(WorldPacket& recvPacket)
             if (!player_can_speak_language)
                 break;
 
-            auto yell_packet = SmsgMessageChat(CHAT_MSG_YELL, messageLanguage, gmFlag, srlPacket.message, _player->getGuid());
-            _player->getWorldMap()->sendChatMessageToCellPlayers(_player, yell_packet.serialise().get(), 2, 1, messageLanguage, this);
+            SmsgMessageChat yell_packet(CHAT_MSG_YELL, messageLanguage, gmFlag, srlPacket.message, _player->getGuid());
+            _player->getWorldMap()->sendChatMessageToCellPlayers(_player, yell_packet, 2, messageLanguage, this);
         } break;
         case CHAT_MSG_WHISPER:
         {
@@ -310,231 +306,199 @@ void WorldSession::handleMessageChatOpcode(WorldPacket& recvPacket)
                     if (!gmFlag && target_is_gm_flagged && target_gm_is_speaking_to_us)
                     {
                         std::string reply = "SYSTEM: This Game Master does not currently have an open ticket from you and did not receive your whisper. Please submit a new GM Ticket request if you need to speak to a GM. This is an automatic message.";
-                        SendPacket(SmsgMessageChat(CHAT_MSG_WHISPER_INFORM, LANG_UNIVERSAL, gmFlag, reply, playerTarget->getGuid()).serialise().get());
+                        SmsgMessageChat messagePacket(CHAT_MSG_WHISPER_INFORM, LANG_UNIVERSAL, gmFlag, reply, playerTarget->getGuid());
+                        sendManagedPacket(messagePacket);
                         break;
                     }
 
                     const auto we_are_being_ignored = playerTarget->isIgnored(_player->getGuidLow());
                     if (we_are_being_ignored)
                     {
-                        SendPacket(SmsgMessageChat(CHAT_MSG_IGNORED, LANG_UNIVERSAL, gmFlag, srlPacket.message, playerTarget->getGuid()).serialise().get());
+                        SmsgMessageChat messagePacket(CHAT_MSG_IGNORED, LANG_UNIVERSAL, gmFlag, srlPacket.message, playerTarget->getGuid());
+                        sendManagedPacket(messagePacket);
                         break;
                     }
 
-                    playerTarget->sendPacket(SmsgMessageChat(CHAT_MSG_WHISPER, messageLanguage, gmFlag, srlPacket.message, _player->getGuid()).serialise().get());
-                    if (messageLanguage != LANG_ADDON)
+                    if (playerTarget->getSession())
+                    {
+                        SmsgMessageChat messagePacket(CHAT_MSG_WHISPER, messageLanguage, gmFlag, srlPacket.message, _player->getGuid());
+                        playerTarget->getSession()->sendManagedPacket(messagePacket);
+                    }
+
+                    if (messageLanguage != static_cast<uint32_t>(LANG_ADDON))
                     {
                         // TODO Verify should this be LANG_UNIVERSAL?
-                        SendPacket(SmsgMessageChat(CHAT_MSG_WHISPER_INFORM, LANG_UNIVERSAL, gmFlag, srlPacket.message, playerTarget->getGuid()).serialise().get());
+                        SmsgMessageChat messagePacket(CHAT_MSG_WHISPER_INFORM, LANG_UNIVERSAL, gmFlag, srlPacket.message, playerTarget->getGuid());
+                        sendManagedPacket(messagePacket);
                     }
 
                     if (playerTarget->hasPlayerFlags(PLAYER_FLAG_AFK))
                     {
                         std::string reason = playerTarget->getAFKReason();
-                        SendPacket(SmsgMessageChat(CHAT_MSG_AFK, LANG_UNIVERSAL, gmFlag, reason, playerTarget->getGuid()).serialise().get());
+                        SmsgMessageChat messagePacket(CHAT_MSG_AFK, LANG_UNIVERSAL, gmFlag, reason, playerTarget->getGuid());
+                        sendManagedPacket(messagePacket);
                     }
                     else if (playerTarget->hasPlayerFlags(PLAYER_FLAG_DND))
                     {
                         std::string reason = playerTarget->getAFKReason();
-                        SendPacket(SmsgMessageChat(CHAT_MSG_DND, LANG_UNIVERSAL, gmFlag, reason, playerTarget->getGuid()).serialise().get());
+                        SmsgMessageChat messagePacket(CHAT_MSG_DND, LANG_UNIVERSAL, gmFlag, reason, playerTarget->getGuid());
+                        sendManagedPacket(messagePacket);
                     }
                 }
             }
             else
             {
-                SendPacket(SmsgChatPlayerNotFound(srlPacket.destination).serialise().get());
+                SmsgChatPlayerNotFound messagePacket(srlPacket.destination);
+                sendManagedPacket(messagePacket);
             }
         } break;
         case CHAT_MSG_CHANNEL:
-        {
-            if (auto channel = sChannelMgr.getChannel(srlPacket.destination, _player))
-                channel->say(_player, srlPacket.message, nullptr, false);
-
-        } break;
+            {
+                if (auto channel = sChannelMgr.getChannel(srlPacket.destination, _player))
+                    channel->say(_player, srlPacket.message, nullptr, false);
+            } break;
         case CHAT_MSG_AFK:
-        {
-            _player->setAFKReason(srlPacket.message);
-            _player->toggleAfk();
-        } break;
+            {
+                _player->setAFKReason(srlPacket.message);
+                _player->toggleAfk();
+            } break;
         case CHAT_MSG_DND:
-        {
-            _player->setAFKReason(srlPacket.message);
-            _player->toggleDnd();
-        } break;
+            {
+                _player->setAFKReason(srlPacket.message);
+                _player->toggleDnd();
+            } break;
         case CHAT_MSG_BATTLEGROUND:
         case CHAT_MSG_BATTLEGROUND_LEADER:
-        {
-            if (!player_can_speak_language || !_player->m_bg)
-                break;
+            {
+                if (!player_can_speak_language || !_player->m_bg)
+                    break;
 
-#if VERSION_STRING >= Cata
-            // Use correct type for group leader
-            if (auto const group = _player->getGroup())
-                if (group->GetLeader() == _player->getPlayerInfo())
-                    srlPacket.type = CHAT_MSG_BATTLEGROUND_LEADER;
-#endif
+                // 4.x and later: the server picks the type of the group leader
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                    if (auto const group = _player->getGroup())
+                        if (group->GetLeader() == _player->getPlayerInfo())
+                            srlPacket.type = CHAT_MSG_BATTLEGROUND_LEADER;
 
-            _player->m_bg->distributePacketToTeam(SmsgMessageChat(static_cast<uint8_t>(srlPacket.type), messageLanguage, gmFlag, srlPacket.message, _player->getGuid()).serialise().get(), _player->getTeam());
-        } break;
-        default: 
+                SmsgMessageChat bgChatPacket(static_cast<uint8_t>(srlPacket.type), messageLanguage, gmFlag, srlPacket.message, _player->getGuid());
+                PacketBroadcast::sendFromBattlegroundTeam(*_player->m_bg, _player->getTeam(), bgChatPacket);
+            } break;
+        default:
             break;
     }
 }
 
-#if VERSION_STRING < Cata
 void WorldSession::handleTextEmoteOpcode(WorldPacket& recvPacket)
 {
     if (!_player->isAlive())
         return;
 
     CmsgTextEmote srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
-        return;
-
-    if (m_muted && m_muted >= static_cast<uint32_t>(UNIXTIME))
-    {
-        SystemMessage("Your voice is currently muted by a moderator.");
-        return;
-    }
-
-    if (!hasPermissions() && worldConfig.chat.linesBeforeProtection)
-    {
-        if (UNIXTIME >= floodTime)
-        {
-            floodLines = 0;
-            floodTime = UNIXTIME + worldConfig.chat.secondsBeforeProtectionReset;
-        }
-
-        if (++floodLines > worldConfig.chat.linesBeforeProtection)
-            return;
-    }
-
-    uint32_t nameLength = 1;
-    std::string unitName;
-
-    auto unit = _player->getWorldMap()->getUnit(srlPacket.guid);
-    if (unit != nullptr)
-    {
-        if (unit->isPlayer())
-            unitName = dynamic_cast<Player*>(unit)->getName();
-        else if (unit->isPet())
-            unitName = dynamic_cast<Pet*>(unit)->getName();
-        else
-            unitName = dynamic_cast<Creature*>(unit)->GetCreatureProperties()->Name;
-
-        nameLength = static_cast<uint32_t>(unitName.length() + 1);
-    }
-
-    if (const auto emoteTextEntry = sEmotesTextStore.lookupEntry(srlPacket.text_emote))
-    {
-        sHookInterface.OnEmote(_player, emoteTextEntry->textid, unit);
-        if (unit)
-        {
-            if (unit->IsInWorld() && unit->isCreature() && dynamic_cast<Creature*>(unit)->GetScript())
-                dynamic_cast<Creature*>(unit)->GetScript()->OnEmote(_player, static_cast<EmoteType>(emoteTextEntry->textid));
-        }
-
-        switch (emoteTextEntry->textid)
-        {
-            case EMOTE_STATE_SLEEP:
-            case EMOTE_STATE_SIT:
-            case EMOTE_STATE_KNEEL:
-            case EMOTE_STATE_DANCE:
-            {
-                _player->setEmoteState(emoteTextEntry->textid);
-            } break;
-            default:
-                break;
-        }
-
-        _player->sendMessageToSet(SmsgEmote(emoteTextEntry->textid, _player->getGuid()).serialise().get(), true);
-
-        _player->sendMessageToSet(SmsgTextEmote(nameLength, unitName, srlPacket.text_emote, _player->getGuid(), srlPacket.unk).serialise().get(), true);
-
-#if VERSION_STRING > TBC
-        _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_DO_EMOTE, srlPacket.text_emote, 0, 0);
-#endif
-        sQuestMgr.OnPlayerEmote(_player, srlPacket.text_emote, srlPacket.guid);
-    }
-}
-#else
-void WorldSession::handleTextEmoteOpcode(WorldPacket& recvPacket)
-{
-    if (!_player->isAlive())
-        return;
-
-    CmsgTextEmote srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (isSessionMuted() || isFloodProtectionTriggered())
         return;
 
-    const char* unitName = " ";
+    WoWGuid targetGuid = 0;
     uint32_t nameLength = 1;
+    std::string unitName;
 
-    Unit* unit = _player->getWorldMap()->getUnit(srlPacket.guid);
+    uint64_t rawGuid = srlPacket.guid.getRawGuid();
+
+    auto unit = _player->getWorldMapUnit(srlPacket.guid);
     if (unit)
     {
+        targetGuid = unit->getGuid();
+
         if (unit->isPlayer())
         {
-            unitName = dynamic_cast<Player*>(unit)->getName().c_str();
-            nameLength = static_cast<uint32_t>(strlen(unitName)) + 1;
+            unitName = dynamic_cast<Player*>(unit)->getName();
+            nameLength = static_cast<uint32_t>(unitName.length()) + 1;
         }
         else if (unit->isPet())
         {
-            unitName = dynamic_cast<Pet*>(unit)->getName().c_str();
-            nameLength = static_cast<uint32_t>(strlen(unitName)) + 1;
+            unitName = dynamic_cast<Pet*>(unit)->getName();
+            nameLength = static_cast<uint32_t>(unitName.length()) + 1;
         }
         else
         {
             auto creature = dynamic_cast<Creature*>(unit);
-            unitName = creature->GetCreatureProperties()->Name.c_str();
-            nameLength = static_cast<uint32_t>(strlen(unitName)) + 1;
+            unitName = creature->GetCreatureProperties()->Name;
+            nameLength = static_cast<uint32_t>(unitName.length()) + 1;
         }
     }
 
-    WDB::Structures::EmotesTextEntry const* emoteTextEntry = sEmotesTextStore.lookupEntry(srlPacket.text_emote);
-    if (emoteTextEntry == nullptr)
-        return;
-
-    sHookInterface.OnEmote(_player, static_cast<EmoteType>(emoteTextEntry->textid), unit);
-    if (unit)
+    if (const auto emoteTextEntry = sEmotesTextStore.lookupEntry(srlPacket.text_emote))
     {
-        if (unit->IsInWorld() && unit->isCreature() && static_cast<Creature*>(unit)->GetScript())
-            static_cast<Creature*>(unit)->GetScript()->OnEmote(_player, static_cast<EmoteType>(emoteTextEntry->textid));
-    }
-
-    switch (emoteTextEntry->textid)
-    {
-        case EMOTE_STATE_READ:
-        case EMOTE_STATE_DANCE:
+        uint32_t const primaryTextId = emoteTextEntry->textId[0];
+        sHookInterface.OnEmote(_player, primaryTextId, unit);
+        if (unit)
         {
-            _player->setEmoteState(emoteTextEntry->textid);
-        } break;
-        case EMOTE_STATE_SLEEP:
-        case EMOTE_STATE_SIT:
-        case EMOTE_STATE_KNEEL:
-        case EMOTE_ONESHOT_NONE:
-            break;
-        default:
+            if (unit->IsInWorld() && unit->isCreature() && dynamic_cast<Creature*>(unit)->GetScript())
+                dynamic_cast<Creature*>(unit)->GetScript()->OnEmote(_player, static_cast<EmoteType>(primaryTextId));
+        }
+
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
         {
-            _player->emote(static_cast<EmoteType>(emoteTextEntry->textid));
-        } break;
+            switch (primaryTextId)
+            {
+                case EMOTE_STATE_SLEEP:
+                case EMOTE_STATE_SIT:
+                case EMOTE_STATE_KNEEL:
+                case EMOTE_STATE_DANCE:
+                    {
+                        _player->setEmoteState(primaryTextId);
+                    } break;
+                default:
+                    break;
+            }
+
+            // up to 3.x the emote goes out in its own packet
+            SmsgEmote sendEmote(primaryTextId, _player->getGuid());
+            PacketBroadcast::sendToSet(*_player, sendEmote, true);
+        }
+        else
+        {
+            switch (primaryTextId)
+            {
+                case EMOTE_STATE_READ:
+                case EMOTE_STATE_DANCE:
+                    {
+                        _player->setEmoteState(primaryTextId);
+                    } break;
+                case EMOTE_STATE_SLEEP:
+                case EMOTE_STATE_SIT:
+                case EMOTE_STATE_KNEEL:
+                case EMOTE_ONESHOT_NONE:
+                    break;
+                default:
+                    {
+                        _player->emote(static_cast<EmoteType>(primaryTextId));
+                    } break;
+            }
+        }
+
+        SmsgTextEmote sendTextEmote(nameLength, unitName, srlPacket.text_emote, _player->getGuid(), srlPacket.numEmote, targetGuid);
+        PacketBroadcast::sendToSet(*_player, sendTextEmote, true);
+
+        _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_DO_EMOTE, srlPacket.text_emote, 0, 0, unit);
+        sQuestMgr.OnPlayerEmote(_player, srlPacket.text_emote, rawGuid);
     }
-
-    _player->sendMessageToSet(SmsgTextEmote(nameLength, unitName, srlPacket.text_emote, _player->getGuid(), srlPacket.unk).serialise().get(), true);
-
-    _player->getAchievementMgr()->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_DO_EMOTE, srlPacket.text_emote, 0, 0);
-
-    sQuestMgr.OnPlayerEmote(_player, srlPacket.text_emote, srlPacket.guid);
 }
-#endif
 
 void WorldSession::handleEmoteOpcode(WorldPacket& recvPacket)
 {
+    // 6.x and 7.x send this opcode without data: the client ended its emote state
+    if (getClientProtocol().expansion >= WoW::Expansion::_WoD)
+    {
+        if (_player->isAlive() && _player->getEmoteState())
+            _player->setEmoteState(EMOTE_ONESHOT_NONE);
+
+        return;
+    }
+
     CmsgEmote srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (!_player->isAlive())
@@ -542,45 +506,43 @@ void WorldSession::handleEmoteOpcode(WorldPacket& recvPacket)
 
     _player->emote(static_cast<EmoteType>(srlPacket.emote));
 
-#if VERSION_STRING > TBC
     _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_DO_EMOTE, srlPacket.emote, 0, 0);
-#endif
 
     uint64_t guid = _player->getGuid();
     sQuestMgr.OnPlayerEmote(_player, srlPacket.emote, guid);
 }
 
-void WorldSession::handleReportSpamOpcode(WorldPacket& recvPacket)
+void WorldSession::handleReportSpamOpcode([[maybe_unused]] WorldPacket& recvPacket)
 {
-#if VERSION_STRING < Cata
     CmsgComplaint srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debug("REPORT SPAM: type {}, guid {}, unk1 {}, unk2 {}, unk3 {}, unk4 {}, message {}", srlPacket.spam_type, srlPacket.spammer_guid.getGuidLow(),
-        srlPacket.unk1, srlPacket.unk2, srlPacket.unk3, srlPacket.unk4, srlPacket.description);
+    sLogger.debug("REPORT SPAM: type {}, guid {}, unk1 {}, unk2 {}, unk3 {}, unk4 {}, message {}", srlPacket.spam_type, srlPacket.spammer_guid.getLowGuid(),
+                  srlPacket.unk1, srlPacket.unk2, srlPacket.unk3, srlPacket.unk4, srlPacket.description);
 
-    SendPacket(SmsgComplainResult(0).serialise().get());
-#endif
+    SmsgComplainResult managedPacket(0);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleChatIgnoredOpcode(WorldPacket& recvPacket)
 {
     CmsgChatIgnored srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    const auto player = sObjectMgr.getPlayer(srlPacket.guid.getGuidLow());
+    const auto player = sObjectMgr.getPlayer(srlPacket.guid.getLowGuid());
     if (player == nullptr || player->getSession() == nullptr)
         return;
 
-    player->getSession()->SendPacket(SmsgMessageChat(CHAT_MSG_IGNORED, LANG_UNIVERSAL, 0, _player->getName(), _player->getGuid()).serialise().get());
+    SmsgMessageChat messagePacket(CHAT_MSG_IGNORED, LANG_UNIVERSAL, 0, _player->getName(), _player->getGuid());
+    player->getSession()->sendManagedPacket(messagePacket);
 }
 
 void WorldSession::handleChatChannelWatchOpcode(WorldPacket& recvPacket)
 {
     CmsgSetChannelWatch srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     sLogger.debug("Unhandled... Player {} watch channel: {}", _player->getName(), srlPacket.name);

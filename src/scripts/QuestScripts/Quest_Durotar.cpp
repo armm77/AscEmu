@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -41,8 +41,16 @@ public:
     void InitOrReset() override
     {
         getCreature()->setEmoteState(EMOTE_ONESHOT_NONE);
+
+        // The peon is a flavor NPC (WotLK data: unit_flags includes UNIT_FLAG_IMMUNE_TO_PC) -
+        // never meant to fight. Without this, casting SPELL_AWAKEN_PEON on it (a hostile-faction
+        // interaction, since it shares a regular attackable Horde faction) - or even its own
+        // self-cast of SPELL_BUFF_SLEEP on spawn - adds threat via AIInterface::onHostileAction
+        // and puts it into a combat/attack stance.
+        getCreature()->getAIInterface()->setAllowedToEnterCombat(false);
+
         // Hackfix for Updatemgr
-        addAIFunction([this](CreatureAIFunc pThis) { startSleeping(); }, DoOnceScheduler(1s));
+        addAIFunction([this](CreatureAIFunc /*pThis*/) { startSleeping(); }, DoOnceScheduler(1s));
     }
 
     void OnReachWP(uint32_t /*type*/, uint32_t id) override
@@ -74,12 +82,13 @@ public:
 
     void startSleeping()
     {
+        getCreature()->setStandState(STANDSTATE_SLEEP);
         castSpellOnSelf(SPELL_BUFF_SLEEP);
         // Start working after aura expires by itself
-        addAIFunction([this](CreatureAIFunc PThis) { handleWakeUp(nullptr); }, DoOnceScheduler(2min));
+        addAIFunction([this](CreatureAIFunc /*PThis*/) { handleWakeUp(nullptr); }, DoOnceScheduler(2min));
     }
 
-    void handleMoveRandom(CreatureAIFunc pThis)
+    void handleMoveRandom(CreatureAIFunc /*pThis*/)
     {
         getCreature()->setEmoteState(EMOTE_ONESHOT_NONE);
 
@@ -101,6 +110,7 @@ public:
     {
         // Remove Zzz aura
         _removeAura(SPELL_BUFF_SLEEP);
+        getCreature()->setStandState(STANDSTATE_STAND);
 
         // Caster is nullptr when peon wakes by itself
         if (caster != nullptr)

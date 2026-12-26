@@ -1,13 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -39,10 +38,28 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                // attacker (the shielded unit), defender, spell, damage, overkill, school, absorbed, log data
+                packet << WoWGuid(victimGuid).toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << WoWGuid(attackerGuid).toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << int32_t(spellId);
+                packet << int32_t(damage);
+                if (m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+                    packet << int32_t(damage);          // original damage
+                packet << int32_t(0);
+                packet << int32_t(schoolMask);
+                packet << int32_t(0);
+                packet.writeBit(false);
+                packet.flushBits();
+                return true;
+            }
+
             packet << victimGuid << attackerGuid << spellId << damage << schoolMask;
-#if VERSION_STRING >= Cata
-            packet << uint32_t(0);  // resisted damage
-#endif
+
+            if (m_protocol.expansion >= WoW::Expansion::_Cata)
+                packet << uint32_t(0); // resisted damage
+
             return true;
         }
 

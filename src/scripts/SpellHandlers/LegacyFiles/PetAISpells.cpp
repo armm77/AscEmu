@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -34,6 +34,7 @@ class ArmyOfTheDeadGhoulAI : public CreatureAIScript
 {
 public:
     static CreatureAIScript* Create(Creature* c) { return new ArmyOfTheDeadGhoulAI(c); }
+
     explicit ArmyOfTheDeadGhoulAI(Creature* pCreature) : CreatureAIScript(pCreature)
     {
         getCreature()->setControlled(true, UNIT_STATE_ROOTED);
@@ -85,7 +86,7 @@ public:
                 pet->m_baseDamage[0] += ownerBonus;
                 pet->m_baseDamage[1] += ownerBonus;
 
-                const auto unitTarget = pet->getWorldMap()->getUnit(playerOwner->getTargetGuid());
+                const auto unitTarget = pet->getWorldMapUnit(playerOwner->getTargetGuid());
                 if (unitTarget != nullptr && playerOwner->isValidAttackableTarget(unitTarget))
                 {
                     pet->getAIInterface()->onHostileAction(unitTarget);
@@ -168,6 +169,7 @@ class DancingRuneWeaponAI : public CreatureAIScript
 {
 public:
     static CreatureAIScript* Create(Creature* c) { return new DancingRuneWeaponAI(c); }
+
     explicit DancingRuneWeaponAI(Creature* pCreature) : CreatureAIScript(pCreature)
     {
         dpsCycle = 0;
@@ -201,13 +203,15 @@ public:
                                     procSpell[si] = item->getItemProperties()->Spells[si].Id;
                             }
 
-                            summon->setVirtualItemSlotId(MELEE, item->getEntry());
+                            summon->setVirtualItemSlotOrDisplayId(MELEE, item->getEntry());
                             summon->setBaseAttackTime(MELEE, item->getItemProperties()->Delay);
                         }
 
-#if VERSION_STRING == WotLK
-                        playerOwner->setPower(POWER_TYPE_RUNIC_POWER, 0);
-#endif
+                        // In WotLK DRW consumes all runic power on summon, so we need to set it to 0 here
+                        if (WoW::getServerExpansion() == WoW::Expansion::_WotLK)
+                        {
+                            playerOwner->setPower(POWER_TYPE_RUNIC_POWER, 0);
+                        }
                     }
                 }
 
@@ -312,12 +316,14 @@ public:
     static CreatureAIScript* Create(Creature* c) { return new FrostBroodVanquisherAI(c); }
     explicit FrostBroodVanquisherAI(Creature* pCreature) : CreatureAIScript(pCreature) {}
 
-#if VERSION_STRING >= TBC
     void OnLoad() override
     {
-        getCreature()->setAnimationFlags(ANIMATION_FLAG_HOVER);
+        // Hover animation exist since TBC (flying mounts was introduced)
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        {
+            getCreature()->setAnimationFlags(ANIMATION_FLAG_HOVER);
+        }
     }
-#endif
 
     void OnRemovePassenger(Unit* _passenger) override
     {

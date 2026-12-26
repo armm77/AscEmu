@@ -1,15 +1,16 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-#include <utility>
-
 #include "ManagedPacket.h"
 #include "Management/ArenaTeam.hpp"
+
+#include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace AscEmu::Packets
 {
@@ -41,24 +42,27 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-            packet << teamId;
-#if VERSION_STRING > TBC
-            packet << unknown;
-#endif
-            packet << memberCount << playersPerTeam;
-
-            for (const auto teamListMember : arenaTeamList)
+            if (m_protocol.expansion <= WoW::Expansion::_Cata)
             {
-                packet << teamListMember.guid << teamListMember.isLoggedIn << teamListMember.name << teamListMember.isLeader << teamListMember.lastLevel << teamListMember.cl 
-                    << teamListMember.playedWeek << teamListMember.wonWeek << teamListMember.playedSeason << teamListMember.wonSeason << teamListMember.rating;
+                packet << teamId;
+                if (m_protocol.expansion > WoW::Expansion::_TBC)
+                {
+                    packet << unknown;
+                }
+                packet << memberCount << playersPerTeam;
+
+                for (const auto& teamListMember : arenaTeamList)
+                {
+                    packet << teamListMember.guid << teamListMember.isLoggedIn << teamListMember.name << teamListMember.isLeader << teamListMember.lastLevel << teamListMember.cl
+                        << teamListMember.playedWeek << teamListMember.wonWeek << teamListMember.playedSeason << teamListMember.wonSeason << teamListMember.rating;
+                }
+
+                return true;
             }
 
-            return true;
-        }
-
-        bool internalDeserialise(WorldPacket& /*packet*/) override
-        {
             return false;
         }
+
+        bool internalDeserialise(WorldPacket& /*packet*/) override { return false; }
     };
 }

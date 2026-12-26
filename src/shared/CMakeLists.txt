@@ -1,27 +1,23 @@
-# Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+# Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 
 # set up our project name.
 set(LIBRARY_NAME shared)
 
-file(GLOB SRC_CONFIG_FILES Config/*.cpp Config/*.h Config/*.hpp)
-file(GLOB SRC_CRYPTOGRAPHY_FILES Cryptography/*.cpp Cryptography/*.h Cryptography/*.hpp)
-file(GLOB SRC_DATABASE_FILES Database/*.cpp Database/*.h Database/*.hpp)
-file(GLOB SRC_DEBUGGING_FILES Debugging/*.cpp Debugging/*.h Debugging/*.hpp)
-file(GLOB SRC_EXCEPTIONS_FILES Exceptions/*.cpp Exceptions/*.h Exceptions/*.hpp)
-file(GLOB SRC_LOGGING_FILES Logging/*.cpp Logging/*.h Logging/*.hpp)
-file(GLOB SRC_NETWORK_FILES Network/*.cpp Network/*.h Network/*.hpp)
+file(GLOB SRC_CONFIG_FILES Config/*.cpp Config/*.hpp)
+file(GLOB SRC_CRYPTOGRAPHY_FILES Cryptography/*.cpp Cryptography/*.hpp)
+file(GLOB SRC_DATABASE_FILES Database/*.cpp Database/*.hpp)
 
-if (WIN32)
-    file(GLOB SRC_NETWORK_FILES_PLATFORM Network/IOCP/*.cpp Network/IOCP/*.h Network/IOCP/*.hpp)
-elseif ((CMAKE_SYSTEM_NAME STREQUAL "FreeBSD" OR CMAKE_SYSTEM_NAME STREQUAL "kFreeBSD") OR APPLE)
-    file(GLOB SRC_NETWORK_FILES_PLATFORM Network/KQUEUE/*.cpp Network/KQUEUE/*.h Network/KQUEUE/*.hpp)
-else ()
-    file(GLOB SRC_NETWORK_FILES_PLATFORM Network/EPOLL/*.cpp Network/EPOLL/*.h Network/EPOLL/*.hpp)
-endif ()
+file(GLOB SRC_DEBUGGING_FILES Debugging/*.cpp Debugging/*.hpp)
+file(GLOB SRC_EXCEPTIONS_FILES Exceptions/*.cpp Exceptions/*.hpp)
+file(GLOB SRC_LOGGING_FILES Logging/*.cpp Logging/*.hpp)
 
-file(GLOB SRC_THREADING_FILES Threading/*.cpp Threading/*.h Threading/*.hpp)
-file(GLOB SRC_UTILITIES_FILES Utilities/*.cpp Utilities/*.h Utilities/*.hpp)
-file(GLOB SRC_LOCAL_DIR *.cpp *.h *.hpp)
+file(GLOB_RECURSE SRC_NETWORK_FILES Network/*.cpp Network/*.hpp)
+
+file(GLOB SRC_REGISTRY_FILES Registry/*.cpp Registry/*.hpp)
+file(GLOB SRC_THREADING_FILES Threading/*.cpp Threading/*.hpp)
+file(GLOB SRC_UTILITIES_FILES Utilities/*.cpp Utilities/*.hpp)
+file(GLOB SRC_PLATFORM_FILES Platform/*.cpp Platform/*.hpp)
+file(GLOB SRC_LOCAL_DIR *.cpp *.hpp)
 
 set(SHARED_SRCS
     ${SRC_CONFIG_FILES}
@@ -31,9 +27,10 @@ set(SHARED_SRCS
     ${SRC_EXCEPTIONS_FILES}
     ${SRC_LOGGING_FILES}
     ${SRC_NETWORK_FILES}
-    ${SRC_NETWORK_FILES_PLATFORM}
+    ${SRC_REGISTRY_FILES}
     ${SRC_THREADING_FILES}
     ${SRC_UTILITIES_FILES}
+    ${SRC_PLATFORM_FILES}
     ${SRC_LOCAL_DIR}
 )
 
@@ -42,25 +39,48 @@ ascemu_source_group(${CMAKE_CURRENT_SOURCE_DIR})
 
 add_library(${LIBRARY_NAME} STATIC ${SHARED_SRCS})
 
-target_include_directories(${LIBRARY_NAME} PUBLIC 
-    ${OPENSSL_INCLUDE_DIR}
-    ${ZLIB_INCLUDE_DIRS}
-    ${MYSQL_INCLUDE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/dep/utf8cpp
+# Select exactly one zlib target. Prefer AscEmu's in-tree static target and
+# use CMake's imported target only as a fallback.
+if (TARGET zlibstatic)
+    set(ASCEMU_ZLIB_TARGET zlibstatic)
+elseif (TARGET zlib)
+    set(ASCEMU_ZLIB_TARGET zlib)
+elseif (TARGET ZLIB::ZLIB)
+    set(ASCEMU_ZLIB_TARGET ZLIB::ZLIB)
+else ()
+    message(FATAL_ERROR
+        "No zlib CMake target was found. Add the bundled zlib target or call "
+        "find_package(ZLIB REQUIRED) before adding the shared target."
+    )
+endif ()
+
+message(STATUS "${LIBRARY_NAME}: using zlib target '${ASCEMU_ZLIB_TARGET}'")
+
+target_include_directories(${LIBRARY_NAME}
+    SYSTEM PUBLIC
+        ${OPENSSL_INCLUDE_DIR}
+        ${MYSQL_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/dep/utf8cpp
+)
+
+target_include_directories(${LIBRARY_NAME}
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
 # include library dependencies.
 target_link_libraries(${LIBRARY_NAME}
-    ${ZLIB_LIBRARIES}
-    ${MYSQL_LIBRARY}
-    ${OPENSSL_LIBRARIES}
-    ${EXTRA_LIBS}
-    fmt::fmt
+    PUBLIC
+        fmt::fmt
+
+    PRIVATE
+        ${ASCEMU_ZLIB_TARGET}
+        ${MYSQL_LIBRARY}
+        ${OPENSSL_LIBRARIES}
+        ${EXTRA_LIBS}
 )
 
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/Common.hpp.in ${CMAKE_CURRENT_SOURCE_DIR}/Common.hpp)
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/AEVersion.hpp.in ${CMAKE_CURRENT_SOURCE_DIR}/AEVersion.hpp)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/BuildInfo.hpp.in ${CMAKE_CURRENT_SOURCE_DIR}/BuildInfo.hpp)
 
 # generate precompiled header.
 if (AE_USE_PCH)
@@ -68,4 +88,8 @@ if (AE_USE_PCH)
     target_precompile_headers(${LIBRARY_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/pchShared.hpp)
 endif ()
 
+#Enable this if you want to use clang-tidy for static code analysis in MS Visual Studio. You need to have clang-tidy installed and available in your PATH.
+#enable_clang_tidy(shared)
+
+unset(ASCEMU_ZLIB_TARGET)
 unset(SHARED_SRCS)

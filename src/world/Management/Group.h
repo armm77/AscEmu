@@ -1,14 +1,15 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "AEVersion.hpp"
 #include "Map/Maps/InstanceDefines.hpp"
 #include "Map/Maps/InstanceMgr.hpp"
 #include "Objects/Units/Players/PlayerDefines.hpp"
+
+#include <array>
 
 class BaseMap;
 
@@ -79,7 +80,7 @@ enum PartyUpdateFlags
 #define GROUP_UPDATE_FLAGS_COUNT 20
 static const uint8_t GroupUpdateLength[GROUP_UPDATE_FLAGS_COUNT] = { 0, 2, 2, 2, 1, 2, 2, 2, 2, 4, 8, 8, 1, 2, 2, 2, 1, 2, 2, 8 };
 
-enum GroupMemberOnlineStatus
+enum GroupMemberOnlineStatus : uint8_t
 {
     MEMBER_STATUS_OFFLINE   = 0x0000,
     MEMBER_STATUS_ONLINE    = 0x0001,       // Lua_UnitIsConnected
@@ -185,12 +186,16 @@ public:
 
     void SendNullUpdate(Player* pPlayer);
 
+    // countdown timers of 6.x+ clients: 0 pvp preparation, 1 challenge mode, 2 player countdown
+    void startCountdown(uint32_t type, uint32_t seconds, uint32_t startTime);
+    bool getCountdown(uint32_t type, uint32_t& totalTime, uint32_t& timeLeft) const;
+
     // Destroying/Converting
     void Disband();
     Player* FindFirstPlayer();
 
     // Accessing functions
-    inline SubGroup* GetSubGroup(uint32_t Id)
+    inline SubGroup* GetSubGroup(uint32_t Id) const
     {
         if (Id >= 8)
             return 0;
@@ -198,7 +203,7 @@ public:
         return m_SubGroups[Id].get();
     }
 
-    inline uint32_t GetSubGroupCount(void) { return m_SubGroupCount; }
+    inline uint32_t GetSubGroupCount(void) const { return m_SubGroupCount; }
 
     inline uint8_t GetMethod(void) { return m_LootMethod; }
     inline uint16_t GetThreshold(void) { return m_LootThreshold; }
@@ -207,7 +212,7 @@ public:
 
     void MovePlayer(CachedCharacterInfo* info, uint8_t subgroup);
 
-    bool HasMember(Player* pPlayer);
+    bool HasMember(Player const* pPlayer);
     bool HasMember(CachedCharacterInfo* info);
     inline uint32_t MemberCount(void) { return m_MemberCount; }
     inline bool IsFull() { return ((m_GroupType == GROUP_TYPE_PARTY && m_MemberCount >= MAX_GROUP_SIZE_PARTY) || (m_GroupType == GROUP_TYPE_RAID && m_MemberCount >= MAX_GROUP_SIZE_RAID)); }
@@ -223,7 +228,7 @@ public:
     inline uint32_t GetID() { return m_Id; }
     uint64_t GetGUID() const;
 
-    void UpdateOutOfRangePlayer(Player* pPlayer, bool Distribute, WorldPacket* Packet);
+    void UpdateOutOfRangePlayer(Player* pPlayer, bool Distribute, Player* singleTarget = nullptr);
     void UpdateAllOutOfRangePlayersFor(Player* pPlayer);
     bool isRaid() const;
 
@@ -241,6 +246,13 @@ public:
     inline CachedCharacterInfo* GetAssistantLeader() { return m_assistantLeader; }
     inline CachedCharacterInfo* GetMainTank() { return m_mainTank; }
     inline CachedCharacterInfo* GetMainAssist() { return m_mainAssist; }
+
+    // Mop feature
+    inline bool readyCheckInProgress() const { return m_readyCheckInProgress; }
+    void readyCheckStart();
+    void readyCheckStop();
+    void readyCheckMemberResponded(uint32_t guidLow);
+    bool readyCheckAllResponded() const;
 
     InstanceGroupBind* bindToInstance(InstanceSaved* save, bool permanent, bool load = false);
     void unbindInstance(uint32_t mapid, uint8_t difficulty, bool unload = false);
@@ -276,9 +288,7 @@ public:
     //////////////////////////////////////////////////////////////////////////////////////////
     Player* GetRandomPlayerInRangeButSkip(Player* plr, float range, Player* plr_skip);
 
-#if VERSION_STRING > TBC
     void UpdateAchievementCriteriaForInrange(Object* o, AchievementCriteriaTypes type, int32_t miscvalue1, int32_t miscvalue2, uint32_t time);
-#endif
     void teleport(WorldSession* m_session);
     bool isRaidGroup() { return (m_GroupType & GROUP_TYPE_RAID) != 0; }
     bool isBGGroup() { return (m_GroupType & GROUP_TYPE_BG) != 0; }
@@ -304,7 +314,11 @@ protected:
     CachedCharacterInfo* m_mainTank;
     CachedCharacterInfo* m_mainAssist;
 
-    BoundInstancesMap   m_boundInstances[InstanceDifficulty::MAX_DIFFICULTY];
+    // Mop feature
+    bool m_readyCheckInProgress = false;
+    std::set<uint32_t> m_readyCheckResponded;
+
+    BoundInstancesMap m_boundInstances[InstanceDifficulty::MAX_BIND_DIFFICULTY];
 
     uint8_t m_LootMethod;
     uint16_t m_LootThreshold;
@@ -316,6 +330,13 @@ protected:
     std::recursive_mutex m_groupLock;
     bool m_dirty;
     bool m_updateblock;
+
+    struct Countdown
+    {
+        uint32_t start = 0;
+        uint32_t end = 0;
+    };
+    std::array<Countdown, 3> m_countdowns{};
     uint32_t updatecounter;
 
 public:

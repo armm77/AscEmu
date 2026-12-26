@@ -1,7 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
+
+#include <array>
+#include <unordered_map>
+#include <vector>
 
 #include "Units/Unit.hpp"
 #include "Units/Creatures/Summons/Summon.hpp"
@@ -13,7 +17,6 @@ This file is released under the MIT license. See README-MIT for more information
 #include "VMapManager2.h"
 #include "MMapFactory.h"
 #include "Management/ItemInterface.h"
-#include "Server/WorldSocket.h"
 #include "Storage/MySQLDataStore.hpp"
 #include "Map/Area/AreaStorage.hpp"
 #include "Map/Management/MapMgr.hpp"
@@ -22,7 +25,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/Definitions/SpellMechanics.hpp"
 #include "Spell/Definitions/SpellState.hpp"
 #include <Spell/Definitions/AuraInterruptFlags.hpp>
-
+#include "Spell/SpellTarget.h"
 #include "GameObject.h"
 #include "GameObjectProperties.hpp"
 #include "Transporter.hpp"
@@ -30,7 +33,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/Definitions/PowerType.hpp"
 #include "Spell/SpellMgr.hpp"
 #include "Units/Creatures/CreatureDefines.hpp"
-#include "Data/WoWObject.hpp"
+#include "Units/Creatures/CreatureLevelTuning.hpp"
 #include "Management/Group.h"
 #include "Management/ObjectMgr.hpp"
 #include "Map/Maps/WorldMap.hpp"
@@ -39,6 +42,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgGameobjectDespawnAnim.h"
 #include "Server/Packets/SmsgSpellLogMiss.h"
 #include "Server/Packets/SmsgAiReaction.h"
+#include "Server/Packets/SmsgCancelAutoRepeat.h"
 #include "Movement/PathGenerator.h"
 #include "Movement/Spline/MovementPacketBuilder.h"
 #include "Server/EventMgr.h"
@@ -53,24 +57,74 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Units/Creatures/Corpse.hpp"
 #include "Units/Creatures/Vehicle.hpp"
 #include "Units/Players/Player.hpp"
+#include "Utilities/Narrow.hpp"
 #include "Utilities/Random.hpp"
+#include "Utilities/MathConstants.hpp"
+#include "Server/PacketBroadcast.hpp"
+#include "Server/Script/InstanceScript.hpp"
+#include "Version/ObjectLayout.hpp"
+#include "ObjectUpdateBfA.hpp"
+#include "ObjectUpdateShadowlands.hpp"
+#include "ObjectUpdateDragonflight.hpp"
+#include "ObjectUpdateTheWarWithin.hpp"
+#include "ObjectUpdateMidnight.hpp"
+
+// 8.x and later send their values as update field structures, 1.60 shares the 12.x serializer
+namespace ObjectUpdateUF
+{
+    inline uint8_t wireObjectTypeId(Object const* object, Player const* target)
+    {
+        switch (WoW::getComparedExpansion(WoW::getServerExpansion()))
+        {
+            case WoW::Expansion::_BfA:          return ObjectUpdateBfA::wireObjectTypeId(object, target);
+            case WoW::Expansion::_Shadowlands:  return ObjectUpdateShadowlands::wireObjectTypeId(object, target);
+            case WoW::Expansion::_Dragonflight: return ObjectUpdateDragonflight::wireObjectTypeId(object, target);
+            case WoW::Expansion::_TheWarWithin: return ObjectUpdateTheWarWithin::wireObjectTypeId(object, target);
+            case WoW::Expansion::_Midnight:     return ObjectUpdateMidnight::wireObjectTypeId(object, target);
+            default: return 0;
+        }
+    }
+
+    inline void writeCreateValues(Object* object, Player* target, ByteBuffer& data)
+    {
+        switch (WoW::getComparedExpansion(WoW::getServerExpansion()))
+        {
+            case WoW::Expansion::_BfA:          ObjectUpdateBfA::writeCreateValues(object, target, data); break;
+            case WoW::Expansion::_Shadowlands:  ObjectUpdateShadowlands::writeCreateValues(object, target, data); break;
+            case WoW::Expansion::_Dragonflight: ObjectUpdateDragonflight::writeCreateValues(object, target, data); break;
+            case WoW::Expansion::_TheWarWithin: ObjectUpdateTheWarWithin::writeCreateValues(object, target, data); break;
+            case WoW::Expansion::_Midnight:     ObjectUpdateMidnight::writeCreateValues(object, target, data); break;
+            default: break;
+        }
+    }
+
+    inline void writeUpdateValues(Object* object, Player* target, UpdateMask const& mask, ByteBuffer& data)
+    {
+        switch (WoW::getComparedExpansion(WoW::getServerExpansion()))
+        {
+            case WoW::Expansion::_BfA:          ObjectUpdateBfA::writeUpdateValues(object, target, mask, data); break;
+            case WoW::Expansion::_Shadowlands:  ObjectUpdateShadowlands::writeUpdateValues(object, target, mask, data); break;
+            case WoW::Expansion::_Dragonflight: ObjectUpdateDragonflight::writeUpdateValues(object, target, mask, data); break;
+            case WoW::Expansion::_TheWarWithin: ObjectUpdateTheWarWithin::writeUpdateValues(object, target, mask, data); break;
+            case WoW::Expansion::_Midnight:     ObjectUpdateMidnight::writeUpdateValues(object, target, mask, data); break;
+            default: break;
+        }
+    }
+}
+
+using Version::CorpseField;
+using Version::GameObjectField;
+using Version::UnitField;
+
+using Version::ObjectField;
 
 using namespace AscEmu::Packets;
-
-Object::Object()
-{
-    //////////////////////////////////////////////////////////////////////////
-    m_objectType = TYPE_OBJECT;
-    m_objectTypeId = TYPEID_OBJECT;
-    m_updateFlag = UPDATEFLAG_NONE;
-    //////////////////////////////////////////////////////////////////////////
-}
 
 Object::~Object()
 {
     if (!isItem())
     {
-        if (!m_inQueue && !IsInWorld())
+        if (!IsInWorld())
         {
             m_instanceId = INSTANCEID_NOT_IN_WORLD;
 
@@ -99,295 +153,172 @@ Object::~Object()
     }
 }
 
-bool Object::write(const uint8_t& member, uint8_t val, bool skipObjectUpdate/* = false*/)
+namespace
 {
-    if (member == val)
-        return false;
+    // object type of area triggers in 6.x and 7.x packets
+    constexpr uint8_t wireTypeIdAreaTrigger = 8;
 
-    const auto member_ptr = const_cast<uint8_t*>(&member);
-    *member_ptr = val;
+    uint8_t wireObjectTypeId(uint8_t objectTypeId)
+    {
+        return objectTypeId == TYPEID_AREATRIGGER ? wireTypeIdAreaTrigger : objectTypeId;
+    }
 
-    auto distance = static_cast<uint32_t>(member_ptr - wow_data_ptr);
-    distance -= distance % 4;
-    distance /= 4;
+    void collectGuidIndexes(const Version::LayoutTable& table, std::vector<uint16_t>& indexes)
+    {
+        constexpr uint16_t guidFieldSize = 16;
 
-    m_updateMask.SetBit(distance);
+        for (const Version::FieldDesc& desc : table.fields)
+        {
+            if (desc.offset == Version::kNoField || desc.size != guidFieldSize)
+                continue;
 
-    if (!skipObjectUpdate)
-        updateObject();
+            const uint16_t count = desc.count == 0 ? 1 : desc.count;
+            for (uint16_t element = 0; element < count; ++element)
+                indexes.push_back(static_cast<uint16_t>((desc.offset + element * desc.stride) / sizeof(uint32_t)));
+        }
+    }
 
-    return true;
-}
+    // Value indexes where a guid field starts. The object values keep the 64 bit guid of the server in the
+    // first half of these 16 byte fields, packets carry the 128 bit guid of the client in all four values.
+    const std::vector<uint16_t>& guidValueIndexes(uint8_t objectTypeId)
+    {
+        static const std::array<std::vector<uint16_t>, TYPEID_AREATRIGGER + 1> indexes = []
+        {
+            std::array<std::vector<uint16_t>, TYPEID_AREATRIGGER + 1> result;
+            const auto& layouts = Version::layouts();
 
-bool Object::write(const uint16_t& member, uint16_t val, bool skipObjectUpdate/* = false*/)
-{
-    if (member == val)
-        return false;
+            for (uint8_t typeId = 0; typeId <= TYPEID_AREATRIGGER; ++typeId)
+            {
+                collectGuidIndexes(layouts.object, result[typeId]);
+                switch (typeId)
+                {
+                    case TYPEID_CONTAINER:
+                        collectGuidIndexes(layouts.container, result[typeId]);
+                        [[fallthrough]];
+                    case TYPEID_ITEM:
+                        collectGuidIndexes(layouts.item, result[typeId]);
+                        break;
+                    case TYPEID_PLAYER:
+                        collectGuidIndexes(layouts.player, result[typeId]);
+                        [[fallthrough]];
+                    case TYPEID_UNIT:
+                        collectGuidIndexes(layouts.unit, result[typeId]);
+                        break;
+                    case TYPEID_GAMEOBJECT:
+                        collectGuidIndexes(layouts.gameObject, result[typeId]);
+                        break;
+                    case TYPEID_DYNAMICOBJECT:
+                        collectGuidIndexes(layouts.dynamicObject, result[typeId]);
+                        break;
+                    case TYPEID_CORPSE:
+                        collectGuidIndexes(layouts.corpse, result[typeId]);
+                        break;
+                    case TYPEID_AREATRIGGER:
+                        collectGuidIndexes(layouts.areaTrigger, result[typeId]);
+                        break;
+                    default:
+                        break;
+                }
+            }
 
-    const auto nonconst_member = const_cast<uint16_t*>(&member);
-    *nonconst_member = val;
+            return result;
+        }();
 
-    const auto member_ptr = reinterpret_cast<uint8_t*>(nonconst_member);
-    auto distance = static_cast<uint32_t>(member_ptr - wow_data_ptr);
-    distance /= 4;
+        static const std::vector<uint16_t> none;
+        return objectTypeId < indexes.size() ? indexes[objectTypeId] : none;
+    }
 
-    m_updateMask.SetBit(distance);
-    m_updateMask.SetBit(distance + 1);
+    // Mask blocks of the dynamic values of an object type (7.3.5: 17 player, 3 unit, 5 item and container,
+    // 1 gameobject field). The server keeps no dynamic values, the mask is sent empty.
+    uint8_t dynamicValuesBlockCount(uint8_t objectTypeId)
+    {
+        switch (objectTypeId)
+        {
+            case TYPEID_ITEM:
+            case TYPEID_CONTAINER:
+            case TYPEID_UNIT:
+            case TYPEID_PLAYER:
+            case TYPEID_GAMEOBJECT:
+                return 1;
+            default:
+                return 0;
+        }
+    }
 
-    if (!skipObjectUpdate)
-        updateObject();
+    void writeEmptyDynamicValues(ByteBuffer& data, uint8_t objectTypeId)
+    {
+        const uint8_t blockCount = dynamicValuesBlockCount(objectTypeId);
+        data << blockCount;
+        for (uint8_t block = 0; block < blockCount; ++block)
+            data << uint32_t(0);
+    }
 
-    return true;
-}
+    // transport part of a movement block: transport, position on it, seat and times
+    void writeTransportInfo(ByteBuffer& data, const MovementInfo& info, uint32_t realmId, uint32_t mapId)
+    {
+        data << info.transport_guid.toGuid128(realmId, mapId);
+        data << float(info.transport_position.x);
+        data << float(info.transport_position.y);
+        data << float(info.transport_position.z);
+        data << float(info.transport_position.o);
+        data << int8_t(info.transport_seat);
+        data << uint32_t(info.transport_time);
+        data.writeBit(info.transport_time2 != 0);
+        data.writeBit(false);                           // vehicle record
+        data.flushBits();
 
-bool Object::write(const float& member, float val, bool skipObjectUpdate/* = false*/)
-{
-    if (member == val)
-        return false;
-
-    const auto nonconst_member = const_cast<float*>(&member);
-    *nonconst_member = val;
-
-    const auto member_ptr = reinterpret_cast<uint8_t*>(nonconst_member);
-    auto distance = static_cast<uint32_t>(member_ptr - wow_data_ptr);
-    distance /= 4;
-
-    m_updateMask.SetBit(distance);
-
-    if (!skipObjectUpdate)
-        updateObject();
-
-    return true;
-}
-
-bool Object::write(const int32_t& member, int32_t val, bool skipObjectUpdate/* = false*/)
-{
-    if (member == val)
-        return false;
-
-    const auto nonconst_member = const_cast<int32_t*>(&member);
-    *nonconst_member = val;
-
-    const auto member_ptr = reinterpret_cast<uint8_t*>(nonconst_member);
-    auto distance = static_cast<uint32_t>(member_ptr - wow_data_ptr);
-    distance /= 4;
-
-    m_updateMask.SetBit(distance);
-
-    if (!skipObjectUpdate)
-        updateObject();
-
-    return true;
-}
-
-bool Object::write(const uint32_t& member, uint32_t val, bool skipObjectUpdate/* = false*/)
-{
-    if (member == val)
-        return false;
-
-    const auto nonconst_member = const_cast<uint32_t*>(&member);
-    *nonconst_member = val;
-
-    const auto member_ptr = reinterpret_cast<uint8_t*>(nonconst_member);
-    auto distance = static_cast<uint32_t>(member_ptr - wow_data_ptr);
-    distance /= 4;
-
-    m_updateMask.SetBit(distance);
-
-    if (!skipObjectUpdate)
-        updateObject();
-
-    return true;
-}
-
-bool Object::write(const uint64_t& member, uint64_t val, bool skipObjectUpdate/* = false*/)
-{
-    if (member == val)
-        return false;
-
-    const auto nonconst_member = const_cast<uint64_t*>(&member);
-    *nonconst_member = val;
-
-    const auto member_ptr = reinterpret_cast<uint8_t*>(nonconst_member);
-    auto distance = static_cast<uint32_t>(member_ptr - wow_data_ptr);
-    distance /= 4;
-
-    m_updateMask.SetBit(distance);
-    m_updateMask.SetBit(distance + 1);
-
-    if (!skipObjectUpdate)
-        updateObject();
-
-    return true;
-}
-
-bool Object::writeLow(const uint64_t& member, uint32_t val, bool skipObjectUpdate/* = false*/)
-{
-    if (member == val)
-        return false;
-
-    const auto nonconst_member = const_cast<uint64_t*>(&member);
-    *reinterpret_cast<uint32_t*>(*nonconst_member) = val;
-
-    const auto member_ptr = reinterpret_cast<uint8_t*>(nonconst_member);
-    auto distance = static_cast<uint32_t>(member_ptr - wow_data_ptr);
-    distance /= 4;
-
-    m_updateMask.SetBit(distance);
-
-    if (!skipObjectUpdate)
-        updateObject();
-
-    return true;
-}
-
-bool Object::writeHigh(const uint64_t& member, uint32_t val, bool skipObjectUpdate/* = false*/)
-{
-    if (member == val)
-        return false;
-
-    const auto nonconst_member = const_cast<uint64_t*>(&member);
-    *(reinterpret_cast<uint32_t*>(*nonconst_member) + 1) = val;
-
-    const auto member_ptr = reinterpret_cast<uint8_t*>(nonconst_member);
-    auto distance = static_cast<uint32_t>(member_ptr - wow_data_ptr);
-    distance /= 4;
-
-    m_updateMask.SetBit(distance + 1);
-
-    if (!skipObjectUpdate)
-        updateObject();
-
-    return true;
-}
-
-bool Object::write(const uint64_t& member, uint32_t low, uint32_t high, bool skipObjectUpdate/* = false*/)
-{
-    const auto nonconst_member = const_cast<uint64_t*>(&member);
-    const auto low_ptr = reinterpret_cast<uint32_t*>(*nonconst_member);
-    const auto high_ptr = low_ptr + 1;
-
-    if (*low_ptr == low && *high_ptr == high)
-        return false;
-
-    *low_ptr = low;
-    *high_ptr = high;
-
-    const auto member_ptr = reinterpret_cast<uint8_t*>(nonconst_member);
-    auto distance = static_cast<uint32_t>(member_ptr - wow_data_ptr);
-    distance /= 4;
-
-    m_updateMask.SetBit(distance);
-    m_updateMask.SetBit(distance + 1);
-
-    if (!skipObjectUpdate)
-        updateObject();
-
-    return true;
+        if (info.transport_time2 != 0)
+            data << uint32_t(info.transport_time2);
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // WoWData
-uint64_t Object::getGuid() const { return objectData()->guid.guid; }
+uint64_t Object::getGuid() const { return getField<uint64_t>(ObjectField::Guid); }
+
 void Object::setGuid(uint64_t guid)
 {
-    write(objectData()->guid.guid, guid);
+    setField<uint64_t>(ObjectField::Guid, guid);
     m_wowGuid.init(guid);
     obj_movement_info.guid = guid;
 }
+
 void Object::setGuid(uint32_t low, uint32_t high) { setGuid(static_cast<uint64_t>(high) << 32 | low); }
 
-uint32_t Object::getGuidLow() const { return objectData()->guid.parts.low; }
-void Object::setGuidLow(uint32_t low) { setGuid(low, objectData()->guid.parts.high); }
+uint32_t Object::getGuidLow() const { return getField<uint32_t>(ObjectField::GuidLow); }
+void Object::setGuidLow(uint32_t low) { setGuid(low, getField<uint32_t>(ObjectField::GuidHigh)); }
 
-uint32_t Object::getGuidHigh() const { return objectData()->guid.parts.high; }
-void Object::setGuidHigh(uint32_t high) { setGuid(objectData()->guid.parts.low, high); }
+uint32_t Object::getGuidHigh() const { return getField<uint32_t>(ObjectField::GuidHigh); }
+void Object::setGuidHigh(uint32_t high) { setGuid(getField<uint32_t>(ObjectField::GuidLow), high); }
 
-#if VERSION_STRING < Cata
-uint32_t Object::getOType() const { return objectData()->type; }
-void Object::setOType(uint32_t type) { write(objectData()->type, type); }
 void Object::setObjectType(uint8_t objectTypeId)
 {
-    uint16_t object_type = TYPE_OBJECT;
-    switch (objectTypeId)
-    {
-    case TYPEID_CONTAINER:
-        object_type |= TYPE_CONTAINER;
-    case TYPEID_ITEM:
-        object_type |= TYPE_ITEM;
-        break;
-    case TYPEID_PLAYER:
-        object_type |= TYPE_PLAYER;
-    case TYPEID_UNIT:
-        object_type |= TYPE_UNIT;
-        break;
-    case TYPEID_GAMEOBJECT:
-        object_type |= TYPE_GAMEOBJECT;
-        break;
-    case TYPEID_DYNAMICOBJECT:
-        object_type |= TYPE_DYNAMICOBJECT;
-        break;
-    case TYPEID_CORPSE:
-        object_type |= TYPE_CORPSE;
-        break;
-    default:
-        break;
-    }
-
-    m_objectType = object_type;
     m_objectTypeId = objectTypeId;
-    write(objectData()->type, static_cast<uint32_t>(m_objectType));
-}
-#else
-uint16_t Object::getOType() const { return objectData()->field_type.parts.type; }
-void Object::setOType(uint16_t type) { write(objectData()->field_type.parts.type, type); }
-void Object::setObjectType(uint8_t objectTypeId)
-{
-    uint16_t object_type = TYPE_OBJECT;
-    switch (objectTypeId)
+    m_objectType = getTypeMaskForTypeId(objectTypeId);
+
+    if (hasField(ObjectField::FieldTypeType))
     {
-    case TYPEID_CONTAINER:
-        object_type |= TYPE_CONTAINER;
-    case TYPEID_ITEM:
-        object_type |= TYPE_ITEM;
-        break;
-    case TYPEID_PLAYER:
-        object_type |= TYPE_PLAYER;
-    case TYPEID_UNIT:
-        object_type |= TYPE_UNIT;
-        break;
-    case TYPEID_GAMEOBJECT:
-        object_type |= TYPE_GAMEOBJECT;
-        break;
-    case TYPEID_DYNAMICOBJECT:
-        object_type |= TYPE_DYNAMICOBJECT;
-        break;
-    case TYPEID_CORPSE:
-        object_type |= TYPE_CORPSE;
-        break;
-    default:
-        break;
+        setField<uint16_t>(ObjectField::FieldTypeType, m_objectType);
     }
-
-    m_objectType = object_type;
-    m_objectTypeId = objectTypeId;
-    write(objectData()->field_type.parts.type, static_cast<uint16_t>(m_objectType));
+    else if (hasField(ObjectField::Type))
+    {
+        setField<uint32_t>(ObjectField::Type, m_objectType);
+    }
 }
-#endif
 
-uint32_t Object::getEntry() const { return objectData()->entry; }
-void Object::setEntry(uint32_t entry) { write(objectData()->entry, entry); }
+uint32_t Object::getEntry() const { return getField<uint32_t>(ObjectField::Entry); }
+void Object::setEntry(uint32_t entry) { setField<uint32_t>(ObjectField::Entry, entry); }
 
-#if VERSION_STRING >= Mop
-uint16_t Object::getDynamicFlags() const { return objectData()->dynamic_field.dynamic_field_parts.dynamic_flags; }
+// the dynamic part of the object data field, exists since Mop
+uint16_t Object::getDynamicFlags() const { return getField<uint16_t>(ObjectField::DynamicFieldDynamicFlags); }
 int16_t Object::getDynamicPathProgress() const
 {
     if (!isGameObject())
         return 0;
 
-    return objectData()->dynamic_field.dynamic_field_parts.path_progress;
+    return getField<int16_t>(ObjectField::DynamicFieldPathProgress);
 }
-void Object::setDynamicFlags(uint16_t dynamicFlags) { write(objectData()->dynamic_field.dynamic_field_parts.dynamic_flags, dynamicFlags); }
+void Object::setDynamicFlags(uint16_t dynamicFlags) { setField<uint16_t>(ObjectField::DynamicFieldDynamicFlags, dynamicFlags); }
 void Object::addDynamicFlags(uint16_t dynamicFlags) { setDynamicFlags(static_cast<uint16_t>(getDynamicFlags() | dynamicFlags)); }
 void Object::removeDynamicFlags(uint16_t dynamicFlags) { setDynamicFlags(static_cast<uint16_t>(getDynamicFlags() & ~dynamicFlags)); }
 bool Object::hasDynamicFlags(uint16_t dynamicFlags) const { return (getDynamicFlags() & dynamicFlags) != 0; }
@@ -396,12 +327,142 @@ void Object::setDynamicPathProgress(int16_t pathProgress)
     if (!isGameObject())
         return;
 
-    write(objectData()->dynamic_field.dynamic_field_parts.path_progress, pathProgress);
+    setField<int16_t>(ObjectField::DynamicFieldPathProgress, pathProgress);
 }
-#endif
 
-float Object::getScale() const { return objectData()->scale_x; }
-void Object::setScale(float scaleX) { write(objectData()->scale_x, scaleX); }
+uint32_t Object::getViewerDynamicFlags(Player* target)
+{
+    if (auto* creature = ToCreature())
+    {
+        uint32_t dynamicFlags = creature->getDynamicFlags() & ~(U_DYN_FLAG_TAGGED_BY_OTHER | U_DYN_FLAG_TAPPED_BY_PLAYER);
+        if (target != nullptr && creature->getTaggerGuid())
+        {
+            const bool own = creature->isTaggedByPlayerOrItsGroup(target);
+            // Without a "tapped by player" flag (7.x and later numbering) "tagged" is sent only to those who did not tag it:
+            // else the tagger's own creature shows grey and as somebody else's to the tagger too.
+            if (uint32_t(U_DYN_FLAG_TAPPED_BY_PLAYER) == 0)
+            {
+                if (!own)
+                    dynamicFlags |= U_DYN_FLAG_TAGGED_BY_OTHER;
+            }
+            else
+            {
+                dynamicFlags |= U_DYN_FLAG_TAGGED_BY_OTHER;
+                if (own)
+                    dynamicFlags |= U_DYN_FLAG_TAPPED_BY_PLAYER;
+            }
+        }
+        return dynamicFlags;
+    }
+
+    if (auto const* unit = ToUnit())
+        return unit->getDynamicFlags();
+
+    if (isGameObject())
+    {
+        auto* gameobject = static_cast<GameObject*>(this);
+
+        uint32_t dynamicFlags = gameobject->getDynamicFlags() & ~(GO_DYN_FLAG_INTERACTABLE | GO_DYN_FLAG_SPARKLE);
+
+        // 11.x (TWW) and 12.x (Midnight) move transport path progress to movement updates (pathProgress = 0)
+        const bool sendPathProgress = !WoW::isServerExpansionAtLeast(WoW::Expansion::_TheWarWithin);
+        const bool isMovingTransport = gameobject->getGoType() == GAMEOBJECT_TYPE_TRANSPORT || gameobject->getGoType() == GAMEOBJECT_TYPE_MO_TRANSPORT;
+        const uint16_t pathProgress = (sendPathProgress && isMovingTransport)
+                                          ? static_cast<uint16_t>(gameobject->getDynamicPathProgress())
+                                          : 0;
+
+        if (target != nullptr)
+        {
+            auto* gobProperties = gameobject->GetGameObjectProperties();
+            bool activeObject = false;
+
+            for (const auto& questPair : gobProperties->goMap)
+            {
+                if (auto const* questLog = target->getQuestLogByQuestId(questPair.first->id))
+                {
+                    auto const* quest = questLog->getQuestProperties();
+                    if (quest->count_required_mob == 0)
+                        continue;
+
+                    for (uint8_t i = 0; i < 4; ++i)
+                    {
+                        if (quest->required_mob_or_go[i] == static_cast<int32_t>(gameobject->getEntry()) &&
+                            questLog->getMobCountByIndex(i) < quest->required_mob_or_go_count[i])
+                        {
+                            activeObject = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (activeObject)
+                    break;
+            }
+
+            if (!activeObject)
+            {
+                for (const auto& questItemData : gobProperties->itemMap)
+                {
+                    for (const auto& itemPair : questItemData.second)
+                    {
+                        if (target->getQuestLogByQuestId(questItemData.first->id) == nullptr)
+                            continue;
+
+                        if (target->getItemInterface()->GetItemCount(itemPair.first) < itemPair.second)
+                        {
+                            activeObject = true;
+                            break;
+                        }
+                    }
+
+                    if (activeObject)
+                        break;
+                }
+            }
+
+            if (activeObject)
+                dynamicFlags |= GO_DYN_FLAG_INTERACTABLE | GO_DYN_FLAG_SPARKLE;
+
+            if (!(dynamicFlags & GO_DYN_FLAG_INTERACTABLE) && gameobject->isQuestGiver())
+            {
+                auto* objectQuestGiver = dynamic_cast<GameObject_QuestGiver*>(gameobject);
+                if (objectQuestGiver != nullptr && objectQuestGiver->HasQuests())
+                {
+                    for (const auto& questRelation : objectQuestGiver->getQuestList())
+                    {
+                        if (questRelation == nullptr || questRelation->qst == nullptr)
+                            continue;
+
+                        auto const* questProperties = questRelation->qst;
+                        if ((questRelation->type & QUESTGIVER_QUEST_START && !target->hasQuestInQuestLog(questProperties->id)
+                            && sQuestMgr.CalcQuestStatus(const_cast<GameObject*>(gameobject), target, questRelation.get()) >= QuestStatus::AvailableChat) ||
+                            (questRelation->type & QUESTGIVER_QUEST_END && target->hasQuestInQuestLog(questProperties->id)))
+                        {
+                            dynamicFlags |= GO_DYN_FLAG_INTERACTABLE;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        return (dynamicFlags & 0xFFFF) | (uint32_t(pathProgress) << 16);
+    }
+
+    if (isCorpse())
+    {
+        auto const* corpse = static_cast<Corpse const*>(this);
+        uint32_t dynamicFlags = corpse->getDynamicFlags() & ~(U_DYN_FLAG_LOOTABLE | U_DYN_FLAG_TAPPED_BY_PLAYER);
+        if (!corpse->loot.isLooted())
+            dynamicFlags |= U_DYN_FLAG_LOOTABLE | U_DYN_FLAG_TAPPED_BY_PLAYER;
+        return dynamicFlags;
+    }
+
+    return hasField(ObjectField::DynamicField) ? getField<uint32_t>(ObjectField::DynamicField) : 0;
+}
+
+float Object::getScale() const { return getField<float>(ObjectField::ScaleX); }
+void Object::setScale(float scaleX) { setField<float>(ObjectField::ScaleX, scaleX); }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Object update
@@ -416,23 +477,17 @@ void Object::updateObject()
 
 uint32_t Object::buildCreateUpdateBlockForPlayer(ByteBuffer* data, Player* target)
 {
-    if (m_wowGuid.getNewGuidLen() <= 0)
-        return 0;
-
-    if (target == nullptr)
+    if (m_wowGuid.getNewGuidLen() <= 0 || target == nullptr)
         return 0;
 
     uint8_t updateType = UPDATETYPE_CREATE_OBJECT;
-#if VERSION_STRING <= TBC
-    uint8_t updateFlags = static_cast<uint8_t>(m_updateFlag);
-#endif
-
-#if VERSION_STRING >= WotLK
     uint16_t updateFlags = m_updateFlag;
-#endif
 
     if (target == this)
         updateFlags |= UPDATEFLAG_SELF;
+
+    if ((updateFlags & UPDATEFLAG_LIVING) == 0 && !obj_movement_info.transport_guid.isEmpty())
+        updateFlags |= UPDATEFLAG_HAS_POSITION;
 
     switch (m_objectTypeId)
     {
@@ -440,70 +495,61 @@ uint32_t Object::buildCreateUpdateBlockForPlayer(ByteBuffer* data, Player* targe
         case TYPEID_DYNAMICOBJECT:
         case TYPEID_CORPSE:
         case TYPEID_AREATRIGGER:
-        {
-            updateType = UPDATETYPE_CREATE_OBJECT2;
-        } break;
+        case TYPEID_SCENEOBJECT:
+        case TYPEID_CONVERSATION:
+            {
+                updateType = UPDATETYPE_CREATE_OBJECT2;
+            } break;
         case TYPEID_UNIT:
-        {
-            ///\ todo: vehicles?
-            if (isPet())
             {
-                updateType = UPDATETYPE_CREATE_OBJECT2;
-            }
-            else if (isSummon())
-            {
-                // Only player summons
-                const auto summoner = getWorldMapPlayer(static_cast<Summon*>(this)->getSummonedByGuid());
-                if (summoner != nullptr)
+                // TODO: vehicles?
+                if (isPet())
+                {
                     updateType = UPDATETYPE_CREATE_OBJECT2;
-            }
-        } break;
+                }
+                else if (isSummon())
+                {
+                    // Only player summons
+                    const auto summoner = getWorldMapPlayer(static_cast<Summon*>(this)->getSummonedByGuid());
+                    if (summoner != nullptr)
+                        updateType = UPDATETYPE_CREATE_OBJECT2;
+                }
+            } break;
         case TYPEID_GAMEOBJECT:
-        {
-            // Only player gameobjects
-            if (static_cast<GameObject*>(this)->getPlayerOwner() != nullptr)
-                updateType = UPDATETYPE_CREATE_OBJECT2;
-        } break;
+            {
+                const auto* gameObj = static_cast<GameObject*>(this);
+
+                if (gameObj->getPlayerOwner() != nullptr)
+                {
+                    updateType = UPDATETYPE_CREATE_OBJECT2;
+                }
+
+                if (updateFlags & UPDATEFLAG_HAS_POSITION)
+                {
+                    switch (gameObj->getGoType())
+                    {
+                        case GAMEOBJECT_TYPE_TRAP:
+                        case GAMEOBJECT_TYPE_DUEL_ARBITER:
+                        case GAMEOBJECT_TYPE_FLAGSTAND:
+                        case GAMEOBJECT_TYPE_FLAGDROP:
+                            updateType = UPDATETYPE_CREATE_OBJECT2;
+                            break;
+                        case GAMEOBJECT_TYPE_TRANSPORT:
+                        case GAMEOBJECT_TYPE_MO_TRANSPORT:
+                            updateFlags |= UPDATEFLAG_TRANSPORT;
+                            break;
+                        default:
+                            break;
+                    }
+                }
+                break;
+            }
         default:
             break;
     }
 
-    if (!(updateFlags & UPDATEFLAG_LIVING))
-    {
-        if (!obj_movement_info.transport_guid.isEmpty())
-            updateFlags |= UPDATEFLAG_HAS_POSITION;
-    }
-
-    if (updateFlags & UPDATEFLAG_HAS_POSITION)
-    {
-        if (isGameObject())
-        {
-            const auto gameObj = static_cast<GameObject*>(this);
-            switch (gameObj->getGoType())
-            {
-                case GAMEOBJECT_TYPE_TRAP:
-                case GAMEOBJECT_TYPE_DUEL_ARBITER:
-                case GAMEOBJECT_TYPE_FLAGSTAND:
-                case GAMEOBJECT_TYPE_FLAGDROP:
-                    updateType = UPDATETYPE_CREATE_OBJECT2;
-                    break;
-                case GAMEOBJECT_TYPE_TRANSPORT:
-                case GAMEOBJECT_TYPE_MO_TRANSPORT:
-                    updateFlags |= UPDATEFLAG_TRANSPORT;
-                    break;
-                default:
-                    // Set update type for other gameobjects only if it's created by a player
-                    if (gameObj->getPlayerOwner() != nullptr)
-                        updateType = UPDATETYPE_CREATE_OBJECT2;
-                    break;
-            }
-        }
-    }
-
-#ifdef FT_VEHICLES
     if (isVehicle())
         updateFlags |= UPDATEFLAG_VEHICLE;
-#endif
 
     if (isCreatureOrPlayer())
     {
@@ -512,22 +558,62 @@ uint32_t Object::buildCreateUpdateBlockForPlayer(ByteBuffer* data, Player* targe
     }
 
     // build our actual update
-    *data << uint8_t(updateType);
-    *data << m_wowGuid;
-    *data << uint8_t(m_objectTypeId);
+    *data << getWireUpdateType(updateType);
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_BfA))
+    {
+        *data << m_wowGuid.toGuid128(worldConfig.getGuidRealmId(), target->GetMapId());
+        *data << ObjectUpdateUF::wireObjectTypeId(this, target);
+    }
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+    {
+        *data << m_wowGuid.toGuid128(worldConfig.getGuidRealmId(), target->GetMapId());
+        *data << wireObjectTypeId(m_objectTypeId);
+    }
+    else
+    {
+        *data << m_wowGuid;
+        *data << uint8_t(m_objectTypeId);
+    }
 
     buildMovementUpdate(data, updateFlags, target);
 
-    // we have dirty data, or are creating for ourself.
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_BfA))
+    {
+        // 8.x+: the values as update field structures
+        ObjectUpdateUF::writeCreateValues(this, target, *data);
+        return 1;
+    }
+
+    // Classic up to Legion: raw update field masks
+
+    // we have dirty data, or are creating for ourselves.
     UpdateMask updateMask;
     updateMask.SetCount(m_valuesCount);
     setCreateBits(&updateMask, target);
+
+    if ((updateType == UPDATETYPE_CREATE_OBJECT || updateType == UPDATETYPE_CREATE_OBJECT2))
+    {
+        for (uint32_t idx = 0; idx < m_valuesCount; ++idx)
+        {
+            if (updateMask.GetBit(idx) && m_uint32Values[idx] == 0)
+                updateMask.UnsetBit(idx);
+        }
+    }
 
     // this will cache automatically if needed
     buildValuesUpdate(updateType, data, &updateMask, target);
 
     // Update count
     return 1;
+}
+
+void Object::prepareInitialCreateForPlayer(Player* /*target*/)
+{
+}
+
+void Object::queueInitialVisiblePacketsForPlayer(Player* /*target*/)
+{
 }
 
 void Object::forceBuildUpdateValueForField(uint32_t field, Player* target)
@@ -554,18 +640,6 @@ void Object::forceBuildUpdateValueForFields(uint32_t const* fields, Player* targ
     BuildValuesUpdateBlockForPlayer(&buffer, target);
     target->getUpdateMgr().pushUpdateData(&buffer, 1);
 }
-
-//////////////////////////////////////////////////////////////////////////////////////////
-// Object Type Id
-uint8_t Object::getObjectTypeId() const { return m_objectTypeId; }
-
-bool Object::isCreatureOrPlayer() const { return (getObjectTypeId() == TYPEID_UNIT || getObjectTypeId() == TYPEID_PLAYER); }
-bool Object::isPlayer() const { return getObjectTypeId() == TYPEID_PLAYER; }
-bool Object::isCreature() const { return getObjectTypeId() == TYPEID_UNIT; }
-bool Object::isItem() const { return getObjectTypeId() == TYPEID_ITEM; }
-bool Object::isGameObject() const { return getObjectTypeId() == TYPEID_GAMEOBJECT; }
-bool Object::isCorpse() const { return getObjectTypeId() == TYPEID_CORPSE; }
-bool Object::isContainer() const { return getObjectTypeId() == TYPEID_CONTAINER; }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Position functions
@@ -714,14 +788,16 @@ void Object::interruptSpellWithSpellType(CurrentSpellType spellType)
             if (isPlayer() && IsInWorld())
             {
                 // Send server-side cancel message
-                WorldPacket data(SMSG_CANCEL_AUTO_REPEAT, 8);
-                data << GetNewGUID();
-                sendMessageToSet(&data, false);
+                SmsgCancelAutoRepeat sendPacket(GetNewGUID());
+                PacketBroadcast::sendToSet(*this, sendPacket);
             }
         }
 
-        // Cancel spell
-        curSpell->cancel();
+        // a channeled spell replaced while applying its own effects ends without interrupt packets
+        if (curSpell->isExecutingEffects() && curSpell->getState() == SPELL_STATE_CHANNELING)
+            curSpell->finish(false);
+        else
+            curSpell->cancel();
         m_currentSpell[spellType] = nullptr;
     }
 }
@@ -762,7 +838,7 @@ Spell* Object::findCurrentCastedSpellBySpellId(uint32_t spellId)
     return nullptr;
 }
 
-DamageInfo Object::doSpellDamage(Unit* victim, uint32_t spellId, float_t dmg, uint8_t effIndex, bool isTriggered/* = false*/, bool isPeriodic/* = false*/, bool isLeech/* = false*/, bool forceCrit/* = false*/, Spell* spell/* = nullptr*/, Aura* aur/* = nullptr*/, AuraEffectModifier* aurEff/* = nullptr*/)
+DamageInfo Object::doSpellDamage(Unit* victim, uint32_t spellId, float_t dmg, uint8_t effIndex, bool isTriggered/* = false*/, bool isPeriodic/* = false*/, bool isLeech/* = false*/, std::optional<float> critChance/* = std::nullopt*/, Spell* spell/* = nullptr*/, Aura* aur/* = nullptr*/, AuraEffectModifier* aurEff/* = nullptr*/)
 {
     if (victim == nullptr || !victim->isAlive())
         return DamageInfo();
@@ -777,7 +853,6 @@ DamageInfo Object::doSpellDamage(Unit* victim, uint32_t spellId, float_t dmg, ui
     // Create damage info
     DamageInfo dmgInfo;
     dmgInfo.schoolMask = SchoolMask(spellInfo->getSchoolMask());
-    dmgInfo.isCritical = forceCrit;
     dmgInfo.isPeriodic = isPeriodic;
 
     // Check if victim is immune to this school
@@ -837,59 +912,46 @@ DamageInfo Object::doSpellDamage(Unit* victim, uint32_t spellId, float_t dmg, ui
         damage = damage * (1.0f + (pct / 100.0f));
     }
 
-    // Add creature type bonuses
-    if (isPlayer() && victim->isCreature())
-    {
-        const auto plr = static_cast<Player*>(this);
-        const auto cre = static_cast<Creature*>(victim);
-        const auto type = cre->GetCreatureProperties()->Type;
-
-        damage += damage * plr->m_increaseDamageByTypePct[type];
-        if (isPeriodic)
-        {
-            if (aur != nullptr && aurEff != nullptr)
-                damage += static_cast<float_t>(plr->m_increaseDamageByType[type] / aur->getPeriodicTickCountForEffect(aurEff->getEffectIndex()));
-        }
-        else
-        {
-            damage += static_cast<float_t>(plr->m_increaseDamageByType[type]);
-        }
-    }
-
     // Check if spell can crit
-    if (damage > 0.0f && isCreatureOrPlayer())
+    if (auto* const thisUnit = ToUnit(); thisUnit != nullptr && damage > 0.0f)
     {
-        // If the damage is forced to be crit, do not alter it
-        if (!dmgInfo.isCritical && !(spellInfo->getAttributesExB() & ATTRIBUTESEXB_CANT_CRIT))
+        // If the crit chance is pre calculated, do not alter it pre-WoD
+        // Patch 6.0.2: "Periodic damage and healing effects now dynamically recalculate
+        // their damage, healing, critical chance and multipliers on every tick."
+        if ((!critChance.has_value() || WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD)) &&
+            !(spellInfo->getAttributesExB() & ATTRIBUTESEXB_CANT_CRIT))
         {
             if (isPeriodic)
             {
                 // For periodic effects use aura's own crit chance
                 if (aur != nullptr)
-                    dmgInfo.isCritical = Util::checkChance(aur->getCritChance());
+                    critChance = aur->getCritChance();
             }
             else if (spell != nullptr)
             {
-                dmgInfo.isCritical = static_cast<Unit*>(this)->isCriticalDamageForSpell(victim, spell);
+                critChance = thisUnit->getSpellCriticalChanceDone(spellInfo, spell, nullptr);
+            }
+
+            critChance = victim->getSpellCriticalChanceTaken(spellInfo, thisUnit, critChance.value_or(0.0f));
+        }
+
+        // Mage - Shatter crit calculated at spell hit
+        // Patch 7.0: "Due to the importance of Shatter, Frost Mage damage will be calculated on impact, rather than on finishing the cast"
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Legion))
+        {
+            if (critChance.has_value() && critChance.value_or(0.0f) > 0.0f)
+            {
+                if (const auto* thisPlayer = ToPlayer(); thisPlayer != nullptr && (victim->m_rootCounter - victim->m_stunned))
+                    *critChance += static_cast<float_t>(thisPlayer->m_rootedCritChanceBonus);
             }
         }
 
+        dmgInfo.isCritical = Util::checkChance(critChance.value_or(0.0f));
+        dmgInfo.critChance = critChance;
+
         // Get critical spell damage bonus
         if (dmgInfo.isCritical)
-            damage = static_cast<Unit*>(this)->getCriticalDamageBonusForSpell(damage, victim, spell, aur);
-    }
-
-    // Calculate damage reduction
-    damage += damage * victim->m_damageTakenPctMod[school];
-    damage += damage * victim->m_modDamageTakenByMechPct[spellInfo->getMechanicsType()];
-    if (isPeriodic)
-    {
-        if (aur != nullptr && aurEff != nullptr)
-            damage += static_cast<float_t>(victim->m_damageTakenMod[school] / aur->getPeriodicTickCountForEffect(aurEff->getEffectIndex()));
-    }
-    else
-    {
-        damage += static_cast<float_t>(victim->m_damageTakenMod[school]);
+            damage = thisUnit->getCriticalDamageBonusForSpell(damage, victim, spell, aur);
     }
 
     // Resilience
@@ -919,16 +981,23 @@ DamageInfo Object::doSpellDamage(Unit* victim, uint32_t spellId, float_t dmg, ui
         else
         {
             // In case this is the last tick, just round the value
-            dmgInfo.fullDamage = static_cast<int32_t>(std::round(damage));
+            dmgInfo.fullDamage = Util::float2int32(damage);
         }
     }
     else
     {
         // If this is a direct damage spell just round the value
-        dmgInfo.fullDamage = static_cast<int32_t>(std::round(damage));
+        dmgInfo.fullDamage = Util::float2int32(damage);
     }
 
     dmgInfo.realDamage = dmgInfo.fullDamage;
+
+    // a level range creature deals the damage of the victim's level
+    if (auto const* scalingCaster = ToCreature(); CreatureLevelTuning::isScaling(scalingCaster))
+    {
+        dmgInfo.fullDamage = Util::float2int32(dmgInfo.fullDamage * CreatureLevelTuning::damageMultiplierForTarget(scalingCaster, victim));
+        dmgInfo.realDamage = dmgInfo.fullDamage;
+    }
 
     // Calculate resistance reduction
     if (dmgInfo.realDamage > 0 && isCreatureOrPlayer() && !(isPeriodic && school == SCHOOL_NORMAL))
@@ -942,55 +1011,6 @@ DamageInfo Object::doSpellDamage(Unit* victim, uint32_t spellId, float_t dmg, ui
 
     // Check for absorb effects
     dmgInfo.absorbedDamage = victim->absorbDamage(SchoolMask(spellInfo->getSchoolMask()), &dmgInfo.realDamage);
-    const auto manaShieldAbsorb = victim->getManaShieldAbsorbedDamage(dmgInfo.realDamage);
-    if (manaShieldAbsorb > 0)
-    {
-        if (manaShieldAbsorb > dmgInfo.realDamage)
-            dmgInfo.realDamage = 0;
-        else
-            dmgInfo.realDamage -= manaShieldAbsorb;
-
-        dmgInfo.absorbedDamage += manaShieldAbsorb;
-    }
-
-    // Hackfix from legacy method
-    // Incanter's Absorption
-    if (victim->isPlayer())
-    {
-        uint32_t incanterSAbsorption[] =
-        {
-            //SPELL_HASH_INCANTER_S_ABSORPTION
-            44394,
-            44395,
-            44396,
-            44413,
-            0
-        };
-
-        if (victim->hasAurasWithId(incanterSAbsorption))
-        {
-            float_t pctmod = 0.0f;
-            const auto pl = static_cast<Player*>(victim);
-            if (pl->hasAurasWithId(44394))
-                pctmod = 0.05f;
-            else if (pl->hasAurasWithId(44395))
-                pctmod = 0.10f;
-            else if (pl->hasAurasWithId(44396))
-                pctmod = 0.15f;
-
-            const auto hp = static_cast<int32_t>(0.05f * pl->getMaxHealth());
-            auto spellpower = static_cast<int32_t>(pctmod * pl->getModDamageDonePositive(SCHOOL_NORMAL));
-
-            if (spellpower > hp)
-                spellpower = hp;
-
-            SpellInfo const* entry = sSpellMgr.getSpellInfo(44413);
-            SpellForcedBasePoints forcedBasePoints;
-            forcedBasePoints.set(0, spellpower);
-            if (entry != nullptr)
-                pl->castSpell(pl->getGuid(), entry, forcedBasePoints, true);
-        }
-    }
 
     // Check for damage split target
     if (victim->m_damageSplitTarget != nullptr)
@@ -1123,7 +1143,7 @@ DamageInfo Object::doSpellDamage(Unit* victim, uint32_t spellId, float_t dmg, ui
     return dmgInfo;
 }
 
-DamageInfo Object::doSpellHealing(Unit* victim, uint32_t spellId, float_t amt, bool isTriggered/* = false*/, bool isPeriodic/* = false*/, bool isLeech/* = false*/, bool forceCrit/* = false*/, Spell* spell/* = nullptr*/, Aura* aur/* = nullptr*/, AuraEffectModifier* aurEff/* = nullptr*/)
+DamageInfo Object::doSpellHealing(Unit* victim, uint32_t spellId, float_t amt, bool isTriggered/* = false*/, bool isPeriodic/* = false*/, bool isLeech/* = false*/, std::optional<float> critChance/* = std::nullopt*/, Spell* spell/* = nullptr*/, Aura* aur/* = nullptr*/, AuraEffectModifier* aurEff/* = nullptr*/)
 {
     if (victim == nullptr || !victim->isAlive())
         return DamageInfo();
@@ -1139,7 +1159,6 @@ DamageInfo Object::doSpellHealing(Unit* victim, uint32_t spellId, float_t amt, b
     DamageInfo dmgInfo;
     dmgInfo.schoolMask = SchoolMask(spellInfo->getSchoolMask());
     dmgInfo.isHeal = true;
-    dmgInfo.isCritical = forceCrit;
     dmgInfo.isPeriodic = isPeriodic;
 
     // Setup proc flags
@@ -1230,7 +1249,7 @@ DamageInfo Object::doSpellHealing(Unit* victim, uint32_t spellId, float_t amt, b
             case 75382:
             {
                 //Tidal Waves
-                casterUnit->removeAllAurasByIdForGuid(53390, casterUnit->getGuid());
+                casterUnit->removeAllAurasById(53390, casterUnit->getGuid());
             }
             //SPELL_HASH_CHAIN_HEAL
             case 1064:
@@ -1257,11 +1276,11 @@ DamageInfo Object::doSpellHealing(Unit* victim, uint32_t spellId, float_t amt, b
             case 75370:
             {
                 //Maelstrom Weapon
-                casterUnit->removeAllAurasByIdForGuid(53817, casterUnit->getGuid());
+                casterUnit->removeAllAurasById(53817, casterUnit->getGuid());
             } break;
             case 54172: //Paladin - Divine Storm heal effect
             {
-                int dmg = (int)CalculateDamage(casterUnit, victim, MELEE, nullptr, sSpellMgr.getSpellInfo(53385));    //1 hit
+                int dmg = (int)CalculateDamage(casterUnit, victim, MELEE, sSpellMgr.getSpellInfo(53385));    //1 hit
                 int target = 0;
 
                 for (const auto& itr : casterUnit->getInRangeObjectsSet())
@@ -1269,7 +1288,7 @@ DamageInfo Object::doSpellHealing(Unit* victim, uint32_t spellId, float_t amt, b
                     if (itr)
                     {
                         auto obj = itr;
-                        if (itr->isCreatureOrPlayer() && static_cast<Unit*>(itr)->isAlive() && obj->isInRange(casterUnit, 8) && (casterUnit->GetPhase() & itr->GetPhase()))
+                        if (itr->isCreatureOrPlayer() && static_cast<Unit*>(itr)->isAlive() && obj->isInRange(casterUnit, 8) && casterUnit->isInSamePhase(itr))
                         {
                             // TODO: fix me!
 
@@ -1290,38 +1309,32 @@ DamageInfo Object::doSpellHealing(Unit* victim, uint32_t spellId, float_t amt, b
     }
 
     // Check if heal can crit
-    if (heal > 0.0f && isCreatureOrPlayer())
+    if (auto* const thisUnit = ToUnit(); thisUnit != nullptr && heal > 0.0f)
     {
-        // If the heal is forced to be crit, do not alter it
-        if (!dmgInfo.isCritical && !(spellInfo->getAttributesExB() & ATTRIBUTESEXB_CANT_CRIT))
+        // If the crit chance is pre calculated, do not alter it pre-WoD
+        // Patch 6.0.2: "Periodic damage and healing effects now dynamically recalculate
+        // their damage, healing, critical chance and multipliers on every tick."
+        if ((!critChance.has_value() || WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD)) &&
+            !(spellInfo->getAttributesExB() & ATTRIBUTESEXB_CANT_CRIT))
         {
             if (isPeriodic)
             {
                 // For periodic effects use aura's own crit chance
                 if (aur != nullptr)
-                    dmgInfo.isCritical = Util::checkChance(aur->getCritChance());
+                    critChance = aur->getCritChance();
             }
             else if (spell != nullptr)
             {
-                dmgInfo.isCritical = static_cast<Unit*>(this)->isCriticalHealForSpell(victim, spell);
+                critChance = thisUnit->getSpellCriticalChanceDone(spellInfo, spell, nullptr);
             }
         }
 
+        dmgInfo.isCritical = Util::checkChance(critChance.value_or(0.0f));
+        dmgInfo.critChance = critChance;
+
         // Get critical spell heal bonus
         if (dmgInfo.isCritical)
-            heal = static_cast<Unit*>(this)->getCriticalHealBonusForSpell(heal, spell, aur);
-    }
-
-    // Get target's heal taken mod
-    heal += heal * victim->m_healTakenPctMod[school];
-    if (isPeriodic)
-    {
-        if (aur != nullptr && aurEff != nullptr)
-            heal += static_cast<float_t>(victim->m_healTakenMod[school] / aur->getPeriodicTickCountForEffect(aurEff->getEffectIndex()));
-    }
-    else
-    {
-        heal += static_cast<float_t>(victim->m_healTakenMod[school]);
+            heal = thisUnit->getCriticalHealBonusForSpell(heal, spell, aur);
     }
 
     if (heal < 0.0f)
@@ -1340,13 +1353,13 @@ DamageInfo Object::doSpellHealing(Unit* victim, uint32_t spellId, float_t amt, b
         else
         {
             // In case this is the last tick, just round the value
-            dmgInfo.fullDamage = static_cast<int32_t>(std::round(heal));
+            dmgInfo.fullDamage = Util::float2int32(heal);
         }
     }
     else
     {
         // If this is a direct heal spell just round the value
-        dmgInfo.fullDamage = static_cast<int32_t>(std::round(heal));
+        dmgInfo.fullDamage = Util::float2int32(heal);
     }
 
     dmgInfo.realDamage = dmgInfo.fullDamage;
@@ -1521,219 +1534,154 @@ void Object::removeSpellModifierFromCurrentSpells(AuraEffectModifier const* aura
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
-// InRange sets
-void Object::clearInRangeSets()
+// Legacy in-range query API backed by SpatialIndex
+namespace
 {
-    std::scoped_lock guard(m_inRangeSetMutex, m_inRangeFactionSetMutex);
-    std::unique_lock<std::shared_mutex> playerGuard(m_inRangePlayerSetMutex);
-    mInRangeObjectsSet.clear();
-    mInRangePlayersSet.clear();
-    mInRangeOppositeFactionSet.clear();
-    mInRangeSameFactionSet.clear();
-}
-
-void Object::addToInRangeObjects(Object* pObj)
-{
-    if (pObj == nullptr)
+    float getLegacyInRangeQueryDistance()
     {
-        sLogger.failure("Invalid object pointers can't be added!");
-        return;
+        const int cells = std::max<int>(1, static_cast<int>(worldConfig.server.mapCellNumber));
+        return static_cast<float>(cells) * visibility::Cell::Size;
     }
 
-    if (pObj == this)
-        sLogger.failure("We are in range of ourselves!");
-
-    if (pObj->isPlayer())
+    bool isValidLegacyInRangeResult(const Object* self, const Object* obj)
     {
-        std::unique_lock<std::shared_mutex> playerLock(m_inRangePlayerSetMutex);
-        mInRangePlayersSet.push_back(pObj);
-    }
-
-    std::scoped_lock<std::mutex> guard(m_inRangeSetMutex);
-    mInRangeObjectsSet.push_back(pObj);
-}
-
-void Object::removeSelfFromInrangeSets()
-{
-    std::scoped_lock<std::mutex> guard(m_inRangeSetMutex);
-    for (const auto& itr : mInRangeObjectsSet)
-    {
-        if (itr)
-            itr->removeObjectFromInRangeObjectsSet(this);
+        return obj != nullptr && obj != self;
     }
 }
 
-// Objects
+void Object::onRemoveInRangeObject(Object* /*pObj*/)
+{
+}
+
 std::vector<Object*> Object::getInRangeObjectsSet() const
 {
-    return mInRangeObjectsSet;
+    std::vector<Object*> out;
+
+    if (!IsInWorld() || m_WorldMap == nullptr)
+        return out;
+
+    m_WorldMap->getSpatialIndex().collectObjectsInRange<Object>(
+        GetPosition(),
+        getLegacyInRangeQueryDistance(),
+        out);
+
+    out.erase(std::remove_if(out.begin(), out.end(), [this](Object* obj)
+    {
+        return !isValidLegacyInRangeResult(this, obj);
+    }), out.end());
+
+    return out;
 }
 
 bool Object::hasInRangeObjects() const
 {
-    return !mInRangeObjectsSet.empty();
+    return getInRangeObjectsCount() != 0;
 }
 
 size_t Object::getInRangeObjectsCount() const
 {
-    return mInRangeObjectsSet.size();
+    return getInRangeObjectsSet().size();
 }
 
 bool Object::isObjectInInRangeObjectsSet(Object* pObj) const
 {
-    std::scoped_lock<std::mutex> guard(m_inRangeSetMutex);
-    return std::find(mInRangeObjectsSet.cbegin(), mInRangeObjectsSet.cend(), pObj) != mInRangeObjectsSet.cend();
+    if (!pObj || pObj == this)
+        return false;
+
+    const auto objects = getInRangeObjectsSet();
+    return std::find(objects.begin(), objects.end(), pObj) != objects.end();
 }
 
-void Object::removeObjectFromInRangeObjectsSet(Object* pObj)
-{
-    std::scoped_lock<std::mutex> guard(m_inRangeSetMutex);
-
-    if (pObj != nullptr)
-    {
-        if (pObj->isPlayer())
-        {
-            std::unique_lock<std::shared_mutex> playerLock(m_inRangePlayerSetMutex);
-            mInRangePlayersSet.erase(std::remove(mInRangePlayersSet.begin(), mInRangePlayersSet.end(), pObj), mInRangePlayersSet.end());
-        }
-
-        mInRangeObjectsSet.erase(std::remove(mInRangeObjectsSet.begin(), mInRangeObjectsSet.end(), pObj), mInRangeObjectsSet.end());
-
-        onRemoveInRangeObject(pObj);
-    }
-    else
-    {
-        sLogger.failure("Object::removeObjectFromInRangeObjectsSet something tried to remove invalid object pointer!");
-    }
-}
-
-// Players
 std::vector<Object*> Object::getInRangePlayersSet() const
 {
-    return mInRangePlayersSet;
+    std::vector<Object*> out;
+
+    if (!IsInWorld() || m_WorldMap == nullptr)
+        return out;
+
+    std::vector<Player*> players;
+    m_WorldMap->getSpatialIndex().collectObjectsInRange<Player>(
+        GetPosition(),
+        getLegacyInRangeQueryDistance(),
+        players);
+
+    out.reserve(players.size());
+    for (Player* player : players)
+    {
+        if (isValidLegacyInRangeResult(this, player))
+            out.push_back(player);
+    }
+
+    return out;
 }
 
 size_t Object::getInRangePlayersCount() const
 {
-    return mInRangePlayersSet.size();
+    return getInRangePlayersSet().size();
 }
 
-// Opposite Faction
 std::vector<Object*> Object::getInRangeOppositeFactionSet() const
 {
-    return mInRangeOppositeFactionSet;
+    std::vector<Object*> out;
+    const auto objects = getInRangeObjectsSet();
+
+    out.reserve(objects.size());
+    for (Object* obj : objects)
+    {
+        if (!obj)
+            continue;
+
+        if (!(obj->isCreatureOrPlayer() || obj->isGameObject()))
+            continue;
+
+        if (isHostileTo(obj))
+            out.push_back(obj);
+    }
+
+    return out;
 }
 
 bool Object::isObjectInInRangeOppositeFactionSet(Object* pObj) const
 {
-    std::scoped_lock<std::mutex> guard(m_inRangeFactionSetMutex);
-    auto it = std::find(mInRangeOppositeFactionSet.begin(), mInRangeOppositeFactionSet.end(), pObj);
-    return it != mInRangeOppositeFactionSet.end();
+    if (!pObj || pObj == this)
+        return false;
+
+    if (!(pObj->isCreatureOrPlayer() || pObj->isGameObject()))
+        return false;
+
+    return isObjectInInRangeObjectsSet(pObj) && isHostileTo(pObj);
 }
 
-void Object::updateInRangeOppositeFactionSet()
-{
-    {
-        std::scoped_lock<std::mutex> factionLock(m_inRangeFactionSetMutex);
-        mInRangeOppositeFactionSet.clear();
-    }
-
-    std::scoped_lock<std::mutex> guard(m_inRangeSetMutex);
-    for (const auto& itr : mInRangeObjectsSet)
-    {
-        if (itr)
-        {
-            if (itr->isCreatureOrPlayer() || itr->isGameObject())
-            {
-                if (this->isHostileTo(itr))
-                {
-                    if (!itr->isObjectInInRangeOppositeFactionSet(this))
-                        itr->addInRangeOppositeFaction(this);
-                    if (!isObjectInInRangeOppositeFactionSet(itr))
-                        addInRangeOppositeFaction(itr);
-                }
-                else
-                {
-                    if (itr->isObjectInInRangeOppositeFactionSet(this))
-                        itr->removeObjectFromInRangeOppositeFactionSet(this);
-                    if (isObjectInInRangeOppositeFactionSet(itr))
-                        removeObjectFromInRangeOppositeFactionSet(itr);
-                }
-            }
-        }
-    }
-}
-
-void Object::addInRangeOppositeFaction(Object* obj)
-{
-    std::scoped_lock<std::mutex> guard(m_inRangeFactionSetMutex);
-    mInRangeOppositeFactionSet.push_back(obj);
-}
-
-void Object::removeObjectFromInRangeOppositeFactionSet(Object* obj)
-{
-    std::scoped_lock<std::mutex> guard(m_inRangeFactionSetMutex);
-    mInRangeOppositeFactionSet.erase(std::remove(mInRangeOppositeFactionSet.begin(), mInRangeOppositeFactionSet.end(), obj), mInRangeOppositeFactionSet.end());
-}
-
-// Same Faction
 std::vector<Object*> Object::getInRangeSameFactionSet() const
 {
-    return mInRangeSameFactionSet;
+    std::vector<Object*> out;
+    const auto objects = getInRangeObjectsSet();
+
+    out.reserve(objects.size());
+    for (Object* obj : objects)
+    {
+        if (!obj)
+            continue;
+
+        if (!(obj->isCreatureOrPlayer() || obj->isGameObject()))
+            continue;
+
+        if (isFriendlyTo(obj))
+            out.push_back(obj);
+    }
+
+    return out;
 }
 
 bool Object::isObjectInInRangeSameFactionSet(Object* pObj) const
 {
-    std::scoped_lock<std::mutex> guard(m_inRangeFactionSetMutex);
-    auto it = std::find(mInRangeSameFactionSet.begin(), mInRangeSameFactionSet.end(), pObj);
-    return it != mInRangeSameFactionSet.end();
-}
+    if (!pObj || pObj == this)
+        return false;
 
-void Object::updateInRangeSameFactionSet()
-{
-    {
-        std::scoped_lock<std::mutex> factionLock(m_inRangeFactionSetMutex);
-        mInRangeSameFactionSet.clear();
-    }
+    if (!(pObj->isCreatureOrPlayer() || pObj->isGameObject()))
+        return false;
 
-    std::scoped_lock<std::mutex> guard(m_inRangeSetMutex);
-    for (const auto& itr : mInRangeObjectsSet)
-    {
-        if (itr)
-        {
-            if (itr->isCreatureOrPlayer() || itr->isGameObject())
-            {
-                if (this->isFriendlyTo(itr))
-                {
-                    if (!itr->isObjectInInRangeSameFactionSet(this))
-                        itr->addInRangeSameFaction(this);
-
-                    if (!isObjectInInRangeSameFactionSet(itr))
-                        addInRangeSameFaction(itr);
-                }
-                else
-                {
-                    if (itr->isObjectInInRangeSameFactionSet(this))
-                        itr->removeObjectFromInRangeSameFactionSet(this);
-
-                    if (isObjectInInRangeSameFactionSet(itr))
-                        removeObjectFromInRangeSameFactionSet(itr);
-                }
-            }
-        }
-    }
-}
-
-void Object::addInRangeSameFaction(Object* obj)
-{
-    std::scoped_lock<std::mutex> guard(m_inRangeFactionSetMutex);
-    mInRangeSameFactionSet.push_back(obj);
-}
-
-void Object::removeObjectFromInRangeSameFactionSet(Object* obj)
-{
-    std::scoped_lock<std::mutex> guard(m_inRangeFactionSetMutex);
-    mInRangeSameFactionSet.erase(std::remove(mInRangeSameFactionSet.begin(), mInRangeSameFactionSet.end(), obj), mInRangeSameFactionSet.end());
+    return isObjectInInRangeObjectsSet(pObj) && isFriendlyTo(pObj);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -1771,13 +1719,13 @@ void Object::setServersideFaction()
     }
     else
     {
-        m_factionEntry = sFactionStore.lookupEntry(m_factionTemplate->Faction);
+        m_factionEntry = sFactionStore.lookupEntry(m_factionTemplate->faction);
     }
 }
 
 uint32_t Object::getServersideFaction() const
 {
-    return m_factionTemplate->Faction;
+    return m_factionTemplate->faction;
 }
 
 WDB::Structures::FactionTemplateEntry const* Object::getServersideFactionTemplate() const
@@ -1876,7 +1824,7 @@ Standing Object::getFactionStandingWith(Object const* target) const
         {
             if (m_factionEntry != nullptr && m_factionEntry->canHaveReputation())
             {
-                auto standing = playerTargetOwner->getFactionStandingRank(m_factionEntry->ID);
+                auto standing = playerTargetOwner->getFactionStandingRank(m_factionEntry->id);
                 // If at war with faction, standing cannot be higher than neutral
                 if (playerTargetOwner->isHostileBasedOnReputation(m_factionEntry, true))
                     standing = std::min(Standing::NEUTRAL, standing);
@@ -1891,32 +1839,32 @@ Standing Object::getFactionStandingWith(Object const* target) const
     // Neutral by default
     auto standing = Standing::NEUTRAL;
 
-    for (uint8_t i = 0; i < MAX_FACTION_RELATIONS; ++i)
+    for (uint8_t i = 0; i < WDB::Structures::maxFactionRelations; ++i)
     {
-        if (target->m_factionTemplate->Faction != 0)
+        if (target->m_factionTemplate->faction != 0)
         {
-            if (m_factionTemplate->EnemyFactions[i] == target->m_factionTemplate->Faction)
+            if (m_factionTemplate->enemyFaction[i] == target->m_factionTemplate->faction)
             {
                 standing = Standing::HOSTILE;
                 break;
             }
 
-            if (m_factionTemplate->FriendlyFactions[i] == target->m_factionTemplate->Faction)
+            if (m_factionTemplate->friendFaction[i] == target->m_factionTemplate->faction)
             {
                 standing = Standing::FRIENDLY;
                 break;
             }
         }
 
-        if (m_factionTemplate->Faction != 0)
+        if (m_factionTemplate->faction != 0)
         {
-            if (target->m_factionTemplate->EnemyFactions[i] == m_factionTemplate->Faction)
+            if (target->m_factionTemplate->enemyFaction[i] == m_factionTemplate->faction)
             {
                 standing = Standing::HOSTILE;
                 break;
             }
 
-            if (target->m_factionTemplate->FriendlyFactions[i] == m_factionTemplate->Faction)
+            if (target->m_factionTemplate->friendFaction[i] == m_factionTemplate->faction)
             {
                 standing = Standing::FRIENDLY;
                 break;
@@ -1924,15 +1872,15 @@ Standing Object::getFactionStandingWith(Object const* target) const
         }
     }
 
-    if ((m_factionTemplate->HostileMask & target->m_factionTemplate->Mask) ||
-        (m_factionTemplate->Mask & target->m_factionTemplate->HostileMask))
+    if ((m_factionTemplate->hostileMask & target->m_factionTemplate->ourMask) ||
+        (m_factionTemplate->ourMask & target->m_factionTemplate->hostileMask))
         standing = Standing::HOSTILE;
 
-    if (m_factionTemplate->FriendlyMask & target->m_factionTemplate->Mask ||
-        m_factionTemplate->Mask & target->m_factionTemplate->FriendlyMask)
+    if (m_factionTemplate->friendlyMask & target->m_factionTemplate->ourMask ||
+        m_factionTemplate->ourMask & target->m_factionTemplate->friendlyMask)
         standing = Standing::FRIENDLY;
 
-    if (m_factionTemplate->FactionGroup & FACTION_TEMPLATE_FLAG_HOSTILE_BY_DEFAULT)
+    if (m_factionTemplate->factionFlags & WDB::Structures::FACTION_TEMPLATE_FLAG_HOSTILE_BY_DEFAULT)
         standing = Standing::HOSTILE;
 
     return standing;
@@ -1953,7 +1901,7 @@ bool Object::isNeutralTo(Object const* target) const
     if (target == nullptr || target->m_factionTemplate == nullptr || m_factionTemplate == nullptr)
         return false;
 
-    return !(m_factionTemplate->HostileMask & target->m_factionTemplate->Mask) && !(m_factionTemplate->FriendlyMask & target->m_factionTemplate->Mask);
+    return !(m_factionTemplate->hostileMask & target->m_factionTemplate->ourMask) && !(m_factionTemplate->friendlyMask & target->m_factionTemplate->ourMask);
 }
 
 bool Object::isNeutralToAll() const
@@ -1961,13 +1909,13 @@ bool Object::isNeutralToAll() const
     if (m_factionTemplate == nullptr || m_factionEntry == nullptr)
         return true;
 
-    if (m_factionEntry->RepListId >= 0)
+    if (m_factionEntry->reputationIndex >= 0)
         return false;
 
     return m_factionTemplate->isNeutralToAll();
 }
 
-bool Object::isValidAttackableTarget(Object const* target, SpellInfo const* bySpell/* = nullptr*/) const
+bool Object::isValidAttackableTarget(Object const* target, SpellInfo const* bySpell/* = nullptr*/, bool requireVisibility/* = true*/) const
 {
     if (target == nullptr || !target->IsInWorld())
         return false;
@@ -1989,7 +1937,7 @@ bool Object::isValidAttackableTarget(Object const* target, SpellInfo const* bySp
             return false;
 
         // What cannot be seen, cannot be attacked
-        if (bySpell == nullptr || !bySpell->hasAttribute(ATTRIBUTESEXF_CAN_TARGET_INVISIBLE))
+        if (requireVisibility && (bySpell == nullptr || !bySpell->hasAttribute(ATTRIBUTESEXF_CAN_TARGET_INVISIBLE)))
         {
             auto skipVisibilityCheck = false;
             if (bySpell != nullptr)
@@ -2010,7 +1958,7 @@ bool Object::isValidAttackableTarget(Object const* target, SpellInfo const* bySp
                 // Check for map and phase though
                 if (!IsInWorld() || GetMapId() != target->GetMapId())
                     return false;
-                if (!(m_phase & target->m_phase))
+                if (!isInSamePhase(target))
                     return false;
             }
         }
@@ -2021,7 +1969,6 @@ bool Object::isValidAttackableTarget(Object const* target, SpellInfo const* bySp
                 return false;
         }
 
-#ifdef FT_VEHICLES
         // Own vehicle or passengers cannot be attacked
         if (unitSelf->getVehicle() != nullptr && unitTarget != nullptr)
         {
@@ -2031,7 +1978,6 @@ bool Object::isValidAttackableTarget(Object const* target, SpellInfo const* bySp
             if (unitSelf->getVehicleBase()->isOnVehicle(unitTarget))
                 return false;
         }
-#endif
     }
 
     if (unitTarget != nullptr)
@@ -2199,12 +2145,11 @@ bool Object::isValidAssistableTarget(Object const* target, SpellInfo const* bySp
                 // Check for map and phase though
                 if (!IsInWorld() || GetMapId() != target->GetMapId())
                     return false;
-                if (!(m_phase & target->m_phase))
+                if (!isInSamePhase(target))
                     return false;
             }
         }
 
-#ifdef FT_VEHICLES
         // Own vehicle or passengers cannot be assisted
         if (unitSelf->getVehicle() != nullptr && unitTarget != nullptr)
         {
@@ -2214,7 +2159,6 @@ bool Object::isValidAssistableTarget(Object const* target, SpellInfo const* bySp
             if (unitSelf->getVehicleBase()->isOnVehicle(unitTarget))
                 return false;
         }
-#endif
     }
 
     if (unitTarget != nullptr)
@@ -2313,7 +2257,8 @@ Player const* Object::getPlayerOwnerOrSelf() const { return getPlayerOwner(); }
 // Misc
 void Object::sendGameobjectDespawnAnim()
 {
-    sendMessageToSet(SmsgGameobjectDespawnAnim(this->getGuid()).serialise().get(), true);
+    SmsgGameobjectDespawnAnim sendPacket(this->getGuid());
+    PacketBroadcast::sendToSet(*this, sendPacket);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -2330,29 +2275,51 @@ void Object::sendGameobjectDespawnAnim()
 void Object::_Create(uint32_t mapid, float x, float y, float z, float ang)
 {
     m_mapId = mapid;
-    m_position.ChangeCoords({ x, y, z, ang });
-    m_spawnLocation.ChangeCoords({ x, y, z, ang });
-    m_lastMapUpdatePosition.ChangeCoords({ x, y, z, ang });
+    obj_movement_info.mapId = mapid;
+    m_position.changeCoords({ x, y, z, ang });
+    m_spawnLocation.changeCoords({ x, y, z, ang });
+    m_lastMapUpdatePosition.changeCoords({ x, y, z, ang });
+}
+
+// guid, mask and value of one field, the tail of a values update block
+void Object::writeFieldUpdate(ByteBuffer& buf, uint32_t index, uint32_t value, Player* target, uint32_t mapId)
+{
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+        buf << m_wowGuid.toGuid128(worldConfig.getGuidRealmId(), mapId);
+    else
+        buf << GetNewGUID();
+
+    // 8.x+: the structure that holds the value
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_BfA))
+    {
+        UpdateMask fieldMask;
+        fieldMask.SetCount(m_valuesCount);
+        fieldMask.SetBit(index);
+        ObjectUpdateUF::writeUpdateValues(this, target, fieldMask, buf);
+        return;
+    }
+
+    uint32_t mBlocks = index / 32 + 1;
+    buf << uint8_t(mBlocks);
+
+    for (uint32_t dword_n = mBlocks - 1; dword_n; dword_n--)
+        buf << uint32_t(0);
+
+    buf << (((uint32_t)(1)) << (index % 32));
+    buf << value;
+
+    // 5.x to 7.x close the block with the dynamic values, a single 0 in 5.x
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+        writeEmptyDynamicValues(buf, m_objectTypeId);
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        buf << static_cast<uint8_t>(0);
 }
 
 void Object::BuildFieldUpdatePacket(Player* Target, uint32_t Index, uint32_t Value)
 {
     ByteBuffer buf(500);
     buf << uint8_t(UPDATETYPE_VALUES);
-#if VERSION_STRING < Mop
-    buf << GetNewGUID();
-#else
-    buf.append(GetNewGUID());
-#endif
-
-    uint32_t mBlocks = Index / 32 + 1;
-    buf << uint8_t(mBlocks);
-
-    for (uint32_t dword_n = mBlocks - 1; dword_n; dword_n--)
-        buf << uint32_t(0);
-
-    buf << (((uint32_t)(1)) << (Index % 32));
-    buf << Value;
+    writeFieldUpdate(buf, Index, Value, Target, Target->GetMapId());
 
     Target->getUpdateMgr().pushUpdateData(&buf, 1);
 }
@@ -2360,20 +2327,7 @@ void Object::BuildFieldUpdatePacket(Player* Target, uint32_t Index, uint32_t Val
 void Object::BuildFieldUpdatePacket(ByteBuffer* buf, uint32_t Index, uint32_t Value)
 {
     *buf << uint8_t(UPDATETYPE_VALUES);
-#if VERSION_STRING < Mop
-    *buf << GetNewGUID();
-#else
-    buf->append(GetNewGUID());
-#endif
-
-    uint32_t mBlocks = Index / 32 + 1;
-    *buf << uint8_t(mBlocks);
-
-    for (uint32_t dword_n = mBlocks - 1; dword_n; dword_n--)
-        *buf << uint32_t(0);
-
-    *buf << (((uint32_t)(1)) << (Index % 32));
-    *buf << Value;
+    writeFieldUpdate(*buf, Index, Value, nullptr, GetMapId());
 }
 
 uint32_t Object::BuildValuesUpdateBlockForPlayer(ByteBuffer* data, Player* target)
@@ -2388,9 +2342,15 @@ uint32_t Object::BuildValuesUpdateBlockForPlayer(ByteBuffer* data, Player* targe
             if (m_wowGuid.getNewGuidLen() > 0)
             {
                 *data << uint8_t(UPDATETYPE_VALUES);              // update type == update
-                *data << m_wowGuid;
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+                    *data << m_wowGuid.toGuid128(worldConfig.getGuidRealmId(), target != nullptr ? target->GetMapId() : GetMapId());
+                else
+                    *data << m_wowGuid;
 
-                buildValuesUpdate(UPDATETYPE_VALUES, data, &updateMask, target);
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_BfA))
+                    ObjectUpdateUF::writeUpdateValues(this, target, updateMask, *data);
+                else
+                    buildValuesUpdate(UPDATETYPE_VALUES, data, &updateMask, target);
 
                 return 1;
             }
@@ -2410,9 +2370,15 @@ uint32_t Object::BuildValuesUpdateBlockForPlayer(ByteBuffer* buf, UpdateMask* ma
     if (m_wowGuid.getNewGuidLen() > 0)
     {
         *buf << uint8_t(UPDATETYPE_VALUES);
-        *buf << m_wowGuid;
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+            *buf << m_wowGuid.toGuid128(worldConfig.getGuidRealmId(), GetMapId());
+        else
+            *buf << m_wowGuid;
 
-        buildValuesUpdate(UPDATETYPE_VALUES, buf, mask, nullptr);
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_BfA))
+            ObjectUpdateUF::writeUpdateValues(this, nullptr, *mask, *buf);
+        else
+            buildValuesUpdate(UPDATETYPE_VALUES, buf, mask, nullptr);
 
         // 1 update.
         return 1;
@@ -2428,15 +2394,30 @@ uint32_t Object::BuildValuesUpdateBlockForPlayer(ByteBuffer* buf, UpdateMask* ma
 
 
 // MIT Start
-#if VERSION_STRING == Classic
-void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* target)
+void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player* target)
 {
-    *data << uint8_t(updateFlags);
+    // every client generation has its own block
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+        buildMovementUpdateModern(data, updateFlags, target);
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        buildMovementUpdateMop(data, updateFlags, target);
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        buildMovementUpdateCata(data, updateFlags, target);
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        buildMovementUpdateWotLK(data, updateFlags, target);
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        buildMovementUpdateTBC(data, updateFlags, target);
+    else
+        buildMovementUpdateClassic(data, updateFlags, target);
+}
 
-    if (updateFlags & UPDATEFLAG_LIVING)  //0x20
+void Object::buildMovementUpdateClassic(ByteBuffer* data, uint16_t updateFlags, [[maybe_unused]] Player* target)
+{
+    *data << static_cast<uint8_t>(clientUpdateFlags(updateFlags, WoW::Expansion::_Vanilla));
+
+    if (updateFlags & UPDATEFLAG_LIVING) //0x20
     {
-        *data << uint32_t(obj_movement_info.getMovementFlags());
-
+        *data << toClientMovementFlags(obj_movement_info.getMovementFlags(), WoW::Expansion::_Vanilla);
         *data << Util::getMSTime();
 
         *data << float(m_position.x);
@@ -2446,33 +2427,29 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* 
 
         if (obj_movement_info.hasMovementFlag(MOVEFLAG_TRANSPORT)) //0x0200
         {
-            *data << obj_movement_info.transport_guid;
+            FastGUIDPack(*data, obj_movement_info.transport_guid);
             *data << float(GetTransOffsetX());
             *data << float(GetTransOffsetY());
             *data << float(GetTransOffsetZ());
             *data << float(GetTransOffsetO());
         }
 
-        if (obj_movement_info.hasMovementFlag(MovementFlags(MOVEFLAG_SWIMMING | MOVEFLAG_FLYING)))   // 0x2000000+0x0200000 flying/swimming, || sflags & SMOVE_FLAG_ENABLE_PITCH
+        if (obj_movement_info.hasMovementFlag(MOVEFLAG_SWIMMING)) // 0x2000000+0x0200000 flying/swimming, || sflags & SMOVE_FLAG_ENABLE_PITCH
         {
             *data << obj_movement_info.pitch_rate;
         }
 
         *data << obj_movement_info.fall_time;
 
-        if (obj_movement_info.hasMovementFlag(MOVEFLAG_FALLING))   // 0x00001000
+        if (obj_movement_info.hasMovementFlag(MOVEFLAG_FALLING)) // 0x00001000
         {
-
             *data << obj_movement_info.jump_info.velocity;
             *data << obj_movement_info.jump_info.cosAngle;
             *data << obj_movement_info.jump_info.sinAngle;
             *data << obj_movement_info.jump_info.xyspeed;
         }
 
-        if (obj_movement_info.hasMovementFlag(MOVEFLAG_SPLINE_ELEVATION))
-            *data << float(obj_movement_info.spline_elevation);
-
-        if (Unit* unit = static_cast<Unit*>(this))
+        if (Unit* unit = dynamic_cast<Unit*>(this))
         {
             *data << unit->getSpeedRate(TYPE_WALK, true);
             *data << unit->getSpeedRate(TYPE_RUN, true);
@@ -2481,7 +2458,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* 
             *data << unit->getSpeedRate(TYPE_SWIM_BACK, true);
             *data << unit->getSpeedRate(TYPE_TURN_RATE, true);
         }
-        else                                //\todo Zyres: this is ridiculous... only units have these types, but this function is a mess so don't breake anything.
+        else //\todo Zyres: this is ridiculous... only units have these types, but this function is a mess so don't breake anything.
         {
             *data << float(2.5f);
             *data << float(7.0f);
@@ -2490,16 +2467,10 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* 
             *data << float(2.5f);
             *data << float(3.141594f);
         }
-
-        if (obj_movement_info.hasMovementFlag(MOVEFLAG_SPLINE_ENABLED))   //VLack: On Mangos this is a nice spline movement code, but we never had such... Also, at this point we haven't got this flag, that's for sure, but fail just in case...
-        {
-            if (Unit* unit = static_cast<Unit*>(this))
-                MovementMgr::PacketBuilder::WriteCreate(*unit->movespline, *data);
-        }
     }
-    else        // No UPDATEFLAG_LIVING
+    else // No UPDATEFLAG_LIVING
     {
-        if (updateFlags & UPDATEFLAG_HAS_POSITION)  //0x40
+        if (updateFlags & UPDATEFLAG_HAS_POSITION) //0x40
         {
             if (updateFlags & UPDATEFLAG_TRANSPORT)
             {
@@ -2518,21 +2489,10 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* 
         }
     }
 
-    if (updateFlags & UPDATEFLAG_HIGHGUID)
-        *data << uint32_t(GetNewGUID().getGuidHighPart());
-
-    if (updateFlags & UPDATEFLAG_ALL)
+    if (updateFlags & UPDATEFLAG_LEGACY_GUID)
         *data << uint32_t(0x1);
 
-    if (updateFlags & UPDATEFLAG_HAS_TARGET)  //0x04
-    {
-        if (isCreatureOrPlayer())
-            FastGUIDPack(*data, static_cast<Unit*>(this)->getTargetGuid()); //some compressed GUID
-        else
-            *data << uint64_t(0);
-    }
-
-    if (updateFlags & UPDATEFLAG_TRANSPORT)   //0x2
+    if (updateFlags & UPDATEFLAG_TRANSPORT) // 0x2
     {
         GameObject const* go = static_cast<GameObject*>(this);
         if (go && go->ToTransport())
@@ -2541,18 +2501,16 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* 
             *data << Util::getMSTime();
     }
 }
-#endif
 
-#if VERSION_STRING == TBC
-void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* target)
+void Object::buildMovementUpdateTBC(ByteBuffer* data, uint16_t updateFlags, [[maybe_unused]] Player* target)
 {
-    *data << uint8_t(updateFlags);
+    *data << static_cast<uint8_t>(clientUpdateFlags(updateFlags, WoW::Expansion::_TBC));
 
     if (updateFlags & UPDATEFLAG_LIVING)  //0x20
     {
-        *data << uint32_t(obj_movement_info.getMovementFlags());
+        *data << toClientMovementFlags(obj_movement_info.getMovementFlags(), WoW::Expansion::_TBC);
 
-        *data << uint8_t(obj_movement_info.getMovementFlags2());
+        *data << uint8_t(toClientMovementFlags2(obj_movement_info.getMovementFlags2(), WoW::Expansion::_TBC));
 
         *data << Util::getMSTime();
 
@@ -2640,7 +2598,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* 
         }
     }
 
-    if (updateFlags & UPDATEFLAG_LOWGUID)    //0x10
+    if (updateFlags & UPDATEFLAG_LEGACY_GUID) // low guid
     {
         switch (getOType())
         {
@@ -2650,7 +2608,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* 
         case TYPEID_GAMEOBJECT:
         case TYPEID_DYNAMICOBJECT:
         case TYPEID_CORPSE:
-            *data << uint32_t(GetNewGUID().getGuidLowPart());
+            *data << uint32_t(GetNewGUID().getCounter());
             break;
         case TYPEID_UNIT:
             *data << uint32_t(0x0000000B);                // unk
@@ -2667,7 +2625,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* 
         }
     }
 
-    if (updateFlags & UPDATEFLAG_HIGHGUID)
+    if (updateFlags & UPDATEFLAG_LEGACY_GUID) // high guid
     {
         switch (getOType())
         {
@@ -2677,7 +2635,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* 
         case TYPEID_GAMEOBJECT:
         case TYPEID_DYNAMICOBJECT:
         case TYPEID_CORPSE:
-            *data << uint32_t(GetNewGUID().getGuidHighPart()); // GetGUIDHigh()
+            *data << uint32_t(static_cast<uint32_t>(GetNewGUID().getHighType())); // GetGUIDHigh()
             break;
         default:
             *data << uint32_t(0x00000000);                // unk
@@ -2702,18 +2660,16 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* 
             *data << Util::getMSTime();
     }
 }
-#endif
 
-#if VERSION_STRING == WotLK
-void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player* /*target*/)
+void Object::buildMovementUpdateWotLK(ByteBuffer* data, uint16_t updateFlags, Player* /*target*/)
 {
-    *data << uint16_t(updateFlags);
+    *data << clientUpdateFlags(updateFlags, WoW::Expansion::_WotLK);
 
     if (updateFlags & UPDATEFLAG_LIVING)  //0x20
     {
-        *data << uint32_t(obj_movement_info.getMovementFlags());
+        *data << toClientMovementFlags(obj_movement_info.getMovementFlags(), WoW::Expansion::_WotLK);
 
-        *data << uint16_t(obj_movement_info.getMovementFlags2());
+        *data << toClientMovementFlags2(obj_movement_info.getMovementFlags2(), WoW::Expansion::_WotLK);
 
         *data << Util::getMSTime();
 
@@ -2831,10 +2787,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
         }
     }
 
-    if (updateFlags & UPDATEFLAG_UNKNOWN)     //0x08
-        *data << uint32_t(0);
-
-    if (updateFlags & UPDATEFLAG_LOWGUID)    //0x10
+    if (updateFlags & UPDATEFLAG_LEGACY_GUID)
     {
         switch (getOType())
         {
@@ -2844,7 +2797,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
         case TYPEID_GAMEOBJECT:
         case TYPEID_DYNAMICOBJECT:
         case TYPEID_CORPSE:
-            *data << uint32_t(GetNewGUID().getGuidLowPart());
+            *data << uint32_t(GetNewGUID().getCounter());
             break;
         case TYPEID_UNIT:
             *data << uint32_t(0x0000000B);                // unk
@@ -2898,10 +2851,8 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
             *data << static_cast<GameObject*>(this)->getPackedLocalRotation();
     }
 }
-#endif
 
-#if VERSION_STRING == Cata
-void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player* /*target*/)
+void Object::buildMovementUpdateCata(ByteBuffer* data, uint16_t updateFlags, Player* /*target*/)
 {
     WoWGuid Guid = getGuid();
     uint32_t movementFlags = 0;
@@ -2939,7 +2890,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
     {
         Unit* unit = (Unit*)this;
         movementFlags = obj_movement_info.getMovementFlags();
-        movementFlagsExtra = obj_movement_info.getMovementFlags2();
+        movementFlagsExtra = toClientMovementFlags2(obj_movement_info.getMovementFlags2(), WoW::Expansion::_Cata);
 
         hasTransportTime2 = !obj_movement_info.transport_guid.isEmpty() && obj_movement_info.transport_time2 != 0;
         hasVehicleId = unit->getVehicleKit() && unit->getVehicleKit()->getVehicleInfo();
@@ -3051,7 +3002,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
     {
         Unit* unit = (Unit*)this;
 
-        data->WriteByteSeq(Guid[4]);
+        data->writeByteSeq(Guid[4]);
 
         *data << unit->getSpeedRate(TYPE_RUN_BACK, true);
 
@@ -3079,17 +3030,17 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
         }
 
         *data << float(unit->GetPositionZ());
-        data->WriteByteSeq(Guid[5]);
+        data->writeByteSeq(Guid[5]);
 
         if (obj_movement_info.transport_guid)
         {
             WoWGuid tGuid = obj_movement_info.transport_guid;
 
-            data->WriteByteSeq(tGuid[5]);
-            data->WriteByteSeq(tGuid[7]);
+            data->writeByteSeq(tGuid[5]);
+            data->writeByteSeq(tGuid[7]);
 
             *data << uint32_t(obj_movement_info.transport_time);
-            *data << float(normalizeOrientation(GetTransOffsetO()));
+            *data << float(LocationVector::normalizeOrientation(GetTransOffsetO()));
 
             if (hasTransportTime2)
                 *data << uint32_t(obj_movement_info.transport_time2);
@@ -3097,35 +3048,35 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
             *data << float(GetTransOffsetY());
             *data << float(GetTransOffsetX());
 
-            data->WriteByteSeq(tGuid[3]);
+            data->writeByteSeq(tGuid[3]);
 
             *data << float(GetTransOffsetZ());
 
-            data->WriteByteSeq(tGuid[0]);
+            data->writeByteSeq(tGuid[0]);
 
             if (hasVehicleId)
                 *data << uint32_t(unit->getVehicleKit()->getVehicleInfo()->ID);
 
             *data << int8_t(obj_movement_info.transport_seat);
 
-            data->WriteByteSeq(tGuid[1]);
-            data->WriteByteSeq(tGuid[6]);
-            data->WriteByteSeq(tGuid[2]);
-            data->WriteByteSeq(tGuid[4]);
+            data->writeByteSeq(tGuid[1]);
+            data->writeByteSeq(tGuid[6]);
+            data->writeByteSeq(tGuid[2]);
+            data->writeByteSeq(tGuid[4]);
         }
 
         *data << float(GetPositionX());
         *data << float(unit->getSpeedRate(TYPE_PITCH_RATE, true));
 
-        data->WriteByteSeq(Guid[3]);
-        data->WriteByteSeq(Guid[0]);
+        data->writeByteSeq(Guid[3]);
+        data->writeByteSeq(Guid[0]);
 
         *data << float(unit->getSpeedRate(TYPE_SWIM, true));
         *data << float(unit->GetPositionY());
 
-        data->WriteByteSeq(Guid[7]);
-        data->WriteByteSeq(Guid[1]);
-        data->WriteByteSeq(Guid[2]);
+        data->writeByteSeq(Guid[7]);
+        data->writeByteSeq(Guid[1]);
+        data->writeByteSeq(Guid[2]);
 
         *data << float(unit->getSpeedRate(TYPE_WALK, true));
 
@@ -3133,19 +3084,19 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
 
         *data << float(unit->getSpeedRate(TYPE_TURN_RATE, true));
 
-        data->WriteByteSeq(Guid[6]);
+        data->writeByteSeq(Guid[6]);
 
         *data << float(unit->getSpeedRate(TYPE_FLY, true));
 
         if (!G3D::fuzzyEq(GetOrientation(), 0.0f))
-            *data << float(normalizeOrientation(GetOrientation()));
+            *data << float(LocationVector::normalizeOrientation(GetOrientation()));
 
         *data << unit->getSpeedRate(TYPE_RUN, true);
 
-        if (hasPitch)
-            *data << float(obj_movement_info.pitch_rate);
-
         *data << float(unit->getSpeedRate(TYPE_FLY_BACK, true));
+
+        if (hasPitch)
+            *data << static_cast<float>(obj_movement_info.pitch_rate);
     }
 
     if (updateFlags & UPDATEFLAG_VEHICLE)
@@ -3162,33 +3113,33 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
                 vehicleid = static_cast<Player*>(this)->getMountVehicleId();
         }
 
-        *data << float(normalizeOrientation(GetOrientation()));
+        *data << float(LocationVector::normalizeOrientation(GetOrientation()));
         *data << uint32_t(vehicleid);
     }
 
     if (updateFlags & UPDATEFLAG_POSITION)
     {
-        WoWGuid transGuid;
+        WoWGuid transGuid = obj_movement_info.transport_guid;
 
-        data->WriteByteSeq(transGuid[0]);
-        data->WriteByteSeq(transGuid[5]);
+        data->writeByteSeq(transGuid[0]);
+        data->writeByteSeq(transGuid[5]);
 
         if (hasVehicleId)
             *data << uint32_t(static_cast<Creature*>(this)->GetCreatureProperties()->vehicleid);
 
-        data->WriteByteSeq(transGuid[3]);
+        data->writeByteSeq(transGuid[3]);
 
         *data << float(GetTransOffsetX());
 
-        data->WriteByteSeq(transGuid[4]);
-        data->WriteByteSeq(transGuid[6]);
-        data->WriteByteSeq(transGuid[1]);
+        data->writeByteSeq(transGuid[4]);
+        data->writeByteSeq(transGuid[6]);
+        data->writeByteSeq(transGuid[1]);
 
         *data << uint32_t(obj_movement_info.transport_time);
         *data << float(GetTransOffsetY());
 
-        data->WriteByteSeq(transGuid[2]);
-        data->WriteByteSeq(transGuid[7]);
+        data->writeByteSeq(transGuid[2]);
+        data->writeByteSeq(transGuid[7]);
 
         *data << float(GetTransOffsetZ());
         *data << int8_t(obj_movement_info.transport_seat);
@@ -3227,7 +3178,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
 
     if (updateFlags & UPDATEFLAG_HAS_POSITION)
     {
-        *data << float(normalizeOrientation(GetOrientation()));
+        *data << float(LocationVector::normalizeOrientation(GetOrientation()));
         *data << float(GetPositionX());
         *data << float(GetPositionY());
         *data << float(GetPositionZ());
@@ -3239,14 +3190,14 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
         {
             WoWGuid victimGuid = static_cast<Unit*>(this)->getTargetGuid();
 
-            data->WriteByteSeq(victimGuid[4]);
-            data->WriteByteSeq(victimGuid[0]);
-            data->WriteByteSeq(victimGuid[3]);
-            data->WriteByteSeq(victimGuid[5]);
-            data->WriteByteSeq(victimGuid[7]);
-            data->WriteByteSeq(victimGuid[6]);
-            data->WriteByteSeq(victimGuid[2]);
-            data->WriteByteSeq(victimGuid[1]);
+            data->writeByteSeq(victimGuid[4]);
+            data->writeByteSeq(victimGuid[0]);
+            data->writeByteSeq(victimGuid[3]);
+            data->writeByteSeq(victimGuid[5]);
+            data->writeByteSeq(victimGuid[7]);
+            data->writeByteSeq(victimGuid[6]);
+            data->writeByteSeq(victimGuid[2]);
+            data->writeByteSeq(victimGuid[1]);
         }
         else
         {
@@ -3276,33 +3227,362 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
             *data << uint32_t(Util::getMSTime());
     }
 }
-#endif
 
-#if VERSION_STRING == Mop
-void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player* /*target*/)
+void Object::buildMovementUpdateModern(ByteBuffer* data, uint16_t updateFlags, Player* target)
+{
+    // the block grew with every client from 6.x on
+    const bool isWod = WoW::isServerExpansion(WoW::Expansion::_WoD);
+    const bool atLeastBfA = WoW::isServerExpansionAtLeast(WoW::Expansion::_BfA);
+    const bool atLeastShadowlands = WoW::isServerExpansionAtLeast(WoW::Expansion::_Shadowlands);
+    const bool atLeastDragonflight = WoW::isServerExpansionAtLeast(WoW::Expansion::_Dragonflight);
+    const bool atLeastTheWarWithin = WoW::isServerExpansionAtLeast(WoW::Expansion::_TheWarWithin);
+    const bool atLeastMidnight = WoW::isServerExpansionAtLeast(WoW::Expansion::_Midnight);
+
+    const uint32_t realmId = worldConfig.getGuidRealmId();
+    const uint32_t mapId = target != nullptr ? target->GetMapId() : GetMapId();
+
+    const bool living = (updateFlags & UPDATEFLAG_LIVING) != 0 && isCreatureOrPlayer();
+    const bool transportPosition = (updateFlags & UPDATEFLAG_POSITION) != 0;
+    const bool stationary = (updateFlags & UPDATEFLAG_HAS_POSITION) != 0;
+    const bool hasTarget = (updateFlags & UPDATEFLAG_HAS_TARGET) != 0 && isCreatureOrPlayer();
+    const bool serverTime = (updateFlags & UPDATEFLAG_TRANSPORT) != 0;
+    const bool vehicle = (updateFlags & UPDATEFLAG_VEHICLE) != 0;
+    const bool rotation = (updateFlags & UPDATEFLAG_ROTATION) != 0 && isGameObject();
+
+    // 11.x: elevators and moving transports carry their progress in the game object block
+    const GameObject* transportObject = atLeastTheWarWithin && isGameObject() ? static_cast<GameObject*>(this) : nullptr;
+    const bool movingTransport = transportObject != nullptr && transportObject->getGoType() == GAMEOBJECT_TYPE_MO_TRANSPORT;
+    const bool elevator = transportObject != nullptr && transportObject->getGoType() == GAMEOBJECT_TYPE_TRANSPORT;
+    const bool gameObjectBlock = movingTransport || elevator;
+    const std::vector<uint32_t> pauseTimes = elevator ? transportObject->getTransportStopFrames() : std::vector<uint32_t>();
+
+    if (atLeastTheWarWithin)
+        data->writeBit(!IsType(TYPE_ITEM));             // 11.x: the object has a position in the world
+    data->writeBit(false);                              // no birth animation
+    data->writeBit(false);                              // enable portals
+    data->writeBit(false);                              // play hover animation
+    if (isWod)
+        data->writeBit(false);                          // suppresses greetings
+    if (atLeastTheWarWithin)
+        data->writeBit(updateFlags & UPDATEFLAG_SELF);  // 11.x: this is you, in front of the movement update
+    data->writeBit(living);
+    data->writeBit(transportPosition);
+    data->writeBit(stationary);
+    data->writeBit(hasTarget);
+    data->writeBit(serverTime);
+    data->writeBit(vehicle);
+    data->writeBit(false);                              // anim kits
+    data->writeBit(rotation);
+    if (!atLeastTheWarWithin)
+    {
+        data->writeBit(false);                          // area trigger shape
+        data->writeBit(false);                          // world effect of a gameobject
+    }
+    else
+    {
+        data->writeBit(gameObjectBlock);                // game object block: world effect, transport progress
+    }
+
+    if (isWod)
+    {
+        data->writeBit(updateFlags & UPDATEFLAG_SELF);
+        data->writeBit(false);                          // replace active
+        data->writeBit(false);                          // scene object
+        data->writeBit(false);                          // pending scene instances
+        data->flushBits();
+
+        *data << uint32_t(0);                           // pause times of a transport
+    }
+    else
+    {
+        data->writeBit(false);                          // smooth phasing
+        if (!atLeastTheWarWithin)
+            data->writeBit(updateFlags & UPDATEFLAG_SELF);
+        data->writeBit(false);                          // scene object
+        if (atLeastBfA)
+        {
+            data->writeBit(updateFlags & UPDATEFLAG_SELF);  // active player
+            data->writeBit(false);                      // conversation
+            if (atLeastTheWarWithin)
+            {
+                data->writeBit(false);                  // 11.x: housing room
+                data->writeBit(false);                  // housing decor
+                data->writeBit(false);                  // mesh object
+            }
+        }
+        else
+        {
+            data->writeBit(false);                      // rune state of the player
+        }
+        data->flushBits();
+    }
+
+    if (atLeastMidnight)
+        *data << uint32_t(pauseTimes.size());           // 12.x: pause times of an elevator, the list closes the block
+
+    if (living)
+    {
+        Unit* unit = static_cast<Unit*>(this);
+
+        const uint32_t movementFlags = obj_movement_info.getMovementFlags();
+        const uint32_t movementFlags2 = static_cast<uint32_t>(obj_movement_info.getMovementFlags2());
+        const bool hasTransport = !obj_movement_info.transport_guid.isEmpty();
+        const bool hasFallDirection = obj_movement_info.hasMovementFlag(MOVEFLAG_FALLING);
+        const bool hasFall = hasFallDirection;
+
+        *data << m_wowGuid.toGuid128(realmId, mapId);
+        if (atLeastMidnight)
+        {
+            // 12.x: one 64 bit flag field
+            *data << movementFlags64(movementFlags, static_cast<uint16_t>(movementFlags2));
+        }
+        else if (atLeastShadowlands)
+        {
+            // 9.x: the flags are plain fields behind the guid, the inertia bit closes the bit field
+            *data << uint32_t(movementFlags);
+            *data << uint32_t(movementFlags2);
+            *data << uint32_t(0);                       // flags 3
+        }
+        *data << uint32_t(Util::getMSTime());
+        *data << float(GetPositionX());
+        *data << float(GetPositionY());
+        *data << float(GetPositionZ());
+        *data << float(LocationVector::normalizeOrientation(GetOrientation()));
+        *data << float(obj_movement_info.getPitch());
+        *data << float(obj_movement_info.getSplineElevation());
+        *data << uint32_t(0);                           // removed movement forces
+        *data << uint32_t(0);                           // move index
+        if (atLeastMidnight)
+            *data << float(1.0f);                       // 12.x: gravity modifier
+
+        if (!atLeastShadowlands)
+        {
+            data->writeBits(movementFlags, 30);
+            data->writeBits(movementFlags2, isWod ? 16 : 18);
+        }
+        if (atLeastDragonflight)
+            data->writeBit(false);                      // standing on a game object
+        data->writeBit(hasTransport);
+        data->writeBit(hasFall);
+        data->writeBit(false);                          // spline
+        data->writeBit(false);                          // height change failed
+        data->writeBit(false);                          // remote time valid
+        if (atLeastShadowlands)
+            data->writeBit(false);                      // inertia
+        if (atLeastDragonflight)
+            data->writeBit(false);                      // advanced flying
+        if (atLeastTheWarWithin)
+            data->writeBit(false);                      // 11.x: drive status
+        data->flushBits();
+
+        if (hasTransport)
+            writeTransportInfo(*data, obj_movement_info, realmId, mapId);
+
+        if (hasFall)
+        {
+            *data << uint32_t(obj_movement_info.fall_time);
+            *data << float(obj_movement_info.jump_info.velocity);
+
+            data->writeBit(hasFallDirection);
+            data->flushBits();
+            if (hasFallDirection)
+            {
+                *data << float(obj_movement_info.jump_info.sinAngle);
+                *data << float(obj_movement_info.jump_info.cosAngle);
+                *data << float(obj_movement_info.jump_info.xyspeed);
+            }
+        }
+
+        *data << float(unit->getSpeedRate(TYPE_WALK, true));
+        *data << float(unit->getSpeedRate(TYPE_RUN, true));
+        *data << float(unit->getSpeedRate(TYPE_RUN_BACK, true));
+        *data << float(unit->getSpeedRate(TYPE_SWIM, true));
+        *data << float(unit->getSpeedRate(TYPE_SWIM_BACK, true));
+        *data << float(unit->getSpeedRate(TYPE_FLY, true));
+        *data << float(unit->getSpeedRate(TYPE_FLY_BACK, true));
+        *data << float(unit->getSpeedRate(TYPE_TURN_RATE, true));
+        *data << float(unit->getSpeedRate(TYPE_PITCH_RATE, true));
+
+        *data << uint32_t(0);                           // movement forces
+        if (atLeastBfA)
+            *data << float(1.0f);                       // magnitude modifier of the movement forces
+        if (atLeastDragonflight)
+        {
+            // 10.x: the advanced flying parameters of the mover
+            *data << float(2.0f);                       // air friction
+            *data << float(65.0f);                      // maximum velocity
+            *data << float(1.0f);                       // lift coefficient
+            *data << float(3.0f);                       // double jump velocity modifier
+            *data << float(10.0f);                      // glide start minimum height
+            *data << float(100.0f);                     // add impulse maximum speed
+            *data << float(90.0f);                      // minimum banking rate
+            *data << float(140.0f);                     // maximum banking rate
+            *data << float(180.0f);                     // minimum pitching rate down
+            *data << float(360.0f);                     // maximum pitching rate down
+            *data << float(90.0f);                      // minimum pitching rate up
+            *data << float(270.0f);                     // maximum pitching rate up
+            *data << float(30.0f);                      // minimum turn velocity threshold
+            *data << float(80.0f);                      // maximum turn velocity threshold
+            *data << float(2.75f);                      // surface friction
+            *data << float(7.0f);                       // over maximum deceleration
+            *data << float(0.4f);                       // launch speed coefficient
+        }
+        // a unit on its way carries the spline, so the client keeps its pace and animation
+        const bool hasSpline = unit->movespline->Initialized() && !unit->movespline->Finalized();
+        data->writeBit(hasSpline);
+        data->flushBits();
+        if (hasSpline)
+            MovementMgr::PacketBuilder::WriteCreateLegion(*unit->movespline, *data, unit, realmId);
+    }
+
+    if (isWod || atLeastMidnight)
+    {
+        // 6.x and 12.x: the position on the transport follows the living block, 7.x to 11.x send it last
+        if (transportPosition)
+            writeTransportInfo(*data, obj_movement_info, realmId, mapId);
+    }
+    else if (atLeastTheWarWithin)
+    {
+        *data << uint32_t(pauseTimes.size());           // pause times of an elevator, the list follows the rotation
+    }
+    else
+    {
+        *data << uint32_t(0);                           // pause times of a transport
+    }
+
+    if (stationary)
+    {
+        *data << float(GetPositionX());
+        *data << float(GetPositionY());
+        *data << float(GetPositionZ());
+        *data << float(LocationVector::normalizeOrientation(GetOrientation()));
+    }
+
+    if (hasTarget)
+        *data << WoWGuid(static_cast<Unit*>(this)->getTargetGuid()).toGuid128(realmId, mapId);
+
+    if (serverTime)
+    {
+        // 11.x: always the server time, the transport progress goes through the game object block
+        GameObject const* go = !atLeastTheWarWithin && isGameObject() ? static_cast<GameObject*>(this) : nullptr;
+        if (go && go->ToTransport())
+            *data << uint32_t(go->getGOValue()->PathProgress);
+        else
+            *data << uint32_t(Util::getMSTime());
+    }
+
+    if (vehicle)
+    {
+        uint32_t vehicleid = 0;
+        if (isCreature())
+            vehicleid = static_cast<Creature*>(this)->GetCreatureProperties()->vehicleid;
+        else if (isPlayer())
+            vehicleid = static_cast<Player*>(this)->getMountVehicleId();
+
+        *data << uint32_t(vehicleid);
+        *data << float(GetOrientation());
+    }
+
+    if (rotation)
+        *data << uint64_t(static_cast<GameObject*>(this)->getPackedLocalRotation());
+
+    if (atLeastTheWarWithin && !atLeastMidnight)
+    {
+        for (const uint32_t pauseTime : pauseTimes)
+            *data << pauseTime;
+    }
+
+    if (!isWod && !atLeastMidnight)
+    {
+        if (transportPosition)
+            writeTransportInfo(*data, obj_movement_info, realmId, mapId);
+    }
+
+    // 11.x: world effect, then the time offset of a moving transport or the path progress of an elevator
+    if (gameObjectBlock)
+    {
+        const uint32_t period = transportObject->getTransportPeriod();
+
+        *data << uint32_t(0);                           // world effect
+        data->writeBit(false);                          // unused value follows
+        data->writeBit(movingTransport);
+        data->writeBit(!movingTransport);               // has path progress
+        data->flushBits();
+
+        if (movingTransport)
+        {
+            // position in the period relative to the server time
+            uint32_t timeOffset = 0;
+            if (period != 0)
+            {
+                const int64_t offset = (int64_t(transportObject->getGOValue()->PathProgress) - int64_t(Util::getMSTime())) % int64_t(period);
+                timeOffset = static_cast<uint32_t>((offset + int64_t(period)) % int64_t(period));
+            }
+            *data << uint32_t(timeOffset);
+            *data << uint32_t(0);                       // next stop timestamp
+            data->writeBit(false);                      // has next stop
+            data->writeBit(false);                      // stopped
+            data->writeBit(false);
+            data->flushBits();
+        }
+        else
+        {
+            *data << float(period != 0 ? float(transportObject->getGOValue()->PathProgress) / float(period) : 0.0f);
+        }
+    }
+
+    // 8.x+: the active player block announced in the header: scene instances and the rune state of death knights
+    if (atLeastBfA && (updateFlags & UPDATEFLAG_SELF))
+    {
+        constexpr uint32_t maxRunes = 6;
+        const bool hasRuneState = isPlayer() && static_cast<Player*>(this)->getClass() == DEATHKNIGHT;
+
+        data->writeBit(false);                          // scene instance ids
+        data->writeBit(hasRuneState);
+        data->flushBits();
+
+        if (hasRuneState)
+        {
+            *data << uint8_t((1 << maxRunes) - 1);       // rune mask
+            *data << uint8_t((1 << maxRunes) - 1);       // ready runes
+            *data << uint32_t(maxRunes);
+            for (uint32_t i = 0; i < maxRunes; ++i)
+                *data << uint8_t(255);                   // remaining cooldown, 255 = ready
+        }
+    }
+
+    if (atLeastMidnight)
+    {
+        for (const uint32_t pauseTime : pauseTimes)
+            *data << pauseTime;
+    }
+}
+
+void Object::buildMovementUpdateMop(ByteBuffer* data, uint16_t updateFlags, Player* /*target*/)
 {
     WoWGuid Guid = getGuid();
 
     data->writeBit(false);
-    data->writeBit(false);                                      // updateFlags & UPDATEFLAG_ANIM_KITS
-    data->writeBit(updateFlags & UPDATEFLAG_LIVING);
+    data->writeBit(false); // hasAnimKits
+    data->writeBit(updateFlags & UPDATEFLAG_LIVING); // hasLiving
     data->writeBit(false);
     data->writeBit(false);
     data->writeBits(0, 22);
+    data->writeBit(updateFlags & UPDATEFLAG_VEHICLE); // hasVehicle
     data->writeBit(false);
     data->writeBit(false);
-    data->writeBit(updateFlags & UPDATEFLAG_TRANSPORT);
-    data->writeBit(updateFlags & UPDATEFLAG_ROTATION);
+    data->writeBit(updateFlags & UPDATEFLAG_TRANSPORT); // hasTransport
+    data->writeBit(updateFlags & UPDATEFLAG_ROTATION); // hasGobjectRotation
     data->writeBit(false);
-    data->writeBit(updateFlags & UPDATEFLAG_SELF);
-    data->writeBit(updateFlags & UPDATEFLAG_HAS_TARGET);
-    data->writeBit(false);
-    data->writeBit(false);
+    data->writeBit(updateFlags & UPDATEFLAG_SELF); // self
+    data->writeBit(updateFlags & UPDATEFLAG_HAS_TARGET); // hasTarget
     data->writeBit(false);
     data->writeBit(false);
-    data->writeBit(updateFlags & UPDATEFLAG_POSITION);
     data->writeBit(false);
-    data->writeBit(updateFlags & UPDATEFLAG_HAS_POSITION);
+    data->writeBit(false); // hasAreaTriggerData (player: false)
+    data->writeBit(updateFlags & UPDATEFLAG_POSITION); // hasTransportPosition (GO)
+    data->writeBit(false);
+    data->writeBit(updateFlags & UPDATEFLAG_HAS_POSITION); // hasStacionaryPostion
 
     bool hasTransport = false;
     bool isSplineEnabled = false;
@@ -3310,14 +3590,15 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
     bool hasFallData = false;
     bool hasFallDirection = false;
     bool hasElevation = false;
-    bool hasOrientation = !IsType(TYPE_ITEM);
-    bool hasTimeStamp = true;
+    [[maybe_unused]] bool hasOrientation = !IsType(TYPE_ITEM);
+    bool hasTimeStamp = false;
     bool hasTransportTime2 = false;
     bool hasTransportTime3 = false;
+    uint32_t movementFlags = obj_movement_info.getMovementFlags();
+    uint32_t movementFlags2 = static_cast<uint32_t>(obj_movement_info.getMovementFlags2());
 
     if (IsType(TYPE_UNIT))
     {
-        Unit* unit = (Unit*)this;
         hasTransport = !obj_movement_info.transport_guid.isEmpty();
         isSplineEnabled = false; // unit->IsSplineEnabled();
 
@@ -3327,8 +3608,8 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
             hasFallData = obj_movement_info.getMovementStatusInfo().hasFallData;
             hasFallDirection = obj_movement_info.getMovementStatusInfo().hasFallDirection;
             hasElevation = obj_movement_info.getMovementStatusInfo().hasSplineElevation;
-            hasTransportTime2 = obj_movement_info.getMovementStatusInfo().hasTransportTime2;
-            hasTransportTime3 = obj_movement_info.getMovementStatusInfo().hasTransportTime3;
+            hasTransportTime2 = hasTransport && obj_movement_info.getMovementStatusInfo().hasTransportTime2;
+            hasTransportTime3 = hasTransport && obj_movement_info.getMovementStatusInfo().hasTransportTime3;
         }
         else
         {
@@ -3338,6 +3619,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
             hasFallDirection = obj_movement_info.hasMovementFlag(MOVEFLAG_FALLING);
             hasElevation = obj_movement_info.hasMovementFlag(MOVEFLAG_SPLINE_ELEVATION);
         }
+        hasTimeStamp = (obj_movement_info.update_time != 0);
     }
 
     if (updateFlags & UPDATEFLAG_LIVING)
@@ -3373,15 +3655,16 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
 
         data->writeBit(G3D::fuzzyEq(GetOrientation(), 0.0f));
 
-        data->writeBit(false);
+        data->writeBit(true); // movement counter
         data->writeBit(Guid[5]);
         data->writeBits(0, 22);
-        data->writeBit(!obj_movement_info.getMovementFlags());
+
+        data->writeBit(!movementFlags);
         data->writeBits(0, 19);
         data->writeBit(hasFallData);
 
-        if (obj_movement_info.getMovementFlags())
-            data->writeBits(obj_movement_info.getMovementFlags(), 30);
+        if (movementFlags)
+            data->writeBits(movementFlags, 30);
 
         data->writeBit(!hasElevation);
         data->writeBit(isSplineEnabled);
@@ -3392,16 +3675,16 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
 
         if (isSplineEnabled)
         {
-            MovementMgr::PacketBuilder::WriteCreateData(*unit->movespline, *data);
+            MovementMgr::PacketBuilder::WriteCreateBits(*unit->movespline, *data);
         }
 
-        data->writeBit(!obj_movement_info.getMovementFlags2());
+        data->writeBit(!movementFlags2);
 
         if (hasFallData)
             data->writeBit(hasFallDirection);
 
-        if (obj_movement_info.getMovementFlags2())
-            data->writeBits(obj_movement_info.getMovementFlags2(), 13);
+        if (movementFlags2)
+            data->writeBits(movementFlags2, 13);
     }
 
     if (updateFlags & UPDATEFLAG_POSITION)
@@ -3444,7 +3727,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
         {
             WoWGuid tGuid = obj_movement_info.transport_guid;
 
-            data->WriteByteSeq(tGuid[7]);
+            data->writeByteSeq(tGuid[7]);
             *data << float(GetTransOffsetX());
 
             if (hasTransportTime3)
@@ -3452,23 +3735,23 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
 
             *data << float(GetTransOffsetO());
             *data << float(GetTransOffsetY());
-            data->WriteByteSeq(tGuid[4]);
-            data->WriteByteSeq(tGuid[1]);
-            data->WriteByteSeq(tGuid[3]);
+            data->writeByteSeq(tGuid[4]);
+            data->writeByteSeq(tGuid[1]);
+            data->writeByteSeq(tGuid[3]);
             *data << float(GetTransOffsetZ());
-            data->WriteByteSeq(tGuid[5]);
+            data->writeByteSeq(tGuid[5]);
 
             if (hasTransportTime2)
                 *data << uint32_t(obj_movement_info.transport_time2);
 
-            data->WriteByteSeq(tGuid[0]);
+            data->writeByteSeq(tGuid[0]);
             *data << int8_t(obj_movement_info.transport_seat);
-            data->WriteByteSeq(tGuid[6]);
-            data->WriteByteSeq(tGuid[2]);
+            data->writeByteSeq(tGuid[6]);
+            data->writeByteSeq(tGuid[2]);
             *data << uint32_t(obj_movement_info.transport_time);
         }
 
-        data->WriteByteSeq(Guid[4]);
+        data->writeByteSeq(Guid[4]);
 
         if (isSplineEnabled)
         {
@@ -3477,9 +3760,7 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
 
         *data << float(unit->getSpeedRate(TYPE_FLY, true));
 
-        //todo movementcounter
-
-        data->WriteByteSeq(Guid[2]);
+        data->writeByteSeq(Guid[2]);
 
         if (hasFallData)
         {
@@ -3494,35 +3775,35 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
             *data << float(obj_movement_info.jump_info.velocity);
         }
 
-        data->WriteByteSeq(Guid[1]);
+        data->writeByteSeq(Guid[1]);
         *data << float(unit->getSpeedRate(TYPE_TURN_RATE, true));
 
-        if (obj_movement_info.update_time)
-            *data << uint32_t(obj_movement_info.update_time);
+        if (hasTimeStamp)
+            *data << static_cast<uint32_t>(obj_movement_info.update_time);
 
-        *data << unit->getSpeedRate(TYPE_RUN_BACK, true);
+        *data << float(unit->getSpeedRate(TYPE_RUN_BACK, true));
 
         if (hasElevation)
             *data << float(obj_movement_info.spline_elevation);
 
-        data->WriteByteSeq(Guid[7]);
+        data->writeByteSeq(Guid[7]);
         *data << float(unit->getSpeedRate(TYPE_PITCH_RATE, true));
         *data << float(GetPositionX());
 
         if (hasPitch)
-            *data << float(obj_movement_info.pitch_rate);
+            *data << float(obj_movement_info.getPitch());
 
         if (!G3D::fuzzyEq(GetOrientation(), 0.0f))
-            *data << float(normalizeOrientation(GetOrientation()));
+            *data << float(LocationVector::normalizeOrientation(GetOrientation()));
 
         *data << float(unit->getSpeedRate(TYPE_WALK, true));
         *data << float(GetPositionY());
         *data << float(unit->getSpeedRate(TYPE_FLY_BACK, true));
-        data->WriteByteSeq(Guid[3]);
-        data->WriteByteSeq(Guid[5]);
-        data->WriteByteSeq(Guid[6]);
-        data->WriteByteSeq(Guid[0]);
-        *data << unit->getSpeedRate(TYPE_SWIM_BACK, true);
+        data->writeByteSeq(Guid[3]);
+        data->writeByteSeq(Guid[5]);
+        data->writeByteSeq(Guid[6]);
+        data->writeByteSeq(Guid[0]);
+        *data << float(unit->getSpeedRate(TYPE_SWIM_BACK, true));
         *data << float(unit->getSpeedRate(TYPE_RUN, true));
         *data << float(unit->getSpeedRate(TYPE_SWIM, true));
         *data << float(GetPositionZ());
@@ -3530,19 +3811,19 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
 
     if (updateFlags & UPDATEFLAG_POSITION)
     {
-        WoWGuid transGuid = getGuid();
+        WoWGuid transGuid = obj_movement_info.transport_guid;
 
-        if (obj_movement_info.transport_time2 && obj_movement_info.transport_guid)
+        if (hasTransportTime2)
             *data << obj_movement_info.transport_time2;
 
         *data << float(GetTransOffsetY());
         *data << int8_t(GetTransSeat());
         *data << float(GetTransOffsetX());
-        data->writeBit(transGuid[2]);
-        data->writeBit(transGuid[4]);
-        data->writeBit(transGuid[1]);
+        data->writeByteSeq(transGuid[2]);
+        data->writeByteSeq(transGuid[4]);
+        data->writeByteSeq(transGuid[1]);
 
-        if (obj_movement_info.transport_time3 && obj_movement_info.transport_guid)
+        if (hasTransportTime3)
             *data << obj_movement_info.transport_time3;
 
         *data << uint32_t(GetTransTime());
@@ -3550,25 +3831,25 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
         *data << float(GetTransOffsetO());
         *data << float(GetTransOffsetZ());
 
-        data->writeBit(transGuid[6]);
-        data->writeBit(transGuid[0]);
-        data->writeBit(transGuid[5]);
-        data->writeBit(transGuid[3]);
-        data->writeBit(transGuid[7]);
+        data->writeByteSeq(transGuid[6]);
+        data->writeByteSeq(transGuid[0]);
+        data->writeByteSeq(transGuid[5]);
+        data->writeByteSeq(transGuid[3]);
+        data->writeByteSeq(transGuid[7]);
     }
 
     if (updateFlags & UPDATEFLAG_HAS_TARGET)
     {
         WoWGuid victimGuid = static_cast<Unit*>(this)->getTargetGuid();
 
-        data->WriteByteSeq(victimGuid[7]);
-        data->WriteByteSeq(victimGuid[1]);
-        data->WriteByteSeq(victimGuid[5]);
-        data->WriteByteSeq(victimGuid[2]);
-        data->WriteByteSeq(victimGuid[6]);
-        data->WriteByteSeq(victimGuid[3]);
-        data->WriteByteSeq(victimGuid[0]);
-        data->WriteByteSeq(victimGuid[4]);
+        data->writeByteSeq(victimGuid[7]);
+        data->writeByteSeq(victimGuid[1]);
+        data->writeByteSeq(victimGuid[5]);
+        data->writeByteSeq(victimGuid[2]);
+        data->writeByteSeq(victimGuid[6]);
+        data->writeByteSeq(victimGuid[3]);
+        data->writeByteSeq(victimGuid[0]);
+        data->writeByteSeq(victimGuid[4]);
     }
 
     if (updateFlags & UPDATEFLAG_VEHICLE)
@@ -3593,14 +3874,22 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
     {
         *data << float(GetPositionY());
         *data << float(GetPositionZ());
-        *data << float(normalizeOrientation(GetOrientation()));
+        *data << float(LocationVector::normalizeOrientation(GetOrientation()));
         *data << float(GetPositionX());
     }
 
     if (updateFlags & UPDATEFLAG_TRANSPORT)
     {
-        if (Transporter* trans = static_cast<Transporter*>(this))
-            *data << uint32_t(trans->getAnimationProgress());   //pathProgress
+        // static_cast<Transporter*> unconditionally "succeeds" (it never checks the
+        // runtime type), so this used to read garbage through a mismatched vtable for
+        // any transport-flagged object that isn't actually a GAMEOBJECT_TYPE_MO_TRANSPORT
+        // instance (e.g. a GAMEOBJECT_TYPE_TRANSPORT elevator). It also called
+        // getAnimationProgress(), an unrelated 0-255 byte field, not the millisecond-scale
+        // PathProgress the client needs to track the transport's actual path timing -
+        // this desync is what let a transport move without properly carrying its riders.
+        GameObject const* go = static_cast<GameObject*>(this);
+        if (go && go->ToTransport())
+            *data << uint32_t(go->getGOValue()->PathProgress);
         else
             *data << uint32_t(Util::getMSTime());
     }
@@ -3611,33 +3900,29 @@ void Object::buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player*
             *data << uint64_t(static_cast<GameObject*>(this)->getPackedLocalRotation());
     }
 }
-#endif
 
 void Object::buildValuesUpdate(uint8_t updateType, ByteBuffer* data, UpdateMask* updateMask, Player* target)
 {
-    if (!updateMask)
+    if (updateMask == nullptr)
     {
         sLogger.failure("Object::buildValuesUpdate invalid updateMask (nullptr)");
         return;
     }
 
+    const bool isCreate = (updateType == UPDATETYPE_CREATE_OBJECT || updateType == UPDATETYPE_CREATE_OBJECT2);
+
     if (isGameObject() && !isTransporter())
     {
-#if VERSION_STRING < Mop
-        updateMask->SetBit(getOffsetForStructuredField(WoWGameObject, dynamic));
-#else
-        updateMask->SetBit(getOffsetForStructuredField(WoWObject, dynamic_field));
-#endif
+        updateMask->SetBit(Version::gameObjectDynamicFlagsIndex());
 
-        if (updateType != UPDATETYPE_CREATE_OBJECT && updateType != UPDATETYPE_CREATE_OBJECT2)
+        if (!isCreate)
         {
-#if VERSION_STRING < WotLK
-            updateMask->SetBit(getOffsetForStructuredField(WoWGameObject, animation_progress));
-#elif VERSION_STRING < Mop
-            updateMask->SetBit(getOffsetForStructuredField(WoWGameObject, bytes_1.bytes_1_gameobject.animation_progress));
-#else
-            updateMask->SetBit(getOffsetForStructuredField(WoWGameObject, bytes_2.bytes_2_gameobject.animation_progress));
-#endif
+            if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::AnimationProgress));
+            else if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+                updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Bytes1AnimationProgress));
+            else
+                updateMask->SetBit(Version::layouts().gameObject.index(GameObjectField::Bytes2AnimationProgress));
         }
     }
 
@@ -3647,8 +3932,48 @@ void Object::buildValuesUpdate(uint8_t updateType, ByteBuffer* data, UpdateMask*
         return;
     }
 
-    uint32_t block_count, values_count;
-    if (m_valuesCount > 2 * 0x20)
+    // 6.x+ guid fields: the 64 bit guid of the server becomes the 128 bit guid of the client, four values per field
+    std::unordered_map<uint32_t, uint32_t> guidValues;
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+    {
+        const uint32_t realmId = worldConfig.getGuidRealmId();
+        const uint32_t mapId = target != nullptr ? target->GetMapId() : GetMapId();
+
+        for (const uint16_t index : guidValueIndexes(m_objectTypeId))
+        {
+            if (index + 3u >= m_valuesCount)
+                continue;
+
+            if (!updateMask->GetBit(index) && !updateMask->GetBit(index + 1u))
+                continue;
+
+            uint64_t rawGuid = 0;
+            std::memcpy(&rawGuid, &m_uint32Values[index], sizeof(rawGuid));
+
+            const WoWGuid128 guid = WoWGuid(rawGuid).toGuid128(realmId, mapId);
+            const uint32_t words[4] =
+            {
+                static_cast<uint32_t>(guid.low), static_cast<uint32_t>(guid.low >> 32),
+                static_cast<uint32_t>(guid.high), static_cast<uint32_t>(guid.high >> 32)
+            };
+
+            for (uint32_t part = 0; part < 4; ++part)
+            {
+                // a create block only carries the values that are set
+                if (isCreate && words[part] == 0)
+                    updateMask->UnsetBit(index + part);
+                else
+                    updateMask->SetBit(index + part);
+
+                guidValues[index + part] = words[part];
+            }
+        }
+    }
+
+    uint32_t block_count = 0;
+    uint32_t values_count = 0;
+
+    if (m_valuesCount > 2 * 0x20 && !isCreate)
     {
         block_count = updateMask->GetUpdateBlockCount();
         values_count = std::min<uint32_t>(block_count * 0x20, m_valuesCount);
@@ -3662,225 +3987,251 @@ void Object::buildValuesUpdate(uint8_t updateType, ByteBuffer* data, UpdateMask*
     *data << uint8_t(block_count);
     data->append(updateMask->GetMask(), block_count * 4);
 
+    // Resolve type pointers and field indices once outside the hot loop
+    auto* const creature = (target != nullptr && isCreature()) ? dynamic_cast<Creature*>(this) : nullptr;
+    auto* const gameobject = (target != nullptr && isGameObject()) ? static_cast<GameObject*>(this) : nullptr;
+    auto* const corpse = (target != nullptr && isCorpse()) ? static_cast<Corpse*>(this) : nullptr;
+
+    const uint32_t unitFlagsIdx = creature ? Version::layouts().unit.index(UnitField::UnitFlags) : 0;
+    const uint32_t displayIdIdx = creature ? Version::layouts().unit.index(UnitField::DisplayId) : 0;
+    const uint32_t unitDynFlagsIdx = creature ? Version::unitDynamicFlagsIndex() : 0;
+    const uint32_t goDynFlagsIdx = gameobject ? Version::gameObjectDynamicFlagsIndex() : 0;
+    const uint32_t corpseDynFlagsIdx = corpse ? Version::layouts().corpse.index(CorpseField::DynamicFlags) : 0;
+    const bool isMopOrNewer = WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop);
+
     for (uint32_t idx = 0; idx < values_count; ++idx)
     {
-        if (updateMask->GetBit(idx))
+        if (!updateMask->GetBit(idx))
+            continue;
+
+        // Some data must be altered because it has to be different to each player
+        auto bitValue = m_uint32Values[idx];
+
+        if (const auto guidValue = guidValues.find(idx); guidValue != guidValues.end())
+            bitValue = guidValue->second;
+
+        if (creature != nullptr)
         {
-            // Some data must be altered because it has to be different to each player
-            auto bitValue = m_uint32Values[idx];
-
-            if (target != nullptr)
+            if (idx == unitFlagsIdx)
             {
-                if (isCreature())
+                // Remove not selectable flag if GM mode is activated
+                if (target->isGMFlagSet())
+                    bitValue &= ~UNIT_FLAG_NOT_SELECTABLE;
+            }
+            else if (idx == displayIdIdx)
+            {
+                // Trigger npcs
+                if (creature->GetCreatureProperties()->isTriggerNpc && target->isGMFlagSet())
                 {
-                    auto* const creature = dynamic_cast<Creature*>(this);
-
-                    if (idx == getOffsetForStructuredField(WoWUnit, unit_flags))
-                    {
-                        // Remove not selectable flag if GM mode is activated
-                        if (target->isGMFlagSet())
-                            bitValue &= ~UNIT_FLAG_NOT_SELECTABLE;
-                    }
-                    else if (idx == getOffsetForStructuredField(WoWUnit, display_id))
-                    {
-                        // Trigger npcs
-                        if (creature->GetCreatureProperties()->isTriggerNpc)
-                        {
-                            if (target->isGMFlagSet())
-                                bitValue = creature->GetCreatureProperties()->getVisibleModelForTriggerNpc();
-                        }
-                    }
-#if VERSION_STRING < Mop
-                    else if (idx == getOffsetForStructuredField(WoWUnit, dynamic_flags))
-#else
-                    else if (idx == getOffsetForStructuredField(WoWObject, dynamic_field))
-#endif
-                    {
-                        auto dynamicFlags = bitValue & ~(U_DYN_FLAG_LOOTABLE | U_DYN_FLAG_TAGGED_BY_OTHER | U_DYN_FLAG_TAPPED_BY_PLAYER);
-
-                        // Tagging
-                        if (creature->getTaggerGuid())
-                        {
-                            dynamicFlags |= U_DYN_FLAG_TAGGED_BY_OTHER;
-
-                            if (creature->isTaggedByPlayerOrItsGroup(target))
-                                dynamicFlags |= U_DYN_FLAG_TAPPED_BY_PLAYER;
-                        }
-
-                        // Loot
-                        if (!creature->loot.isLooted() && creature->HasLootForPlayer(target))
-                            dynamicFlags |= U_DYN_FLAG_LOOTABLE;
-
-                        bitValue = dynamicFlags;
-                    }
+                    bitValue = creature->GetCreatureProperties()->getVisibleModelForTriggerNpc();
                 }
-                else if (isGameObject())
+            }
+            else if (idx == unitDynFlagsIdx)
+            {
+                // On Mop, U_DYN_FLAG_LOOTABLE is a persistent flag (set once on
+                // Creature::die() when the kill produced loot, cleared once by the
+                // loot-release handler once everything is taken - see Creature::die()
+                // and handleLootReleaseOpcode in LootHandler.cpp) instead of something
+                // re-derived on every broadcast. Stripping and re-adding it here from
+                // HasLootForPlayer()/loot.isLooted() fights that persistent state: as
+                // soon as one recompute call finds no unlooted content left for THIS
+                // viewer (e.g. gold already collected by another group member), it wipes
+                // the bit for every viewer and the Mop client falls back to attacking the
+                // corpse instead of looting it. Only the tag/tap bits are viewer-relative
+                // and need recomputing here.
+                const uint32_t clearMask = isMopOrNewer
+                                               ? (U_DYN_FLAG_TAGGED_BY_OTHER | U_DYN_FLAG_TAPPED_BY_PLAYER)
+                                               : (U_DYN_FLAG_LOOTABLE | U_DYN_FLAG_TAGGED_BY_OTHER | U_DYN_FLAG_TAPPED_BY_PLAYER);
+
+                auto dynamicFlags = bitValue & ~clearMask;
+
+                // Tagging
+                if (creature->getTaggerGuid())
                 {
-                    auto* const gameobject = dynamic_cast<GameObject*>(this);
+                    dynamicFlags |= U_DYN_FLAG_TAGGED_BY_OTHER;
 
-#if VERSION_STRING < Mop
-                    if (idx == getOffsetForStructuredField(WoWGameObject, dynamic))
-#else
-                    if (idx == getOffsetForStructuredField(WoWObject, dynamic_field))
-#endif
+                    if (creature->isTaggedByPlayerOrItsGroup(target))
+                        dynamicFlags |= U_DYN_FLAG_TAPPED_BY_PLAYER;
+                }
+
+                if (!isMopOrNewer && !creature->loot.isLooted() && creature->HasLootForPlayer(target))
+                    dynamicFlags |= U_DYN_FLAG_LOOTABLE;
+
+                bitValue = dynamicFlags;
+            }
+        }
+        else if (gameobject != nullptr)
+        {
+            if (idx == goDynFlagsIdx)
+            {
+                union
+                {
+                    struct
                     {
-                        union
+                        uint16_t dynamicFlags;
+                        int16_t pathProgress;
+                    } field_parts;
+
+                    uint32_t dynamicField;
+                };
+
+                dynamicField = bitValue;
+                field_parts.dynamicFlags &= ~(GO_DYN_FLAG_INTERACTABLE | GO_DYN_FLAG_SPARKLE);
+
+                // isTransporter() is only true for the full Transporter class
+                // (GAMEOBJECT_TYPE_MO_TRANSPORT, e.g. zeppelins/boats) - it does not
+                // recognize legacy GAMEOBJECT_TYPE_TRANSPORT elevators
+                // (GameObject_Transport), so this used to silently zero out the path
+                // progress this class of object was relying on to sync movement to
+                // clients. Checking the object type directly covers both.
+                const bool isMovingTransport = gameobject->getGoType() == GAMEOBJECT_TYPE_TRANSPORT || gameobject->getGoType() == GAMEOBJECT_TYPE_MO_TRANSPORT;
+                // 5.x: -1 leaves the animation to the state of the object
+                if (!isMovingTransport)
+                    field_parts.pathProgress = WoW::isServerExpansion(WoW::Expansion::_Mop) ? int16_t(-1) : int16_t(0);
+
+                const auto gobProperties = gameobject->GetGameObjectProperties();
+
+                // Loot
+                if (!gobProperties->goMap.empty() || !gobProperties->itemMap.empty())
+                {
+                    auto activeObject = false;
+                    for (const auto& questPair : gobProperties->goMap)
+                    {
+                        if (auto* const questLog = target->getQuestLogByQuestId(questPair.first->id))
                         {
-                            struct
+                            const auto quest = questLog->getQuestProperties();
+                            if (quest->count_required_mob == 0)
+                                continue;
+
+                            for (uint8_t i = 0; i < 4; ++i)
                             {
-                                uint16_t dynamicFlags;
-                                int16_t pathProgress;
-                            } field_parts;
-                            uint32_t dynamicField;
-                        };
-
-                        dynamicField = bitValue;
-                        field_parts.dynamicFlags &= ~(GO_DYN_FLAG_INTERACTABLE | GO_DYN_FLAG_SPARKLE);
-
-                        if (!isTransporter())
-                            field_parts.pathProgress = 0;
-
-                        const auto gobProperties = gameobject->GetGameObjectProperties();
-
-                        // Loot
-                        if (!gobProperties->goMap.empty() || !gobProperties->itemMap.empty())
-                        {
-                            auto activeObject = false;
-                            for (const auto& questPair : gobProperties->goMap)
-                            {
-                                if (auto* const questLog = target->getQuestLogByQuestId(questPair.first->id))
+                                if (quest->required_mob_or_go[i] == static_cast<int32_t>(gameobject->getEntry()))
                                 {
-                                    const auto quest = questLog->getQuestProperties();
-                                    if (quest->count_required_mob == 0)
-                                        continue;
-
-                                    for (uint8_t i = 0; i < 4; ++i)
+                                    if (questLog->getMobCountByIndex(i) < quest->required_mob_or_go_count[i])
                                     {
-                                        if (quest->required_mob_or_go[i] == static_cast<int32_t>(gameobject->getEntry()))
-                                        {
-                                            if (questLog->getMobCountByIndex(i) < quest->required_mob_or_go_count[i])
-                                            {
-                                                activeObject = true;
-                                                break;
-                                            }
-                                        }
+                                        activeObject = true;
+                                        break;
                                     }
                                 }
-
-                                if (activeObject)
-                                    break;
                             }
+                        }
 
-                            if (!activeObject)
+                        if (activeObject)
+                            break;
+                    }
+
+                    if (!activeObject)
+                    {
+                        for (const auto& questItemData : gobProperties->itemMap)
+                        {
+                            for (const auto& itemPair : questItemData.second)
                             {
-                                for (const auto& questItemData : gobProperties->itemMap)
+                                auto* const questLog = target->getQuestLogByQuestId(questItemData.first->id);
+                                if (questLog == nullptr)
+                                    continue;
+
+                                if (target->getItemInterface()->GetItemCount(itemPair.first) < itemPair.second)
                                 {
-                                    for (const auto& itemPair : questItemData.second)
-                                    {
-                                        auto* const questLog = target->getQuestLogByQuestId(questItemData.first->id);
-                                        if (questLog == nullptr)
-                                            continue;
-
-                                        if (target->getItemInterface()->GetItemCount(itemPair.first) < itemPair.second)
-                                        {
-                                            activeObject = true;
-                                            break;
-                                        }
-                                    }
-
-                                    if (activeObject)
-                                        break;
+                                    activeObject = true;
+                                    break;
                                 }
                             }
 
                             if (activeObject)
-                                field_parts.dynamicFlags |= GO_DYN_FLAG_INTERACTABLE | GO_DYN_FLAG_SPARKLE;
+                                break;
                         }
+                    }
 
-                        // Interactable gameobject
-                        if (!(field_parts.dynamicFlags & GO_DYN_FLAG_INTERACTABLE))
+                    if (activeObject)
+                        field_parts.dynamicFlags |= GO_DYN_FLAG_INTERACTABLE | GO_DYN_FLAG_SPARKLE;
+                }
+
+                // Interactable gameobject
+                if (!(field_parts.dynamicFlags & GO_DYN_FLAG_INTERACTABLE))
+                {
+                    if (gameobject->isQuestGiver())
+                    {
+                        auto* const objectQuestGiver = dynamic_cast<GameObject_QuestGiver*>(this);
+                        if (objectQuestGiver->HasQuests())
                         {
-                            if (gameobject->isQuestGiver())
+                            auto activeObject = false;
+                            for (const auto& questRelation : objectQuestGiver->getQuestList())
                             {
-                                auto* const objectQuestGiver = dynamic_cast<GameObject_QuestGiver*>(this);
-                                if (objectQuestGiver->HasQuests())
+                                if (questRelation == nullptr)
+                                    continue;
+
+                                const auto questProperties = questRelation->qst;
+                                if (questProperties == nullptr)
+                                    continue;
+
+                                // Activate object if player has not started the quest but only if player is also able to start quest
+                                // or if player has the quest and object is the quest ender
+                                if ((questRelation->type & QUESTGIVER_QUEST_START && !target->hasQuestInQuestLog(questProperties->id)
+                                        && sQuestMgr.CalcQuestStatus(gameobject, target, questRelation.get()) >= QuestStatus::AvailableChat) ||
+                                    (questRelation->type & QUESTGIVER_QUEST_END && target->hasQuestInQuestLog(questProperties->id)))
                                 {
-                                    auto activeObject = false;
-                                    for (const auto& questRelation : objectQuestGiver->getQuestList())
-                                    {
-                                        if (questRelation == nullptr)
-                                            continue;
-
-                                        const auto questProperties = questRelation->qst;
-                                        if (questProperties == nullptr)
-                                            continue;
-
-                                        // Activate object if player has not started the quest but only if player is also able to start quest
-                                        // or if player has the quest and object is the quest ender
-                                        if ((questRelation->type & QUESTGIVER_QUEST_START && !target->hasQuestInQuestLog(questProperties->id)
-                                            && sQuestMgr.CalcQuestStatus(gameobject, target, questRelation.get()) >= QuestStatus::AvailableChat) ||
-                                            (questRelation->type & QUESTGIVER_QUEST_END && target->hasQuestInQuestLog(questProperties->id)))
-                                        {
-                                            activeObject = true;
-                                            break;
-                                        }
-                                    }
-
-                                    if (activeObject)
-                                        field_parts.dynamicFlags |= GO_DYN_FLAG_INTERACTABLE;
+                                    activeObject = true;
+                                    break;
                                 }
                             }
+
+                            if (activeObject)
+                                field_parts.dynamicFlags |= GO_DYN_FLAG_INTERACTABLE;
                         }
-
-                        bitValue = dynamicField;
                     }
                 }
-                else if (isCorpse())
-                {
-                    auto* const corpse = dynamic_cast<Corpse*>(this);
 
-                    if (idx == getOffsetForStructuredField(WoWCorpse, dynamic_flags))
-                    {
-                        auto dynamicFlags = bitValue & ~(U_DYN_FLAG_LOOTABLE | U_DYN_FLAG_TAPPED_BY_PLAYER);
-
-                        // Loot
-                        // TODO: missing check if player is eligible to loot this corpse
-                        if (!corpse->loot.isLooted())
-                            dynamicFlags |= U_DYN_FLAG_LOOTABLE | U_DYN_FLAG_TAPPED_BY_PLAYER;
-
-                        bitValue = dynamicFlags;
-                    }
-                }
+                bitValue = dynamicField;
             }
-
-            *data << bitValue;
         }
+        else if (corpse != nullptr)
+        {
+            if (idx == corpseDynFlagsIdx)
+            {
+                auto dynamicFlags = bitValue & ~(U_DYN_FLAG_LOOTABLE | U_DYN_FLAG_TAPPED_BY_PLAYER);
+
+                // Loot
+                // TODO: missing check if player is eligible to loot this corpse
+                if (!corpse->loot.isLooted())
+                    dynamicFlags |= U_DYN_FLAG_LOOTABLE | U_DYN_FLAG_TAPPED_BY_PLAYER;
+
+                bitValue = dynamicFlags;
+            }
+        }
+
+        *data << bitValue;
     }
+
+    // 5.x to 7.x close the block with the dynamic values, a single 0 in 5.x
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+        writeEmptyDynamicValues(*data, m_objectTypeId);
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        *data << static_cast<uint8_t>(0);
 }
+
 // MIT End
 
-bool Object::SetPosition(const LocationVector & v, [[maybe_unused]]bool allowPorting /* = false */)
+bool Object::SetPosition(const LocationVector& v, bool allowPorting /* = false */)
 {
-    bool updateMap = false, result = true;
-
-    if (m_position.x != v.x || m_position.y != v.y)
-        updateMap = true;
+    const bool updateMap = isCreatureOrPlayer()
+                               ? !m_position.isSameTransform(v)
+                               : !m_position.isSame2D(v);
 
     m_position = v;
 
-#if VERSION_STRING < Cata
-    if (!allowPorting && v.z < -500)
-    {
-        m_position.z = 500;
-        sLogger.failure("setPosition: fell through map; height ported");
+    bool result = true;
 
+    // Pre-Cataclysm maps had no playable terrain below Z = -500 (unlike Vashj'ir/Deepholm in 4.x+)
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && !allowPorting && v.z < -500.0f)
+    {
+        m_position.z = 500.0f;
+        sLogger.failure("setPosition: fell through map; height ported");
         result = false;
     }
-#endif
 
     if (IsInWorld() && updateMap)
     {
-        m_WorldMap->changeObjectLocation(this);
+        m_WorldMap->onObjectMoved(this);
     }
 
     updatePositionData();
@@ -3888,64 +4239,70 @@ bool Object::SetPosition(const LocationVector & v, [[maybe_unused]]bool allowPor
     return result;
 }
 
-bool Object::SetPosition(float newX, float newY, float newZ, float newOrientation, [[maybe_unused]]bool allowPorting)
+bool Object::SetPosition(float newX, float newY, float newZ, float newOrientation, bool allowPorting)
 {
-    bool updateMap = false, result = true;
-
     if (!isValidMapCoord(newX, newY, newZ, newOrientation))
         return false;
 
-    if (!std::isnan(newX) && !std::isnan(newY) && !std::isnan(newOrientation))
+    if (std::isnan(newX) || std::isnan(newY) || std::isnan(newZ) || std::isnan(newOrientation))
     {
-        //It's a good idea to push through EVERY transport position change, no matter how small they are. By: VLack aka. VLsoft
-        if (isGameObject() && static_cast<GameObject*>(this)->GetGameObjectProperties()->type == GAMEOBJECT_TYPE_MO_TRANSPORT)
-            updateMap = true;
-
-        //if (m_position.x != newX || m_position.y != newY)
-        //updateMap = true;
-        if (m_lastMapUpdatePosition.Distance2DSq({ newX, newY }) > 4.0f) /* 2.0f */
-            updateMap = true;
-
-        m_position.ChangeCoords({ newX, newY, newZ, newOrientation });
-
-#if VERSION_STRING < Cata
-        if (!allowPorting && newZ < -500)
-        {
-            m_position.z = 500;
-            sLogger.failure("setPosition: fell through map; height ported");
-
-            result = false;
-        }
-#endif
-
-        if (IsInWorld() && updateMap)
-        {
-            m_lastMapUpdatePosition.ChangeCoords({ newX, newY, newZ, newOrientation });
-            m_WorldMap->changeObjectLocation(this);
-
-            if (isPlayer() && dynamic_cast<Player*>(this)->getGroup() && dynamic_cast<Player*>(this)->getLastGroupPosition().Distance2DSq(m_position) > 25.0f)       // distance of 5.0
-            {
-                dynamic_cast<Player*>(this)->addGroupUpdateFlag(GROUP_UPDATE_FLAG_POSITION);
-            }
-        }
-
-#ifdef FT_VEHICLES
-        if (isCreatureOrPlayer())
-        {
-            if (ToUnit()->getVehicleKit() != nullptr)
-            {
-                ToUnit()->getVehicleKit()->relocatePassengers();
-            }
-        }
-#endif
-
-        updatePositionData();
-
-        return result;
+        sLogger.failure("Object::SetPosition one of the position values is NaN, returning false!");
+        return false;
     }
 
-    sLogger.failure("Object::SetPosition one of the position values in NaN, returning false!");
-    return false;
+    bool updateMap = false;
+    bool result = true;
+
+    // It's a good idea to push through EVERY transport position change, no matter how small they are. By: VLack aka. VLsoft
+    if (auto* gameObject = ToGameObject(); gameObject != nullptr && gameObject->GetGameObjectProperties()->type == GAMEOBJECT_TYPE_MO_TRANSPORT)
+        updateMap = true;
+
+    Unit* const unit = ToUnit();
+    const LocationVector newPos{newX, newY, newZ, newOrientation};
+    const bool unitTransformChanged = unit != nullptr && !m_position.isSameTransform(newPos);
+
+    // Units are the source of combat/stealth awareness events. Keep their
+    // SpatialIndex position current for every accepted relocation so crossing
+    // an aggro/LOS boundary cannot be hidden behind the legacy 2-yard throttle.
+    // VisibilitySystem::onObjectMoved() performs its own interest throttling,
+    // so this does not imply a full visibility sweep per movement packet.
+    if (unitTransformChanged || m_lastMapUpdatePosition.distance2DSq({newX, newY}) > 4.0f) /* 2.0f */
+        updateMap = true;
+
+    // A possessed creature/pet is itself the active world viewpoint. Keep the
+    // explicit condition for clarity even though unit relocations are now
+    // already unthrottled above.
+    if (unit != nullptr && unit->m_playerControler)
+        updateMap = true;
+
+    m_position.changeCoords({newX, newY, newZ, newOrientation});
+
+    // Pre-Cataclysm maps had no playable terrain below Z = -500 (unlike Vashj'ir/Deepholm in 4.x+)
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && !allowPorting && newZ < -500.0f)
+    {
+        m_position.z = 500.0f;
+        sLogger.failure("setPosition: fell through map; height ported");
+        result = false;
+    }
+
+    if (IsInWorld() && updateMap)
+    {
+        m_lastMapUpdatePosition.changeCoords({newX, newY, newZ, newOrientation});
+        m_WorldMap->onObjectMoved(this);
+
+        if (auto* player = ToPlayer(); player != nullptr && player->getGroup() &&
+            player->getLastGroupPosition().distance2DSq(m_position) > 25.0f) // distance of 5.0
+        {
+            player->addGroupUpdateFlag(GROUP_UPDATE_FLAG_POSITION);
+        }
+    }
+
+    if (unit != nullptr && unit->getVehicleKit() != nullptr)
+        unit->getVehicleKit()->relocatePassengers();
+
+    updatePositionData();
+
+    return result;
 }
 
 void Object::updatePositionData()
@@ -3983,110 +4340,90 @@ void Object::setCreateBits(UpdateMask* updateMask, Player* /*target*/) const
             updateMask->SetBit(i);
 }
 
-void Object::AddToWorld()
+void Object::onAttachToWorld()
 {
-    WorldMap* mapMgr = nullptr;
-
-    const auto mapInfo = sMySQLStore.getWorldMapInfo(GetMapId());
-    if (mapInfo == nullptr || GetMapId() >= MAX_NUM_MAPS)
-        return;
-
-    mapMgr = sMapMgr.findWorldMap(GetMapId(), GetInstanceID());
-
-    if (mapMgr == nullptr)
+    if (m_WorldMap && m_WorldMap->getScript())
     {
-        sLogger.failure("AddToWorld() failed for Object with GUID {} MapId {} InstanceId {}", std::to_string(getGuid()), GetMapId(), GetInstanceID());
-        return;
+        m_WorldMap->getScript()->addObject(this);
     }
-
-    m_WorldMap = mapMgr;
-    m_inQueue = true;
-
-    // correct incorrect instance id's
-    m_instanceId = m_WorldMap->getInstanceId();
-    m_mapId = m_WorldMap->getBaseMap()->getMapId();
-    mapMgr->AddObject(this);
-}
-
-void Object::AddToWorld(WorldMap* pMapMgr)
-{
-    if (!pMapMgr || (pMapMgr->getBaseMap()->getMapInfo()->playerlimit && this->isPlayer() && pMapMgr->getPlayerCount() >= pMapMgr->getBaseMap()->getMapInfo()->playerlimit))
-        return; //instance add failed
-
-    m_WorldMap = pMapMgr;
-    m_inQueue = true;
-
-    pMapMgr->AddObject(this);
-
-    // correct incorrect instance id's
-    m_instanceId = pMapMgr->getInstanceId();
-    m_mapId = m_WorldMap->getBaseMap()->getMapId();
-}
-
-//////////////////////////////////////////////////////////////////////////////////////////
-/// Unlike addtoworld it pushes it directly ignoring add pool this can
-/// only be called from the thread of mapmgr!
-//////////////////////////////////////////////////////////////////////////////////////////
-void Object::PushToWorld(WorldMap* mgr)
-{
-    if (mgr == nullptr)
-    {
-        sLogger.failure("Invalid push to world of Object {}", std::to_string(getGuid()));
-        return; // instance add failed
-    }
-
-    m_mapId = mgr->getBaseMap()->getMapId();
-    //there's no need to set the InstanceId before calling PushToWorld() because it's already set here.
-    m_instanceId = mgr->getInstanceId();
-
-    m_WorldMap = mgr;
-    OnPrePushToWorld();
-
-    mgr->PushObject(this);
-
-    // correct incorrect instance id's
-    m_inQueue = false;
 
     updatePositionData();
-
-    event_Relocate();
-
-    // call virtual function to handle stuff.. :P
-    OnPushToWorld();
 }
 
-//////////////////////////////////////////////////////////////////////////////////////////
-/// Remove object from world
-//////////////////////////////////////////////////////////////////////////////////////////
-void Object::RemoveFromWorld(bool free_guid)
+void Object::registerToWorld(WorldMap& map)
 {
-    if (m_WorldMap != nullptr)
+    if (m_WorldMap == &map)
+        return;
+
+    m_WorldMap = &map;
+    m_lifecycleMap = &map;
+    m_instanceId = map.getInstanceId();
+    m_mapId = map.getBaseMap()->getMapId();
+    obj_movement_info.mapId = m_mapId;
+    event_Relocate();
+}
+
+void Object::unregisterFromWorld()
+{
+    m_WorldMap = nullptr;
+    m_instanceId = INSTANCEID_NOT_IN_WORLD;
+    m_mapId = MAPID_NOT_IN_WORLD;
+    event_Relocate();
+}
+
+void Object::PushToWorld(WorldMap* map)
+{
+    if (!map || IsInWorld())
+        return;
+
+    if ((isCreature() || isGameObject()) && map->getSpawnManager().pushToWorld(this))
+        return;
+
+    map->getObjectFactory().attachToWorld(this);
+}
+
+void Object::AddToWorld(WorldMap* map)
+{
+    if (!map || IsInWorld())
+        return;
+
+    if ((isCreature() || isGameObject()) && map->getSpawnManager().addToWorld(this))
+        return;
+
+    map->getObjectFactory().attachToWorld(this);
+}
+
+void Object::RemoveFromWorld(bool freeGuid)
+{
+    if (!IsInWorld())
+        return;
+
+    WorldMap* map = getWorldMap();
+    if ((isCreature() || isGameObject()) && !freeGuid && map->getSpawnManager().removeFromWorld(this))
+        return;
+
+    if (isCreature() || isGameObject())
     {
-        OnPreRemoveFromWorld();
-
-        WorldMap* m = m_WorldMap;
-        m_WorldMap = nullptr;
-
-        m->RemoveObject(this, free_guid);
-
-        OnRemoveFromWorld();
-
-        //shouldnt need to clear, spell destructor will erase
-        //m_pendingSpells.clear();
-
-        m_instanceId = INSTANCEID_NOT_IN_WORLD;
-        m_mapId = MAPID_NOT_IN_WORLD;
-        //m_inQueue is set to true when AddToWorld() is called. AddToWorld() queues the Object to be pushed, but if it's not pushed and RemoveFromWorld()
-        //is called, m_inQueue will still be true even if the Object is no more inworld, nor queued.
-        m_inQueue = false;
-
-        // update our event holder
-        event_Relocate();
+        map->getSpawnManager().despawn(getGuid(), 0);
+        return;
     }
-    else
+
+    if (isPlayer())
     {
-        sLogger.failure("Object::RemoveFromWorld tried to remove object without a valid mapMgr (nullptr)");
+        map->onPlayerLeave(ToPlayer());
+        return;
     }
+
+    map->getObjectFactory().detachFromWorld(this);
+}
+
+void Object::destroy()
+{
+    WorldMap* map = IsInWorld() ? getWorldMap() : getLifecycleMap();
+    if (!map)
+        return;
+
+    map->getSpawnManager().despawn(getGuid(), 0);
 }
 
 float Object::CalcDistance(Object const* Ob) const
@@ -4206,29 +4543,29 @@ float Object::calcAngle(float Position1X, float Position1Y, float Position2X, fl
         if (dy == 0.0)
             angle = 0.0;
         else if (dy > 0.0)
-            angle = M_PI * 0.5 /* / 2 */;
+            angle = AscEmu::Math::Pi * 0.5 /* / 2 */;
         else
-            angle = M_PI * 3.0 * 0.5/* / 2 */;
+            angle = AscEmu::Math::Pi * 3.0 * 0.5/* / 2 */;
     }
     else if (dy == 0.0)
     {
         if (dx > 0.0)
             angle = 0.0;
         else
-            angle = M_PI;
+            angle = AscEmu::Math::Pi;
     }
     else
     {
         if (dx < 0.0)
-            angle = atanf(dy / dx) + M_PI;
+            angle = atanf(dy / dx) + AscEmu::Math::Pi;
         else if (dy < 0.0)
-            angle = atanf(dy / dx) + (2 * M_PI);
+            angle = atanf(dy / dx) + (2 * AscEmu::Math::Pi);
         else
             angle = atanf(dy / dx);
     }
 
     // Convert to degrees
-    angle = angle * float(180 / M_PI);
+    angle = angle * float(180 / AscEmu::Math::Pi);
 
     // Return
     return float(angle);
@@ -4246,23 +4583,23 @@ float Object::calcRadAngle(float Position1X, float Position1Y, float Position2X,
         if (dy == 0.0)
             angle = 0.0;
         else if (dy > 0.0)
-            angle = M_PI * 0.5/*/ 2.0*/;
+            angle = AscEmu::Math::Pi * 0.5/*/ 2.0*/;
         else
-            angle = M_PI * 3.0 * 0.5/*/ 2.0*/;
+            angle = AscEmu::Math::Pi * 3.0 * 0.5/*/ 2.0*/;
     }
     else if (dy == 0.0)
     {
         if (dx > 0.0)
             angle = 0.0;
         else
-            angle = M_PI;
+            angle = AscEmu::Math::Pi;
     }
     else
     {
         if (dx < 0.0)
-            angle = atan(dy / dx) + M_PI;
+            angle = atan(dy / dx) + AscEmu::Math::Pi;
         else if (dy < 0.0)
-            angle = atan(dy / dx) + (2 * M_PI);
+            angle = atan(dy / dx) + (2 * AscEmu::Math::Pi);
         else
             angle = atan(dy / dx);
     }
@@ -4308,19 +4645,19 @@ bool Object::isInFront(Object const* target) const
     double y = target->GetPositionY() - m_position.y;
 
     double angle = atan2(y, x);
-    angle = (angle >= 0.0) ? angle : 2.0 * M_PI + angle;
+    angle = (angle >= 0.0) ? angle : 2.0 * AscEmu::Math::Pi + angle;
     angle -= m_position.o;
 
-    while (angle > M_PI)
-        angle -= 2.0 * M_PI;
+    while (angle > AscEmu::Math::Pi)
+        angle -= 2.0 * AscEmu::Math::Pi;
 
-    while (angle < -M_PI)
-        angle += 2.0 * M_PI;
+    while (angle < -AscEmu::Math::Pi)
+        angle += 2.0 * AscEmu::Math::Pi;
 
-    // replace M_PI in the two lines below to reduce or increase angle
+    // replace AscEmu::Math::Pi in the two lines below to reduce or increase angle
 
-    double left = -1.0 * (M_PI / 2.0);
-    double right = (M_PI / 2.0);
+    double left = -1.0 * (AscEmu::Math::Pi / 2.0);
+    double right = (AscEmu::Math::Pi / 2.0);
 
     return((angle >= left) && (angle <= right));
 }
@@ -4333,7 +4670,7 @@ bool Object::isInBack(Object* target)
     double y = m_position.y - target->GetPositionY();
 
     double angle = atan2(y, x);
-    angle = (angle >= 0.0) ? angle : 2.0 * M_PI + angle;
+    angle = (angle >= 0.0) ? angle : 2.0 * AscEmu::Math::Pi + angle;
 
     // if we are a creature and have a UNIT_FIELD_TARGET then we are always facing them
     if (isCreature() && static_cast<Creature*>(this)->getTargetGuid() != 0)
@@ -4347,16 +4684,16 @@ bool Object::isInBack(Object* target)
     else
         angle -= target->GetOrientation();
 
-    while (angle > M_PI)
-        angle -= 2.0 * M_PI;
+    while (angle > AscEmu::Math::Pi)
+        angle -= 2.0 * AscEmu::Math::Pi;
 
-    while (angle < -M_PI)
-        angle += 2.0 * M_PI;
+    while (angle < -AscEmu::Math::Pi)
+        angle += 2.0 * AscEmu::Math::Pi;
 
     // replace M_H_PI in the two lines below to reduce or increase angle
 
-    double left = -1.0 * (M_H_PI / 2.0);
-    double right = (M_H_PI / 2.0);
+    double left = -1.0 * (AscEmu::Math::HalfPi / 2.0);
+    double right = (AscEmu::Math::HalfPi / 2.0);
 
     return((angle <= left) && (angle >= right));
 }
@@ -4386,7 +4723,8 @@ void Object::SendSpellLog(Object* Caster, Object* Target, uint32_t Ability, uint
     if (Caster == nullptr || Target == nullptr || Ability == 0)
         return;
 
-    Caster->sendMessageToSet(SmsgSpellLogMiss(Ability, Caster->getGuid(), Target->getGuid(), SpellLogType).serialise().get(), true);
+    SmsgSpellLogMiss sendPacket(Ability, Caster->getGuid(), Target->getGuid(), SpellLogType);
+    PacketBroadcast::sendToSet(*Caster, sendPacket, true);
 }
 
 int32_t Object::event_GetInstanceID()
@@ -4396,45 +4734,13 @@ int32_t Object::event_GetInstanceID()
     return m_instanceId;
 }
 
-//////////////////////////////////////////////////////////////////////////////////////////
-/// Object has an active state
-//////////////////////////////////////////////////////////////////////////////////////////
-bool Object::CanActivate()
+void Object::activate()
 {
-    switch (m_objectTypeId)
-    {
-        case TYPEID_UNIT:
-        {
-            if (!isPet())
-                return true;
-        }
-        break;
-
-        case TYPEID_GAMEOBJECT:
-        {
-            return true;
-        }
-        break;
-    }
-
-    return false;
-}
-
-void Object::Activate(WorldMap* mgr)
-{
-    mgr->addObjectToActiveSet(this);
-
-    // Objects are active so set to true.
     Active = true;
 }
 
-void Object::deactivate(WorldMap* mgr)
+void Object::deactivate()
 {
-    if (mgr == nullptr)
-        return;
-
-    mgr->removeObjectFromActiveSet(this);
-
     Active = false;
 }
 
@@ -4451,7 +4757,8 @@ void Object::setZoneId(uint32_t newZone)
 
 void Object::PlaySoundToSet(uint32_t sound_entry)
 {
-    sendMessageToSet(SmsgPlaySound(sound_entry).serialise().get(), true);
+    SmsgPlaySound sendPacket(sound_entry, getGuid());
+    PacketBroadcast::sendToSet(*this, sendPacket, true);
 }
 
 bool Object::IsInBg()
@@ -4462,7 +4769,7 @@ bool Object::IsInBg()
 uint32_t Object::GetTeam() const
 {
 
-    switch (m_factionEntry->ID)
+    switch (m_factionEntry->id)
     {
         // Human
     case 1:
@@ -4518,17 +4825,32 @@ void Object::Phase(uint8_t command, uint32_t newphase)
     }
 }
 
+bool Object::isInSamePhase(Object const* other) const
+{
+    if (other == nullptr)
+        return false;
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop) && m_WorldMap != nullptr && m_WorldMap == other->m_WorldMap)
+    {
+        if (InstanceScript const* script = m_WorldMap->getScript())
+            return script->arePhasesLinked(this, other);
+    }
+
+    return (m_phase & other->m_phase) != 0;
+}
+
 void Object::outPacketToSet(uint16_t Opcode, uint16_t Len, const void* Data, bool /*self*/)
 {
     if (!IsInWorld())
         return;
 
-    // We are on Object level, which means we can't send it to ourselves so we only send to Players inrange
-    std::shared_lock<std::shared_mutex> playerLock(m_inRangePlayerSetMutex);
-    for (const auto& itr : mInRangePlayersSet)
+    thread_local std::vector<Player*> s_recipients;
+    m_WorldMap->collectVisibilityRecipientsForObject(GetNewGUID(), s_recipients);
+
+    for (Player* player : s_recipients)
     {
-        if (itr)
-            itr->outPacket(Opcode, Len, Data);
+        if (player)
+            player->outPacket(Opcode, Len, Data);
     }
 }
 
@@ -4537,12 +4859,13 @@ void Object::sendMessageToSet(WorldPacket* data, bool /*bToSelf*/, bool /*myteam
     if (!IsInWorld())
         return;
 
-    uint32_t myphase = GetPhase();
-    std::shared_lock<std::shared_mutex> playerLock(m_inRangePlayerSetMutex);
-    for (const auto& itr : mInRangePlayersSet)
+    thread_local std::vector<Player*> s_recipients;
+    m_WorldMap->collectVisibilityRecipientsForObject(GetNewGUID(), s_recipients);
+
+    for (Player* player : s_recipients)
     {
-        if (itr && (itr->GetPhase() & myphase) != 0)
-            itr->sendPacket(data);
+        if (player && isInSamePhase(player))
+            player->sendPacket(data);
     }
 }
 
@@ -4551,65 +4874,57 @@ void Object::sendMessageToSet(WorldPacket* data, Player const* skipp)
     if (!IsInWorld())
         return;
 
-    uint32_t myphase = GetPhase();
-    std::shared_lock<std::shared_mutex> playerLock(m_inRangePlayerSetMutex);
-    for (const auto& itr : mInRangePlayersSet)
+    thread_local std::vector<Player*> s_recipients;
+    m_WorldMap->collectVisibilityRecipientsForObject(GetNewGUID(), s_recipients);
+
+    for (Player* player : s_recipients)
     {
-        if (itr && (itr->GetPhase() & myphase) != 0 && itr != skipp)
-            itr->sendPacket(data);
+        if (player && isInSamePhase(player) && player != skipp)
+            player->sendPacket(data);
     }
 }
 
 void Object::SendCreatureChatMessageInRange(Creature* creature, uint32_t textId, Unit* target/* = nullptr*/)
 {
-    uint32_t myphase = GetPhase();
-    std::shared_lock<std::shared_mutex> playerLock(m_inRangePlayerSetMutex);
-    for (const auto& itr : mInRangePlayersSet)
+    if (!IsInWorld())
+        return;
+
+    thread_local std::vector<Player*> s_recipients;
+    m_WorldMap->collectVisibilityRecipientsForObject(GetNewGUID(), s_recipients);
+
+    for (Player* player : s_recipients)
     {
-        Object* object = itr;
-        if (object && (object->GetPhase() & myphase) != 0)
+        if (!player || !player->getSession() || !isInSamePhase(player))
+            continue;
+
+        const uint32_t sessionLanguage = player->getSession()->language;
+
+        std::string message;
+        MySQLStructure::NpcScriptText const* npcScriptText = sMySQLStore.getNpcScriptText(textId);
+        if (npcScriptText == nullptr)
         {
-            if (object->isPlayer())
-            {
-                Player* player = static_cast<Player*>(object);
-                uint32_t sessionLanguage = player->getSession()->language;
-
-                std::string message;
-                MySQLStructure::NpcScriptText const* npcScriptText = sMySQLStore.getNpcScriptText(textId);
-                if (npcScriptText == nullptr)
-                {
-                    sLogger.failure("Invalid textId: {}. This text is send by a script but not in table npc_script_text!", textId);
-                    return;
-                }
-
-                MySQLStructure::LocalesNpcScriptText const* lnpct = (sessionLanguage > 0) ? sMySQLStore.getLocalizedNpcScriptText(textId, sessionLanguage) : nullptr;
-                if (lnpct != nullptr)
-                    message = lnpct->text;
-                else
-                    message = npcScriptText->text;
-
-                if (npcScriptText->emote != 0)
-                    creature->eventAddEmote((EmoteType)npcScriptText->emote, npcScriptText->duration);
-
-                if (npcScriptText->sound != 0)
-                    creature->PlaySoundToSet(npcScriptText->sound);
-
-                const auto data = creature->createChatPacket(npcScriptText->type, npcScriptText->language, message, target, sessionLanguage);
-                player->sendPacket(data.get());
-            }
+            sLogger.failure("Invalid textId: {}. This text is send by a script but not in table npc_script_text!", textId);
+            return;
         }
+
+        MySQLStructure::LocalesNpcScriptText const* lnpct = (sessionLanguage > 0) ? sMySQLStore.getLocalizedNpcScriptText(textId, sessionLanguage) : nullptr;
+        if (lnpct != nullptr)
+            message = lnpct->text;
+        else
+            message = npcScriptText->text;
+
+        if (npcScriptText->emote != 0)
+            creature->eventAddEmote((EmoteType)npcScriptText->emote, npcScriptText->duration);
+
+        if (npcScriptText->sound != 0)
+            creature->PlaySoundToSet(npcScriptText->sound);
+
+        SmsgMessageChat data = creature->createChatPacket(npcScriptText->type, npcScriptText->language, message, target, sessionLanguage);
+        player->getSession()->sendManagedPacket(data);
     }
 }
 
-Object* Object::getWorldMapObject(const uint64_t & guid) const
-{
-    if (!IsInWorld())
-        return nullptr;
-
-    return getWorldMap()->getObject(guid);
-}
-
-Pet* Object::getWorldMapPet(const uint64_t & guid) const
+Object* Object::getWorldMapObject(const uint64_t& guid) const
 {
     if (!IsInWorld())
         return nullptr;
@@ -4617,18 +4932,10 @@ Pet* Object::getWorldMapPet(const uint64_t & guid) const
     WoWGuid wowGuid;
     wowGuid.init(guid);
 
-    return getWorldMap()->getPet(wowGuid.getGuidLowPart());
+    return getWorldMap()->getObject(wowGuid);
 }
 
-Unit* Object::getWorldMapUnit(const uint64_t & guid) const
-{
-    if (!IsInWorld())
-        return nullptr;
-
-    return getWorldMap()->getUnit(guid);
-}
-
-Player* Object::getWorldMapPlayer(const uint64_t & guid) const
+Pet* Object::getWorldMapPet(const uint64_t& guid) const
 {
     if (!IsInWorld())
         return nullptr;
@@ -4636,10 +4943,10 @@ Player* Object::getWorldMapPlayer(const uint64_t & guid) const
     WoWGuid wowGuid;
     wowGuid.init(guid);
 
-    return getWorldMap()->getPlayer(wowGuid.getGuidLowPart());
+    return getWorldMap()->getPet(wowGuid);
 }
 
-Creature* Object::getWorldMapCreature(const uint64_t & guid) const
+Unit* Object::getWorldMapUnit(const uint64_t& guid) const
 {
     if (!IsInWorld())
         return nullptr;
@@ -4647,10 +4954,10 @@ Creature* Object::getWorldMapCreature(const uint64_t & guid) const
     WoWGuid wowGuid;
     wowGuid.init(guid);
 
-    return getWorldMap()->getCreature(wowGuid.getGuidLowPart());
+    return getWorldMap()->getUnit(wowGuid);
 }
 
-GameObject* Object::getWorldMapGameObject(const uint64_t & guid) const
+Player* Object::getWorldMapPlayer(const uint64_t& guid) const
 {
     if (!IsInWorld())
         return nullptr;
@@ -4658,10 +4965,10 @@ GameObject* Object::getWorldMapGameObject(const uint64_t & guid) const
     WoWGuid wowGuid;
     wowGuid.init(guid);
 
-    return getWorldMap()->getGameObject(wowGuid.getGuidLowPart());
+    return getWorldMap()->getPlayer(wowGuid);
 }
 
-DynamicObject* Object::getWorldMapDynamicObject(const uint64_t & guid) const
+Creature* Object::getWorldMapCreature(const uint64_t& guid) const
 {
     if (!IsInWorld())
         return nullptr;
@@ -4669,41 +4976,56 @@ DynamicObject* Object::getWorldMapDynamicObject(const uint64_t & guid) const
     WoWGuid wowGuid;
     wowGuid.init(guid);
 
-    return getWorldMap()->getDynamicObject(wowGuid.getGuidLowPart());
+    return getWorldMap()->getCreature(wowGuid);
 }
 
-MapCell* Object::GetMapCell() const
+GameObject* Object::getWorldMapGameObject(const uint64_t& guid) const
 {
-    if (m_WorldMap)
-        return m_WorldMap->getCell(m_mapCell_x, m_mapCell_y);
-    return nullptr;
+    if (!IsInWorld())
+        return nullptr;
+
+    WoWGuid wowGuid;
+    wowGuid.init(guid);
+
+    return getWorldMap()->getGameObject(wowGuid);
 }
 
-void Object::SetMapCell(MapCell* cell)
+DynamicObject* Object::getWorldMapDynamicObject(const uint64_t& guid) const
 {
-    if (cell == nullptr)
-    {
-        //mapcell coordinates are uint16_t, so using uint32_t(-1) will always make GetMapCell() return NULL.
-        m_mapCell_x = m_mapCell_y = uint32_t(-1);
-    }
-    else
-    {
-        m_mapCell_x = cell->getPositionX();
-        m_mapCell_y = cell->getPositionY();
-    }
+    if (!IsInWorld())
+        return nullptr;
+
+    WoWGuid wowGuid;
+    wowGuid.init(guid);
+
+    return getWorldMap()->getDynamicObject(wowGuid);
 }
 
 void Object::SendAIReaction(uint32_t reaction)
 {
-    sendMessageToSet(SmsgAiReaction(getGuid(), reaction).serialise().get(), false);
+    SmsgAiReaction sendPacket(getGuid(), reaction);
+    PacketBroadcast::sendToSet(*this, sendPacket);
 }
 
 void Object::SendDestroyObject()
 {
-    sendMessageToSet(SmsgDestroyObject(getGuid()).serialise().get(), false);
+    // 6.x+ has no destroy packet, the object leaves the range of every player with the next object update
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+    {
+        for (Object* inRangePlayer : getInRangePlayersSet())
+        {
+            if (auto* const player = dynamic_cast<Player*>(inRangePlayer))
+                player->getUpdateMgr().pushOutOfRangeGuid(m_wowGuid);
+        }
+
+        return;
+    }
+
+    SmsgDestroyObject sendPacket(getGuid());
+    PacketBroadcast::sendToSet(*this, sendPacket);
 }
 
-bool Object::GetPoint(float angle, float rad, float & outx, float & outy, float & outz, bool sloppypath)
+bool Object::GetPoint(float angle, float rad, float& outx, float& outy, float& outz, bool sloppypath)
 {
     if (!IsInWorld())
         return false;
@@ -4726,9 +5048,9 @@ bool Object::GetPoint(float angle, float rad, float & outx, float & outy, float 
         if (!isCreatureOrPlayer() || !sloppypath /*|| !static_cast<Unit*>(this)->getAIInterface()->CanCreatePath(outx, outy, outz)*/)
         {
             //raycast nav mesh to see if this place is valid
-            float start[3] = { GetPositionY(), GetPositionZ() + 0.5f, GetPositionX() };
-            float end[3] = { outy, outz + 0.5f, outx };
-            float extents[3] = { 3, 5, 3 };
+            float start[3] = {GetPositionY(), GetPositionZ() + 0.5f, GetPositionX()};
+            float end[3] = {outy, outz + 0.5f, outx};
+            float extents[3] = {3, 5, 3};
             dtQueryFilter filter;
             filter.setIncludeFlags(NAV_GROUND | NAV_WATER | NAV_MAGMA_SLIME);
 
@@ -4795,7 +5117,6 @@ void Object::getNearPoint2D(Object* searcher, float& x, float& y, float distance
     {
         effectiveReach += searcher->getCombatReach();
 
-#if VERSION_STRING >= WotLK
         if (this != searcher)
         {
             float myHover = 0.0f, searcherHover = 0.0f;
@@ -4808,7 +5129,6 @@ void Object::getNearPoint2D(Object* searcher, float& x, float& y, float distance
             if (hoverDelta != 0.0f)
                 effectiveReach = std::sqrt(std::max(effectiveReach * effectiveReach - hoverDelta * hoverDelta, 0.0f));
         }
-#endif
     }
 
     x = GetPositionX() + (effectiveReach + distance2d) * std::cos(absAngle);
@@ -4835,7 +5155,7 @@ void Object::getNearPoint(Object* searcher, float& x, float& y, float& z, float 
     float first_z = z;
 
     // loop in a circle to look for a point in LoS using small steps
-    for (float angle = float(M_PI) / 8; angle < float(M_PI) * 2; angle += float(M_PI) / 8)
+    for (float angle = AscEmu::Math::PiF / 8; angle < AscEmu::Math::PiF * 2; angle += AscEmu::Math::PiF / 8)
     {
         getNearPoint2D(searcher, x, y, distance2d, absAngle + angle);
         z = GetPositionZ();
@@ -4889,14 +5209,10 @@ void Object::updateGroundPositionZ(float x, float y, float& z)
 {
     float new_z = getMapHeight(LocationVector(x, y, z));
     if (new_z > INVALID_HEIGHT)
-#if VERSION_STRING > TBC
         z = new_z + (ToUnit() ? ToUnit()->getHoverHeight() : 0.0f);
-#else
-        z = new_z;
-#endif
 }
 
-void Object::updateAllowedPositionZ(float x, float y, float &z, float* groundZ)
+void Object::updateAllowedPositionZ(float x, float y, float& z, float* groundZ)
 {
     // TODO: Allow transports to be part of dynamic vmap tree
     if (GetTransport())
@@ -4921,12 +5237,10 @@ void Object::updateAllowedPositionZ(float x, float y, float &z, float* groundZ)
 
             if (max_z > INVALID_HEIGHT)
             {
-#if VERSION_STRING >= WotLK
                 // hovering units cannot go below their hover height
                 float hoverOffset = unit->getHoverHeight();
                 max_z += hoverOffset;
                 ground_z += hoverOffset;
-#endif
 
                 if (z > max_z)
                     z = max_z;
@@ -4940,9 +5254,7 @@ void Object::updateAllowedPositionZ(float x, float y, float &z, float* groundZ)
         else
         {
             float ground_z = getMapHeight(LocationVector(x, y, z));
-#if VERSION_STRING >= WotLK
             ground_z += unit->getHoverHeight();
-#endif
 
             if (z < ground_z)
                 z = ground_z;
@@ -4969,7 +5281,7 @@ LocationVector Object::getFirstCollisionPosition(float dist, float angle)
     return pos;
 }
 
-void Object::movePositionToFirstCollision(LocationVector &pos, float dist, float angle)
+void Object::movePositionToFirstCollision(LocationVector& pos, float dist, float angle)
 {
     angle += GetOrientation();
     float destx, desty, destz;
@@ -5028,7 +5340,7 @@ void Object::movePositionToFirstCollision(LocationVector &pos, float dist, float
     {
         destx -= CONTACT_DISTANCE * std::cos(angle);
         desty -= CONTACT_DISTANCE * std::sin(angle);
-        dist = std::sqrt((pos.x - destx)*(pos.x - destx) + (pos.y - desty) * (pos.y - desty));
+        dist = std::sqrt((pos.x - destx) * (pos.x - destx) + (pos.y - desty) * (pos.y - desty));
     }
 
     float groundZ = VMAP_INVALID_HEIGHT_VALUE;
@@ -5053,9 +5365,7 @@ void Object::movePositionToFirstCollision(LocationVector &pos, float dist, float
             if (gridHeight > INVALID_HEIGHT)
             {
                 pos.z = gridHeight;
-#if VERSION_STRING >= WotLK
                 pos.z += unit->getHoverHeight();
-#endif
             }
         }
     }
@@ -5134,37 +5444,21 @@ Creature* Object::summonCreature(uint32_t entry, LocationVector position, Creatu
     return nullptr;
 }
 
-GameObject* Object::summonGameObject(uint32_t entryID, LocationVector pos, QuaternionData const& rot, uint32_t spawnTime, GOSummonType summonType)
+GameObject* Object::summonGameObject(uint32_t entry, LocationVector position, QuaternionData const& rot, uint32_t durationMs, GameObjectSummonType summonType)
 {
-    auto gameobject_info = sMySQLStore.getGameObjectProperties(entryID);
-    if (gameobject_info == nullptr)
+    if (WorldMap* map = getWorldMap())
     {
-        sLogger.debug("Error looking up entry in CreateAndSpawnGameObject");
-        return nullptr;
+        if (GameObject* summon = map->summonGameObject(entry, position, rot, durationMs, this))
+        {
+            if (isPlayer() || (isCreature() && summonType == GO_SUMMON_TIMED_OR_CORPSE_DESPAWN)) //not sure how to handle this
+                ToUnit()->addGameObject(summon);
+
+            return summon;
+        }
     }
 
-    sLogger.debug("CreateAndSpawnGameObject: By Entry '{}'", entryID);
-
-    WorldMap* map = getWorldMap();
-    if (!map)
-        return nullptr;
-
-    GameObject* go = map->createGameObject(entryID);
-    if (!go->create(entryID, map, GetPhase(), pos, rot, GO_STATE_CLOSED, sObjectMgr.generateGameObjectSpawnId()))
-    {
-        delete go;
-        return nullptr;
-    }
-
-    go->setRespawnTime(spawnTime);
-    if (isPlayer() || (isCreature() && summonType == GO_SUMMON_TIMED_OR_CORPSE_DESPAWN)) //not sure how to handle this
-        ToUnit()->addGameObject(go);
-    else
-        go->setSpawnedByDefault(false);
-
-    map->PushObject(go);
-    return go;
+    return nullptr;
 }
 
-bool Object::GetRandomPoint(float rad, float & outx, float & outy, float & outz) { return GetPoint(Util::getRandomFloat(float(M_PI * 2)), rad, outx, outy, outz); }
-bool Object::GetRandomPoint(float rad, LocationVector & out) { return GetRandomPoint(rad, out.x, out.y, out.z); }
+bool Object::GetRandomPoint(float rad, float& outx, float& outy, float& outz) { return GetPoint(Util::getRandomFloat(float(M_PI * 2)), rad, outx, outy, outz); }
+bool Object::GetRandomPoint(float rad, LocationVector& out) { return GetRandomPoint(rad, out.x, out.y, out.z); }

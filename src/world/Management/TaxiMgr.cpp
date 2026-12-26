@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -25,163 +25,145 @@ TaxiMask sHordeTaxiNodesMask;
 TaxiMask sAllianceTaxiNodesMask;
 TaxiMask sDeathKnightTaxiNodesMask;
 
-static uint8_t getFieldForTaxiNode(uint32_t nodeId)
+static uint32_t getFieldForTaxiNode(uint32_t nodeId)
 {
-#if VERSION_STRING < Cata
-    return static_cast<uint8_t>((nodeId - 1) / 32);
-#else
-    return static_cast<uint8_t>((nodeId - 1) / 8);
-#endif
+    return (nodeId - 1) / 8;
 }
 
 static uint8_t getSubmaskForTaxiNode(uint32_t nodeId)
 {
-#if VERSION_STRING < Cata
-    return 1 << ((nodeId - 1) % 32);
-#else
-    return 1 << ((nodeId - 1) % 8);
-#endif
+    return static_cast<uint8_t>(1 << ((nodeId - 1) % 8));
+}
+
+// node 0 and nodes above the mask array have no bit
+static bool isTaxiNodeInMask(uint32_t nodeId)
+{
+    return nodeId != 0 && (nodeId - 1) / 8 < MAX_TAXI_MASK_SIZE;
 }
 
 TaxiPath::TaxiPath()
-{ 
+{
     m_taximask.fill(0);
 }
 
 void TaxiPath::initTaxiNodesForLevel(uint32_t race, uint32_t chrClass, uint8_t level)
 {
-#if VERSION_STRING >= WotLK
-    // class specific initial known nodes
-    switch (chrClass)
+    // Class specific initial known nodes (WotLK+)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && chrClass == DEATHKNIGHT)
     {
-        case DEATHKNIGHT:
-        {
-            for (uint8_t i = 0; i < DBC_TAXI_MASK_SIZE; ++i)
-                m_taximask[i] |= sOldContinentsNodesMask[i];
-            break;
-        }
-    }
-#endif
-    
-    const auto team = getSideByRace(race);
-
-#if VERSION_STRING < Cata
-    // Add race specific initial nodes
-    switch (race)
-    {
-        case RACE_HUMAN:
-            // Stormwind
-            setTaximaskNode(2);
-            break;
-        case RACE_ORC:
-            // Orgrimmar
-            setTaximaskNode(23);
-            break;
-        case RACE_DWARF:
-            // Ironforge
-            setTaximaskNode(6);
-            break;
-        case RACE_NIGHTELF:
-            // Auberdine
-            setTaximaskNode(26);
-            // Rut'theran Village
-            setTaximaskNode(27);
-            break;
-        case RACE_UNDEAD:
-            // Undercity
-            setTaximaskNode(11);
-            break;
-        case RACE_TAUREN:
-            // Thunder Bluff
-            setTaximaskNode(22);
-            break;
-        case RACE_GNOME:
-            // Ironforge
-            setTaximaskNode(6);
-            break;
-        case RACE_TROLL:
-            // Orgrimmar
-            setTaximaskNode(23);
-            break;
-#if VERSION_STRING >= TBC
-        case RACE_BLOODELF:
-            // Silvermoon City
-            setTaximaskNode(82);
-            break;
-        case RACE_DRAENEI:
-            // Exodar
-            setTaximaskNode(94);
-            break;
-#endif
-#if VERSION_STRING >= Cata
-        case RACE_GOBLIN:
-            setTaximaskNode(23);
-            break;
-        case RACE_WORGEN:
-            setTaximaskNode(2);
-            break;
-#endif
-#if VERSION_STRING >= Mop   
-        case RACE_PANDAREN_ALLIANCE:
-            setTaximaskNode(2);
-            break;
-        case RACE_PANDAREN_HORDE:
-            setTaximaskNode(23);
-            break;
-#endif
-        default:
-            break;
+        for (uint32_t i = 0; i < getTaxiMaskSize(); ++i)
+            m_taximask[i] |= sOldContinentsNodesMask[i];
     }
 
-#if VERSION_STRING >= TBC
-    // Isle of Queldanas
-    if (level >= 68)
-        setTaximaskNode(213);
-#endif
-#else
-    // Patch 4.2: players will now unlock all taxi nodes within the recommended level range of the player
-    for (uint32_t i = 0; i < sTaxiNodesStore.getNumRows(); ++i)
+    const auto team = getSideByRace(static_cast<uint8_t>(race));
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        if (const auto itr = sTaxiNodesStore.lookupEntry(i))
+        // Patch 4.2+: Players will now unlock all taxi nodes within the recommended level range of the player
+        for (auto const& [nodeId, node] : sTaxiNodesStore)
         {
             // Skip scripted and debug nodes
-            if (itr->flags == TAXI_NODE_FLAG_SCRIPT)
+            if (node.flags == TAXI_NODE_FLAG_SCRIPT)
                 continue;
 
-            // Skip nodes that are restricted the player's opposite faction
-            if ((!(itr->flags & TAXI_NODE_FLAG_ALLIANCE_RESTRICTED) && team == TEAM_ALLIANCE)
-                || (!(itr->flags & TAXI_NODE_FLAG_HORDE_RESTRICTED) && team == TEAM_HORDE))
+            // Skip nodes that are restricted to the player's opposite faction
+            if ((!(node.flags & TAXI_NODE_FLAG_ALLIANCE_RESTRICTED) && team == TEAM_ALLIANCE)
+                || (!(node.flags & TAXI_NODE_FLAG_HORDE_RESTRICTED) && team == TEAM_HORDE))
                 continue;
 
-            if (sTaxiMgr.isTaxiNodeUnlockedFor(itr->id, level))
-                setTaximaskNode(itr->id);
+            if (sTaxiMgr.isTaxiNodeUnlockedFor(nodeId, level))
+                setTaximaskNode(nodeId);
         }
     }
-#endif
+    else
+    {
+        // Pre-Cata: Add race specific initial nodes
+        switch (race)
+        {
+            case RACE_HUMAN:
+                // Stormwind
+                setTaximaskNode(2);
+                break;
+            case RACE_ORC:
+                // Orgrimmar
+                setTaximaskNode(23);
+                break;
+            case RACE_DWARF:
+                // Ironforge
+                setTaximaskNode(6);
+                break;
+            case RACE_NIGHTELF:
+                // Auberdine
+                setTaximaskNode(26);
+                // Rut'theran Village
+                setTaximaskNode(27);
+                break;
+            case RACE_UNDEAD:
+                // Undercity
+                setTaximaskNode(11);
+                break;
+            case RACE_TAUREN:
+                // Thunder Bluff
+                setTaximaskNode(22);
+                break;
+            case RACE_GNOME:
+                // Ironforge
+                setTaximaskNode(6);
+                break;
+            case RACE_TROLL:
+                // Orgrimmar
+                setTaximaskNode(23);
+                break;
+            case RACE_BLOODELF:
+                // Silvermoon City
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+                    setTaximaskNode(82);
+                break;
+            case RACE_DRAENEI:
+                // Exodar
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+                    setTaximaskNode(94);
+                break;
+            default:
+                break;
+        }
+
+        // Isle of Quel'Danas (TBC+)
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) && level >= 68)
+            setTaximaskNode(213);
+    }
 
     // New continent starting masks (It will be accessible only at new map)
     switch (team)
     {
         case TEAM_ALLIANCE:
-#if VERSION_STRING >= TBC
-            // Honor Hold
-            setTaximaskNode(100);
-#if VERSION_STRING >= Cata
-            // Valiance Keep
-            setTaximaskNode(245);
-#endif
-#endif
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+            {
+                // Honor Hold
+                setTaximaskNode(100);
+
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                {
+                    // Valiance Keep
+                    setTaximaskNode(245);
+                }
+            }
             break;
+
         case TEAM_HORDE:
-#if VERSION_STRING >= TBC
-            // Thrallmar
-            setTaximaskNode(99);
-#if VERSION_STRING >= Cata
-            // Warsong Hold
-            setTaximaskNode(257);
-#endif
-#endif
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+            {
+                // Thrallmar
+                setTaximaskNode(99);
+
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+                {
+                    // Warsong Hold
+                    setTaximaskNode(257);
+                }
+            }
             break;
+
         default:
             break;
     }
@@ -191,8 +173,9 @@ void TaxiPath::loadTaxiMask(std::string const& data)
 {
     const auto tokens = AscEmu::Util::Strings::split(data, " ");
     auto iter = tokens.cbegin();
-    uint8_t index = 0;
-    for (; index < DBC_TAXI_MASK_SIZE && iter != tokens.cend(); ++iter, ++index)
+    uint32_t index = 0;
+    const size_t currentMaskSize = getTaxiMaskSize();
+    for (; index < currentMaskSize && iter != tokens.cend(); ++iter, ++index)
     {
         if (const uint32_t mask = std::stoul((*iter).c_str()))
         {
@@ -208,6 +191,9 @@ void TaxiPath::loadTaxiMask(std::string const& data)
 
 bool TaxiPath::isTaximaskNodeKnown(uint32_t nodeidx) const
 {
+    if (!isTaxiNodeInMask(nodeidx))
+        return false;
+
     const auto field = getFieldForTaxiNode(nodeidx);
     const auto submask = getSubmaskForTaxiNode(nodeidx);
     return (m_taximask[field] & submask) == submask;
@@ -215,6 +201,9 @@ bool TaxiPath::isTaximaskNodeKnown(uint32_t nodeidx) const
 
 bool TaxiPath::setTaximaskNode(uint32_t nodeidx)
 {
+    if (!isTaxiNodeInMask(nodeidx))
+        return false;
+
     const auto field = getFieldForTaxiNode(nodeidx);
     const auto submask = getSubmaskForTaxiNode(nodeidx);
     if ((m_taximask[field] & submask) != submask)
@@ -228,7 +217,7 @@ bool TaxiPath::setTaximaskNode(uint32_t nodeidx)
 std::string TaxiPath::saveTaximaskNodeToString() const
 {
     std::ostringstream ss;
-    for (uint8_t i = 0; i < DBC_TAXI_MASK_SIZE; ++i)
+    for (uint32_t i = 0; i < getTaxiMaskSize(); ++i)
         ss << uint32_t(m_taximask[i]) << " ";
     return ss.str();
 }
@@ -316,33 +305,29 @@ uint32_t TaxiMgr::getNearestTaxiNode(LocationVector const& pos, uint32_t mapid, 
     float dist = 10000;
     uint32_t id = 0;
 
-    for (uint32_t i = 1; i < sTaxiNodesStore.getNumRows(); ++i)
+    for (auto const& [nodeId, node] : sTaxiNodesStore)
     {
-        const auto node = sTaxiNodesStore.lookupEntry(i);
-        if (node == nullptr || node->mapid != mapid || (!node->mountCreatureID[team == TEAM_ALLIANCE ? 1 : 0] && node->mountCreatureID[0] != 32981)) // dk flight
+        if (!isTaxiNodeInMask(nodeId))
             continue;
 
-        const auto field = getFieldForTaxiNode(i);
-        const auto submask = getSubmaskForTaxiNode(i);
+        if (node.mapId != mapid || (!node.mountCreatureId[team == TEAM_ALLIANCE ? 1 : 0] && node.mountCreatureId[0] != 32981)) // dk flight
+            continue;
+
+        const auto field = getFieldForTaxiNode(nodeId);
+        const auto submask = getSubmaskForTaxiNode(nodeId);
 
         // skip not taxi network nodes
         if ((sTaxiNodesMask[field] & submask) == 0)
             continue;
 
-        float dist2 = (node->x - pos.x) * (node->x - pos.x) + (node->y - pos.y) * (node->y - pos.y) + (node->z - pos.z) * (node->z - pos.z);
-        if (found)
-        {
-            if (dist2 < dist)
-            {
-                dist = dist2;
-                id = i;
-            }
-        }
-        else
+        float dist2 = (node.x - pos.x) * (node.x - pos.x) + (node.y - pos.y) * (node.y - pos.y) + (node.z - pos.z) * (node.z - pos.z);
+
+        // the rows have no order: the lowest id wins at the same distance
+        if (!found || dist2 < dist || (dist2 == dist && nodeId < id))
         {
             found = true;
             dist = dist2;
-            id = i;
+            id = nodeId;
         }
     }
 
@@ -382,16 +367,16 @@ uint32_t TaxiMgr::getTaxiMountDisplayId(uint32_t id, uint32_t team, bool allowed
     {
         uint32_t mount_entry = 0;
         if (team == TEAM_ALLIANCE)
-            mount_entry = node->mountCreatureID[1];
+            mount_entry = node->mountCreatureId[1];
         else
-            mount_entry = node->mountCreatureID[0];
+            mount_entry = node->mountCreatureId[0];
 
         // Fix for Alliance not being able to use Acherus taxi
         // only one mount type for both sides
         if (mount_entry == 0 && allowed_alt_team)
         {
             // Simply reverse the selection. At least one team in theory should have a valid mount ID to choose.
-            mount_entry = team == TEAM_ALLIANCE ? node->mountCreatureID[0] : node->mountCreatureID[1];
+            mount_entry = team == TEAM_ALLIANCE ? node->mountCreatureId[0] : node->mountCreatureId[1];
         }
 
         if (const auto mount_info = sMySQLStore.getCreatureProperties(mount_entry))
@@ -413,7 +398,7 @@ void TaxiMgr::loadTaxiNodeLevelData()
     auto oldMSTime = Util::TimeNow();
 
     //                                               0            1
-    auto result = WorldDatabase.Query("SELECT TaxiNodeId, `Level` FROM taxi_level_data ORDER BY TaxiNodeId ASC");
+    auto result = WorldDatabase.query("SELECT TaxiNodeId, `Level` FROM taxi_level_data ORDER BY TaxiNodeId ASC");
 
     if (!result)
     {
@@ -424,7 +409,7 @@ void TaxiMgr::loadTaxiNodeLevelData()
     uint32_t count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         uint32_t taxiNodeId = fields[0].asUint16();
         uint8_t level = fields[1].asUint8();
@@ -439,7 +424,7 @@ void TaxiMgr::loadTaxiNodeLevelData()
         _taxiNodeLevelDataStore.emplace(taxiNodeId, level);
 
         ++count;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("TaxiMgr:: Loaded {} taxi node level definitions in {} ms", count, Util::GetTimeDifferenceToNow(oldMSTime));
 }
@@ -455,49 +440,51 @@ bool TaxiMgr::isTaxiNodeUnlockedFor(uint32_t taxiNodeId, uint8_t level) const
 
 void TaxiMgr::initialize()
 {
-#if VERSION_STRING > WotLK
-    loadTaxiNodeLevelData();
-#endif
+    if (WoW::isServerContentAtLeast(WoW::Expansion::_Cata))
+        loadTaxiNodeLevelData();
 
     // Initialize global taxinodes mask
     // include existed nodes that have at least single not spell base (scripted) path
     std::set<uint32_t> spellPaths;
 
-#if VERSION_STRING > WotLK
-    for (uint32_t i = 0; i < sSpellEffectStore.getNumRows(); ++i)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        if (const auto sInfo = sSpellEffectStore.lookupEntry(i))
+        for (uint32_t i = 0; i < sSpellEffectStore.getNumRows(); ++i)
         {
-            if (sInfo->Effect == SPELL_EFFECT_START_TAXI)
-                spellPaths.insert(sInfo->EffectMiscValue);
-        }
-    }
-#else
-    for (uint32_t i = 0; i < sSpellStore.getNumRows(); ++i)
-    {
-        if (const auto sInfo = sSpellStore.lookupEntry(i))
-        {
-            for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
+            if (const auto sInfo = sSpellEffectStore.lookupEntry(i))
             {
-                if (sInfo->Effect[j] == SPELL_EFFECT_START_TAXI)
-                    spellPaths.insert(sInfo->EffectMiscValue[j]);
+                if (sInfo->Effect == SPELL_EFFECT_START_TAXI)
+                    spellPaths.insert(sInfo->EffectMiscValue);
             }
         }
     }
-#endif
+    else
+    {
+        for (auto const& sInfo : sSpellStore | std::views::values)
+        {
+            for (size_t j = 0; j < sInfo.effect.size(); ++j)
+            {
+                if (sInfo.effect[j] == SPELL_EFFECT_START_TAXI)
+                    spellPaths.insert(sInfo.effectMiscValue[j]);
+            }
+        }
+    }
 
     sTaxiNodesMask.fill(0);
     sOldContinentsNodesMask.fill(0);
     sHordeTaxiNodesMask.fill(0);
     sAllianceTaxiNodesMask.fill(0);
     sDeathKnightTaxiNodesMask.fill(0);
-    for (uint32_t i = 1; i < sTaxiNodesStore.getNumRows(); ++i)
+    m_highestTaxiNodeId = 0;
+    for (auto& [nodeId, node] : sTaxiNodesStore)
     {
-        const auto node = sTaxiNodesStore.lookupEntry(i);
-        if (node == nullptr)
+        if (nodeId > m_highestTaxiNodeId)
+            m_highestTaxiNodeId = nodeId;
+
+        if (!isTaxiNodeInMask(nodeId))
             continue;
 
-        const auto src_i = std::as_const(sTaxiPathSetBySource).find(i);
+        const auto src_i = std::as_const(sTaxiPathSetBySource).find(nodeId);
         if (src_i != sTaxiPathSetBySource.cend() && !src_i->second.empty())
         {
             bool ok = false;
@@ -516,23 +503,23 @@ void TaxiMgr::initialize()
         }
 
         // valid taxi network node
-        const auto field = getFieldForTaxiNode(i);
-        const auto submask = getSubmaskForTaxiNode(i);
+        const auto field = getFieldForTaxiNode(nodeId);
+        const auto submask = getSubmaskForTaxiNode(nodeId);
 
         sTaxiNodesMask[field] |= submask;
-        if (node->mountCreatureID[0] && node->mountCreatureID[0] != 32981)
+        if (node.mountCreatureId[0] && node.mountCreatureId[0] != 32981)
             sHordeTaxiNodesMask[field] |= submask;
-        if (node->mountCreatureID[1] && node->mountCreatureID[1] != 32981)
+        if (node.mountCreatureId[1] && node.mountCreatureId[1] != 32981)
             sAllianceTaxiNodesMask[field] |= submask;
-        if (node->mountCreatureID[0] == 32981 || node->mountCreatureID[1] == 32981)
+        if (node.mountCreatureId[0] == 32981 || node.mountCreatureId[1] == 32981)
             sDeathKnightTaxiNodesMask[field] |= submask;
 
         // old continent node (+ nodes virtually at old continents, check explicitly to avoid loading map files for zone info)
-        if (node->mapid < 2 || i == 82 || i == 83 || i == 93 || i == 94)
+        if (node.mapId < 2 || nodeId == 82 || nodeId == 83 || nodeId == 93 || nodeId == 94)
             sOldContinentsNodesMask[field] |= submask;
 
         // fix DK node at Ebon Hold and Shadow Vault flight master
-        if (i == 315 || i == 333)
-            ((WDB::Structures::TaxiNodesEntry*)node)->mountCreatureID[1] = 32981;
+        if (nodeId == 315 || nodeId == 333)
+            node.mountCreatureId[1] = 32981;
     }
 }

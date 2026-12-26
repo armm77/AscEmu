@@ -1,13 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "GuildEmblemInfo.hpp"
 
 #include "Server/DatabaseDefinition.hpp"
-#include "Database/Database.h"
-#include "WorldPacket.h"
+#include "Database/Database.hpp"
+#include "Network/WorldPacket.hpp"
 
 
 EmblemInfo::EmblemInfo() : mStyle(0), mColor(0), mBorderStyle(0), mBorderColor(0), mBackgroundColor(0)
@@ -25,7 +25,7 @@ void EmblemInfo::loadEmblemInfoFromDB(Field* fields)
 
 void EmblemInfo::saveEmblemInfoToDB(uint32_t guildId) const
 {
-    CharacterDatabase.Execute("UPDATE guilds SET emblemStyle = %u, emblemColor = %u, borderStyle = %u, borderColor = %u, backgroundColor = %u WHERE guildId = %u",
+    CharacterDatabase.execute("UPDATE guilds SET emblemStyle = %u, emblemColor = %u, borderStyle = %u, borderColor = %u, backgroundColor = %u WHERE guildId = %u",
         mStyle, mColor, mBorderStyle, mBorderColor, mBackgroundColor, guildId);
 }
 

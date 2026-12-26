@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -18,9 +18,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Utilities/Strings.hpp"
 #include "Management/ItemInterface.h"
 
-#if VERSION_STRING < Cata
 #include "Server/World.h"
-#endif
 
 //.lookup achievement
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -34,7 +32,12 @@ This file is released under the MIT license. See README-MIT for more information
 //////////////////////////////////////////////////////////////////////////////////////////
 bool ChatCommandHandler::HandleLookupAchievementCommand([[maybe_unused]]const char* args, [[maybe_unused]]WorldSession* m_session)
 {
-#if VERSION_STRING > TBC
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        redSystemMessage(m_session, "Achievements are not available in this expansion.");
+        return true;
+    }
+
     if (!*args)
         return false;
 
@@ -88,18 +91,20 @@ bool ChatCommandHandler::HandleLookupAchievementCommand([[maybe_unused]]const ch
     AscEmu::Util::Strings::toLowerCase(x);
     greenSystemMessage(m_session, "Starting search of achievement `{}`...", x);
     auto startTime = Util::TimeNow();
-    uint32_t i, j, numFound = 0;
+    uint32_t numFound = 0;
     std::string y, recout;
     char playerGUID[17];
     snprintf(playerGUID, 17, "%llu", m_session->GetPlayer()->getGuid());
     if (lookupname || lookupdesc || lookupreward)
     {
         std::set<uint32_t> foundList;
-        j = sAchievementStore.getNumRows();
         bool foundmatch;
-        for (i = 0; i < j && numFound < 25; ++i)
+        for (auto const& [achievementId, achievementEntry] : sAchievementStore)
         {
-            auto achievement = sAchievementStore.lookupEntry(i);
+            if (numFound >= 25)
+                break;
+
+            auto const* achievement = &achievementEntry;
             if (achievement)
             {
                 if (foundList.find(achievement->ID) != foundList.end())
@@ -110,31 +115,19 @@ bool ChatCommandHandler::HandleLookupAchievementCommand([[maybe_unused]]const ch
                 foundmatch = false;
                 if (lookupname)
                 {
-#if VERSION_STRING < Cata
-                    y = std::string(achievement->name[sWorld.getDbcLocaleLanguageId()]);
-#else
-                    y = std::string(achievement->name[0]);
-#endif
+                    y = std::string(achievement->name);
                     AscEmu::Util::Strings::toLowerCase(y);
                     foundmatch = AscEmu::Util::Strings::contains(x, y);
                 }
                 if (!foundmatch && lookupdesc)
                 {
-#if VERSION_STRING < Cata
-                    y = std::string(achievement->description[sWorld.getDbcLocaleLanguageId()]);
-#else
-                    y = std::string(achievement->description[0]);
-#endif
+                    y = std::string(achievement->description);
                     AscEmu::Util::Strings::toLowerCase(y);
                     foundmatch = AscEmu::Util::Strings::contains(x, y);
                 }
                 if (!foundmatch && lookupreward)
                 {
-#if VERSION_STRING < Cata
-                    y = std::string(achievement->rewardName[sWorld.getDbcLocaleLanguageId()]);
-#else
-                    y = std::string(achievement->rewardName[0]);
-#endif
+                    y = std::string(achievement->rewardName);
                     AscEmu::Util::Strings::toLowerCase(y);
                     foundmatch = AscEmu::Util::Strings::contains(x, y);
                 }
@@ -167,11 +160,7 @@ bool ChatCommandHandler::HandleLookupAchievementCommand([[maybe_unused]]const ch
                     // achievement is not completed
                     recout += ":0:0:0:-1:0:0:0:0|h[";
                 }
-#if VERSION_STRING < Cata
-                recout += achievement->name[sWorld.getDbcLocaleLanguageId()];
-#else
-                recout += achievement->name[0];
-#endif
+                recout += achievement->name;
                 if (!lookupreward)
                 {
                     recout += "]|h|r";
@@ -179,11 +168,7 @@ bool ChatCommandHandler::HandleLookupAchievementCommand([[maybe_unused]]const ch
                 else
                 {
                     recout += "]|h |cffffffff";
-#if VERSION_STRING < Cata
-                    recout += achievement->rewardName[sWorld.getDbcLocaleLanguageId()];
-#else
-                    recout += achievement->rewardName[0];
-#endif
+                    recout += achievement->rewardName;
                     recout += "|r";
                 }
                 strm.str("");
@@ -199,42 +184,34 @@ bool ChatCommandHandler::HandleLookupAchievementCommand([[maybe_unused]]const ch
     if (lookupcriteria && numFound < 25)
     {
         std::set<uint32_t> foundList;
-        j = sAchievementCriteriaStore.getNumRows();
-        for (i = 0; i < j && numFound < 25; ++i)
+        for (auto const& [criteriaId, criteriaRow] : sAchievementCriteriaStore)
         {
-            auto criteria = sAchievementCriteriaStore.lookupEntry(i);
-            if (criteria)
+            if (numFound >= 25)
+                break;
+
+            if (auto const* criteriaEntry = &criteriaRow)
             {
-                if (foundList.find(criteria->ID) != foundList.end())
+                if (foundList.find(criteriaEntry->ID) != foundList.end())
                 {
                     // already listed this achievement (some achievements have multiple entries in dbc)
                     continue;
                 }
-#if VERSION_STRING < Cata
-                y = std::string(criteria->name[sWorld.getDbcLocaleLanguageId()]);
-#else
-                y = std::string(criteria->name[0]);
-#endif
+                y = std::string(criteriaEntry->name);
                 AscEmu::Util::Strings::toLowerCase(y);
                 if (AscEmu::Util::Strings::contains(x, y) == false)
                 {
                     continue;
                 }
 
-                foundList.insert(criteria->ID);
+                foundList.insert(criteriaEntry->ID);
                 std::stringstream strm;
-                strm << criteria->ID;
+                strm << criteriaEntry->ID;
                 recout = "|cffffffffCriteria ";
                 recout += strm.str();
                 recout += ": |cfffff000";
-#if VERSION_STRING < Cata
-                recout += criteria->name[sWorld.getDbcLocaleLanguageId()];
-#else
-                recout += criteria->name[0];
-#endif
+                recout += criteriaEntry->name;
                 strm.str("");
-                auto achievement = sAchievementStore.lookupEntry(criteria->referredAchievement);
-                if (achievement)
+                if (auto achievement = sAchievementStore.lookupEntry(criteriaEntry->referredAchievement))
                 {
                     // create achievement link
                     recout += " |cffffffffAchievement ";
@@ -259,11 +236,7 @@ bool ChatCommandHandler::HandleLookupAchievementCommand([[maybe_unused]]const ch
                         // achievement is not completed
                         recout += ":0:0:0:-1:0:0:0:0|h[";
                     }
-#if VERSION_STRING < Cata
-                    recout += achievement->name[sWorld.getDbcLocaleLanguageId()];
-#else
-                    recout += achievement->name[0];
-#endif
+                    recout += achievement->name;
                     if (!lookupreward)
                     {
                         recout += "]|h|r";
@@ -271,11 +244,7 @@ bool ChatCommandHandler::HandleLookupAchievementCommand([[maybe_unused]]const ch
                     else
                     {
                         recout += "]|h |cffffffff";
-#if VERSION_STRING < Cata
-                        recout += achievement->rewardName[sWorld.getDbcLocaleLanguageId()];
-#else
-                        recout += achievement->rewardName[0];
-#endif
+                        recout += achievement->rewardName;
                         recout += "|r";
                     }
                     strm.str("");
@@ -295,7 +264,6 @@ bool ChatCommandHandler::HandleLookupAchievementCommand([[maybe_unused]]const ch
         SendMultilineMessage(m_session, recout.c_str());
     }
     blueSystemMessage(m_session, "Search completed in {} ms.", static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
-#endif
     return true;
 }
 
@@ -373,30 +341,20 @@ bool ChatCommandHandler::HandleLookupFactionCommand(const char* args, WorldSessi
     greenSystemMessage(m_session, "Starting search of faction `{}`...", x);
     auto startTime = Util::TimeNow();
     uint32_t count = 0;
-    for (uint32_t index = 0; index < sFactionStore.getNumRows(); ++index)
+    for (auto const& faction : sFactionStore | std::views::values)
     {
-        WDB::Structures::FactionEntry const* faction = sFactionStore.lookupEntry(index);
-        if (faction != nullptr)
+        std::string y = std::string(faction.name);
+
+        AscEmu::Util::Strings::toLowerCase(y);
+        if (AscEmu::Util::Strings::contains(x, y))
         {
-#if VERSION_STRING < Cata
-            std::string y = std::string(faction->Name[sWorld.getDbcLocaleLanguageId()]);
-#else
-            std::string y = std::string(faction->Name[0]);
-#endif
-            AscEmu::Util::Strings::toLowerCase(y);
-            if (AscEmu::Util::Strings::contains(x, y))
+            SendHighlightedName(m_session, "Faction", faction.name.c_str(), y, x, faction.id);
+
+            ++count;
+            if (count == 25)
             {
-#if VERSION_STRING < Cata
-                SendHighlightedName(m_session, "Faction", faction->Name[sWorld.getDbcLocaleLanguageId()], y, x, faction->ID);
-#else
-                SendHighlightedName(m_session, "Faction", faction->Name[0], y, x, faction->ID);
-#endif
-                ++count;
-                if (count == 25)
-                {
-                    redSystemMessage(m_session, "More than 25 results returned. aborting.");
-                    break;
-                }
+                redSystemMessage(m_session, "More than 25 results returned. aborting.");
+                break;
             }
         }
     }
@@ -689,25 +647,19 @@ bool ChatCommandHandler::HandleLookupSkillCommand(const char* args, WorldSession
     greenSystemMessage(m_session, "Starting search of skill `{}`...", x);
     auto startTime = Util::TimeNow();
     uint32_t count = 0;
-    for (uint32_t index = 0; index < sSkillLineStore.getNumRows(); ++index)
-    {
-        auto skill_line = sSkillLineStore.lookupEntry(index);
-        if (skill_line == nullptr)
-            continue;
 
-#if VERSION_STRING < Cata
-        std::string y = std::string(skill_line->Name[sWorld.getDbcLocaleLanguageId()]);
-#else
-        std::string y = std::string(skill_line->Name[0]);
-#endif
+    // Skill names carry locales up to WotLK
+    const uint32_t nameIndex = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) ? 0 : sWorld.getDbcLocaleLanguageId();
+
+    for (auto const& skillLine : sSkillLineStore | std::views::values)
+    {
+        std::string const& fullName = (nameIndex < skillLine.name.size()) ? skillLine.name[nameIndex] : skillLine.name[0];
+        std::string y = fullName;
+
         AscEmu::Util::Strings::toLowerCase(y);
         if (AscEmu::Util::Strings::contains(x, y))
         {
-#if VERSION_STRING < Cata
-            SendHighlightedName(m_session, "Skill", skill_line->Name[sWorld.getDbcLocaleLanguageId()], y, x, skill_line->id);
-#else
-            SendHighlightedName(m_session, "Skill", skill_line->Name[0], y, x, skill_line->id);
-#endif
+            SendHighlightedName(m_session, "Skill", fullName.c_str(), y, x, skillLine.id);
             ++count;
             if (count == 25)
             {

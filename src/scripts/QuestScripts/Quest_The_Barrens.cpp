@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2008-2015 Sun++ Team <http://www.sunplusplus.info>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
@@ -128,7 +128,7 @@ public:
 
             if (kolkarskilled > 8 && mPlayer->hasQuestInQuestLog(851))
             {
-                getCreature()->getWorldMap()->getInterface()->spawnCreature(3395, LocationVector(-1209.8f, -2729.84f, 106.33f, 4.8f), true, false, 0, 0)->Despawn(600000, 0);
+                getCreature()->getWorldMap()->getInterface()->spawnCreature(3395, LocationVector(-1209.8f, -2729.84f, 106.33f, 4.8f))->Despawn(600000, 0);
                 kolkarskilled = 0;
                 getCreature()->sendChatMessage(CHAT_MSG_MONSTER_YELL, LANG_UNIVERSAL, "I am slain! Summon Verog!");
             }

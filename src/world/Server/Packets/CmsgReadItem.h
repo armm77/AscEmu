@@ -1,13 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -29,16 +28,15 @@ namespace AscEmu::Packets
         }
 
     protected:
-
-        bool internalSerialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
-
         bool internalDeserialise(WorldPacket& packet) override
         {
-            packet >> srcContainerSlot >> srcSlot;
-            return true;
+            if (m_protocol.expansion >= WoW::Expansion::_Vanilla)
+            {
+                packet >> srcContainerSlot >> srcSlot;
+                return true;
+            }
+
+            return false;
         }
     };
 }

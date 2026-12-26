@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -45,8 +45,8 @@ void SpellMgr::createDummySpell(uint32_t id)
     auto sp = std::make_unique<SpellInfo>();
     sp->setId(id);
     sp->setAttributes(ATTRIBUTES_NO_CAST | ATTRIBUTES_NO_VISUAL_AURA); //384
-    sp->setAttributesEx(ATTRIBUTESEX_UNK30);    //268435456
-    sp->setAttributesExB(ATTRIBUTESEXB_IGNORE_LINE_OF_SIGHT);   //4
+    sp->setAttributesEx(ATTRIBUTESEX_UNK30); //268435456
+    sp->setAttributesExB(ATTRIBUTESEXB_IGNORE_LINE_OF_SIGHT); //4
     sp->setCastingTimeIndex(1);
     sp->setProcChance(75);
     sp->setRangeIndex(13);
@@ -66,17 +66,17 @@ void SpellMgr::modifyEffectBasePoints(SpellInfo* sp)
     }
 
     //Rogue: Poison time fix for 2.3
-    if (sp->getId() == 3408)                 // Crippling Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
+    if (sp->getId() == 3408) // Crippling Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
         sp->setEffectBasePoints(3599, 0);
-    if (sp->getId() == 5761)                 // Mind-numbing Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
+    if (sp->getId() == 5761) // Mind-numbing Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
         sp->setEffectBasePoints(3599, 0);
-    if (sp->getId() == 8679)                 // Instant Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
+    if (sp->getId() == 8679) // Instant Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
         sp->setEffectBasePoints(3599, 0);
-    if (sp->getId() == 2823)                 // Deadly Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
+    if (sp->getId() == 2823) // Deadly Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
         sp->setEffectBasePoints(3599, 0);
-    if (sp->getId() == 13219)                // Wound Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
+    if (sp->getId() == 13219) // Wound Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
         sp->setEffectBasePoints(3599, 0);
-    if (sp->getId() == 26785)                // Anesthetic Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
+    if (sp->getId() == 26785) // Anesthetic Poison && Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY
         sp->setEffectBasePoints(3599, 0);
 
     // Zyres: According to the description the weapon damage gets increased from 2 to 12 (depends on the different spell ids)
@@ -84,15 +84,15 @@ void SpellMgr::modifyEffectBasePoints(SpellInfo* sp)
         sp->setEffectBasePoints(3599, 0);
 
     // Set the diff. EffectBasePoint from description.
-    if (sp->getId() == 11119)     // Ignite Rank 1
+    if (sp->getId() == 11119) // Ignite Rank 1
         sp->setEffectBasePoints(8, 0);
-    if (sp->getId() == 11120)     // Ignite Rank 2
+    if (sp->getId() == 11120) // Ignite Rank 2
         sp->setEffectBasePoints(16, 0);
-    if (sp->getId() == 12846)     // Ignite Rank 3
+    if (sp->getId() == 12846) // Ignite Rank 3
         sp->setEffectBasePoints(24, 0);
-    if (sp->getId() == 12847)     // Ignite Rank 4
+    if (sp->getId() == 12847) // Ignite Rank 4
         sp->setEffectBasePoints(32, 0);
-    if (sp->getId() == 12848)     // Ignite Rank 5
+    if (sp->getId() == 12848) // Ignite Rank 5
         sp->setEffectBasePoints(40, 0);
 }
 
@@ -644,14 +644,24 @@ void SpellMgr::applyHackFixes()
 
     sLogger.info("World : Processing {} spells...", static_cast<uint32_t>(sSpellMgr.getSpellInfoMap()->size()));
 
+    const bool isBeforeCata = WoW::isServerContentBefore(WoW::Expansion::_Cata);
+    std::unordered_set<uint32_t> createdDummies;
+
+    // Fix dummy  spells once (not inside the loop) to avoid creating them multiple times.
+    for (const uint32_t dummyId : {62388u, 56817u, 62330u})
+    {
+        if (getSpellInfo(dummyId) == nullptr && createdDummies.insert(dummyId).second)
+            createDummySpell(dummyId);
+    }
+
     for (const auto& [_, sp] : mSpellInfoMapStore)
     {
         // Read every SpellEntry row
         if (sp == nullptr)
             continue;
 
-        float radius = std::max(::GetRadius(sSpellRadiusStore.lookupEntry(sp->getEffectRadiusIndex(0))), ::GetRadius(sSpellRadiusStore.lookupEntry(sp->getEffectRadiusIndex(1))));
-        radius = std::max(::GetRadius(sSpellRadiusStore.lookupEntry(sp->getEffectRadiusIndex(2))), radius);
+        float radius = std::max(getRadius(sSpellRadiusStore.lookupEntry(sp->getEffectRadiusIndex(0))), getRadius(sSpellRadiusStore.lookupEntry(sp->getEffectRadiusIndex(1))));
+        radius = std::max(getRadius(sSpellRadiusStore.lookupEntry(sp->getEffectRadiusIndex(2))), radius);
         radius = std::max(sp->getMaxRange(), radius);
         sp->custom_base_range_or_radius_sqr = radius * radius;
 
@@ -750,13 +760,11 @@ void SpellMgr::applyHackFixes()
                 sp->removeAttributes(ATTRIBUTES_ONLY_OUTDOORS);
             }
 
-#if VERSION_STRING >= WotLK
             if (sp->getEffectApplyAuraName(b) == SPELL_AURA_PREVENT_RESURRECTION)
             {
                 sp->addAttributes(ATTRIBUTES_NEGATIVE);
                 sp->addAttributesExC(ATTRIBUTESEXC_CAN_PERSIST_AND_CASTED_WHILE_DEAD);
             }
-#endif
         }
 
         // DankoDJ: Refactoring session 16/02/2016 new functions
@@ -839,42 +847,6 @@ void SpellMgr::applyHackFixes()
 
         switch (sp->getId())
         {
-            // SPELL_HASH_SEAL_OF_COMMAND
-            case 20375:     // Seal of Command - School/dmg_type
-            case 20424:
-            case 29385:
-            case 33127:
-            case 41469:
-            case 42058:
-            case 57769:
-            case 57770:
-            case 66004:
-            case 68020:
-            case 68021:
-            case 68022:
-            case 69403:
-            {
-                sp->setDmgClass(SPELL_DMG_TYPE_MAGIC); //heh, crazy spell uses melee/ranged/magic dmg type for 1 spell. Now which one is correct ?
-            } break;
-
-            // SPELL_HASH_JUDGEMENT_OF_COMMAND
-            case 20425:
-            case 20467:
-            case 29386:
-            case 32778:
-            case 33554:
-            case 41368:
-            case 41470:
-            case 66005:
-            case 68017:
-            case 68018:
-            case 68019:
-            case 71551:
-            {
-                sp->setDmgClass(SPELL_DMG_TYPE_MAGIC);
-            } break;
-
-
             // SPELL_HASH_BLESSING_OF_PROTECTION
             case 41450:
             // SPELL_HASH_DIVINE_PROTECTION
@@ -914,18 +886,19 @@ void SpellMgr::applyHackFixes()
 
             //////////////////////////////////////////////////////////////////////////////////////////
             // SPELL_HASH_SEALS_OF_THE_PURE
-#if VERSION_STRING < Cata
             case 20224:     // Seals of the Pure Rank 1
             case 20225:     // Seals of the Pure Rank 2
             case 20330:     // Seals of the Pure Rank 3
             case 20331:     // Seals of the Pure Rank 4
             case 20332:     // Seals of the Pure Rank 5
             {
-                sp->setEffectSpellClassMask(0x08000400, 0, 0);
-                sp->setEffectSpellClassMask(0x20000000, 0, 1);
-                sp->setEffectSpellClassMask(0x800, 1, 1);
+                if (isBeforeCata)
+                {
+                    sp->setEffectSpellClassMask(0x08000400, 0, 0);
+                    sp->setEffectSpellClassMask(0x20000000, 0, 1);
+                    sp->setEffectSpellClassMask(0x800, 1, 1);
+                }
             } break;
-#endif
 
             //////////////////////////////////////////////////////////////////////////////////////////
             // SPELL_HASH_MEND_PET
@@ -1066,10 +1039,6 @@ void SpellMgr::applyHackFixes()
         }
 
         // Zyres: cleanup session 09/03/2023
-
-        createDummySpell(62388);
-        createDummySpell(56817);
-        createDummySpell(62330);
 
         switch (sp->getId())
         {
@@ -1256,54 +1225,6 @@ void SpellMgr::applyHackFixes()
             //////////////////////////////////////////
 
             // Insert hunter spell fixes here
-
-            // Hunter - Spirit Bond
-            case 19578:
-            {
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 0);
-                sp->setEffectTriggerSpell(19579, 0);
-            } break;
-
-            case 20895:
-            {
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 0);
-                sp->setEffectTriggerSpell(24529, 0);
-            } break;
-
-            case 19579:
-            case 24529:
-            {
-                sp->setEffect(SPELL_EFFECT_APPLY_AURA, 1); //we should do the same for player too as we did for pet
-                sp->setEffectApplyAuraName(sp->getEffectApplyAuraName(0), 1);
-                sp->setEffectImplicitTargetA(EFF_TARGET_PET, 1);
-                sp->setEffectBasePoints(sp->getEffectBasePoints(0), 1);
-                sp->setEffectAmplitude(sp->getEffectAmplitude(0), 1);
-                sp->setEffectDieSides(sp->getEffectDieSides(0), 1);
-            } break;
-
-            // Hunter - Ferocious Inspiration
-            case 34455:
-            case 34459:
-            case 34460:
-            {
-                sp->setEffectApplyAuraName(SPELL_AURA_PROC_TRIGGER_SPELL, 0);
-                sp->setEffectImplicitTargetA(EFF_TARGET_PET, 0);
-                sp->setEffectTriggerSpell(34456, 0);
-                sp->setEffect(SPELL_EFFECT_NULL, 1); //remove this
-            } break;
-
-            // Hunter - Focused Fire
-            case 35029:
-            {
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 0);
-                sp->setEffectTriggerSpell(35060, 0);
-            } break;
-
-            case 35030:
-            {
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 0);
-                sp->setEffectTriggerSpell(35061, 0);
-            } break;
 
             // Hunter - Thrill of the Hunt
             case 34497:
@@ -1698,7 +1619,6 @@ void SpellMgr::applyHackFixes()
                 sp->setChannelInterruptFlags(0); // Remove channeling behaviour.
                 break;
 
-#if VERSION_STRING < Cata
             //megai2: Everlasting Affliction
             case 47205:
             case 47204:
@@ -1706,32 +1626,11 @@ void SpellMgr::applyHackFixes()
             case 47202:
             case 47201:
             {
-                sp->setEffectSpellClassMask(0x111, 1, 0);
-                sp->setEffectSpellClassMask(0, 1, 1);
-            } break;
-#endif
-
-            // Demonic Knowledge
-            case 35691:
-            case 35692:
-            case 35693:
-            {
-                sp->setEffectApplyAuraName(SPELL_AURA_MOD_DAMAGE_DONE, 0);
-                sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 0);
-                sp->setEffect(SPELL_EFFECT_APPLY_AURA, 1);
-                sp->setEffectApplyAuraName(SPELL_AURA_MOD_DAMAGE_DONE, 1);
-                sp->setEffectBasePoints(sp->getEffectBasePoints(0), 1);
-                sp->setEffectImplicitTargetA(EFF_TARGET_PET, 1);
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 2);
-                sp->setEffectTriggerSpell(35696, 2);
-                sp->setEffectImplicitTargetA(EFF_TARGET_PET, 2);
-            } break;
-
-            case 35696:
-            {
-                sp->setEffect(SPELL_EFFECT_APPLY_AURA, 0); //making this only for the visible effect
-                sp->setEffectApplyAuraName(SPELL_AURA_DUMMY, 0); //no effect here
-                sp->setEffectImplicitTargetA(EFF_TARGET_PET, 0);
+                if (isBeforeCata)
+                {
+                    sp->setEffectSpellClassMask(0x111, 1, 0);
+                    sp->setEffectSpellClassMask(0, 1, 1);
+                }
             } break;
 
             //warlock: Empowered Corruption
@@ -1808,76 +1707,6 @@ void SpellMgr::applyHackFixes()
                 sp->setEffectImplicitTargetA(EFF_TARGET_PET, 1);
                 sp->setEffectMiscValue(SCHOOL_NORMAL, 1);
                 sp->setEffectBasePoints(sp->getEffectBasePoints(0), 1);
-            } break;
-
-            //warlock - Master Demonologist - 25 spells here
-            case 23785:
-            {
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 0);
-                sp->setEffectTriggerSpell(23784, 0);
-            } break;
-            case 23822:
-            {
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 0);
-                sp->setEffectTriggerSpell(23830, 0);
-            } break;
-            case 23823:
-            {
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 0);
-                sp->setEffectTriggerSpell(23831, 0);
-            } break;
-            case 23824:
-            {
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 0);
-                sp->setEffectTriggerSpell(23832, 0);
-            } break;
-            case 23825:
-            {
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 0);
-                sp->setEffectTriggerSpell(35708, 0);
-            } break;
-
-            //and the rest
-            case 23784:
-            case 23830:
-            case 23831:
-            case 23832:
-            case 35708:
-                sp->setEffectImplicitTargetA(EFF_TARGET_PET, 0);
-                break;
-
-            case 23759:
-            case 23760:
-            case 23761:
-            case 23762:
-            case 23826:
-            case 23827:
-            case 23828:
-            case 23829:
-
-            case 23833:
-            case 23834:
-            case 23835:
-            case 23836:
-            case 23837:
-            case 23838:
-            case 23839:
-            case 23840:
-            case 23841:
-            case 23842:
-            case 23843:
-            case 23844:
-                sp->setEffect(SPELL_EFFECT_APPLY_AURA, 0);
-                break;
-
-            case 35702:
-            case 35703:
-            case 35704:
-            case 35705:
-            case 35706:
-            {
-                sp->setEffect(SPELL_EFFECT_APPLY_AURA, 0);
-                sp->setEffect(SPELL_EFFECT_NULL, 1); //hacks, we are handling this in another way
             } break;
 
             //warlock - Improved Drain Soul
@@ -2009,24 +1838,12 @@ void SpellMgr::applyHackFixes()
                 sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
             } break;
 
-#if VERSION_STRING >= TBC
             // Empower Rune Weapon
             case 47568:
             {
                 sp->setEffect(SPELL_EFFECT_ACTIVATE_RUNES, 2);
                 sp->setEffectBasePoints(1, 2);
                 sp->setEffectMiscValue(RUNE_UNHOLY, 2);
-            } break;
-#endif
-
-            // DEATH AND DECAY
-            case 49937:
-            case 49936:
-            case 49938:
-            case 43265:
-            {
-                sp->setEffectApplyAuraName(SPELL_AURA_PERIODIC_DAMAGE, 0);
-                sp->setEffect(SPELL_EFFECT_PERSISTENT_AREA_AURA, 0);
             } break;
 
             // Vengeance
@@ -2079,78 +1896,99 @@ void SpellMgr::applyHackFixes()
                 sp->setEffectDieSides(0, 1);
             } break;
 
-#if VERSION_STRING < Cata
-
             case 46097: // Brutal Totem of Survival
             case 43860: // Totem of Survival
             case 43861: // Merciless Totem of Survival
             case 43862: // Vengeful Totem of Survival
             {
-                sp->setEffectSpellClassMask(0x00100000 | 0x10000000 | 0x80000000, 0, 0);
-                sp->setEffectSpellClassMask(0x08000000, 0, 1);
-                sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
+                if (isBeforeCata)
+                {
+                    sp->setEffectSpellClassMask(0x00100000 | 0x10000000 | 0x80000000, 0, 0);
+                    sp->setEffectSpellClassMask(0x08000000, 0, 1);
+                    sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
+                }
             } break;
 
             case 60564: // Savage Gladiator's Totem of Survival
             {
-                sp->setEffectSpellClassMask(0x00100000 | 0x10000000 | 0x80000000, 0, 0);
-                sp->setEffectSpellClassMask(0x08000000, 0, 1);
-                sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
-                sp->setEffectTriggerSpell(60565, 1); // Savage Magic
+                if (isBeforeCata)
+                {
+                    sp->setEffectSpellClassMask(0x00100000 | 0x10000000 | 0x80000000, 0, 0);
+                    sp->setEffectSpellClassMask(0x08000000, 0, 1);
+                    sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
+                    sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
+                    sp->setEffectTriggerSpell(60565, 1); // Savage Magic
+                }
             } break;
 
             case 60571: // Hateful Gladiator's Totem of Survival
             {
-                sp->setEffectSpellClassMask(0x00100000 | 0x10000000 | 0x80000000, 0, 0);
-                sp->setEffectSpellClassMask(0x08000000, 0, 1);
-                sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
-                sp->setEffectTriggerSpell(60566, 1); // Hateful Magic
+                if (isBeforeCata)
+                {
+                    sp->setEffectSpellClassMask(0x00100000 | 0x10000000 | 0x80000000, 0, 0);
+                    sp->setEffectSpellClassMask(0x08000000, 0, 1);
+                    sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
+                    sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
+                    sp->setEffectTriggerSpell(60566, 1); // Hateful Magic
+                }
             } break;
 
             case 60572: // Deadly Gladiator's Totem of Survival
             {
-                sp->setEffectSpellClassMask(0x00100000 | 0x10000000 | 0x80000000, 0, 0);
-                sp->setEffectSpellClassMask(0x08000000, 0, 1);
-                sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
-                sp->setEffectTriggerSpell(60567, 1); // Deadly Magic
+                if (isBeforeCata)
+                {
+                    sp->setEffectSpellClassMask(0x00100000 | 0x10000000 | 0x80000000, 0, 0);
+                    sp->setEffectSpellClassMask(0x08000000, 0, 1);
+                    sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
+                    sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
+                    sp->setEffectTriggerSpell(60567, 1); // Deadly Magic
+                }
             } break;
 
             case 60567: // Deadly Magic
-                sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
+                if (isBeforeCata)
+                    sp->setEffectImplicitTargetA(EFF_TARGET_SELF, 1);
                 break;
 
             case 46098: // Brutal Totem of Third WInd
             {
-                sp->setEffectSpellClassMask(0x00000080, 0, 0);
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
-                sp->setEffectTriggerSpell(46099, 1); // Brutal Gladiator's Totem of the Third Wind
+                if (isBeforeCata)
+                {
+                    sp->setEffectSpellClassMask(0x00000080, 0, 0);
+                    sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
+                    sp->setEffectTriggerSpell(46099, 1); // Brutal Gladiator's Totem of the Third Wind
+                }
             } break;
 
             case 34138: // Totem of the Third Wind
             {
-                sp->setEffectSpellClassMask(0x00000080, 0, 0);
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
-                sp->setEffectTriggerSpell(34132, 1); // Gladiator's Totem of the Third Wind
+                if (isBeforeCata)
+                {
+                    sp->setEffectSpellClassMask(0x00000080, 0, 0);
+                    sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
+                    sp->setEffectTriggerSpell(34132, 1); // Gladiator's Totem of the Third Wind
+                }
             } break;
 
             case 42370: // Merciless Totem of the Third WInd
             {
-                sp->setEffectSpellClassMask(0x00000080, 0, 0);
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
-                sp->setEffectTriggerSpell(42371, 1); // Merciless Gladiator's Totem of the Third Wind
+                if (isBeforeCata)
+                {
+                    sp->setEffectSpellClassMask(0x00000080, 0, 0);
+                    sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
+                    sp->setEffectTriggerSpell(42371, 1); // Merciless Gladiator's Totem of the Third Wind
+                }
             } break;
 
             case 43728: // Vengeful Totem of Third WInd
             {
-                sp->setEffectSpellClassMask(0x00000080, 0, 0);
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
-                sp->setEffectTriggerSpell(43729, 1); // Vengeful Gladiator's Totem of the Third Wind
+                if (isBeforeCata)
+                {
+                    sp->setEffectSpellClassMask(0x00000080, 0, 0);
+                    sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
+                    sp->setEffectTriggerSpell(43729, 1); // Vengeful Gladiator's Totem of the Third Wind
+                }
             } break;
-
-#endif
 
             //Compact Harvest Reaper
             case 4078:
@@ -2386,12 +2224,6 @@ void SpellMgr::applyHackFixes()
                 sp->setEffectTriggerSpell(0, 0);
             } break;
 
-            case 9036:
-            {
-                sp->setEffect(SPELL_EFFECT_TRIGGER_SPELL, 1);
-                sp->setEffectTriggerSpell(20584, 1);
-            } break;
-
             case 24379:   //bg Restoration
                 sp->setEffectTriggerSpell(23493, 0);
                 break;
@@ -2473,17 +2305,16 @@ void SpellMgr::applyHackFixes()
                 sp->setEffectImplicitTargetA(EFF_TARGET_SCRIPTED_OR_SINGLE_TARGET, 0);
                 break;
 
-            // Ritual of Summoning summons a GameObject that triggers an inexistant spell.
-            // This will copy an existant Summon Player spell used for another Ritual Of Summoning
+            // Ritual of Summoning summons a GameObject that triggers an in existent spell.
+            // This will copy an existent Summon Player spell used for another Ritual Of Summoning
             // to the one taught by Warlock trainers.
             case 7720:
             {
-                const uint32_t ritOfSummId = 62330;
-                SpellInfo* ritOfSumm = getMutableSpellInfo(ritOfSummId);
-                if (ritOfSumm != NULL)
+                constexpr uint32_t ritOfSummonId = 62330;
+                if (SpellInfo* ritOfSummon = getMutableSpellInfo(ritOfSummonId))
                 {
-                    memcpy(ritOfSumm, sp.get(), sizeof(SpellInfo));
-                    ritOfSumm->setId(ritOfSummId);
+                    *ritOfSummon = *sp;
+                    ritOfSummon->setId(ritOfSummonId);
                 }
             } break;
 

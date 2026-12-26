@@ -1,14 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
+#include "ItemInstanceHelpers.h"
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -30,22 +29,80 @@ namespace AscEmu::Packets
         {
         }
 
-    protected:
-        bool internalSerialise(WorldPacket& /*packet*/) override
+        bool deserialise(WorldPacket& packet) override
         {
-            return false;
+            if (packet.remaining() < expectedSize())
+                return false;
+
+            return internalDeserialise(packet);
+        }
+
+    protected:
+        size_t expectedSize() const override
+        {
+            if (m_protocol.expansion <= WoW::Expansion::_Cata)
+                return m_minimum_size;
+            else if (m_protocol.isMop())
+                return 9; // uint32 spellId + uint32 trainerId + packed guid mask byte
+            else if (m_protocol.expansion >= WoW::Expansion::_WoD)
+                return 2 + 4 + 4; // guid masks, trainer id, spell id
+            return 0;
         }
 
         bool internalDeserialise(WorldPacket& packet) override
         {
-            uint64_t unpackedGuid;
-            packet >> unpackedGuid;
-#if VERSION_STRING > WotLK
-            packet >> trainerId;
-#endif
-            packet >> spellId;
-            guid.init(unpackedGuid);
-            return true;
+            if (m_protocol.expansion >= WoW::Expansion::_WoD)
+            {
+                // 6.x+: guid, trainer id, spell id
+                guid = readClientGuid(packet, m_protocol);
+                packet >> trainerId;
+                packet >> spellId;
+                return true;
+            }
+
+            if (m_protocol.isMop())
+            {
+                packet >> spellId;
+                packet >> trainerId;
+
+                WoWGuid unpackedGuid;
+                unpackedGuid[1] = packet.readBit();
+                unpackedGuid[4] = packet.readBit();
+                unpackedGuid[0] = packet.readBit();
+                unpackedGuid[6] = packet.readBit();
+                unpackedGuid[3] = packet.readBit();
+                unpackedGuid[2] = packet.readBit();
+                unpackedGuid[5] = packet.readBit();
+                unpackedGuid[7] = packet.readBit();
+
+                packet.readByteSeq(unpackedGuid[3]);
+                packet.readByteSeq(unpackedGuid[1]);
+                packet.readByteSeq(unpackedGuid[4]);
+                packet.readByteSeq(unpackedGuid[7]);
+                packet.readByteSeq(unpackedGuid[0]);
+                packet.readByteSeq(unpackedGuid[5]);
+                packet.readByteSeq(unpackedGuid[6]);
+                packet.readByteSeq(unpackedGuid[2]);
+
+                guid = unpackedGuid;
+                return true;
+            }
+            else if (m_protocol.expansion <= WoW::Expansion::_Cata)
+            {
+                uint64_t unpackedGuid;
+                packet >> unpackedGuid;
+
+                if (m_protocol.expansion > WoW::Expansion::_WotLK)
+                {
+                    packet >> trainerId;
+                }
+
+                packet >> spellId;
+                guid.init(unpackedGuid);
+                return true;
+            }
+
+            return false;
         }
     };
 }

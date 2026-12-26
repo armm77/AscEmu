@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -18,6 +18,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "Management/Achievements/AchievementEvents.hpp"
 #include "Management/Battleground/Battleground.hpp"
 #include "Objects/Units/Players/PlayerDefines.hpp"
 #include "Management/HonorHandler.h"
@@ -36,12 +37,22 @@
 #include "Server/EventMgr.h"
 #include "Server/WorldSession.h"
 #include "Spell/Definitions/PowerType.hpp"
+#include "Server/Packets/MsgPvpLogData.h"
 #include "Server/Packets/SmsgPlaySound.h"
 #include "Server/Packets/SmsgBattlegroundPlayerLeft.h"
 #include "Server/Packets/SmsgBattlegroundPlayerJoined.h"
 #include "Server/Packets/SmsgMessageChat.h"
+#include "Server/Packets/SmsgSpellStart.h"
+#include "Server/Packets/SmsgSpellGo.h"
+#include "Server/PacketBroadcast.hpp"
 #include "Storage/WorldStrings.h"
+#include <algorithm>
 #include <cstdarg>
+
+using namespace AscEmu::Packets;
+
+// the preparation countdown: 10 seconds, then the 60, 30 and 15 second stages
+static constexpr uint32_t PreparationSeconds = 85;
 
 Battleground::Battleground(WorldMap* worldMap, uint32_t id, uint32_t levelGroup, uint32_t type) : m_mapMgr(worldMap), m_id(id), m_type(type), m_levelGroup(levelGroup)
 {
@@ -88,17 +99,16 @@ Battleground::~Battleground()
 
 void Battleground::updatePvPData()
 {
-    if (isTypeArena(m_type))
-        if (!m_hasEnded)
-            return;
+    // the client opens the score window when the log arrives: only at the end, requests use sendPVPData
+    if (!m_hasEnded)
+        return;
 
     if (UNIXTIME >= m_nextPvPUpdateTime)
     {
         std::lock_guard lock(m_mutex);
 
-        WorldPacket data(10 * (m_players[0].size() + m_players[1].size()) + 50);
-        buildPvPUpdateDataPacket(&data);
-        distributePacketToAll(&data);
+        MsgPvpLogData logDataPacket(buildPvPLogDataInput());
+        PacketBroadcast::sendFromBattleground(*this, logDataPacket);
 
         m_nextPvPUpdateTime = UNIXTIME + 2;
     }
@@ -114,132 +124,52 @@ uint32_t Battleground::getType()
     return m_type;
 }
 
-void Battleground::buildPvPUpdateDataPacket(WorldPacket* data)
+PvpLogDataInput Battleground::buildPvPLogDataInput()
 {
-    data->Initialize(MSG_PVP_LOG_DATA);
-    data->reserve(10 * (m_players[0].size() + m_players[1].size()) + 50);
+    PvpLogDataInput input;
 
-    BGScore* bs;
-    if (isTypeArena(m_type))
+    input.isArena = isTypeArena(m_type);
+    input.hasEnded = m_hasEnded;
+    input.rated = Rated() != 0;
+    input.winningTeam = m_winningTeam;
+    input.fieldCount = getFieldCount(getType());
+    input.deltaRating[0] = m_deltaRating[0];
+    input.deltaRating[1] = m_deltaRating[1];
+
+    for (auto& teamPlayers : m_players)
     {
-        if (!m_hasEnded)
-            return;
-
-        *data << uint8_t(1);
-
-        if (!Rated())
+        for (const auto itr : teamPlayers)
         {
-            *data << uint32_t(0); //uint32_t(negative rating)
-            *data << uint32_t(0); //uint32_t(positive rating)
-            *data << uint32_t(0); //uint32_t(0)[<-this is the new field in 3.1]
-            *data << uint8_t(0);  //name if available / which is a null-terminated string, and we send an uint8_t(0), so we provide a zero length name string
-            *data << uint32_t(0);
-            *data << uint32_t(0);
-            *data << uint32_t(0);
-            *data << uint8_t(0);
-        }
-        else
-        {
-            /* Grab some arena teams */
-            auto** teams = dynamic_cast< Arena* >(this)->GetTeams();
+            if (itr == nullptr || itr->m_isGmInvisible)
+                continue;
 
-            if (teams[0])
-            {
-                *data << uint32_t(0);
-                *data << uint32_t(3000 + m_deltaRating[0]);
-                *data << uint32_t(0);
-                *data << uint8_t(0);
-            }
-            else
-            {
-                *data << uint32_t(0);
-                *data << uint32_t(0);
-                *data << uint32_t(0);
-                *data << uint8_t(0);
-            }
+            PvpPlayerScoreEntry entry;
+            entry.guid = itr->getGuid();
+            entry.bgTeam = itr->getBgTeam();
 
-            if (teams[1])
-            {
-                *data << uint32_t(0);
-                *data << uint32_t(3000 + m_deltaRating[1]);
-                *data << uint32_t(0);
-                *data << uint8_t(0);
-            }
-            else
-            {
-                *data << uint32_t(0);
-                *data << uint32_t(0);
-                *data << uint32_t(0);
-                *data << uint8_t(0);
-            }
-        }
+            const BGScore& bs = itr->m_bgScore;
+            entry.killingBlows = bs.KillingBlows;
+            entry.honorableKills = bs.HonorableKills;
+            entry.deaths = bs.Deaths;
+            entry.bonusHonor = bs.BonusHonor;
+            entry.damageDone = bs.DamageDone;
+            entry.healingDone = bs.HealingDone;
+            for (uint32_t x = 0; x < input.fieldCount && x < 5; ++x)
+                entry.miscData[x] = bs.MiscData[x];
 
-        *data << uint8_t(1);
-        *data << uint8_t(m_winningTeam);
-
-        *data << uint32_t((m_players[0].size() + m_players[1].size()) - m_invisGMs);
-
-        for (auto& m_player : m_players)
-        {
-            for (const auto itr : m_player)
-            {
-                if (itr->m_isGmInvisible)
-                    continue;
-
-                *data << itr->getGuid();
-                bs = &itr->m_bgScore;
-                *data << bs->KillingBlows;
-
-                *data << uint8_t(itr->getBgTeam());
-
-                *data << bs->DamageDone;
-                *data << bs->HealingDone;
-                *data << uint32_t(0);
-            }
+            input.players.push_back(entry);
         }
     }
-    else
+
+    if (input.isArena && input.hasEnded && input.rated)
     {
-        *data << uint8_t(0);
-        if (m_hasEnded)
-        {
-            *data << uint8_t(1);
-            *data << uint8_t(m_winningTeam ? 0 : 1);
-        }
-        else
-        {
-            *data << uint8_t(0);      // If the game has ended - this will be 1
-        }
-
-        *data << uint32_t((m_players[0].size() + m_players[1].size()) - m_invisGMs);
-
-        const uint32_t FieldCount = getFieldCount(getType());
-        for (auto& m_player : m_players)
-        {
-            for (const auto itr : m_player)
-            {
-                if (itr != nullptr)
-                {
-                    if (itr->m_isGmInvisible)
-                        continue;
-
-                    *data << itr->getGuid();
-                    bs = &itr->m_bgScore;
-
-                    *data << bs->KillingBlows;
-                    *data << bs->HonorableKills;
-                    *data << bs->Deaths;
-                    *data << bs->BonusHonor;
-                    *data << bs->DamageDone;
-                    *data << bs->HealingDone;
-
-                    *data << FieldCount;
-                    for (uint32_t x = 0; x < FieldCount; ++x)
-                        *data << bs->MiscData[x];
-                }
-            }
-        }
+        /* Grab some arena teams */
+        auto** teams = dynamic_cast<Arena*>(this)->GetTeams();
+        input.arenaTeamExists[0] = teams[0] != nullptr;
+        input.arenaTeamExists[1] = teams[1] != nullptr;
     }
+
+    return input;
 }
 
 uint8_t Battleground::Rated()
@@ -296,7 +226,7 @@ void Battleground::portPlayer(Player* plr, bool skip_teleport)
 
     if (m_hasEnded)
     {
-        plr->getSession()->systemMessage(plr->getSession()->LocalizedWorldSrv(ServerString::SS_YOU_CANNOT_JOIN_BG_AS_IT_HAS_ALREADY_ENDED));
+        plr->getSession()->systemMessage(plr->getSession()->localizedWorldSrv(ServerString::SS_YOU_CANNOT_JOIN_BG_AS_IT_HAS_ALREADY_ENDED));
         sBattlegroundManager.sendBattlefieldStatus(plr, BattlegroundDef::STATUS_NOFLAGS, 0, 0, 0, 0, 0);
         plr->setPendingBattleground(nullptr);
         return;
@@ -311,7 +241,10 @@ void Battleground::portPlayer(Player* plr, bool skip_teleport)
 
     // Do not let everyone know an invisible gm has joined.
     if (plr->m_isGmInvisible == false)
-        distributePacketToTeam(AscEmu::Packets::SmsgBattlegroundPlayerJoined(plr->getGuid()).serialise().get(), plr->getBgTeam());
+    {
+        AscEmu::Packets::SmsgBattlegroundPlayerJoined joinedPacket(plr->getGuid());
+        PacketBroadcast::sendFromBattlegroundTeam(*this, plr->getBgTeam(), joinedPacket);
+    }
     else
         ++m_invisGMs;
 
@@ -320,12 +253,12 @@ void Battleground::portPlayer(Player* plr, bool skip_teleport)
     // remove from any auto queue remove events
     sEventMgr.RemoveEvents(plr, EVENT_BATTLEGROUND_QUEUE_UPDATE);
 
-    if (!skip_teleport)
-        if (plr->IsInWorld())
-            plr->removeFromWorld();
+    // Do not detach here. safeTeleport() owns the complete old-map leave /
+    // transfer handoff and must be the single path for map changes.
 
     plr->setPendingBattleground(nullptr);
-    plr->setBattleground(this);
+    if (skip_teleport)
+        plr->setBattleground(this);
     plr->setLastBattlegroundPetId(0);
     plr->setLastBattlegroundPetSpell(0);
 
@@ -350,6 +283,9 @@ void Battleground::portPlayer(Player* plr, bool skip_teleport)
     if (!m_countdownStage)
     {
         m_countdownStage = 1;
+        for (auto& group : m_groups)
+            if (group)
+                group->startCountdown(0, PreparationSeconds, static_cast<uint32_t>(UNIXTIME));
         sEventMgr.AddEvent(this, &Battleground::eventCountdown, EVENT_BATTLEGROUND_COUNTDOWN, 30000, 0, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
         sEventMgr.ModifyEventTimeLeft(this, EVENT_BATTLEGROUND_COUNTDOWN, 10000);
     }
@@ -358,8 +294,12 @@ void Battleground::portPlayer(Player* plr, bool skip_teleport)
 
     if (!skip_teleport)
     {
-        // This is where we actually teleport the player to the battleground
+        // safeTeleport() performs the authoritative old-map leave. Assign the
+        // destination battleground only after that detach, otherwise
+        // Player::onPreDetachFromWorld() would treat the destination BG as the
+        // battleground being left and remove the player from it again.
         plr->safeTeleport(m_mapMgr, GetStartingCoords(plr->getBgTeam()));
+        plr->setBattleground(this);
         sBattlegroundManager.sendBattlefieldStatus(plr, BattlegroundDef::STATUS_TIME, m_type, m_id, static_cast<uint32_t>(UNIXTIME) - m_startTime, m_mapMgr->getBaseMap()->getMapId(), Rated());     // Elapsed time is the last argument
     }
     else
@@ -369,22 +309,35 @@ void Battleground::portPlayer(Player* plr, bool skip_teleport)
     }
 }
 
-GameObject* Battleground::spawnGameObject(uint32_t entry, LocationVector const& v, uint32_t flags, uint32_t faction, float scale)
+GameObject* Battleground::createGameObject(uint32_t entry, LocationVector const& v, uint32_t flags, uint32_t faction, float scale)
 {
-    if (GameObject* go = m_mapMgr->createGameObject(entry))
-    {
-        go->create(entry, m_mapMgr, 0, v, QuaternionData(), GO_STATE_CLOSED);
+    // the client places the object by its rotation, the orientation alone is not enough from 4.x on
+    return createGameObject(entry, v, QuaternionData::fromEulerAnglesZYX(v.o, 0.0f, 0.0f), flags, faction, scale);
+}
 
+GameObject* Battleground::createGameObject(uint32_t entry, LocationVector const& v, QuaternionData const& rotation, uint32_t flags, uint32_t faction, float scale)
+{
+    if (GameObject* go = m_mapMgr->getSpawnManager().createGameObject(entry, v, rotation))
+    {
+        go->setState(GO_STATE_CLOSED);
         go->SetFaction(faction);
         go->setScale(scale);
         go->setFlags(flags);
         go->SetPosition(v);
         go->SetInstanceID(m_mapMgr->getInstanceId());
-
         return go;
     }
 
     return nullptr;
+}
+
+GameObject* Battleground::spawnGameObject(uint32_t entry, LocationVector const& v, uint32_t flags, uint32_t faction, float scale)
+{
+    GameObject* go = createGameObject(entry, v, flags, faction, scale);
+    if (!go)
+        return nullptr;
+
+    return m_mapMgr->getSpawnManager().pushToWorld(go) ? go : nullptr;
 }
 
 Creature* Battleground::spawnCreature(uint32_t entry, float x, float y, float z, float o, uint32_t faction)
@@ -396,15 +349,12 @@ Creature* Battleground::spawnCreature(uint32_t entry, float x, float y, float z,
         return nullptr;
     }
 
-    if (Creature* c = m_mapMgr->createCreature(entry))
+    if (Creature* c = m_mapMgr->getSpawnManager().createCreature(entry, LocationVector(x, y, z, o)))
     {
-        c->Load(cp, x, y, z, o);
-
         if (faction != 0)
             c->setFaction(faction);
 
-        c->PushToWorld(m_mapMgr);
-        return c;
+        return m_mapMgr->getSpawnManager().pushToWorld(c) ? c : nullptr;
     }
 
     return nullptr;
@@ -433,6 +383,11 @@ std::recursive_mutex& Battleground::GetMutex()
 void Battleground::startBattleground()
 {
     this->OnStart();
+
+    for (auto const& team : m_players)
+        for (Player* player : team)
+            if (player != nullptr)
+                player->startAchievementCriteria(Achievements::StartBattleground, player->GetMapId());
 }
 
 //todo Move reward calculations to seperate functions
@@ -471,9 +426,39 @@ void Battleground::endBattleground(PlayerTeam winningTeam)
 
         this->addHonorToTeam(winningTeam, 3 * 185);
         this->addHonorToTeam(losingTeam, 1 * 185);
+        this->addObjectiveXpToTeam(winningTeam, 3);
+        this->addObjectiveXpToTeam(losingTeam, 1);
     }
 
     this->playSoundToAll(winningTeam == TEAM_ALLIANCE ? BattlegroundDef::ALLIANCEWINS : BattlegroundDef::HORDEWINS);
+
+    for (uint8_t team = 0; team < 2; ++team)
+    {
+        for (Player* player : m_players[team])
+        {
+            if (player == nullptr)
+                continue;
+
+            int32_t const mapId = static_cast<int32_t>(player->GetMapId());
+            bool const won = team == static_cast<uint8_t>(winningTeam);
+            if (isArena())
+            {
+                player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_PLAY_ARENA, mapId);
+                if (won)
+                {
+                    player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_WIN_ARENA, mapId);
+                    if (Rated())
+                        player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_WIN_RATED_ARENA, 1);
+                }
+            }
+            else
+            {
+                player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_BATTLEGROUND, mapId);
+                if (won)
+                    player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_WIN_BG, mapId);
+            }
+        }
+    }
 
     this->updatePvPData();
 }
@@ -496,6 +481,14 @@ void Battleground::addHonorToTeam(uint32_t team, uint32_t amount)
         HonorHandler::AddHonorPointsToPlayer(p, amount);
 }
 
+void Battleground::addObjectiveXpToTeam(uint32_t team, uint32_t honorableKillEquivalents)
+{
+    std::lock_guard lock(m_mutex);
+
+    for (const auto p : m_players[team])
+        HonorHandler::AddBattlegroundObjectiveXp(p, honorableKillEquivalents);
+}
+
 void Battleground::castSpellOnTeam(uint32_t team, uint32_t spell)
 {
     std::lock_guard lock(m_mutex);
@@ -512,15 +505,18 @@ void Battleground::removeAuraFromTeam(uint32_t team, uint32_t aura)
         p->removeAllAurasById(aura);
 }
 
-void Battleground::sendChatMessage(uint8_t Type, uint64_t Guid, const char* Format, ...)
+void Battleground::sendChatMessage(uint8_t Type, uint64_t Guid, std::string_view message)
 {
-    char msg[500];
-    va_list ap;
-    va_start(ap, Format);
-    vsnprintf(msg, 500, Format, ap);
-    va_end(ap);
+    AscEmu::Packets::SmsgMessageChat messagePacket(Type, 0, 0, std::string(message), Guid);
 
-    distributePacketToAll(AscEmu::Packets::SmsgMessageChat(Type, 0, 0, msg, Guid).serialise().get());
+    std::lock_guard lock(m_mutex);
+
+    for (auto& m_player : m_players)
+    {
+        for (const auto itr : m_player)
+            if (itr && itr->getSession())
+                itr->getSession()->sendManagedPacket(messagePacket);
+    }
 }
 
 bool Battleground::HandleFinishBattlegroundRewardCalculation(PlayerTeam /*winningTeam*/)
@@ -559,90 +555,128 @@ void Battleground::distributePacketToTeam(WorldPacket* packet, uint32_t Team)
 
 void Battleground::playSoundToAll(uint32_t Sound)
 {
-    distributePacketToAll(AscEmu::Packets::SmsgPlaySound(Sound).serialise().get());
+    AscEmu::Packets::SmsgPlaySound sendPacket(Sound);
+
+    std::lock_guard lock(m_mutex);
+
+    for (auto& m_player : m_players)
+    {
+        for (const auto itr : m_player)
+            if (itr && itr->getSession())
+                itr->getSession()->sendManagedPacket(sendPacket);
+    }
 }
 
 bool Battleground::isFull() { return !(hasFreeSlots(0, m_type) || hasFreeSlots(1, m_type)); }
 
 void Battleground::playSoundToTeam(uint32_t Team, uint32_t Sound)
 {
-    distributePacketToTeam(AscEmu::Packets::SmsgPlaySound(Sound).serialise().get(), Team);
-}
+    AscEmu::Packets::SmsgPlaySound sendPacket(Sound);
 
-void Battleground::removePlayer(Player* plr, bool logout)
-{
     std::lock_guard lock(m_mutex);
 
-    // Don't show invisible gm's leaving the game.
+    for (const auto itr : m_players[Team])
+        if (itr && itr->getSession())
+            itr->getSession()->sendManagedPacket(sendPacket);
+}
+
+void Battleground::removePlayer(Player* plr, bool logout, bool teleport)
+{
+    if (!plr)
+        return;
+
+    plr->failAchievementCriteria(Achievements::FailLeaveBattleground, 0);
+
+    // Never call packet distribution or virtual battleground hooks while
+    // holding m_mutex. Both paths may legitimately call back into
+    // Battleground helpers which acquire m_mutex themselves.
     if (plr->m_isGmInvisible == false)
-        distributePacketToAll(AscEmu::Packets::SmsgBattlegroundPlayerLeft(plr->getGuid()).serialise().get());
+    {
+        AscEmu::Packets::SmsgBattlegroundPlayerLeft leftPacket(plr->getGuid());
+        PacketBroadcast::sendFromBattleground(*this, leftPacket);
+    }
     else
         --m_invisGMs;
 
-    // Call subclassed virtual method
     OnRemovePlayer(plr);
 
-    // Clean-up
-    plr->setBattleground(nullptr);
-    plr->setFullHealthMana();
-    plr->setLastBattlegroundPetId(0);
-    plr->setLastBattlegroundPetSpell(0);
-    m_players[plr->getBgTeam()].erase(plr);
-    memset(&plr->m_bgScore, 0, sizeof(BGScore));
+    bool shouldClose = false;
 
-    // are we in the group?
-    if (plr->getGroup() == m_groups[plr->getBgTeam()])
-        plr->getGroup()->RemovePlayer(plr->getPlayerInfo());
-
-    // reset team
-    plr->resetTeam();
-
-    // revive the player if he is dead
-    if (!plr->isAlive())
     {
-        plr->setHealth(plr->getMaxHealth());
-        plr->resurrect();
+        std::lock_guard lock(m_mutex);
+
+        if (plr->m_isGmInvisible)
+            --m_invisGMs;
+
+        // Clean-up
+        plr->setBattleground(nullptr);
+        plr->setFullHealthMana();
+        plr->setLastBattlegroundPetId(0);
+        plr->setLastBattlegroundPetSpell(0);
+        m_players[plr->getBgTeam()].erase(plr);
+        memset(&plr->m_bgScore, 0, sizeof(BGScore));
+
+        // are we in the group?
+        if (plr->getGroup() == m_groups[plr->getBgTeam()])
+            plr->getGroup()->RemovePlayer(plr->getPlayerInfo());
+
+        // reset team
+        plr->resetTeam();
+
+        // revive the player if he is dead
+        if (!plr->isAlive())
+        {
+            plr->setHealth(plr->getMaxHealth());
+            plr->resurrect();
+        }
+
+        plr->removeAllAurasById(32727); // Arena preparation
+        plr->removeAllAurasById(44521); // BG preparation
+        plr->removeAllAurasById(44535);
+        plr->removeAllAurasById(21074);
+
+        plr->setMoveRoot(false);
+
+        shouldClose = m_players[0].empty() && m_players[1].empty();
+
+        plr->setBgTeam(plr->getTeam());
     }
 
-    plr->removeAllAurasById(32727); // Arena preparation
-    plr->removeAllAurasById(44521); // BG preparation
-    plr->removeAllAurasById(44535);
-    plr->removeAllAurasById(21074);
-
-    plr->setMoveRoot(false);
-
-    // teleport out
+    // Teleporting/casting can enter map/session code. Keep it outside the
+    // battleground mutex for the same reason as the virtual hook above.
     if (!logout)
     {
         if (!m_hasEnded)
-            if(!plr->getSession()->HasGMPermissions())
+        {
+            if (!plr->getSession()->HasGMPermissions())
                 plr->castSpell(plr, BattlegroundDef::DESERTER, true);
+        }
 
-        if (!IS_INSTANCE(plr->getBGEntryMapId()))
-            plr->safeTeleport(plr->getBGEntryMapId(), plr->getBGEntryInstanceId(), plr->getBGEntryPosition());
-        else
-            plr->safeTeleport(plr->getBindMapId(), 0, plr->getBindPosition());
+        // a teleport that already runs leaves the battleground on its own way
+        if (teleport)
+        {
+            if (!isInstance(plr->getBGEntryMapId()))
+                plr->safeTeleport(plr->getBGEntryMapId(), plr->getBGEntryInstanceId(), plr->getBGEntryPosition());
+            else
+                plr->safeTeleport(plr->getBindMapId(), 0, plr->getBindPosition());
+        }
 
         sBattlegroundManager.sendBattlefieldStatus(plr, BattlegroundDef::STATUS_NOFLAGS, 0, 0, 0, 0, 0);
     }
 
-    if (m_players[0].size() == 0 && m_players[1].size() == 0)
+    if (shouldClose)
     {
-        // create an inactive event
         sEventMgr.RemoveEvents(this, EVENT_BATTLEGROUND_CLOSE);
-        this->close();
+        close();
     }
-
-    plr->setBgTeam(plr->getTeam());
 }
 
 void Battleground::sendPVPData(Player* plr)
 {
     std::lock_guard lock(m_mutex);
 
-    WorldPacket data(10 * (m_players[0].size() + m_players[1].size()) + 50);
-    buildPvPUpdateDataPacket(&data);
-    plr->getSession()->SendPacket(&data);
+    MsgPvpLogData logDataPacket(buildPvPLogDataInput());
+    plr->getSession()->sendManagedPacket(logDataPacket);
 }
 
 void Battleground::eventCreate()
@@ -671,8 +705,7 @@ void Battleground::eventCountdown()
         {
             for (const auto itr : m_player)
                 if (itr && itr->getSession())
-                    itr->getSession()->SystemMessage(itr->getSession()->LocalizedWorldSrv(ServerString::SS_BATTLE_BEGIN_ONE_MINUTE),
-                                                     itr->getSession()->LocalizedWorldSrv(GetNameID()));
+                    itr->getSession()->systemMessage(fmt::runtime(itr->getSession()->localizedWorldSrv(ServerString::SS_BATTLE_BEGIN_ONE_MINUTE)), itr->getSession()->localizedWorldSrv(GetNameID()));
         }
     }
     else if (m_countdownStage == 2)
@@ -685,8 +718,7 @@ void Battleground::eventCountdown()
         {
             for (const auto itr : m_player)
                 if (itr && itr->getSession())
-                    itr->getSession()->SystemMessage(itr->getSession()->LocalizedWorldSrv(ServerString::SS_THIRTY_SECONDS_UNTIL_THE_BATTLE),
-                                                     itr->getSession()->LocalizedWorldSrv(GetNameID()));
+                    itr->getSession()->systemMessage(fmt::runtime(itr->getSession()->localizedWorldSrv(ServerString::SS_THIRTY_SECONDS_UNTIL_THE_BATTLE)), itr->getSession()->localizedWorldSrv(GetNameID()));
         }
     }
     else if (m_countdownStage == 3)
@@ -699,8 +731,7 @@ void Battleground::eventCountdown()
         {
             for (const auto itr : m_player)
                 if (itr && itr->getSession())
-                    itr->getSession()->SystemMessage(itr->getSession()->LocalizedWorldSrv(ServerString::SS_FIFTEEN_SECONDS_UNTIL_THE_BATTLE),
-                                                     itr->getSession()->LocalizedWorldSrv(GetNameID()));
+                    itr->getSession()->systemMessage(fmt::runtime(itr->getSession()->localizedWorldSrv(ServerString::SS_FIFTEEN_SECONDS_UNTIL_THE_BATTLE)), itr->getSession()->localizedWorldSrv(GetNameID()));
         }
 
         sEventMgr.ModifyEventTime(this, EVENT_BATTLEGROUND_COUNTDOWN, 150);
@@ -713,8 +744,7 @@ void Battleground::eventCountdown()
         {
             for (const auto itr : m_player)
                 if (itr && itr->getSession())
-                    itr->getSession()->SystemMessage(itr->getSession()->LocalizedWorldSrv(ServerString::SS_THE_BATTLE_FOR_HAS_BEGUN),
-                                                     itr->getSession()->LocalizedWorldSrv(GetNameID()));
+                    itr->getSession()->systemMessage(fmt::runtime(itr->getSession()->localizedWorldSrv(ServerString::SS_THE_BATTLE_FOR_HAS_BEGUN)), itr->getSession()->localizedWorldSrv(GetNameID()));
         }
 
         sEventMgr.RemoveEvents(this, EVENT_BATTLEGROUND_COUNTDOWN);
@@ -736,35 +766,51 @@ void Battleground::setWorldState(uint32_t Index, uint32_t Value)
 
 void Battleground::close()
 {
-    std::lock_guard lock(m_mutex);
+    std::vector<Player*> playersToRemove;
+    std::vector<uint32_t> pendingPlayersToRemove;
 
-    // remove all players from the battleground
-    m_hasEnded = true;
-    for (uint8_t i = 0; i < 2; ++i)
     {
-        std::set<Player*>::iterator itr;
-        std::set<uint32_t>::iterator it2;
+        std::lock_guard lock(m_mutex);
 
-        uint32_t guid;
-        Player* plr;
+        if (m_hasEnded)
+            return;
 
-        for (itr = m_players[i].begin(); itr != m_players[i].end();)
+        m_hasEnded = true;
+
+        for (uint8_t i = 0; i < 2; ++i)
         {
-            plr = *itr;
-            ++itr;
-            removePlayer(plr, false);
+            playersToRemove.insert(
+                playersToRemove.end(),
+                m_players[i].begin(),
+                m_players[i].end());
+
+            pendingPlayersToRemove.insert(
+                pendingPlayersToRemove.end(),
+                m_pendPlayers[i].begin(),
+                m_pendPlayers[i].end());
         }
+    }
 
-        for (it2 = m_pendPlayers[i].begin(); it2 != m_pendPlayers[i].end();)
+    // removePlayer() and removePendingPlayer() both take m_mutex.
+    // Perform those operations only after releasing the close() lock.
+    for (Player* plr : playersToRemove)
+    {
+        if (plr && plr->getBattleground() == this)
+            removePlayer(plr, false);
+    }
+
+    for (uint32_t guid : pendingPlayersToRemove)
+    {
+        Player* plr = sObjectMgr.getPlayer(guid);
+        if (plr)
         {
-            guid = *it2;
-            ++it2;
-            plr = sObjectMgr.getPlayer(guid);
-
-            if (plr)
-                removePendingPlayer(plr);
-            else
-                m_pendPlayers[i].erase(guid);
+            removePendingPlayer(plr);
+        }
+        else
+        {
+            std::lock_guard lock(m_mutex);
+            m_pendPlayers[0].erase(guid);
+            m_pendPlayers[1].erase(guid);
         }
     }
 
@@ -778,73 +824,72 @@ void Battleground::OnClose()
 
 Creature* Battleground::spawnSpiritGuide(float x, float y, float z, float o, uint32_t horde)
 {
-    if (horde > 1)
-        horde = 1;
+    horde = std::min<uint32_t>(horde, 1);
 
     CreatureProperties const* pInfo = sMySQLStore.getCreatureProperties(13116 + horde);
     if (pInfo == nullptr)
         return nullptr;
 
-    Creature* pCreature = m_mapMgr->createCreature(pInfo->Id);
+    if (Creature* pCreature = m_mapMgr->getSpawnManager().createCreature(pInfo->Id, LocationVector(x, y, z, o)))
+    {
+        pCreature->setEntry(13116 + horde);
+        pCreature->setScale(1.0f);
 
-    pCreature->Create(m_mapMgr->getBaseMap()->getMapId(), x, y, z, o);
+        pCreature->setMaxHealth(10000);
+        pCreature->setMaxPower(POWER_TYPE_MANA, 4868);
+        pCreature->setMaxPower(POWER_TYPE_FOCUS, 200);
 
-    pCreature->setEntry(13116 + horde);
-    pCreature->setScale(1.0f);
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        {
+            pCreature->setMaxPower(POWER_TYPE_HAPPINESS, 2000000);
+            pCreature->setPower(POWER_TYPE_HAPPINESS, 2000000);
+        }
 
-    pCreature->setMaxHealth(10000);
-    pCreature->setMaxPower(POWER_TYPE_MANA, 4868);
-    pCreature->setMaxPower(POWER_TYPE_FOCUS, 200);
-#if VERSION_STRING < Cata
-    pCreature->setMaxPower(POWER_TYPE_HAPPINESS, 2000000);
-#endif
+        pCreature->setHealth(10000);
+        pCreature->setPower(POWER_TYPE_MANA, 4868);
+        pCreature->setPower(POWER_TYPE_FOCUS, 200);
 
-    pCreature->setHealth(100000);
-    pCreature->setPower(POWER_TYPE_MANA, 4868);
-    pCreature->setPower(POWER_TYPE_FOCUS, 200);
-#if VERSION_STRING < Cata
-    pCreature->setPower(POWER_TYPE_HAPPINESS, 2000000);
-#endif
+        pCreature->setLevel(60);
+        pCreature->setFaction(84 - horde);
 
-    pCreature->setLevel(60);
-    pCreature->setFaction(84 - horde);
+        pCreature->setRace(0);
+        pCreature->setClass(2);
+        pCreature->setGender(1);
+        pCreature->setPowerType(0);
 
-    pCreature->setRace(0);
-    pCreature->setClass(2);
-    pCreature->setGender(1);
-    pCreature->setPowerType(0);
+        pCreature->setVirtualItemSlotOrDisplayId(MELEE, 22802);
 
-    pCreature->setVirtualItemSlotId(MELEE, 22802);
+        pCreature->setUnitFlags(UNIT_FLAG_PLUS_MOB | UNIT_FLAG_IGNORE_PLAYER_COMBAT | UNIT_FLAG_IGNORE_CREATURE_COMBAT); // 832
+        pCreature->setPvpFlag();
 
-    pCreature->setUnitFlags(UNIT_FLAG_PLUS_MOB | UNIT_FLAG_IGNORE_PLAYER_COMBAT | UNIT_FLAG_IGNORE_CREATURE_COMBAT); // 832
-    pCreature->setPvpFlag();
+        pCreature->setBaseAttackTime(MELEE, 2000);
+        pCreature->setBaseAttackTime(OFFHAND, 2000);
+        pCreature->setBoundingRadius(0.208f);
+        pCreature->setCombatReach(1.5f);
 
-    pCreature->setBaseAttackTime(MELEE, 2000);
-    pCreature->setBaseAttackTime(OFFHAND, 2000);
-    pCreature->setBoundingRadius(0.208f);
-    pCreature->setCombatReach(1.5f);
+        pCreature->setDisplayId(13337 + horde);
+        pCreature->setNativeDisplayId(13337 + horde);
 
-    pCreature->setDisplayId(13337 + horde);
-    pCreature->setNativeDisplayId(13337 + horde);
+        pCreature->setChannelSpellId(22011);
+        pCreature->setModCastSpeed(1.0f);
 
-    pCreature->setChannelSpellId(22011);
-    pCreature->setModCastSpeed(1.0f);
+        pCreature->setNpcFlags(UNIT_NPC_FLAG_SPIRITGUIDE);
+        pCreature->setSheathType(SHEATH_STATE_MELEE);
 
-    pCreature->setNpcFlags(UNIT_NPC_FLAG_SPIRITGUIDE);
-    pCreature->setSheathType(SHEATH_STATE_MELEE);
-#if VERSION_STRING == TBC
-    pCreature->setPositiveAuraLimit(POS_AURA_LIMIT_CREATURE);
-#endif
+        if (WoW::getServerExpansion() == WoW::Expansion::_TBC)
+            pCreature->setPositiveAuraLimit(POS_AURA_LIMIT_CREATURE);
 
-    pCreature->setAItoUse(false);
+        pCreature->setAItoUse(false);
 
-    pCreature->SetCreatureProperties(sMySQLStore.getCreatureProperties(pInfo->Id));
+        pCreature->SetCreatureProperties(sMySQLStore.getCreatureProperties(pInfo->Id));
 
-    pCreature->PushToWorld(m_mapMgr);
-    return pCreature;
+        return m_mapMgr->getSpawnManager().pushToWorld(pCreature) ? pCreature : nullptr;
+    }
+
+    return nullptr;
 }
 
-Creature* Battleground::spawnSpiritGuide(LocationVector &v, uint32_t faction)
+Creature* Battleground::spawnSpiritGuide(LocationVector& v, uint32_t faction)
 {
     return spawnSpiritGuide(v.x, v.y, v.z, v.o, faction);
 }
@@ -856,101 +901,86 @@ uint32_t Battleground::getLastResurrect()
 
 void Battleground::queuePlayerForResurrect(Player* plr, Creature* spirit_healer)
 {
-    std::lock_guard lock(m_mutex);
+    std::scoped_lock lock(m_mutex);
 
     const auto itr = m_resurrectMap.find(spirit_healer);
     if (itr != m_resurrectMap.end())
-        itr->second.insert(plr->getGuidLow());
+        itr->second.insert(plr->GetNewGUID());
     plr->setAreaSpiritHealerGuid(spirit_healer->getGuid());
 }
 
 void Battleground::removePlayerFromResurrect(Player* plr, Creature* spirit_healer)
 {
-    std::lock_guard lock(m_mutex);
+    std::scoped_lock lock(m_mutex);
 
     const auto itr = m_resurrectMap.find(spirit_healer);
     if (itr != m_resurrectMap.end())
-        itr->second.erase(plr->getGuidLow());
+        itr->second.erase(plr->GetNewGUID());
     plr->setAreaSpiritHealerGuid(0);
 }
 
 void Battleground::addSpiritGuide(Creature* pCreature)
 {
-    std::lock_guard lock(m_mutex);
+    std::scoped_lock lock(m_mutex);
 
-    const auto itr = m_resurrectMap.find(pCreature);
-    if (itr == m_resurrectMap.end())
-    {
-        std::set<uint32_t> ti;
-        m_resurrectMap.insert(make_pair(pCreature, ti));
-    }
+    m_resurrectMap.try_emplace(pCreature);
 }
 
 void Battleground::removeSpiritGuide(Creature* pCreature)
 {
-    std::lock_guard lock(m_mutex);
+    std::scoped_lock lock(m_mutex);
 
     m_resurrectMap.erase(pCreature);
 }
 
 void Battleground::eventResurrectPlayers()
 {
-    std::lock_guard lock(m_mutex);
+    std::scoped_lock lock(m_mutex);
 
     for (auto& i : m_resurrectMap)
     {
-        for (unsigned int itr : i.second)
+        for (const WoWGuid& itr : i.second)
         {
             Player* plr = m_mapMgr->getPlayer(itr);
             if (plr && plr->isDead())
             {
-                WorldPacket data(SMSG_SPELL_START, 50);
-                data << plr->GetNewGUID();
-                data << plr->GetNewGUID();
-                data << uint32_t(BattlegroundDef::RESURRECT);
-                data << uint8_t(0);
-                data << uint16_t(0);
-                data << uint32_t(0);
-                data << uint16_t(2);
-                data << plr->getGuid();
-                plr->sendMessageToSet(&data, true);
+                SpellCastTargets target;
+                target.setTargetMask(2);
+                target.setUnitTarget(plr->getGuid());
 
-                data.Initialize(SMSG_SPELL_GO);
-                data << plr->GetNewGUID();
-                data << plr->GetNewGUID();
-                data << uint32_t(BattlegroundDef::RESURRECT);
-                data << uint8_t(0);
-                data << uint8_t(1);
-                data << uint8_t(1);
-                data << plr->getGuid();
-                data << uint8_t(0);
-                data << uint16_t(2);
-                data << plr->getGuid();
-                plr->sendMessageToSet(&data, true);
+                SmsgSpellStart startPacket(plr->GetNewGUID(), plr->GetNewGUID(), BattlegroundDef::RESURRECT, 0, 0, 0, 0, target);
+                PacketBroadcast::sendToSet(*plr, startPacket, true);
+
+                SmsgSpellGo goPacket(plr->GetNewGUID(), plr->GetNewGUID(), BattlegroundDef::RESURRECT, 0, 0, 0, 0, target);
+                goPacket.hittedTargets.push_back(SpellUniqueTarget(plr->getGuid(), {}));
+                PacketBroadcast::sendToSet(*plr, goPacket, true);
 
                 plr->resurrect();
                 plr->setHealth(plr->getMaxHealth());
+                // TODO: Check for other power types like focus (hunter since cataclysm), runepower (deathknight), etc. and restore them as well
                 plr->setPower(POWER_TYPE_MANA, plr->getMaxPower(POWER_TYPE_MANA));
                 plr->setPower(POWER_TYPE_ENERGY, plr->getMaxPower(POWER_TYPE_ENERGY));
                 plr->castSpell(plr, BattlegroundDef::REVIVE_PREPARATION, true);
 
-#if VERSION_STRING >= TBC
-                // Spawn last active pet
-                if (plr->getLastBattlegroundPetId() != 0)
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
                 {
-                    plr->spawnPet(plr->getLastBattlegroundPetId());
+                    // Spawn last active pet
+                    if (plr->getLastBattlegroundPetId() != 0)
+                    {
+                        plr->spawnPet(plr->getLastBattlegroundPetId());
+                    }
+                    else if (plr->getLastBattlegroundPetSpell() != 0)
+                    {
+                        // TODO: not correct, according to classic spell should not be casted
+                        // instead the pet should just spawn
+                        // Hackfixing for now
+                        plr->addUnitFlags(UNIT_FLAG_NO_REAGANT_COST);
+                        plr->castSpell(plr, plr->getLastBattlegroundPetSpell(), true);
+                        plr->removeUnitFlags(UNIT_FLAG_NO_REAGANT_COST);
+                    }
                 }
-                else if (plr->getLastBattlegroundPetSpell() != 0)
-                {
-                    // TODO: not correct, according to classic spell should not be casted
-                    // instead the pet should just spawn
-                    // Hackfixing for now
-                    plr->addUnitFlags(UNIT_FLAG_NO_REAGANT_COST);
-                    plr->castSpell(plr, plr->getLastBattlegroundPetSpell(), true);
-                    plr->removeUnitFlags(UNIT_FLAG_NO_REAGANT_COST);
-                }
-#endif
 
+                // TODO: Check if this is correct, should it be in the >= TBC block?
                 plr->setLastBattlegroundPetId(0);
                 plr->setLastBattlegroundPetSpell(0);
             }
@@ -984,7 +1014,7 @@ void Battleground::queueAtNearestSpiritGuide(Player* plr, Creature* old)
 {
     float dist = 999999.0f;
     const Creature* cl = nullptr;
-    std::set<uint32_t> *closest = nullptr;
+    std::set<WoWGuid>* closest = nullptr;
 
     std::lock_guard lock(m_lock);
 
@@ -1004,7 +1034,7 @@ void Battleground::queueAtNearestSpiritGuide(Player* plr, Creature* old)
 
     if (closest != nullptr)
     {
-        closest->insert(plr->getGuidLow());
+        closest->insert(plr->GetNewGUID());
         plr->setAreaSpiritHealerGuid(cl->getGuid());
         plr->castSpell(plr, 2584, true);
     }
@@ -1034,10 +1064,10 @@ bool Battleground::hasFreeSlots(uint32_t Team, uint32_t type)
     if (isTypeArena(type))
         return m_players[Team].size() + m_pendPlayers[Team].size() < maxPlayers;
 
-        uint32_t size[2];
-        size[0] = uint32_t(m_players[0].size() + m_pendPlayers[0].size());
-        size[1] = uint32_t(m_players[1].size() + m_pendPlayers[1].size());
-        return (size[Team] < maxPlayers) && ((static_cast<int>(size[Team]) - static_cast<int>(size[1 - Team])) <= 0);
+    uint32_t size[2];
+    size[0] = uint32_t(m_players[0].size() + m_pendPlayers[0].size());
+    size[1] = uint32_t(m_players[1].size() + m_pendPlayers[1].size());
+    return (size[Team] < maxPlayers) && ((static_cast<int>(size[Team]) - static_cast<int>(size[1 - Team])) <= 0);
 }
 
 bool Battleground::isTypeArena(uint32_t x)

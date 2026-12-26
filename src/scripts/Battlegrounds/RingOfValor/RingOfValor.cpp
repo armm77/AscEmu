@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -21,6 +21,7 @@
 #include "RingOfValor.h"
 
 #include "Map/Maps/BattleGroundMap.hpp"
+#include "Map/Maps/BaseMap.hpp"
 #include "Objects/GameObject.h"
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/Master.h"
@@ -36,24 +37,24 @@ void RingOfValor::OnCreate()
 {
     GameObject* obj = nullptr;
 
-    obj = spawnGameObject(194030, LocationVector(763.93f, -295.0f, 26.0f, 0.0f), 40, 1375, 1.0f);
+    obj = createGameObject(194030, LocationVector(763.93f, -295.0f, 26.0f, 0.0f), 40, 1375, 1.0f);
     obj->PushToWorld(m_mapMgr);
 
-    obj = spawnGameObject(194031, LocationVector(763.93f, -274.0f, 26.0f, 0.0f), 40, 1375, 1.0f);
+    obj = createGameObject(194031, LocationVector(763.93f, -274.0f, 26.0f, 0.0f), 40, 1375, 1.0f);
     obj->PushToWorld(m_mapMgr);
 
-    obj = spawnGameObject(193458, LocationVector(763.630f, -261.783f, 26.0f, 0.0f), 40, 1375, 1.0f);
+    obj = createGameObject(193458, LocationVector(763.630f, -261.783f, 26.0f, 0.0f), 40, 1375, 1.0f);
     obj->PushToWorld(m_mapMgr);
 
-    obj = spawnGameObject(193461, LocationVector(723.522f, -284.428f, 24.6f, 0.0f), 40, 1375, 1.0f);
+    obj = createGameObject(193461, LocationVector(723.522f, -284.428f, 24.6f, 0.0f), 40, 1375, 1.0f);
     obj->PushToWorld(m_mapMgr);
 
-    obj = spawnGameObject(192392, LocationVector(763.93f, -295.0f, 27.0f, 0.0f), 32, 1375, 1.0f);
+    obj = createGameObject(192392, LocationVector(763.93f, -295.0f, 27.0f, 0.0f), 32, 1375, 1.0f);
     obj->setState(GO_STATE_CLOSED);
     obj->setAnimationProgress(100);
     m_gates.insert(obj);
 
-    obj = spawnGameObject(192391, LocationVector(763.93f, -274.0f, 27.0f, 0.0f), 32, 1375, 1.0f);
+    obj = createGameObject(192391, LocationVector(763.93f, -274.0f, 27.0f, 0.0f), 32, 1375, 1.0f);
     obj->setState(GO_STATE_CLOSED);
     obj->setAnimationProgress(100);
     m_gates.insert(obj);
@@ -79,7 +80,7 @@ void RingOfValor::HookOnAreaTrigger(Player* /*plr*/, uint32_t trigger)
         case 5474:
             break;
         default:
-            DLLLogDetail("Encountered unhandled areatrigger id %u", trigger);
+            DLLLogDetail("Encountered unhandled areatrigger id {}", trigger);
             break;
     }
 }
@@ -87,7 +88,7 @@ void RingOfValor::HookOnAreaTrigger(Player* /*plr*/, uint32_t trigger)
 bool RingOfValor::HookHandleRepop(Player* plr)
 {
     LocationVector dest;
-    dest.ChangeCoords({ 762.91f, -284.28f, 28.28f });
+    dest.changeCoords({ 762.91f, -284.28f, 28.28f });
     plr->safeTeleport(m_mapMgr->getBaseMap()->getMapId(), m_mapMgr->getInstanceId(), dest);
     return true;
 }

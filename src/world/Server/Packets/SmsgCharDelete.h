@@ -1,12 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
-#include <cstdint>
 
 #include "ManagedPacket.h"
+#include "Server/CharacterErrors.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -30,7 +31,14 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-            packet << result;
+            const uint8_t clientResult = toClientCharacterErrorCode(result, m_protocol);
+
+            // 11.x and later: result as a 32 bit value
+            if (m_protocol.isTheWarWithinOrLater())
+                packet << uint32_t(clientResult);
+            else
+                packet << clientResult;
+
             return true;
         }
 

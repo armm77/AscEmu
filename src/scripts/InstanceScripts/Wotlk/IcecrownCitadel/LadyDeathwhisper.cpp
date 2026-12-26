@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -45,7 +45,6 @@ LadyDeathwhisperAI::LadyDeathwhisperAI(Creature* pCreature) : CreatureAIScript(p
 
     waveCounter = 0;
     nextVengefulShadeTargetGUID = 0;
-          
 
     // Messages
     addEmoteForEvent(Event_OnCombatStart, SAY_LADY_AGGRO);     
@@ -368,8 +367,8 @@ void LadyDeathwhisperAI::ReanimateCultist()
     if (reanimationQueue.empty())
         return;
 
-    uint64_t cultistGUID = reanimationQueue.front();
-    Creature* cultist = mInstance->GetCreatureByGuid(static_cast<uint32_t>(cultistGUID));
+    const WoWGuid cultistGUID = reanimationQueue.front();
+    Creature* cultist = mInstance->getCreatureByGuid(cultistGUID);
     reanimationQueue.pop_front();
     if (!cultist)
         return;
@@ -415,7 +414,7 @@ void LadyDeathwhisperAI::SetCreatureData64(uint32_t Type, uint64_t Data)
     {
         case DATA_CULTIST_GUID:
         {
-            reanimationQueue.push_back(Data);
+            reanimationQueue.emplace_back(Data);
             scriptEvents.addEvent(EVENT_P1_REANIMATE_CULTIST, 3000, PHASE_ONE);
             break;
         }
@@ -526,11 +525,11 @@ void CultFanaticAI::OnLoad()
 
 //////////////////////////////////////////////////////////////////////////////////////////
 /// Spell: Cultist Dark Martyrdom
-void DarkMartyrdom::afterSpellEffect(Spell* spell, uint8_t effIndex)
+void DarkMartyrdom::afterSpellEffect(Spell* spell, uint8_t effIndex, DamageInfo const& /*damageInfo*/)
 {
     if (effIndex != EFF_INDEX_0)
         return;
 
     if (Creature* owner = spell->getCaster()->getWorldMapCreature(spell->getUnitCaster()->getSummonedByGuid()))
-        owner->GetScript()->SetCreatureData64(DATA_CULTIST_GUID, spell->getUnitCaster()->getGuidLow());
+        owner->GetScript()->SetCreatureData64(DATA_CULTIST_GUID, spell->getUnitCaster()->getGuid());
 }

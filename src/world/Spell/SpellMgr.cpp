@@ -1,9 +1,10 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "SpellMgr.hpp"
+#include "Server/ClientProtocol.hpp"
 
 #include "Spell/Spell.hpp"
 #include "Spell/SpellInfo.hpp"
@@ -17,17 +18,15 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/Definitions.h"
+#include "Server/World.h"
 #include "Storage/MySQLDataStore.hpp"
 #include "Storage/WDB/WDBStores.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 
-#if VERSION_STRING < WotLK
 #include "Definitions/SpellEffectTarget.hpp"
-#endif
 
-#if VERSION_STRING < Cata
-#include "Server/World.h"
-#endif
+#include <algorithm>
+#include <vector>
 
 bool SpellArea::fitsToRequirements(Player* player, uint32_t newZone, uint32_t newArea) const
 {
@@ -39,7 +38,7 @@ bool SpellArea::fitsToRequirements(Player* player, uint32_t newZone, uint32_t ne
 
     if (raceMask != 0)
     {
-        if (player == nullptr || !(raceMask & player->getRaceMask()))
+        if (player == nullptr || (raceMask & player->getRaceMask()) == 0)
             return false;
     }
 
@@ -63,7 +62,7 @@ bool SpellArea::fitsToRequirements(Player* player, uint32_t newZone, uint32_t ne
 
     if (auraSpell != 0)
     {
-        const auto auraId = static_cast<uint32_t>(std::abs(auraSpell));
+        const auto auraId = static_cast<uint32_t>(auraSpell > 0 ? static_cast<int64_t>(auraSpell) : -static_cast<int64_t>(auraSpell));
         if (player == nullptr || (auraSpell > 0 && !player->hasAurasWithId(auraId)) || (auraSpell < 0 && player->hasAurasWithId(auraId)))
             return false;
     }
@@ -72,16 +71,40 @@ bool SpellArea::fitsToRequirements(Player* player, uint32_t newZone, uint32_t ne
     switch (spellId)
     {
         case 58600: // Restricted Flight Zone (Dalaran)
-        {
-            if (player == nullptr)
-                return false;
+            {
+                if (player == nullptr)
+                    return false;
 
-#if VERSION_STRING >= TBC
-            if (!player->hasAuraWithAuraEffect(SPELL_AURA_ENABLE_FLIGHT2) && !player->hasAuraWithAuraEffect(SPELL_AURA_FLY))
+                if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+                {
+                    if (!player->hasAuraWithAuraEffect(SPELL_AURA_ENABLE_FLIGHT2) && !player->hasAuraWithAuraEffect(
+                        SPELL_AURA_FLY))
+                        return false;
+                }
+                break;
+            }
+        // The Wandering Isle phase auras which are only applied after a quest has been finished
+        // (not expressible with quest_start/quest_end)
+        case 102395: // Shang Xi Academy
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop) && (player == nullptr || !player->
+                hasQuestFinished(29419)))
                 return false;
-#endif
             break;
-        }
+
+        case 102398: // Singing Pools
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop) && (player == nullptr || !player->
+                hasQuestFinished(29523)))
+                return false;
+            break;
+
+        case 60922: // Wind Temple
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop) && (player == nullptr || !player->
+                hasQuestFinished(29786)))
+                return false;
+            break;
+
+        default:
+            break;
     }
 
     return true;
@@ -111,8 +134,33 @@ void SpellMgr::initialize()
         setSpellMissingCIsFlags(spellInfo.get());
     }
 
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        // Skill effects beyond MAX_SPELL_EFFECTS (SpellInfo only stores the first 3 effects)
+        for (uint32_t i = 0; i < sSpellEffectStore.getNumRows(); ++i)
+        {
+            const auto* const effect = sSpellEffectStore.lookupEntry(i);
+            if (effect == nullptr || effect->EffectIndex < MAX_SPELL_EFFECTS)
+                continue;
+
+            if (effect->Effect == SPELL_EFFECT_SKILL_STEP || effect->Effect == SPELL_EFFECT_SKILL)
+            {
+                mExtraSkillSteps[effect->EffectSpellId].emplace_back(
+                    static_cast<uint16_t>(effect->EffectMiscValue),
+                    static_cast<uint16_t>(effect->EffectBasePoints));
+            }
+        }
+    }
+
     // Hackfixes
     applyHackFixes();
+}
+
+std::vector<std::pair<uint16_t, uint16_t>> const& SpellMgr::getExtraSkillSteps(uint32_t spellId) const
+{
+    static const std::vector<std::pair<uint16_t, uint16_t>> none;
+    const auto itr = mExtraSkillSteps.find(spellId);
+    return itr != mExtraSkillSteps.end() ? itr->second : none;
 }
 
 void SpellMgr::finalize()
@@ -147,6 +195,9 @@ void SpellMgr::calculateSpellCoefficients()
         const auto& spellInfo = itr.second;
         setSpellCoefficient(spellInfo.get());
     }
+
+    // Free map completely with a swap
+    CalculatedCoefficients().swap(m_calculatedCoefficients);
 }
 
 void SpellMgr::loadSpellScripts()
@@ -177,17 +228,25 @@ std::unique_ptr<Aura> SpellMgr::newAura(SpellInfo const* spellInfo, int32_t dura
 
     if (spellInfo == nullptr)
     {
-        sLogger.failure("You tried to create an Aura without SpellInfo. This is not possible!");
+        sLogger.failure("SpellMgr::newAura tried to create an aura with invalid SpellInfo");
         return nullptr;
     }
 
-    // Auras with a script
+    if (target == nullptr)
+    {
+        sLogger.failure("SpellMgr::newAura tried to create an aura for invalid target");
+        return nullptr;
+    }
+
+    // Auras with legacy script
     if (spellInfo->auraScriptLink != nullptr)
-        return (*AuraScriptLinker(spellInfo->auraScriptLink))(getMutableSpellInfo(spellInfo->getId()), duration, caster, target, temporary, i_caster);
-    // Auras with absorb effect
-    else if (spellInfo->hasEffectApplyAuraName(SPELL_AURA_SCHOOL_ABSORB))
-        return (*AuraScriptLinker(&AbsorbAura::Create))(getMutableSpellInfo(spellInfo->getId()), duration, caster, target, temporary, i_caster);
-    
+    {
+        using RawAuraScriptLinker = Aura * (*)(SpellInfo* proto, int32_t duration, Object* caster, Unit* target, bool temporary, Item* i_caster);
+        auto scriptFunc = reinterpret_cast<RawAuraScriptLinker>(spellInfo->auraScriptLink);
+        Aura* aura = scriptFunc(getMutableSpellInfo(spellInfo->getId()), duration, caster, target, temporary, i_caster);
+        return std::unique_ptr<Aura>(aura);
+    }
+
     // Standard auras without a script
     return std::make_unique<Aura>(spellInfo, duration, caster, target, temporary, i_caster);
 }
@@ -214,12 +273,11 @@ void SpellMgr::addAuraById(const uint32_t spellId, AuraScriptLinker auraScript)
     addAuraBySpellInfo(spellInfo, auraScript);
 }
 
-SpellMechanic const* SpellMgr::getCrowdControlMechanicList([[maybe_unused]]bool includeSilence) const
+SpellMechanic const* SpellMgr::getCrowdControlMechanicList(bool includeSilence) const
 {
-#if VERSION_STRING >= Cata
-    if (includeSilence)
+    if (includeSilence && WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        static SpellMechanic mechanicListWithSilence[18] =
+        static constexpr std::array mechanicListWithSilence =
         {
             MECHANIC_CHARMED,
             MECHANIC_DISORIENTED,
@@ -241,40 +299,37 @@ SpellMechanic const* SpellMgr::getCrowdControlMechanicList([[maybe_unused]]bool 
             MECHANIC_NONE
         };
 
-        return mechanicListWithSilence;
+        return mechanicListWithSilence.data();
     }
-    else
-#endif
-    {
-        static SpellMechanic mechanicListWithoutSilence[17] =
-        {
-            MECHANIC_CHARMED,
-            MECHANIC_DISORIENTED,
-            MECHANIC_FLEEING,
-            MECHANIC_ROOTED,
-            MECHANIC_ASLEEP,
-            MECHANIC_ENSNARED,
-            MECHANIC_STUNNED,
-            MECHANIC_FROZEN,
-            MECHANIC_INCAPACIPATED,
-            MECHANIC_POLYMORPHED,
-            MECHANIC_BANISHED,
-            MECHANIC_SHACKLED,
-            MECHANIC_SEDUCED,
-            MECHANIC_TURNED,
-            MECHANIC_HORRIFIED,
-            MECHANIC_SAPPED,
-            MECHANIC_NONE
-        };
 
-        return mechanicListWithoutSilence;
-    }
+    static constexpr std::array mechanicListWithoutSilence =
+    {
+        MECHANIC_CHARMED,
+        MECHANIC_DISORIENTED,
+        MECHANIC_FLEEING,
+        MECHANIC_ROOTED,
+        MECHANIC_ASLEEP,
+        MECHANIC_ENSNARED,
+        MECHANIC_STUNNED,
+        MECHANIC_FROZEN,
+        MECHANIC_INCAPACIPATED,
+        MECHANIC_POLYMORPHED,
+        MECHANIC_BANISHED,
+        MECHANIC_SHACKLED,
+        MECHANIC_SEDUCED,
+        MECHANIC_TURNED,
+        MECHANIC_HORRIFIED,
+        MECHANIC_SAPPED,
+        MECHANIC_NONE
+    };
+
+    return mechanicListWithoutSilence.data();
 }
 
 SpellRequiredMapRange SpellMgr::getSpellsRequiredRangeForSpell(uint32_t spellId) const
 {
     const auto [begin, end] = mSpellRequired.equal_range(spellId);
-    return std::ranges::subrange(begin, end);
+    return {begin, end};
 }
 
 SpellsRequiringSpellMap SpellMgr::getSpellsRequiringSpell() const
@@ -285,7 +340,7 @@ SpellsRequiringSpellMap SpellMgr::getSpellsRequiringSpell() const
 SpellsRequiringSpellMapRange SpellMgr::getSpellsRequiringSpellRange(uint32_t spellId) const
 {
     const auto [begin, end] = mSpellsRequiringSpell.equal_range(spellId);
-    return std::ranges::subrange(begin, end);
+    return {begin, end};
 }
 
 bool SpellMgr::isSpellRequiringSpell(uint32_t spellId, uint32_t requiredSpellId) const
@@ -323,13 +378,13 @@ void SpellMgr::reloadSpellDisabled()
 SpellSkillAbilityMapRange SpellMgr::getSkillEntryRangeForSpell(uint32_t spellId) const
 {
     const auto [begin, end] = mSpellSkillsMap.equal_range(spellId);
-    return std::ranges::subrange(begin, end);
+    return {begin, end};
 }
 
 SkillSkillAbilityMapRange SpellMgr::getSkillEntryRangeForSkill(uint16_t skillId) const
 {
     const auto [begin, end] = mSkillSpellsMap.equal_range(skillId);
-    return std::ranges::subrange(begin, end);
+    return {begin, end};
 }
 
 WDB::Structures::SkillLineAbilityEntry const* SpellMgr::getFirstSkillEntryForSpell(uint32_t spellId, Player const* forPlayer/* = nullptr*/) const
@@ -363,30 +418,30 @@ SpellTargetConstraint const* SpellMgr::getSpellTargetConstraintForSpell(uint32_t
 
 SpellAreaMapBounds SpellMgr::getSpellAreaMapBounds(uint32_t spellId) const
 {
-    return SpellAreaMapBounds(mSpellAreaMap.lower_bound(spellId), mSpellAreaMap.upper_bound(spellId));
+    return {mSpellAreaMap.lower_bound(spellId), mSpellAreaMap.upper_bound(spellId)};
 }
 
 SpellAreaForAreaMapBounds SpellMgr::getSpellAreaForAreaMapBounds(uint32_t areaId) const
 {
-    return SpellAreaForAreaMapBounds(mSpellAreaForAreaMap.lower_bound(areaId), mSpellAreaForAreaMap.upper_bound(areaId));
+    return {mSpellAreaForAreaMap.lower_bound(areaId), mSpellAreaForAreaMap.upper_bound(areaId)};
 }
 
 SpellAreaForAuraMapBounds SpellMgr::getSpellAreaForAuraMapBounds(uint32_t spellId) const
 {
-    return SpellAreaForAuraMapBounds(mSpellAreaForAuraMap.lower_bound(spellId), mSpellAreaForAuraMap.upper_bound(spellId));
+    return {mSpellAreaForAuraMap.lower_bound(spellId), mSpellAreaForAuraMap.upper_bound(spellId)};
 }
 
 SpellAreaForQuestMapBounds SpellMgr::getSpellAreaForQuestMapBounds(uint32_t questId, bool active) const
 {
     if (active)
-        return SpellAreaForQuestMapBounds(mSpellAreaForActiveQuestMap.lower_bound(questId), mSpellAreaForQuestMap.upper_bound(questId));
-    else
-        return SpellAreaForQuestMapBounds(mSpellAreaForQuestMap.lower_bound(questId), mSpellAreaForQuestMap.upper_bound(questId));
+        return {mSpellAreaForActiveQuestMap.lower_bound(questId), mSpellAreaForQuestMap.upper_bound(questId)};
+
+    return {mSpellAreaForQuestMap.lower_bound(questId), mSpellAreaForQuestMap.upper_bound(questId)};
 }
 
 SpellAreaForQuestMapBounds SpellMgr::getSpellAreaForQuestEndMapBounds(uint32_t questId) const
 {
-    return SpellAreaForQuestMapBounds(mSpellAreaForQuestEndMap.lower_bound(questId), mSpellAreaForQuestEndMap.upper_bound(questId));
+    return {mSpellAreaForQuestEndMap.lower_bound(questId), mSpellAreaForQuestEndMap.upper_bound(questId)};
 }
 
 bool SpellMgr::checkLocation(SpellInfo const* spellInfo, uint32_t zone_id, uint32_t area_id, Player* player) const
@@ -398,41 +453,45 @@ bool SpellMgr::checkLocation(SpellInfo const* spellInfo, uint32_t zone_id, uint3
     if (spellInfo->getRequiresAreaId() > 0)
     {
         const auto requireAreaId = static_cast<uint32_t>(spellInfo->getRequiresAreaId());
-#if VERSION_STRING == TBC
-        if (requireAreaId != zone_id && requireAreaId != area_id)
-            return false;
-#elif VERSION_STRING >= WotLK
-        auto found = false;
-        auto areaGroup = sAreaGroupStore.lookupEntry(requireAreaId);
-        while (areaGroup != nullptr)
+
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
         {
-            for (uint8_t i = 0; i < 6; ++i)
+            bool found = false;
+            const auto* areaGroup = sAreaGroupStore.lookupEntry(requireAreaId);
+            while (areaGroup != nullptr)
             {
-                if (areaGroup->AreaId[i] == zone_id || areaGroup->AreaId[i] == area_id)
-                    found = true;
+                for (const auto groupAreaId : areaGroup->areaId)
+                {
+                    if (groupAreaId == zone_id || groupAreaId == area_id)
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (found || areaGroup->nextGroup == 0)
+                    break;
+
+                // Try next group
+                areaGroup = sAreaGroupStore.lookupEntry(areaGroup->nextGroup);
             }
 
-            if (found || areaGroup->next_group == 0)
-                break;
-
-            // Try next group
-            areaGroup = sAreaGroupStore.lookupEntry(areaGroup->next_group);
+            if (!found)
+                return false;
         }
-
-        if (!found)
-            return false;
-#endif
+        else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        {
+            if (requireAreaId != zone_id && requireAreaId != area_id)
+                return false;
+        }
     }
 
     // Check for area requirements set in database
     const auto spellAreaMapBounds = getSpellAreaMapBounds(spellInfo->getId());
-    if (spellAreaMapBounds.first != spellAreaMapBounds.second)
+    for (auto itr = spellAreaMapBounds.first; itr != spellAreaMapBounds.second; ++itr)
     {
-        for (SpellAreaMap::const_iterator itr = spellAreaMapBounds.first; itr != spellAreaMapBounds.second; ++itr)
-        {
-            if (itr->second.fitsToRequirements(player, zone_id, area_id))
-                return true;
-        }
+        if (itr->second.fitsToRequirements(player, zone_id, area_id))
+            return true;
     }
 
     return false;
@@ -450,13 +509,15 @@ SpellInfo const* SpellMgr::getSpellInfo(const uint32_t spellId) const
     return nullptr;
 }
 
-SpellInfo const* SpellMgr::getSpellInfoByDifficulty([[maybe_unused]]const uint32_t spellDifficultyId, [[maybe_unused]] const uint8_t difficulty) const
+SpellInfo const* SpellMgr::getSpellInfoByDifficulty(const uint32_t spellDifficultyId, const uint8_t difficulty) const
 {
     // Future request: create a new sql table to contain missing spell difficulties
     // it will also be useful for tbc since the dbc file does not exist there
     // Classic has no different difficulties so this will always return nullptr there
-#if VERSION_STRING >= WotLK
-    const auto spellDifficulty = sSpellDifficultyStore.lookupEntry(spellDifficultyId);
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return nullptr;
+
+    const auto* const spellDifficulty = sSpellDifficultyStore.lookupEntry(spellDifficultyId);
     if (spellDifficulty == nullptr)
         return nullptr;
 
@@ -464,569 +525,580 @@ SpellInfo const* SpellMgr::getSpellInfoByDifficulty([[maybe_unused]]const uint32
     // difficulty 1 = heroic 5 man dungeon or normal 25 man raid
     // difficulty 2 = heroic 10 man raid
     // difficulty 3 = heroic 25 man raid
-    if (spellDifficulty->SpellId[difficulty] <= 0)
+    if (difficulty >= std::size(spellDifficulty->SpellId))
         return nullptr;
 
-    return getSpellInfo(static_cast<uint32_t>(spellDifficulty->SpellId[difficulty]));
-#else
-    return nullptr;
-#endif
+    const auto targetSpellId = spellDifficulty->SpellId[difficulty];
+    if (targetSpellId <= 0)
+        return nullptr;
+
+    return getSpellInfo(static_cast<uint32_t>(targetSpellId));
+}
+
+SpellInfo const* SpellMgr::getEquivalentSpellRankFor(SpellInfo const* originalSpell, SpellInfo const* providedSpell) const
+{
+    if (originalSpell == nullptr || providedSpell == nullptr)
+        return nullptr;
+
+    if (!originalSpell->hasSpellRanks() || !providedSpell->hasSpellRanks())
+        return providedSpell;
+
+    const auto originalRank = originalSpell->getRankInfo()->getRank();
+    return providedSpell->getRankInfo()->getSpellWithRank(originalRank);
 }
 
 // Private methods
 
 void SpellMgr::loadSpellInfoData()
 {
-    for (uint32_t i = 0; i < MAX_SPELL_ID; ++i)
+    for (const auto& [rawSpellId, rawDbcSpellEntry] : sSpellStore)
     {
-        const auto dbcSpellEntry = sSpellStore.lookupEntry(i);
+        const auto dbcSpellEntry = &rawDbcSpellEntry;
         if (dbcSpellEntry == nullptr)
             continue;
 
-        auto spell_id = dbcSpellEntry->Id;
+        auto spell_id = dbcSpellEntry->id;
         const auto [spellItr, _] = mSpellInfoMapStore.try_emplace(spell_id, Util::LazyInstanceCreator([] {
             return std::make_unique<SpellInfo>();
         }));
         const auto& spellInfo = spellItr->second;
 
-#if VERSION_STRING == Mop
-
-        spellInfo->setId(spell_id);
-        spellInfo->setAttributes(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->Attributes : 0);
-        spellInfo->setAttributesEx(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->AttributesEx : 0);
-        spellInfo->setAttributesExB(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->AttributesExB : 0);
-        spellInfo->setAttributesExC(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->AttributesExC : 0);
-        spellInfo->setAttributesExD(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->AttributesExD : 0);
-        spellInfo->setAttributesExE(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->AttributesExE : 0);
-        spellInfo->setAttributesExF(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->AttributesExF : 0);
-        spellInfo->setAttributesExG(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->AttributesExG : 0);
-        spellInfo->setCastingTimeIndex(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->CastingTimeIndex : 0);
-        spellInfo->setDurationIndex(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->DurationIndex : 0);
-        spellInfo->setPowerType(static_cast<PowerType>(dbcSpellEntry->GetSpellPower() ? dbcSpellEntry->GetSpellPower()->powerType : 0));
-        spellInfo->setRangeIndex(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->rangeIndex : 0);
-        spellInfo->setSpeed(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->speed : 0);
-        spellInfo->setSpellVisual(0, dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->SpellVisual : 0);
-        spellInfo->setSpellVisual(1, dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->SpellVisual1 : 0);
-        spellInfo->setSpellIconID(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->spellIconID : 0);
-        spellInfo->setActiveIconID(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->activeIconID : 0);
-        spellInfo->setSchoolMask(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->School : 0);
-        spellInfo->setRuneCostID(dbcSpellEntry->RuneCostID);
-        spellInfo->setSpellDifficultyID(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->SpellDifficultyId : 0);
-        spellInfo->setAttributesExH(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->AttributesExH : 0);
-        spellInfo->setAttributesExI(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->AttributesExI : 0);
-        spellInfo->setAttributesExJ(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->AttributesExJ : 0);
-
-        spellInfo->setName(dbcSpellEntry->Name);
-        spellInfo->setRank(dbcSpellEntry->Rank);
-
-        // Initialize DBC links
-        spellInfo->SpellScalingId = dbcSpellEntry->SpellScalingId;
-        spellInfo->SpellAuraOptionsId = dbcSpellEntry->SpellAuraOptionsId;
-        spellInfo->SpellAuraRestrictionsId = dbcSpellEntry->SpellAuraRestrictionsId;
-        spellInfo->SpellCastingRequirementsId = dbcSpellEntry->SpellCastingRequirementsId;
-        spellInfo->SpellCategoriesId = dbcSpellEntry->SpellCategoriesId;
-        spellInfo->SpellClassOptionsId = dbcSpellEntry->SpellClassOptionsId;
-        spellInfo->SpellCooldownsId = dbcSpellEntry->SpellCooldownsId;
-        spellInfo->SpellEquippedItemsId = dbcSpellEntry->SpellEquippedItemsId;
-        spellInfo->SpellInterruptsId = dbcSpellEntry->SpellInterruptsId;
-        spellInfo->SpellLevelsId = dbcSpellEntry->SpellLevelsId;
-        spellInfo->SpellPowerId = dbcSpellEntry->Id;
-        spellInfo->SpellReagentsId = dbcSpellEntry->SpellReagentsId;
-        spellInfo->SpellShapeshiftId = dbcSpellEntry->SpellShapeshiftId;
-        spellInfo->SpellTargetRestrictionsId = dbcSpellEntry->SpellTargetRestrictionsId;
-        spellInfo->SpellTotemsId = dbcSpellEntry->SpellTotemsId;
-
-        // Data from SpellAuraOptions.dbc
-        if (dbcSpellEntry->SpellAuraOptionsId && dbcSpellEntry->GetSpellAuraOptions() != nullptr)
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
         {
-            spellInfo->setMaxstack(dbcSpellEntry->GetSpellAuraOptions()->MaxStackAmount);
-            spellInfo->setProcChance(dbcSpellEntry->GetSpellAuraOptions()->procChance);
-            spellInfo->setProcCharges(dbcSpellEntry->GetSpellAuraOptions()->procCharges);
-            spellInfo->setProcFlags(dbcSpellEntry->GetSpellAuraOptions()->procFlags);
-        }
+            spellInfo->setId(spell_id);
+            spellInfo->setAttributes(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributes : 0);
+            spellInfo->setAttributesEx(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributesEx : 0);
+            spellInfo->setAttributesExB(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributesExB : 0);
+            spellInfo->setAttributesExC(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributesExC : 0);
+            spellInfo->setAttributesExD(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributesExD : 0);
+            spellInfo->setAttributesExE(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributesExE : 0);
+            spellInfo->setAttributesExF(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributesExF : 0);
+            spellInfo->setAttributesExG(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributesExG : 0);
+            spellInfo->setCastingTimeIndex(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->castingTimeIndex : 0);
+            spellInfo->setDurationIndex(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->durationIndex : 0);
+            spellInfo->setPowerType(static_cast<PowerType>(dbcSpellEntry->GetSpellPower() ? dbcSpellEntry->GetSpellPower()->powerType : 0));
+            spellInfo->setRangeIndex(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->rangeIndex : 0);
+            spellInfo->setSpeed(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->speed : 0);
+            spellInfo->setSpellVisual(0, dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->spellVisual : 0);
+            spellInfo->setSpellVisual(1, dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->spellVisual1 : 0);
+            spellInfo->setSpellIconID(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->spellIconId : 0);
+            spellInfo->setActiveIconID(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->activeIconId : 0);
+            spellInfo->setSchoolMask(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->school : 0);
+            spellInfo->setRuneCostID(dbcSpellEntry->runeCostId);
+            spellInfo->setSpellDifficultyID(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->spellDifficultyId : 0);
+            spellInfo->setAttributesExH(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributesExH : 0);
+            spellInfo->setAttributesExI(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributesExI : 0);
+            spellInfo->setAttributesExJ(dbcSpellEntry->GetSpellMisc() ? dbcSpellEntry->GetSpellMisc()->attributesExJ : 0);
 
-        // Data from SpellAuraRestrictions.dbc
-        if (dbcSpellEntry->SpellAuraRestrictionsId && dbcSpellEntry->GetSpellAuraRestrictions() != nullptr)
-        {
-            spellInfo->setCasterAuraState(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraState);
-            spellInfo->setTargetAuraState(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraState);
-            spellInfo->setCasterAuraStateNot(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraStateNot);
-            spellInfo->setTargetAuraStateNot(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraStateNot);
-            spellInfo->setCasterAuraSpell(dbcSpellEntry->GetSpellAuraRestrictions()->casterAuraSpell);
-            spellInfo->setTargetAuraSpell(dbcSpellEntry->GetSpellAuraRestrictions()->targetAuraSpell);
-            spellInfo->setCasterAuraSpellNot(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraSpellNot);
-            spellInfo->setTargetAuraSpellNot(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraSpellNot);
-        }
+            spellInfo->setName(dbcSpellEntry->name[0]);
+            spellInfo->setRank(dbcSpellEntry->rank[0]);
 
-        // Data from SpellCastingRequirements.dbc
-        if (dbcSpellEntry->SpellCastingRequirementsId && dbcSpellEntry->GetSpellCastingRequirements() != nullptr)
-        {
-            spellInfo->setFacingCasterFlags(dbcSpellEntry->GetSpellCastingRequirements()->FacingCasterFlags);
-            spellInfo->setRequiresAreaId(dbcSpellEntry->GetSpellCastingRequirements()->AreaGroupId);
-            spellInfo->setRequiresSpellFocus(dbcSpellEntry->GetSpellCastingRequirements()->RequiresSpellFocus);
-        }
+            spellInfo->setAttackPowerCoefficient(dbcSpellEntry->attackPowerCoefficient);
 
-        // Data from SpellCategories.dbc
-        if (dbcSpellEntry->SpellCategoriesId && dbcSpellEntry->GetSpellCategories() != nullptr)
-        {
-            spellInfo->setCategory(dbcSpellEntry->GetSpellCategories()->Category);
-            spellInfo->setDispelType(dbcSpellEntry->GetSpellCategories()->DispelType);
-            spellInfo->setDmgClass(dbcSpellEntry->GetSpellCategories()->DmgClass);
-            spellInfo->setMechanicsType(dbcSpellEntry->GetSpellCategories()->MechanicsType);
-            spellInfo->setPreventionType(dbcSpellEntry->GetSpellCategories()->PreventionType);
-            spellInfo->setStartRecoveryCategory(dbcSpellEntry->GetSpellCategories()->StartRecoveryCategory);
-        }
+            // Initialize DBC links
+            spellInfo->SpellScalingId = dbcSpellEntry->spellScalingId;
+            spellInfo->SpellAuraOptionsId = dbcSpellEntry->spellAuraOptionsId;
+            spellInfo->SpellAuraRestrictionsId = dbcSpellEntry->spellAuraRestrictionsId;
+            spellInfo->SpellCastingRequirementsId = dbcSpellEntry->spellCastingRequirementsId;
+            spellInfo->SpellCategoriesId = dbcSpellEntry->spellCategoriesId;
+            spellInfo->SpellClassOptionsId = dbcSpellEntry->spellClassOptionsId;
+            spellInfo->SpellCooldownsId = dbcSpellEntry->spellCooldownsId;
+            spellInfo->SpellEquippedItemsId = dbcSpellEntry->spellEquippedItemsId;
+            spellInfo->SpellInterruptsId = dbcSpellEntry->spellInterruptsId;
+            spellInfo->SpellLevelsId = dbcSpellEntry->spellLevelsId;
+            spellInfo->SpellPowerId = dbcSpellEntry->spellPowerId;
+            spellInfo->SpellReagentsId = dbcSpellEntry->spellReagentsId;
+            spellInfo->SpellShapeshiftId = dbcSpellEntry->spellShapeshiftId;
+            spellInfo->SpellTargetRestrictionsId = dbcSpellEntry->spellTargetRestrictionsId;
+            spellInfo->SpellTotemsId = dbcSpellEntry->spellTotemsId;
 
-        // Data from SpellClassOptions.dbc
-        if (dbcSpellEntry->SpellClassOptionsId && dbcSpellEntry->GetSpellClassOptions() != nullptr)
-        {
-            spellInfo->setSpellFamilyName(dbcSpellEntry->GetSpellClassOptions()->SpellFamilyName);
+            // Data from SpellAuraOptions.dbc
+            if (dbcSpellEntry->spellAuraOptionsId && dbcSpellEntry->GetSpellAuraOptions() != nullptr)
+            {
+                spellInfo->setMaxstack(dbcSpellEntry->GetSpellAuraOptions()->maxStackAmount);
+                spellInfo->setProcChance(dbcSpellEntry->GetSpellAuraOptions()->procChance);
+                spellInfo->setProcCharges(dbcSpellEntry->GetSpellAuraOptions()->procCharges);
+                spellInfo->setProcFlags(dbcSpellEntry->GetSpellAuraOptions()->procFlags);
+            }
+
+            // Data from SpellAuraRestrictions.dbc
+            if (dbcSpellEntry->spellAuraRestrictionsId && dbcSpellEntry->GetSpellAuraRestrictions() != nullptr)
+            {
+                spellInfo->setCasterAuraState(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraState);
+                spellInfo->setTargetAuraState(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraState);
+                spellInfo->setCasterAuraStateNot(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraStateNot);
+                spellInfo->setTargetAuraStateNot(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraStateNot);
+                spellInfo->setCasterAuraSpell(dbcSpellEntry->GetSpellAuraRestrictions()->casterAuraSpell);
+                spellInfo->setTargetAuraSpell(dbcSpellEntry->GetSpellAuraRestrictions()->targetAuraSpell);
+                spellInfo->setCasterAuraSpellNot(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraSpellNot);
+                spellInfo->setTargetAuraSpellNot(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraSpellNot);
+            }
+
+            // Data from SpellCastingRequirements.dbc
+            if (dbcSpellEntry->spellCastingRequirementsId && dbcSpellEntry->GetSpellCastingRequirements() != nullptr)
+            {
+                spellInfo->setFacingCasterFlags(dbcSpellEntry->GetSpellCastingRequirements()->FacingCasterFlags);
+                spellInfo->setRequiresAreaId(dbcSpellEntry->GetSpellCastingRequirements()->AreaGroupId);
+                spellInfo->setRequiresSpellFocus(dbcSpellEntry->GetSpellCastingRequirements()->RequiresSpellFocus);
+            }
+
+            // Data from SpellCategories.dbc
+            if (dbcSpellEntry->spellCategoriesId && dbcSpellEntry->GetSpellCategories() != nullptr)
+            {
+                spellInfo->setCategory(dbcSpellEntry->GetSpellCategories()->Category);
+                spellInfo->setDispelType(dbcSpellEntry->GetSpellCategories()->DispelType);
+                spellInfo->setDmgClass(dbcSpellEntry->GetSpellCategories()->DmgClass);
+                spellInfo->setMechanicsType(dbcSpellEntry->GetSpellCategories()->MechanicsType);
+                spellInfo->setPreventionType(dbcSpellEntry->GetSpellCategories()->PreventionType);
+                spellInfo->setStartRecoveryCategory(dbcSpellEntry->GetSpellCategories()->StartRecoveryCategory);
+            }
+
+            // Data from SpellClassOptions.dbc
+            if (dbcSpellEntry->spellClassOptionsId && dbcSpellEntry->GetSpellClassOptions() != nullptr)
+            {
+                spellInfo->setSpellFamilyName(dbcSpellEntry->GetSpellClassOptions()->SpellFamilyName);
+                for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
+                    spellInfo->setSpellFamilyFlags(dbcSpellEntry->GetSpellClassOptions()->SpellFamilyFlags[j], j);
+            }
+
+            // Data from SpellCooldowns.dbc
+            if (dbcSpellEntry->spellCooldownsId && dbcSpellEntry->GetSpellCooldowns() != nullptr)
+            {
+                spellInfo->setCategoryRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->CategoryRecoveryTime);
+                spellInfo->setRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->RecoveryTime);
+                spellInfo->setStartRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->StartRecoveryTime);
+            }
+
+            // Data from SpellEquippedItems.dbc
+            if (dbcSpellEntry->spellEquippedItemsId && dbcSpellEntry->GetSpellEquippedItems() != nullptr)
+            {
+                spellInfo->setEquippedItemClass(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemClass);
+                spellInfo->setEquippedItemInventoryTypeMask(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemInventoryTypeMask);
+                spellInfo->setEquippedItemSubClass(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemSubClassMask);
+            }
+
+            // Data from SpellInterrupts.dbc
+            if (dbcSpellEntry->spellInterruptsId && dbcSpellEntry->GetSpellInterrupts() != nullptr)
+            {
+                spellInfo->setAuraInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->AuraInterruptFlags);
+                spellInfo->setChannelInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->ChannelInterruptFlags);
+                spellInfo->setInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->InterruptFlags);
+            }
+
+            // Data from SpellLevels.dbc
+            if (dbcSpellEntry->spellLevelsId && dbcSpellEntry->GetSpellLevels() != nullptr)
+            {
+                spellInfo->setBaseLevel(dbcSpellEntry->GetSpellLevels()->baseLevel);
+                spellInfo->setMaxLevel(dbcSpellEntry->GetSpellLevels()->maxLevel);
+                spellInfo->setSpellLevel(dbcSpellEntry->GetSpellLevels()->spellLevel);
+            }
+
+            // Data from SpellPower.dbc
+            if (dbcSpellEntry->GetSpellPower() != nullptr)
+            {
+                spellInfo->setManaCost(dbcSpellEntry->GetSpellPower()->manaCost);
+                spellInfo->setManaCostPerlevel(dbcSpellEntry->GetSpellPower()->manaCostPerLevel);
+                spellInfo->setManaCostPercentage(static_cast<uint32_t>(dbcSpellEntry->GetSpellPower()->manaCostPercentageFloat));
+                spellInfo->setManaPerSecond(dbcSpellEntry->GetSpellPower()->manaPerSecond);
+                spellInfo->setManaPerSecondPerLevel(dbcSpellEntry->GetSpellPower()->manaPerSecondPerLevel);
+            }
+
+            // Data from SpellReagents.db2
+            if (dbcSpellEntry->spellReagentsId && sSpellReagentsStore.lookupEntry(dbcSpellEntry->spellReagentsId) != nullptr)
+            {
+                for (uint8_t j = 0; j < MAX_SPELL_REAGENTS; ++j)
+                {
+                    const auto spellReagent = sSpellReagentsStore.lookupEntry(dbcSpellEntry->spellReagentsId);
+                    spellInfo->setReagent(spellReagent->Reagent[j], j);
+                    spellInfo->setReagentCount(spellReagent->ReagentCount[j], j);
+                }
+            }
+
+            // Data from SpellShapeshift.dbc
+            if (dbcSpellEntry->spellShapeshiftId && dbcSpellEntry->GetSpellShapeshift() != nullptr)
+            {
+                spellInfo->setRequiredShapeShift(dbcSpellEntry->GetSpellShapeshift()->Shapeshifts);
+                spellInfo->setShapeshiftExclude(dbcSpellEntry->GetSpellShapeshift()->ShapeshiftsExcluded);
+            }
+
+            // Data from SpellTargetRestrictions.dbc
+            if (dbcSpellEntry->spellTargetRestrictionsId && dbcSpellEntry->GetSpellTargetRestrictions() != nullptr)
+            {
+                spellInfo->setMaxTargets(dbcSpellEntry->GetSpellTargetRestrictions()->MaxAffectedTargets);
+                spellInfo->setMaxTargetLevel(dbcSpellEntry->GetSpellTargetRestrictions()->MaxTargetLevel);
+                spellInfo->setTargetCreatureType(dbcSpellEntry->GetSpellTargetRestrictions()->TargetCreatureType);
+                spellInfo->setTargets(dbcSpellEntry->GetSpellTargetRestrictions()->Targets);
+            }
+
+            // Data from SpellTotems.dbc
+            if (dbcSpellEntry->spellTotemsId && dbcSpellEntry->GetSpellTotems() != nullptr)
+            {
+                for (uint8_t j = 0; j < MAX_SPELL_TOTEMS; ++j)
+                {
+                    spellInfo->setTotemCategory(dbcSpellEntry->GetSpellTotems()->TotemCategory[j], j);
+                    spellInfo->setTotem(dbcSpellEntry->GetSpellTotems()->Totem[j], j);
+                }
+            }
+
+            // Data from SpellEffect.dbc
             for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
-                spellInfo->setSpellFamilyFlags(dbcSpellEntry->GetSpellClassOptions()->SpellFamilyFlags[j], j);
-        }
-
-        // Data from SpellCooldowns.dbc
-        if (dbcSpellEntry->SpellCooldownsId && dbcSpellEntry->GetSpellCooldowns() != nullptr)
-        {
-            spellInfo->setCategoryRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->CategoryRecoveryTime);
-            spellInfo->setRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->RecoveryTime);
-            spellInfo->setStartRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->StartRecoveryTime);
-        }
-
-        // Data from SpellEquippedItems.dbc
-        if (dbcSpellEntry->SpellEquippedItemsId && dbcSpellEntry->GetSpellEquippedItems() != nullptr)
-        {
-            spellInfo->setEquippedItemClass(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemClass);
-            spellInfo->setEquippedItemInventoryTypeMask(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemInventoryTypeMask);
-            spellInfo->setEquippedItemSubClass(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemSubClassMask);
-        }
-
-        // Data from SpellInterrupts.dbc
-        if (dbcSpellEntry->SpellInterruptsId && dbcSpellEntry->GetSpellInterrupts() != nullptr)
-        {
-            spellInfo->setAuraInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->AuraInterruptFlags);
-            spellInfo->setChannelInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->ChannelInterruptFlags);
-            spellInfo->setInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->InterruptFlags);
-        }
-
-        // Data from SpellLevels.dbc
-        if (dbcSpellEntry->SpellLevelsId && dbcSpellEntry->GetSpellLevels() != nullptr)
-        {
-            spellInfo->setBaseLevel(dbcSpellEntry->GetSpellLevels()->baseLevel);
-            spellInfo->setMaxLevel(dbcSpellEntry->GetSpellLevels()->maxLevel);
-            spellInfo->setSpellLevel(dbcSpellEntry->GetSpellLevels()->spellLevel);
-        }
-
-        // Data from SpellPower.dbc
-        if (dbcSpellEntry->GetSpellPower() != nullptr)
-        {
-            spellInfo->setManaCost(dbcSpellEntry->GetSpellPower()->manaCost);
-            spellInfo->setManaCostPerlevel(dbcSpellEntry->GetSpellPower()->manaCostPerlevel);
-            spellInfo->setManaCostPercentage(dbcSpellEntry->GetSpellPower()->ManaCostPercentageFloat);
-            spellInfo->setManaPerSecond(dbcSpellEntry->GetSpellPower()->manaPerSecond);
-            spellInfo->setManaPerSecondPerLevel(dbcSpellEntry->GetSpellPower()->manaPerSecondPerLevel);
-        }
-
-        // Data from SpellReagents.db2
-        if (dbcSpellEntry->SpellReagentsId && sSpellReagentsStore.lookupEntry(dbcSpellEntry->SpellReagentsId) != nullptr)
-        {
-            for (uint8_t j = 0; j < MAX_SPELL_REAGENTS; ++j)
             {
-                const auto spellReagent = sSpellReagentsStore.lookupEntry(dbcSpellEntry->SpellReagentsId);
-                spellInfo->setReagent(spellReagent->Reagent[j], j);
-                spellInfo->setReagentCount(spellReagent->ReagentCount[j], j);
+                const auto spell_effect_entry = GetSpellEffectEntry(spell_id, j);
+                if (spell_effect_entry != nullptr)
+                {
+                    spellInfo->setEffect(spell_effect_entry->Effect, j);
+                    spellInfo->setEffectMultipleValue(spell_effect_entry->EffectMultipleValue, j);
+                    spellInfo->setEffectApplyAuraName(spell_effect_entry->EffectApplyAuraName, j);
+                    spellInfo->setEffectAmplitude(spell_effect_entry->EffectAmplitude, j);
+                    spellInfo->setEffectBasePoints(spell_effect_entry->EffectBasePoints, j);
+                    spellInfo->setEffectSpellPowerCoefficient(spell_effect_entry->EffectSpellPowerCoefficient, j);
+                    spellInfo->setEffectDamageMultiplier(spell_effect_entry->EffectDamageMultiplier, j);
+                    spellInfo->setEffectChainTarget(spell_effect_entry->EffectChainTarget, j);
+                    spellInfo->setEffectDieSides(spell_effect_entry->EffectDieSides, j);
+                    spellInfo->setEffectItemType(spell_effect_entry->EffectItemType, j);
+                    spellInfo->setEffectMechanic(spell_effect_entry->EffectMechanic, j);
+                    spellInfo->setEffectMiscValue(spell_effect_entry->EffectMiscValue, j);
+                    spellInfo->setEffectMiscValueB(spell_effect_entry->EffectMiscValueB, j);
+                    spellInfo->setEffectPointsPerComboPoint(spell_effect_entry->EffectPointsPerComboPoint, j);
+                    spellInfo->setEffectRadiusIndex(spell_effect_entry->EffectRadiusIndex, j);
+                    spellInfo->setEffectRadiusMaxIndex(spell_effect_entry->EffectRadiusMaxIndex, j);
+                    spellInfo->setEffectRealPointsPerLevel(spell_effect_entry->EffectRealPointsPerLevel, j);
+                    for (uint8_t x = 0; x < 3; ++x)
+                        spellInfo->setEffectSpellClassMask(spell_effect_entry->EffectSpellClassMask[x], j, x);
+                    spellInfo->setEffectTriggerSpell(spell_effect_entry->EffectTriggerSpell, j);
+                    spellInfo->setEffectImplicitTargetA(spell_effect_entry->EffectImplicitTargetA, j);
+                    spellInfo->setEffectImplicitTargetB(spell_effect_entry->EffectImplicitTargetB, j);
+                    spellInfo->setEffectSpellId(spell_effect_entry->EffectSpellId, j);
+                    spellInfo->setEffectIndex(spell_effect_entry->EffectIndex, j);
+                }
             }
         }
-
-        // Data from SpellShapeshift.dbc
-        if (dbcSpellEntry->SpellShapeshiftId && dbcSpellEntry->GetSpellShapeshift() != nullptr)
+        else
         {
-            spellInfo->setRequiredShapeShift(dbcSpellEntry->GetSpellShapeshift()->Shapeshifts);
-            spellInfo->setShapeshiftExclude(dbcSpellEntry->GetSpellShapeshift()->ShapeshiftsExcluded);
-        }
+            spellInfo->setId(spell_id);
+            spellInfo->setAttributes(dbcSpellEntry->attributes);
+            spellInfo->setAttributesEx(dbcSpellEntry->attributesEx);
+            spellInfo->setAttributesExB(dbcSpellEntry->attributesExB);
+            spellInfo->setAttributesExC(dbcSpellEntry->attributesExC);
+            spellInfo->setAttributesExD(dbcSpellEntry->attributesExD);
+            spellInfo->setAttributesExE(dbcSpellEntry->attributesExE);
+            spellInfo->setAttributesExF(dbcSpellEntry->attributesExF);
+            spellInfo->setAttributesExG(dbcSpellEntry->attributesExG);
+            spellInfo->setCastingTimeIndex(dbcSpellEntry->castingTimeIndex);
+            spellInfo->setDurationIndex(dbcSpellEntry->durationIndex);
+            spellInfo->setPowerType(static_cast<PowerType>(dbcSpellEntry->powerType));
+            spellInfo->setRangeIndex(dbcSpellEntry->rangeIndex);
+            spellInfo->setSpeed(dbcSpellEntry->speed);
+            spellInfo->setSpellVisual(0, dbcSpellEntry->spellVisual);
+            spellInfo->setSpellVisual(1, dbcSpellEntry->spellVisual1);
+            spellInfo->setSpellIconID(dbcSpellEntry->spellIconId);
+            spellInfo->setActiveIconID(dbcSpellEntry->activeIconId);
 
-        // Data from SpellTargetRestrictions.dbc
-        if (dbcSpellEntry->SpellTargetRestrictionsId && dbcSpellEntry->GetSpellTargetRestrictions() != nullptr)
-        {
-            spellInfo->setMaxTargets(dbcSpellEntry->GetSpellTargetRestrictions()->MaxAffectedTargets);
-            spellInfo->setMaxTargetLevel(dbcSpellEntry->GetSpellTargetRestrictions()->MaxTargetLevel);
-            spellInfo->setTargetCreatureType(dbcSpellEntry->GetSpellTargetRestrictions()->TargetCreatureType);
-            spellInfo->setTargets(dbcSpellEntry->GetSpellTargetRestrictions()->Targets);
-        }
-
-        // Data from SpellTotems.dbc
-        if (dbcSpellEntry->SpellTotemsId && dbcSpellEntry->GetSpellTotems() != nullptr)
-        {
-            for (uint8_t j = 0; j < MAX_SPELL_TOTEMS; ++j)
+            if (WoW::getServerExpansion() == WoW::Expansion::_Vanilla)
             {
-                spellInfo->setTotemCategory(dbcSpellEntry->GetSpellTotems()->TotemCategory[j], j);
-                spellInfo->setTotem(dbcSpellEntry->GetSpellTotems()->Totem[j], j);
+                // Classic doesn't have schools bitwise in DBC
+                spellInfo->setSchoolMask(1 << dbcSpellEntry->school);
+            }
+            else
+            {
+                spellInfo->setSchoolMask(dbcSpellEntry->school);
+            }
+
+            spellInfo->setRuneCostID(dbcSpellEntry->runeCostId);
+            spellInfo->setSpellDifficultyID(dbcSpellEntry->spellDifficultyId);
+
+            if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            {
+                spellInfo->setCategory(dbcSpellEntry->category);
+                spellInfo->setDispelType(dbcSpellEntry->dispelType);
+                spellInfo->setMechanicsType(dbcSpellEntry->mechanicsType);
+                spellInfo->setRequiredShapeShift(dbcSpellEntry->shapeshifts);
+                spellInfo->setShapeshiftExclude(dbcSpellEntry->shapeshiftsExcluded);
+                spellInfo->setTargets(dbcSpellEntry->targets);
+                spellInfo->setTargetCreatureType(dbcSpellEntry->targetCreatureType);
+                spellInfo->setRequiresSpellFocus(dbcSpellEntry->requiresSpellFocus);
+                spellInfo->setFacingCasterFlags(dbcSpellEntry->facingCasterFlags);
+                spellInfo->setCasterAuraState(dbcSpellEntry->casterAuraState);
+                spellInfo->setTargetAuraState(dbcSpellEntry->targetAuraState);
+                spellInfo->setCasterAuraStateNot(dbcSpellEntry->casterAuraStateNot);
+                spellInfo->setTargetAuraStateNot(dbcSpellEntry->targetAuraStateNot);
+                spellInfo->setCasterAuraSpell(dbcSpellEntry->casterAuraSpell);
+                spellInfo->setTargetAuraSpell(dbcSpellEntry->targetAuraSpell);
+                spellInfo->setCasterAuraSpellNot(dbcSpellEntry->casterAuraSpellNot);
+                spellInfo->setTargetAuraSpellNot(dbcSpellEntry->targetAuraSpellNot);
+                spellInfo->setRecoveryTime(dbcSpellEntry->recoveryTime);
+                spellInfo->setCategoryRecoveryTime(dbcSpellEntry->categoryRecoveryTime);
+                spellInfo->setInterruptFlags(dbcSpellEntry->interruptFlags);
+                spellInfo->setAuraInterruptFlags(dbcSpellEntry->auraInterruptFlags);
+                spellInfo->setChannelInterruptFlags(dbcSpellEntry->channelInterruptFlags);
+                spellInfo->setProcFlags(dbcSpellEntry->procFlags);
+                spellInfo->setProcChance(dbcSpellEntry->procChance);
+                spellInfo->setProcCharges(dbcSpellEntry->procCharges);
+                spellInfo->setMaxLevel(dbcSpellEntry->maxLevel);
+                spellInfo->setBaseLevel(dbcSpellEntry->baseLevel);
+                spellInfo->setSpellLevel(dbcSpellEntry->spellLevel);
+                spellInfo->setManaCost(dbcSpellEntry->manaCost);
+                spellInfo->setManaCostPerlevel(dbcSpellEntry->manaCostPerLevel);
+                spellInfo->setManaPerSecond(dbcSpellEntry->manaPerSecond);
+                spellInfo->setManaPerSecondPerLevel(dbcSpellEntry->manaPerSecondPerLevel);
+                spellInfo->setMaxstack(dbcSpellEntry->maxStackAmount);
+                for (uint8_t j = 0; j < MAX_SPELL_TOTEMS; ++j)
+                    spellInfo->setTotem(dbcSpellEntry->totem[j], j);
+                for (uint8_t j = 0; j < MAX_SPELL_REAGENTS; ++j)
+                {
+                    spellInfo->setReagent(dbcSpellEntry->reagent[j], j);
+                    spellInfo->setReagentCount(dbcSpellEntry->reagentCount[j], j);
+                }
+                spellInfo->setEquippedItemClass(dbcSpellEntry->equippedItemClass);
+                spellInfo->setEquippedItemSubClass(dbcSpellEntry->equippedItemSubClass);
+                spellInfo->setEquippedItemInventoryTypeMask(dbcSpellEntry->equippedItemInventoryTypeMask);
+
+                for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
+                {
+                    spellInfo->setEffect(dbcSpellEntry->effect[j], j);
+                    spellInfo->setEffectDieSides(dbcSpellEntry->effectDieSides[j], j);
+                    spellInfo->setEffectRealPointsPerLevel(dbcSpellEntry->effectRealPointsPerLevel[j], j);
+                    spellInfo->setEffectBasePoints(dbcSpellEntry->effectBasePoints[j], j);
+                    spellInfo->setEffectMechanic(dbcSpellEntry->effectMechanic[j], j);
+                    spellInfo->setEffectImplicitTargetA(dbcSpellEntry->effectImplicitTargetA[j], j);
+                    spellInfo->setEffectImplicitTargetB(dbcSpellEntry->effectImplicitTargetB[j], j);
+                    spellInfo->setEffectRadiusIndex(dbcSpellEntry->effectRadiusIndex[j], j);
+                    spellInfo->setEffectApplyAuraName(dbcSpellEntry->effectApplyAuraName[j], j);
+                    spellInfo->setEffectAmplitude(dbcSpellEntry->effectAmplitude[j], j);
+                    spellInfo->setEffectMultipleValue(dbcSpellEntry->effectMultipleValue[j], j);
+                    spellInfo->setEffectChainTarget(dbcSpellEntry->effectChainTarget[j], j);
+                    spellInfo->setEffectItemType(dbcSpellEntry->effectItemType[j], j);
+                    spellInfo->setEffectMiscValue(dbcSpellEntry->effectMiscValue[j], j);
+                    spellInfo->setEffectMiscValueB(dbcSpellEntry->effectMiscValueB[j], j);
+                    spellInfo->setEffectTriggerSpell(dbcSpellEntry->effectTriggerSpell[j], j);
+                    spellInfo->setEffectPointsPerComboPoint(dbcSpellEntry->effectPointsPerComboPoint[j], j);
+
+                    for (uint8_t x = 0; x < 3; ++x)
+                        spellInfo->setEffectSpellClassMask(dbcSpellEntry->effectSpellClassMask[j][x], j, x);
+                }
+
+                spellInfo->setSpellPriority(dbcSpellEntry->spellPriority);
+                spellInfo->setName(dbcSpellEntry->name[sWorld.getDbcLocaleLanguageId()]);
+                spellInfo->setRank(dbcSpellEntry->rank[sWorld.getDbcLocaleLanguageId()]);
+                spellInfo->setManaCostPercentage(dbcSpellEntry->manaCostPercentage);
+                spellInfo->setStartRecoveryCategory(dbcSpellEntry->startRecoveryCategory);
+                spellInfo->setStartRecoveryTime(dbcSpellEntry->startRecoveryTime);
+                spellInfo->setMaxTargetLevel(dbcSpellEntry->maxTargetLevel);
+                spellInfo->setSpellFamilyName(dbcSpellEntry->spellFamilyName);
+
+                for (uint8_t j = 0; j < dbcSpellEntry->spellFamilyFlags.size(); ++j)
+                    spellInfo->setSpellFamilyFlags(dbcSpellEntry->spellFamilyFlags[j], j);
+
+                spellInfo->setMaxTargets(dbcSpellEntry->maxTargets);
+                spellInfo->setDmgClass(dbcSpellEntry->dmgClass);
+                spellInfo->setPreventionType(dbcSpellEntry->preventionType);
+                for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
+                    spellInfo->setEffectDamageMultiplier(dbcSpellEntry->effectDamageMultiplier[j], j);
+                for (uint8_t j = 0; j < MAX_SPELL_TOTEM_CATEGORIES; ++j)
+                    spellInfo->setTotemCategory(dbcSpellEntry->totemCategory[j], j);
+                spellInfo->setRequiresAreaId(dbcSpellEntry->areaGroupId);
+                for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
+                    spellInfo->setEffectSpellPowerCoefficient(dbcSpellEntry->effectSpellPowerCoefficient[j], j);
+            }
+            else // Cataclysm and MoP begins
+            {
+                spellInfo->setAttributesExH(dbcSpellEntry->attributesExH);
+                spellInfo->setAttributesExI(dbcSpellEntry->attributesExI);
+                spellInfo->setAttributesExJ(dbcSpellEntry->attributesExJ);
+
+                auto firstNonEmpty = [](std::array<std::string, 16> const& arr) -> std::string const& {
+                    for (auto const& s : arr)
+                        if (!s.empty())
+                            return s;
+                    return arr[0];
+                };
+
+                spellInfo->setName(firstNonEmpty(dbcSpellEntry->name));
+                spellInfo->setRank(firstNonEmpty(dbcSpellEntry->rank));
+
+                spellInfo->setAttackPowerCoefficient(dbcSpellEntry->attackPowerCoefficient);
+
+                // Initialize DBC links
+                spellInfo->SpellScalingId = dbcSpellEntry->spellScalingId;
+                spellInfo->SpellAuraOptionsId = dbcSpellEntry->spellAuraOptionsId;
+                spellInfo->SpellAuraRestrictionsId = dbcSpellEntry->spellAuraRestrictionsId;
+                spellInfo->SpellCastingRequirementsId = dbcSpellEntry->spellCastingRequirementsId;
+                spellInfo->SpellCategoriesId = dbcSpellEntry->spellCategoriesId;
+                spellInfo->SpellClassOptionsId = dbcSpellEntry->spellClassOptionsId;
+                spellInfo->SpellCooldownsId = dbcSpellEntry->spellCooldownsId;
+                spellInfo->SpellEquippedItemsId = dbcSpellEntry->spellEquippedItemsId;
+                spellInfo->SpellInterruptsId = dbcSpellEntry->spellInterruptsId;
+                spellInfo->SpellLevelsId = dbcSpellEntry->spellLevelsId;
+                spellInfo->SpellPowerId = dbcSpellEntry->spellPowerId;
+                spellInfo->SpellReagentsId = dbcSpellEntry->spellReagentsId;
+                spellInfo->SpellShapeshiftId = dbcSpellEntry->spellShapeshiftId;
+                spellInfo->SpellTargetRestrictionsId = dbcSpellEntry->spellTargetRestrictionsId;
+                spellInfo->SpellTotemsId = dbcSpellEntry->spellTotemsId;
+
+                // Data from SpellAuraOptions.dbc
+                auto spellAuraOption = dbcSpellEntry->GetSpellAuraOptions();
+                if (dbcSpellEntry->spellAuraOptionsId && spellAuraOption != nullptr)
+                {
+                    spellInfo->setMaxstack(spellAuraOption->maxStackAmount);
+                    spellInfo->setProcChance(spellAuraOption->procChance);
+                    spellInfo->setProcCharges(spellAuraOption->procCharges);
+                    spellInfo->setProcFlags(spellAuraOption->procFlags);
+                }
+
+                // Data from SpellAuraRestrictions.dbc
+                if (dbcSpellEntry->spellAuraRestrictionsId && dbcSpellEntry->GetSpellAuraRestrictions() != nullptr)
+                {
+                    spellInfo->setCasterAuraState(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraState);
+                    spellInfo->setTargetAuraState(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraState);
+                    spellInfo->setCasterAuraStateNot(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraStateNot);
+                    spellInfo->setTargetAuraStateNot(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraStateNot);
+                    spellInfo->setCasterAuraSpell(dbcSpellEntry->GetSpellAuraRestrictions()->casterAuraSpell);
+                    spellInfo->setTargetAuraSpell(dbcSpellEntry->GetSpellAuraRestrictions()->targetAuraSpell);
+                    spellInfo->setCasterAuraSpellNot(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraSpellNot);
+                    spellInfo->setTargetAuraSpellNot(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraSpellNot);
+                }
+
+                // Data from SpellCastingRequirements.dbc
+                if (dbcSpellEntry->spellCastingRequirementsId && dbcSpellEntry->GetSpellCastingRequirements() != nullptr)
+                {
+                    spellInfo->setFacingCasterFlags(dbcSpellEntry->GetSpellCastingRequirements()->FacingCasterFlags);
+                    spellInfo->setRequiresAreaId(dbcSpellEntry->GetSpellCastingRequirements()->AreaGroupId);
+                    spellInfo->setRequiresSpellFocus(dbcSpellEntry->GetSpellCastingRequirements()->RequiresSpellFocus);
+                }
+
+                // Data from SpellCategories.dbc
+                auto spellCategories = dbcSpellEntry->GetSpellCategories();
+                if (dbcSpellEntry->spellCategoriesId && spellCategories != nullptr)
+                {
+                    spellInfo->setCategory(spellCategories->Category);
+                    spellInfo->setDispelType(spellCategories->DispelType);
+                    spellInfo->setDmgClass(spellCategories->DmgClass);
+                    spellInfo->setMechanicsType(spellCategories->MechanicsType);
+                    spellInfo->setPreventionType(spellCategories->PreventionType);
+                    spellInfo->setStartRecoveryCategory(spellCategories->StartRecoveryCategory);
+                }
+
+                // Data from SpellClassOptions.dbc
+                if (dbcSpellEntry->spellClassOptionsId && dbcSpellEntry->GetSpellClassOptions() != nullptr)
+                {
+                    spellInfo->setSpellFamilyName(dbcSpellEntry->GetSpellClassOptions()->SpellFamilyName);
+                    for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
+                        spellInfo->setSpellFamilyFlags(dbcSpellEntry->GetSpellClassOptions()->SpellFamilyFlags[j], j);
+                }
+
+                // Data from SpellCooldowns.dbc
+                if (dbcSpellEntry->spellCooldownsId && dbcSpellEntry->GetSpellCooldowns() != nullptr)
+                {
+                    spellInfo->setCategoryRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->CategoryRecoveryTime);
+                    spellInfo->setRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->RecoveryTime);
+                    spellInfo->setStartRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->StartRecoveryTime);
+                }
+
+                // Data from SpellEquippedItems.dbc
+                if (dbcSpellEntry->spellEquippedItemsId && dbcSpellEntry->GetSpellEquippedItems() != nullptr)
+                {
+                    spellInfo->setEquippedItemClass(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemClass);
+                    spellInfo->setEquippedItemInventoryTypeMask(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemInventoryTypeMask);
+                    spellInfo->setEquippedItemSubClass(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemSubClassMask);
+                }
+
+                // Data from SpellInterrupts.dbc
+                if (dbcSpellEntry->spellInterruptsId && dbcSpellEntry->GetSpellInterrupts() != nullptr)
+                {
+                    spellInfo->setAuraInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->AuraInterruptFlags);
+                    spellInfo->setChannelInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->ChannelInterruptFlags);
+                    spellInfo->setInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->InterruptFlags);
+                }
+
+                // Data from SpellLevels.dbc
+                if (dbcSpellEntry->spellLevelsId && dbcSpellEntry->GetSpellLevels() != nullptr)
+                {
+                    spellInfo->setBaseLevel(dbcSpellEntry->GetSpellLevels()->baseLevel);
+                    spellInfo->setMaxLevel(dbcSpellEntry->GetSpellLevels()->maxLevel);
+                    spellInfo->setSpellLevel(dbcSpellEntry->GetSpellLevels()->spellLevel);
+                }
+
+                // Data from SpellPower.dbc
+                auto spellPower = dbcSpellEntry->GetSpellPower();
+                if (dbcSpellEntry->spellPowerId && spellPower != nullptr)
+                {
+                    spellInfo->setManaCost(spellPower->manaCost);
+                    spellInfo->setManaCostPerlevel(spellPower->manaCostPerLevel);
+                    spellInfo->setManaCostPercentage(spellPower->manaCostPercentage);
+                    spellInfo->setManaPerSecond(spellPower->manaPerSecond);
+                    spellInfo->setManaPerSecondPerLevel(spellPower->manaPerSecondPerLevel);
+                }
+
+                // Data from SpellReagents.dbc
+                if (dbcSpellEntry->spellReagentsId && dbcSpellEntry->GetSpellReagents() != nullptr)
+                {
+                    for (uint8_t j = 0; j < MAX_SPELL_REAGENTS; ++j)
+                    {
+                        spellInfo->setReagent(dbcSpellEntry->GetSpellReagents()->Reagent[j], j);
+                        spellInfo->setReagentCount(dbcSpellEntry->GetSpellReagents()->ReagentCount[j], j);
+                    }
+                }
+
+                // Data from SpellShapeshift.dbc
+                if (dbcSpellEntry->spellShapeshiftId && dbcSpellEntry->GetSpellShapeshift() != nullptr)
+                {
+                    spellInfo->setRequiredShapeShift(dbcSpellEntry->GetSpellShapeshift()->Shapeshifts);
+                    spellInfo->setShapeshiftExclude(dbcSpellEntry->GetSpellShapeshift()->ShapeshiftsExcluded);
+                }
+
+                // Data from SpellTargetRestrictions.dbc
+                if (dbcSpellEntry->spellTargetRestrictionsId && dbcSpellEntry->GetSpellTargetRestrictions() != nullptr)
+                {
+                    spellInfo->setMaxTargets(dbcSpellEntry->GetSpellTargetRestrictions()->MaxAffectedTargets);
+                    spellInfo->setMaxTargetLevel(dbcSpellEntry->GetSpellTargetRestrictions()->MaxTargetLevel);
+                    spellInfo->setTargetCreatureType(dbcSpellEntry->GetSpellTargetRestrictions()->TargetCreatureType);
+                    spellInfo->setTargets(dbcSpellEntry->GetSpellTargetRestrictions()->Targets);
+                }
+
+                // Data from SpellTotems.dbc
+                if (dbcSpellEntry->spellTotemsId && dbcSpellEntry->GetSpellTotems() != nullptr)
+                {
+                    for (uint8_t j = 0; j < MAX_SPELL_TOTEMS; ++j)
+                    {
+                        spellInfo->setTotemCategory(dbcSpellEntry->GetSpellTotems()->TotemCategory[j], j);
+                        spellInfo->setTotem(dbcSpellEntry->GetSpellTotems()->Totem[j], j);
+                    }
+                }
+
+                // Data from SpellEffect.dbc
+                for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
+                {
+                    const auto spell_effect_entry = GetSpellEffectEntry(spell_id, j);
+                    if (spell_effect_entry != nullptr)
+                    {
+                        spellInfo->setEffect(spell_effect_entry->Effect, j);
+                        spellInfo->setEffectMultipleValue(spell_effect_entry->EffectMultipleValue, j);
+                        spellInfo->setEffectApplyAuraName(spell_effect_entry->EffectApplyAuraName, j);
+                        spellInfo->setEffectAmplitude(spell_effect_entry->EffectAmplitude, j);
+                        spellInfo->setEffectBasePoints(spell_effect_entry->EffectBasePoints, j);
+                        spellInfo->setEffectSpellPowerCoefficient(spell_effect_entry->EffectSpellPowerCoefficient, j);
+                        spellInfo->setEffectDamageMultiplier(spell_effect_entry->EffectDamageMultiplier, j);
+                        spellInfo->setEffectChainTarget(spell_effect_entry->EffectChainTarget, j);
+                        spellInfo->setEffectDieSides(spell_effect_entry->EffectDieSides, j);
+                        spellInfo->setEffectItemType(spell_effect_entry->EffectItemType, j);
+                        spellInfo->setEffectMechanic(spell_effect_entry->EffectMechanic, j);
+                        spellInfo->setEffectMiscValue(spell_effect_entry->EffectMiscValue, j);
+                        spellInfo->setEffectMiscValueB(spell_effect_entry->EffectMiscValueB, j);
+                        spellInfo->setEffectPointsPerComboPoint(spell_effect_entry->EffectPointsPerComboPoint, j);
+                        spellInfo->setEffectRadiusIndex(spell_effect_entry->EffectRadiusIndex, j);
+                        spellInfo->setEffectRadiusMaxIndex(spell_effect_entry->EffectRadiusMaxIndex, j);
+                        spellInfo->setEffectRealPointsPerLevel(spell_effect_entry->EffectRealPointsPerLevel, j);
+                        for (uint8_t x = 0; x < 3; ++x)
+                            spellInfo->setEffectSpellClassMask(spell_effect_entry->EffectSpellClassMask[x], j, x);
+                        spellInfo->setEffectTriggerSpell(spell_effect_entry->EffectTriggerSpell, j);
+                        spellInfo->setEffectImplicitTargetA(spell_effect_entry->EffectImplicitTargetA, j);
+                        spellInfo->setEffectImplicitTargetB(spell_effect_entry->EffectImplicitTargetB, j);
+                        spellInfo->setEffectSpellId(spell_effect_entry->EffectSpellId, j);
+                        spellInfo->setEffectIndex(spell_effect_entry->EffectIndex, j);
+                    }
+                }
             }
         }
-
-        // Data from SpellEffect.dbc
-        for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
-        {
-            const auto spell_effect_entry = GetSpellEffectEntry(spell_id, j);
-            if (spell_effect_entry != nullptr)
-            {
-                spellInfo->setEffect(spell_effect_entry->Effect, j);
-                spellInfo->setEffectMultipleValue(spell_effect_entry->EffectMultipleValue, j);
-                spellInfo->setEffectApplyAuraName(spell_effect_entry->EffectApplyAuraName, j);
-                spellInfo->setEffectAmplitude(spell_effect_entry->EffectAmplitude, j);
-                spellInfo->setEffectBasePoints(spell_effect_entry->EffectBasePoints, j);
-                spellInfo->setEffectBonusMultiplier(spell_effect_entry->EffectBonusMultiplier, j);
-                spellInfo->setEffectDamageMultiplier(spell_effect_entry->EffectDamageMultiplier, j);
-                spellInfo->setEffectChainTarget(spell_effect_entry->EffectChainTarget, j);
-                spellInfo->setEffectDieSides(spell_effect_entry->EffectDieSides, j);
-                spellInfo->setEffectItemType(spell_effect_entry->EffectItemType, j);
-                spellInfo->setEffectMechanic(spell_effect_entry->EffectMechanic, j);
-                spellInfo->setEffectMiscValue(spell_effect_entry->EffectMiscValue, j);
-                spellInfo->setEffectMiscValueB(spell_effect_entry->EffectMiscValueB, j);
-                spellInfo->setEffectPointsPerComboPoint(spell_effect_entry->EffectPointsPerComboPoint, j);
-                spellInfo->setEffectRadiusIndex(spell_effect_entry->EffectRadiusIndex, j);
-                spellInfo->setEffectRadiusMaxIndex(spell_effect_entry->EffectRadiusMaxIndex, j);
-                spellInfo->setEffectRealPointsPerLevel(spell_effect_entry->EffectRealPointsPerLevel, j);
-                for (uint8_t x = 0; x < 3; ++x)
-                    spellInfo->setEffectSpellClassMask(spell_effect_entry->EffectSpellClassMask[x], j, x);
-                spellInfo->setEffectTriggerSpell(spell_effect_entry->EffectTriggerSpell, j);
-                spellInfo->setEffectImplicitTargetA(spell_effect_entry->EffectImplicitTargetA, j);
-                spellInfo->setEffectImplicitTargetB(spell_effect_entry->EffectImplicitTargetB, j);
-                spellInfo->setEffectSpellId(spell_effect_entry->EffectSpellId, j);
-                spellInfo->setEffectIndex(spell_effect_entry->EffectIndex, j);
-            }
-        }
-#else
-
-        spellInfo->setId(spell_id);
-        spellInfo->setAttributes(dbcSpellEntry->Attributes);
-        spellInfo->setAttributesEx(dbcSpellEntry->AttributesEx);
-        spellInfo->setAttributesExB(dbcSpellEntry->AttributesExB);
-        spellInfo->setAttributesExC(dbcSpellEntry->AttributesExC);
-        spellInfo->setAttributesExD(dbcSpellEntry->AttributesExD);
-#if VERSION_STRING >= TBC
-        spellInfo->setAttributesExE(dbcSpellEntry->AttributesExE);
-        spellInfo->setAttributesExF(dbcSpellEntry->AttributesExF);
-#endif
-#if VERSION_STRING >= WotLK
-        spellInfo->setAttributesExG(dbcSpellEntry->AttributesExG);
-#endif
-        spellInfo->setCastingTimeIndex(dbcSpellEntry->CastingTimeIndex);
-        spellInfo->setDurationIndex(dbcSpellEntry->DurationIndex);
-        spellInfo->setPowerType(static_cast<PowerType>(dbcSpellEntry->powerType));
-        spellInfo->setRangeIndex(dbcSpellEntry->rangeIndex);
-        spellInfo->setSpeed(dbcSpellEntry->speed);
-        spellInfo->setSpellVisual(0, dbcSpellEntry->SpellVisual);
-        spellInfo->setSpellVisual(1, dbcSpellEntry->SpellVisual1);
-        spellInfo->setSpellIconID(dbcSpellEntry->spellIconID);
-        spellInfo->setActiveIconID(dbcSpellEntry->activeIconID);
-#if VERSION_STRING == Classic
-        // Classic doesn't have schools bitwise in DBC
-        spellInfo->setSchoolMask(1 << dbcSpellEntry->School);
-#else
-        spellInfo->setSchoolMask(dbcSpellEntry->School);
-#endif
-#if VERSION_STRING >= WotLK
-        spellInfo->setRuneCostID(dbcSpellEntry->RuneCostID);
-        spellInfo->setSpellDifficultyID(dbcSpellEntry->SpellDifficultyId);
-#endif
-
-#if VERSION_STRING < Cata
-        spellInfo->setCategory(dbcSpellEntry->Category);
-        spellInfo->setDispelType(dbcSpellEntry->DispelType);
-        spellInfo->setMechanicsType(dbcSpellEntry->MechanicsType);
-        spellInfo->setRequiredShapeShift(dbcSpellEntry->Shapeshifts);
-        spellInfo->setShapeshiftExclude(dbcSpellEntry->ShapeshiftsExcluded);
-        spellInfo->setTargets(dbcSpellEntry->Targets);
-        spellInfo->setTargetCreatureType(dbcSpellEntry->TargetCreatureType);
-        spellInfo->setRequiresSpellFocus(dbcSpellEntry->RequiresSpellFocus);
-#if VERSION_STRING >= TBC
-        spellInfo->setFacingCasterFlags(dbcSpellEntry->FacingCasterFlags);
-#endif
-        spellInfo->setCasterAuraState(dbcSpellEntry->CasterAuraState);
-        spellInfo->setTargetAuraState(dbcSpellEntry->TargetAuraState);
-#if VERSION_STRING >= TBC
-        spellInfo->setCasterAuraStateNot(dbcSpellEntry->CasterAuraStateNot);
-        spellInfo->setTargetAuraStateNot(dbcSpellEntry->TargetAuraStateNot);
-#endif
-#if VERSION_STRING == WotLK
-        spellInfo->setCasterAuraSpell(dbcSpellEntry->casterAuraSpell);
-        spellInfo->setTargetAuraSpell(dbcSpellEntry->targetAuraSpell);
-        spellInfo->setCasterAuraSpellNot(dbcSpellEntry->casterAuraSpellNot);
-        spellInfo->setTargetAuraSpellNot(dbcSpellEntry->targetAuraSpellNot);
-#endif
-        spellInfo->setRecoveryTime(dbcSpellEntry->RecoveryTime);
-        spellInfo->setCategoryRecoveryTime(dbcSpellEntry->CategoryRecoveryTime);
-        spellInfo->setInterruptFlags(dbcSpellEntry->InterruptFlags);
-        spellInfo->setAuraInterruptFlags(dbcSpellEntry->AuraInterruptFlags);
-        spellInfo->setChannelInterruptFlags(dbcSpellEntry->ChannelInterruptFlags);
-        spellInfo->setProcFlags(dbcSpellEntry->procFlags);
-        spellInfo->setProcChance(dbcSpellEntry->procChance);
-        spellInfo->setProcCharges(dbcSpellEntry->procCharges);
-        spellInfo->setMaxLevel(dbcSpellEntry->maxLevel);
-        spellInfo->setBaseLevel(dbcSpellEntry->baseLevel);
-        spellInfo->setSpellLevel(dbcSpellEntry->spellLevel);
-        spellInfo->setManaCost(dbcSpellEntry->manaCost);
-        spellInfo->setManaCostPerlevel(dbcSpellEntry->manaCostPerlevel);
-        spellInfo->setManaPerSecond(dbcSpellEntry->manaPerSecond);
-        spellInfo->setManaPerSecondPerLevel(dbcSpellEntry->manaPerSecondPerLevel);
-        spellInfo->setMaxstack(dbcSpellEntry->MaxStackAmount);
-        for (uint8_t j = 0; j < MAX_SPELL_TOTEMS; ++j)
-            spellInfo->setTotem(dbcSpellEntry->Totem[j], j);
-        for (uint8_t j = 0; j < MAX_SPELL_REAGENTS; ++j)
-        {
-            spellInfo->setReagent(dbcSpellEntry->Reagent[j], j);
-            spellInfo->setReagentCount(dbcSpellEntry->ReagentCount[j], j);
-        }
-        spellInfo->setEquippedItemClass(dbcSpellEntry->EquippedItemClass);
-        spellInfo->setEquippedItemSubClass(dbcSpellEntry->EquippedItemSubClass);
-        spellInfo->setEquippedItemInventoryTypeMask(dbcSpellEntry->EquippedItemInventoryTypeMask);
-        for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
-        {
-            spellInfo->setEffect(dbcSpellEntry->Effect[j], j);
-            spellInfo->setEffectDieSides(dbcSpellEntry->EffectDieSides[j], j);
-            spellInfo->setEffectRealPointsPerLevel(dbcSpellEntry->EffectRealPointsPerLevel[j], j);
-            spellInfo->setEffectBasePoints(dbcSpellEntry->EffectBasePoints[j], j);
-            spellInfo->setEffectMechanic(dbcSpellEntry->EffectMechanic[j], j);
-            spellInfo->setEffectImplicitTargetA(dbcSpellEntry->EffectImplicitTargetA[j], j);
-            spellInfo->setEffectImplicitTargetB(dbcSpellEntry->EffectImplicitTargetB[j], j);
-            spellInfo->setEffectRadiusIndex(dbcSpellEntry->EffectRadiusIndex[j], j);
-            spellInfo->setEffectApplyAuraName(dbcSpellEntry->EffectApplyAuraName[j], j);
-            spellInfo->setEffectAmplitude(dbcSpellEntry->EffectAmplitude[j], j);
-            spellInfo->setEffectMultipleValue(dbcSpellEntry->EffectMultipleValue[j], j);
-            spellInfo->setEffectChainTarget(dbcSpellEntry->EffectChainTarget[j], j);
-            spellInfo->setEffectItemType(dbcSpellEntry->EffectItemType[j], j);
-            spellInfo->setEffectMiscValue(dbcSpellEntry->EffectMiscValue[j], j);
-#if VERSION_STRING >= TBC
-            spellInfo->setEffectMiscValueB(dbcSpellEntry->EffectMiscValueB[j], j);
-#endif
-            spellInfo->setEffectTriggerSpell(dbcSpellEntry->EffectTriggerSpell[j], j);
-            spellInfo->setEffectPointsPerComboPoint(dbcSpellEntry->EffectPointsPerComboPoint[j], j);
-#if VERSION_STRING == WotLK
-            for (uint8_t x = 0; x < 3; ++x)
-                spellInfo->setEffectSpellClassMask(dbcSpellEntry->EffectSpellClassMask[j][x], j, x);
-#endif
-        }
-        spellInfo->setSpellPriority(dbcSpellEntry->spellPriority);
-        spellInfo->setName(dbcSpellEntry->Name[sWorld.getDbcLocaleLanguageId()]);
-        spellInfo->setRank(dbcSpellEntry->Rank[sWorld.getDbcLocaleLanguageId()]);
-        spellInfo->setManaCostPercentage(dbcSpellEntry->ManaCostPercentage);
-        spellInfo->setStartRecoveryCategory(dbcSpellEntry->StartRecoveryCategory);
-        spellInfo->setStartRecoveryTime(dbcSpellEntry->StartRecoveryTime);
-        spellInfo->setMaxTargetLevel(dbcSpellEntry->MaxTargetLevel);
-        spellInfo->setSpellFamilyName(dbcSpellEntry->SpellFamilyName);
-#if VERSION_STRING != WotLK
-        for (uint8_t j = 0; j < 2; ++j)
-            spellInfo->setSpellFamilyFlags(dbcSpellEntry->SpellFamilyFlags[j], j);
-#else
-        for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
-            spellInfo->setSpellFamilyFlags(dbcSpellEntry->SpellFamilyFlags[j], j);
-#endif
-        spellInfo->setMaxTargets(dbcSpellEntry->MaxTargets);
-        spellInfo->setDmgClass(dbcSpellEntry->DmgClass);
-        spellInfo->setPreventionType(dbcSpellEntry->PreventionType);
-        for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
-            spellInfo->setEffectDamageMultiplier(dbcSpellEntry->EffectDamageMultiplier[j], j);
-#if VERSION_STRING >= TBC
-        for (uint8_t j = 0; j < MAX_SPELL_TOTEM_CATEGORIES; ++j)
-            spellInfo->setTotemCategory(dbcSpellEntry->TotemCategory[j], j);
-        spellInfo->setRequiresAreaId(dbcSpellEntry->AreaGroupId);
-#endif
-#if VERSION_STRING == WotLK
-        for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
-            spellInfo->setEffectBonusMultiplier(dbcSpellEntry->EffectBonusMultiplier[j], j);
-#endif
-        // Cataclysm and MoP begins
-#else
-        spellInfo->setAttributesExH(dbcSpellEntry->AttributesExH);
-        spellInfo->setAttributesExI(dbcSpellEntry->AttributesExI);
-        spellInfo->setAttributesExJ(dbcSpellEntry->AttributesExJ);
-
-        spellInfo->setName(dbcSpellEntry->Name);
-        spellInfo->setRank(dbcSpellEntry->Rank);
-
-        // Initialize DBC links
-        spellInfo->SpellScalingId = dbcSpellEntry->SpellScalingId;
-        spellInfo->SpellAuraOptionsId = dbcSpellEntry->SpellAuraOptionsId;
-        spellInfo->SpellAuraRestrictionsId = dbcSpellEntry->SpellAuraRestrictionsId;
-        spellInfo->SpellCastingRequirementsId = dbcSpellEntry->SpellCastingRequirementsId;
-        spellInfo->SpellCategoriesId = dbcSpellEntry->SpellCategoriesId;
-        spellInfo->SpellClassOptionsId = dbcSpellEntry->SpellClassOptionsId;
-        spellInfo->SpellCooldownsId = dbcSpellEntry->SpellCooldownsId;
-        spellInfo->SpellEquippedItemsId = dbcSpellEntry->SpellEquippedItemsId;
-        spellInfo->SpellInterruptsId = dbcSpellEntry->SpellInterruptsId;
-        spellInfo->SpellLevelsId = dbcSpellEntry->SpellLevelsId;
-        spellInfo->SpellPowerId = dbcSpellEntry->SpellPowerId;
-        spellInfo->SpellReagentsId = dbcSpellEntry->SpellReagentsId;
-        spellInfo->SpellShapeshiftId = dbcSpellEntry->SpellShapeshiftId;
-        spellInfo->SpellTargetRestrictionsId = dbcSpellEntry->SpellTargetRestrictionsId;
-        spellInfo->SpellTotemsId = dbcSpellEntry->SpellTotemsId;
-
-        // Data from SpellAuraOptions.dbc
-        auto spellAuraOption = dbcSpellEntry->GetSpellAuraOptions();
-        if (dbcSpellEntry->SpellAuraOptionsId && spellAuraOption != nullptr)
-        {
-            spellInfo->setMaxstack(spellAuraOption->MaxStackAmount);
-            spellInfo->setProcChance(spellAuraOption->procChance);
-            spellInfo->setProcCharges(spellAuraOption->procCharges);
-            spellInfo->setProcFlags(spellAuraOption->procFlags);
-        }
-
-        // Data from SpellAuraRestrictions.dbc
-        if (dbcSpellEntry->SpellAuraRestrictionsId && dbcSpellEntry->GetSpellAuraRestrictions() != nullptr)
-        {
-            spellInfo->setCasterAuraState(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraState);
-            spellInfo->setTargetAuraState(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraState);
-            spellInfo->setCasterAuraStateNot(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraStateNot);
-            spellInfo->setTargetAuraStateNot(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraStateNot);
-            spellInfo->setCasterAuraSpell(dbcSpellEntry->GetSpellAuraRestrictions()->casterAuraSpell);
-            spellInfo->setTargetAuraSpell(dbcSpellEntry->GetSpellAuraRestrictions()->targetAuraSpell);
-            spellInfo->setCasterAuraSpellNot(dbcSpellEntry->GetSpellAuraRestrictions()->CasterAuraSpellNot);
-            spellInfo->setTargetAuraSpellNot(dbcSpellEntry->GetSpellAuraRestrictions()->TargetAuraSpellNot);
-        }
-
-        // Data from SpellCastingRequirements.dbc
-        if (dbcSpellEntry->SpellCastingRequirementsId && dbcSpellEntry->GetSpellCastingRequirements() != nullptr)
-        {
-            spellInfo->setFacingCasterFlags(dbcSpellEntry->GetSpellCastingRequirements()->FacingCasterFlags);
-            spellInfo->setRequiresAreaId(dbcSpellEntry->GetSpellCastingRequirements()->AreaGroupId);
-            spellInfo->setRequiresSpellFocus(dbcSpellEntry->GetSpellCastingRequirements()->RequiresSpellFocus);
-        }
-
-        // Data from SpellCategories.dbc
-        auto spellCategories = dbcSpellEntry->GetSpellCategories();
-        if (dbcSpellEntry->SpellCategoriesId && spellCategories != nullptr)
-        {
-            spellInfo->setCategory(spellCategories->Category);
-            spellInfo->setDispelType(spellCategories->DispelType);
-            spellInfo->setDmgClass(spellCategories->DmgClass);
-            spellInfo->setMechanicsType(spellCategories->MechanicsType);
-            spellInfo->setPreventionType(spellCategories->PreventionType);
-            spellInfo->setStartRecoveryCategory(spellCategories->StartRecoveryCategory);
-        }
-
-        // Data from SpellClassOptions.dbc
-        if (dbcSpellEntry->SpellClassOptionsId && dbcSpellEntry->GetSpellClassOptions() != nullptr)
-        {
-            spellInfo->setSpellFamilyName(dbcSpellEntry->GetSpellClassOptions()->SpellFamilyName);
-            for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
-                spellInfo->setSpellFamilyFlags(dbcSpellEntry->GetSpellClassOptions()->SpellFamilyFlags[j], j);
-        }
-
-        // Data from SpellCooldowns.dbc
-        if (dbcSpellEntry->SpellCooldownsId && dbcSpellEntry->GetSpellCooldowns() != nullptr)
-        {
-            spellInfo->setCategoryRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->CategoryRecoveryTime);
-            spellInfo->setRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->RecoveryTime);
-            spellInfo->setStartRecoveryTime(dbcSpellEntry->GetSpellCooldowns()->StartRecoveryTime);
-        }
-
-        // Data from SpellEquippedItems.dbc
-        if (dbcSpellEntry->SpellEquippedItemsId && dbcSpellEntry->GetSpellEquippedItems() != nullptr)
-        {
-            spellInfo->setEquippedItemClass(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemClass);
-            spellInfo->setEquippedItemInventoryTypeMask(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemInventoryTypeMask);
-            spellInfo->setEquippedItemSubClass(dbcSpellEntry->GetSpellEquippedItems()->EquippedItemSubClassMask);
-        }
-
-        // Data from SpellInterrupts.dbc
-        if (dbcSpellEntry->SpellInterruptsId && dbcSpellEntry->GetSpellInterrupts() != nullptr)
-        {
-            spellInfo->setAuraInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->AuraInterruptFlags);
-            spellInfo->setChannelInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->ChannelInterruptFlags);
-            spellInfo->setInterruptFlags(dbcSpellEntry->GetSpellInterrupts()->InterruptFlags);
-        }
-
-        // Data from SpellLevels.dbc
-        if (dbcSpellEntry->SpellLevelsId && dbcSpellEntry->GetSpellLevels() != nullptr)
-        {
-            spellInfo->setBaseLevel(dbcSpellEntry->GetSpellLevels()->baseLevel);
-            spellInfo->setMaxLevel(dbcSpellEntry->GetSpellLevels()->maxLevel);
-            spellInfo->setSpellLevel(dbcSpellEntry->GetSpellLevels()->spellLevel);
-        }
-
-        // Data from SpellPower.dbc
-        auto spellPower = dbcSpellEntry->GetSpellPower();
-        if (dbcSpellEntry->SpellPowerId && spellPower != nullptr)
-        {
-            spellInfo->setManaCost(spellPower->manaCost);
-            spellInfo->setManaCostPerlevel(spellPower->manaCostPerlevel);
-            spellInfo->setManaCostPercentage(spellPower->ManaCostPercentage);
-            spellInfo->setManaPerSecond(spellPower->manaPerSecond);
-            spellInfo->setManaPerSecondPerLevel(spellPower->manaPerSecondPerLevel);
-        }
-
-        // Data from SpellReagents.dbc
-        if (dbcSpellEntry->SpellReagentsId && dbcSpellEntry->GetSpellReagents() != nullptr)
-        {
-            for (uint8_t j = 0; j < MAX_SPELL_REAGENTS; ++j)
-            {
-                spellInfo->setReagent(dbcSpellEntry->GetSpellReagents()->Reagent[j], j);
-                spellInfo->setReagentCount(dbcSpellEntry->GetSpellReagents()->ReagentCount[j], j);
-            }
-        }
-
-        // Data from SpellShapeshift.dbc
-        if (dbcSpellEntry->SpellShapeshiftId && dbcSpellEntry->GetSpellShapeshift() != nullptr)
-        {
-            spellInfo->setRequiredShapeShift(dbcSpellEntry->GetSpellShapeshift()->Shapeshifts);
-            spellInfo->setShapeshiftExclude(dbcSpellEntry->GetSpellShapeshift()->ShapeshiftsExcluded);
-        }
-
-        // Data from SpellTargetRestrictions.dbc
-        if (dbcSpellEntry->SpellTargetRestrictionsId && dbcSpellEntry->GetSpellTargetRestrictions() != nullptr)
-        {
-            spellInfo->setMaxTargets(dbcSpellEntry->GetSpellTargetRestrictions()->MaxAffectedTargets);
-            spellInfo->setMaxTargetLevel(dbcSpellEntry->GetSpellTargetRestrictions()->MaxTargetLevel);
-            spellInfo->setTargetCreatureType(dbcSpellEntry->GetSpellTargetRestrictions()->TargetCreatureType);
-            spellInfo->setTargets(dbcSpellEntry->GetSpellTargetRestrictions()->Targets);
-        }
-
-        // Data from SpellTotems.dbc
-        if (dbcSpellEntry->SpellTotemsId && dbcSpellEntry->GetSpellTotems() != nullptr)
-        {
-            for (uint8_t j = 0; j < MAX_SPELL_TOTEMS; ++j)
-            {
-                spellInfo->setTotemCategory(dbcSpellEntry->GetSpellTotems()->TotemCategory[j], j);
-                spellInfo->setTotem(dbcSpellEntry->GetSpellTotems()->Totem[j], j);
-            }
-        }
-
-        // Data from SpellEffect.dbc
-        for (uint8_t j = 0; j < MAX_SPELL_EFFECTS; ++j)
-        {
-            const auto spell_effect_entry = GetSpellEffectEntry(spell_id, j);
-            if (spell_effect_entry != nullptr)
-            {
-                spellInfo->setEffect(spell_effect_entry->Effect, j);
-                spellInfo->setEffectMultipleValue(spell_effect_entry->EffectMultipleValue, j);
-                spellInfo->setEffectApplyAuraName(spell_effect_entry->EffectApplyAuraName, j);
-                spellInfo->setEffectAmplitude(spell_effect_entry->EffectAmplitude, j);
-                spellInfo->setEffectBasePoints(spell_effect_entry->EffectBasePoints, j);
-                spellInfo->setEffectBonusMultiplier(spell_effect_entry->EffectBonusMultiplier, j);
-                spellInfo->setEffectDamageMultiplier(spell_effect_entry->EffectDamageMultiplier, j);
-                spellInfo->setEffectChainTarget(spell_effect_entry->EffectChainTarget, j);
-                spellInfo->setEffectDieSides(spell_effect_entry->EffectDieSides, j);
-                spellInfo->setEffectItemType(spell_effect_entry->EffectItemType, j);
-                spellInfo->setEffectMechanic(spell_effect_entry->EffectMechanic, j);
-                spellInfo->setEffectMiscValue(spell_effect_entry->EffectMiscValue, j);
-                spellInfo->setEffectMiscValueB(spell_effect_entry->EffectMiscValueB, j);
-                spellInfo->setEffectPointsPerComboPoint(spell_effect_entry->EffectPointsPerComboPoint, j);
-                spellInfo->setEffectRadiusIndex(spell_effect_entry->EffectRadiusIndex, j);
-                spellInfo->setEffectRadiusMaxIndex(spell_effect_entry->EffectRadiusMaxIndex, j);
-                spellInfo->setEffectRealPointsPerLevel(spell_effect_entry->EffectRealPointsPerLevel, j);
-                for (uint8_t x = 0; x < 3; ++x)
-                    spellInfo->setEffectSpellClassMask(spell_effect_entry->EffectSpellClassMask[x], j, x);
-                spellInfo->setEffectTriggerSpell(spell_effect_entry->EffectTriggerSpell, j);
-                spellInfo->setEffectImplicitTargetA(spell_effect_entry->EffectImplicitTargetA, j);
-                spellInfo->setEffectImplicitTargetB(spell_effect_entry->EffectImplicitTargetB, j);
-                spellInfo->setEffectSpellId(spell_effect_entry->EffectSpellId, j);
-                spellInfo->setEffectIndex(spell_effect_entry->EffectIndex, j);
-            }
-        }
-#endif
-        
-#endif
     }
 }
 
@@ -1045,43 +1117,51 @@ void SpellMgr::loadSkillLineAbilityMap()
 
         // Should not happen but just in case
         if (skillAbilityEntry->skilline > 0)
-            mSkillSpellsMap.insert({ static_cast<uint16_t>(skillAbilityEntry->skilline), skillAbilityEntry});
+            mSkillSpellsMap.insert({static_cast<uint16_t>(skillAbilityEntry->skilline), skillAbilityEntry});
 
-        mSpellSkillsMap.insert({ skillAbilityEntry->spell, skillAbilityEntry });
+        mSpellSkillsMap.insert({skillAbilityEntry->spell, skillAbilityEntry});
         ++count;
     }
 
     sLogger.info("SpellMgr : Loaded {} skill abilities in {} ms", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
 
-#if VERSION_STRING < Mop
 void SpellMgr::loadTalentRanks()
 {
     const auto startTime = Util::TimeNow();
 
+    const bool isWotlkOrLater = WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK);
+
+    // Rows in WDBStore are unordered; build chains in ascending talent ID order
+    std::vector<uint32_t> sortedTalentIds;
+    sortedTalentIds.reserve(sTalentStore.size());
+    for (const auto& [talentId, _] : sTalentStore)
+        sortedTalentIds.push_back(talentId);
+    std::ranges::sort(sortedTalentIds);
+
     uint32_t count = 0;
-    for (uint32_t i = 0; i < sTalentStore.getNumRows(); ++i)
+    for (const auto talentId : sortedTalentIds)
     {
-        const auto talentEntry = sTalentStore.lookupEntry(i);
+        const auto* const talentEntry = sTalentStore.lookupEntry(talentId);
         if (talentEntry == nullptr)
             continue;
 
-        const auto* const firstRank = getSpellInfo(talentEntry->RankID[0]);
+        const auto* const firstRank = getSpellInfo(talentEntry->rankId[0]);
         if (firstRank == nullptr)
         {
-            sLogger.failure("SpellMgr::loadTalentRanks : Unknown spell id {} in sTalentStore, skipping this chain", talentEntry->RankID[0]);
+            sLogger.failure("SpellMgr::loadTalentRanks : Unknown spell id {} in sTalentStore, skipping this chain", talentEntry->rankId[0]);
             continue;
         }
 
-#if VERSION_STRING >= WotLK
-        const auto talentTree = sTalentTabStore.lookupEntry(talentEntry->TalentTree);
-#endif
+        const auto* const talentTree = isWotlkOrLater
+                                           ? sTalentTabStore.lookupEntry(talentEntry->talentTree)
+                                           : nullptr;
+        const bool isPetTalent = (talentTree != nullptr && talentTree->PetTalentMask != 0);
 
         // Get last rank
         SpellInfo const* lastRank = nullptr;
-        for (uint8_t rank = 0; rank < 5; ++rank)
+        for (const auto spellId : talentEntry->rankId)
         {
-            const auto spellId = talentEntry->RankID[rank];
             if (spellId == 0)
                 break;
 
@@ -1089,12 +1169,10 @@ void SpellMgr::loadTalentRanks()
             if (rankInfo == nullptr)
                 break;
 
-            // Also add some talent data to each rank's SpellInfo for faster access
+            // Also add talent flags to each rank's SpellInfo for faster access
             rankInfo->setIsTalent(true);
-#if VERSION_STRING >= WotLK
-            if (talentTree != nullptr && talentTree->PetTalentMask != 0)
+            if (isPetTalent)
                 rankInfo->setIsPetTalent(true);
-#endif
 
             lastRank = rankInfo;
         }
@@ -1103,22 +1181,27 @@ void SpellMgr::loadTalentRanks()
         if (lastRank == nullptr || lastRank->getId() == firstRank->getId())
             continue;
 
-        std::map<uint32_t/*spell id*/, SpellRankInfo> preparedSpellRanks{};
-        auto areSpellsValid = true, areRanksValid = true, foundDuplicateChain = false;
+        std::map<uint32_t /*spell id*/, SpellRankInfo> preparedSpellRanks{};
+        bool areSpellsValid = true;
+        bool areRanksValid = true;
+        bool foundDuplicateChain = false;
         uint32_t invalidSpellId = 0;
-        uint8_t invalidSpellRank = 0, expectedSpellRank = 0;
+        uint8_t invalidSpellRank = 0;
+        uint8_t expectedSpellRank = 0;
 
+        const auto maxRanks = static_cast<uint8_t>(std::size(talentEntry->rankId));
         uint32_t previousSpellId = 0;
         uint8_t previousRank = 0;
-        for (uint8_t rank = 1; rank <= 5; ++rank)
+        for (uint8_t rank = 1; rank <= maxRanks; ++rank)
         {
-            const auto spellId = talentEntry->RankID[rank - 1];
+            const auto spellId = talentEntry->rankId[rank - 1];
             if (spellId == 0)
                 break;
 
             if (rank != (previousRank + 1))
             {
                 areRanksValid = false;
+                invalidSpellId = spellId;
                 invalidSpellRank = rank;
                 expectedSpellRank = previousRank + 1;
                 break;
@@ -1141,7 +1224,7 @@ void SpellMgr::loadTalentRanks()
 
             SpellRankInfo rankInfo{};
             rankInfo.previousSpell = previousSpellId != 0 ? getSpellInfo(previousSpellId) : nullptr;
-            rankInfo.nextSpell = rank < 5 ? getSpellInfo(talentEntry->RankID[rank]) : nullptr;
+            rankInfo.nextSpell = rank < maxRanks ? getSpellInfo(talentEntry->rankId[rank]) : nullptr;
             rankInfo.firstSpell = firstRank;
             rankInfo.lastSpell = lastRank;
             rankInfo.rank = rank;
@@ -1149,8 +1232,8 @@ void SpellMgr::loadTalentRanks()
             previousSpellId = spellId;
             previousRank = rank;
 
-            // Spell rank data is ready but validate and prepare the entire chain before saving it
-            preparedSpellRanks.insert({ spellId, rankInfo });
+            // Spell rank data is ready; validate and prepare the entire chain before saving it
+            preparedSpellRanks.emplace(spellId, rankInfo);
         }
 
         if (!areSpellsValid)
@@ -1162,13 +1245,13 @@ void SpellMgr::loadTalentRanks()
         if (!areRanksValid)
         {
             sLogger.failure("SpellMgr::loadTalentRanks : Talent rank chain contains invalid rank {} for spell id {} (expected {}), skipping this chain",
-                invalidSpellRank, invalidSpellId, expectedSpellRank);
+                            invalidSpellRank, invalidSpellId, expectedSpellRank);
             continue;
         }
 
         if (foundDuplicateChain)
         {
-            // Do not send error for talents because same spell can be found in multiple different talent trees
+            // Do not log an error for talents because the same spell can appear in multiple talent trees
             continue;
         }
 
@@ -1178,10 +1261,10 @@ void SpellMgr::loadTalentRanks()
             continue;
         }
 
-        // Finally insert validated spell rank data to SpellInfo class
+        // Finally insert validated spell rank data into SpellInfo
         for (const auto& [spellId, rankInfo] : preparedSpellRanks)
         {
-            auto spellInfo = getMutableSpellInfo(spellId);
+            auto* const spellInfo = getMutableSpellInfo(spellId);
             spellInfo->setSpellRankData(rankInfo);
         }
 
@@ -1190,13 +1273,53 @@ void SpellMgr::loadTalentRanks()
 
     sLogger.info("SpellMgr : Loaded {} talent rank chains in {} ms", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
-#endif
+
+static float_t modifyCoefficientForChanneledSpell(float_t coeff, SpellInfo const* spellInfo, uint8_t effIndex)
+{
+    if (spellInfo == nullptr)
+        return coeff;
+
+    switch (spellInfo->getEffectApplyAuraName(effIndex))
+    {
+        case SPELL_AURA_PERIODIC_TRIGGER_SPELL:
+        case SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE:
+        case SPELL_AURA_PERIODIC_DAMAGE:
+        case SPELL_AURA_PERIODIC_HEAL:
+        case SPELL_AURA_PERIODIC_LEECH:
+            {
+                const auto baseDuration = static_cast<float>(getDuration(
+                    sSpellDurationStore.lookupEntry(spellInfo->getDurationIndex())));
+                const auto amplitude = spellInfo->getEffectAmplitude(effIndex);
+                if (baseDuration > 0.0f && amplitude > 0)
+                    coeff /= baseDuration / static_cast<float>(amplitude);
+                break;
+            }
+        default:
+            break;
+    }
+
+    return coeff;
+}
+
+static float_t applyCoefficientLevel20Penalty(float_t coeff, SpellInfo const* spellInfo)
+{
+    if (spellInfo->getBaseLevel() <= 20)
+    {
+        const float_t penalty = 1.0f - ((20.0f - spellInfo->getBaseLevel()) * 0.0375f);
+        coeff *= penalty;
+    }
+
+    return coeff;
+}
+
+static constexpr uint8_t COEFF_ADD_ONLY_THIS_RANK = 0x1;
+static constexpr uint8_t COEFF_DISABLE_LEVEL_20_PENALTY = 0x2;
 
 void SpellMgr::loadSpellCoefficientOverride()
 {
-    //                                            0           1                     2
-    auto result = WorldDatabase.Query("SELECT spell_id, direct_coefficient, overtime_coefficient "
-                                            "FROM spell_coefficient_override WHERE min_build <= %u AND max_build >= %u", VERSION_STRING, VERSION_STRING);
+    //                                            0          1             2               3           4
+    auto result = WorldDatabase.query("SELECT spell_id, effectIndex, sp_coefficient, ap_coefficient, flags "
+                                      "FROM spell_coefficient_override WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 ORDER BY spell_id, effectIndex", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
 
     if (result == nullptr)
     {
@@ -1204,34 +1327,113 @@ void SpellMgr::loadSpellCoefficientOverride()
         return;
     }
 
-    auto overridenCoeffs = 0;
+    const bool isPreWotLK = !WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK);
+    uint32_t overriddenCoeffs = 0;
+
     do
     {
-        const auto fields = result->Fetch();
-        auto spellInfo = getMutableSpellInfo(fields[0].asUint32());
+        const auto fields = result->fetch();
+        const auto spellId = fields[0].asUint32();
+        auto* const spellInfo = getMutableSpellInfo(spellId);
         if (spellInfo == nullptr)
         {
-            sLogger.failure("Table `spell_coefficient_override` has unknown spell entry {}, skipped", fields[0].asUint32());
+            sLogger.failure("Table `spell_coefficient_override` has unknown spell entry {}, skipped", spellId);
             continue;
         }
 
-        const auto direct_override = fields[1].asFloat();
-        const auto overtime_override = fields[2].asFloat();
-        // Coeff can be overridden to 0 when it won't receive any bonus from spell power (default value is -1)
-        if (direct_override >= 0)
-            spellInfo->spell_coeff_direct = direct_override;
-        if (overtime_override >= 0)
-            spellInfo->spell_coeff_overtime = overtime_override;
-        ++overridenCoeffs;
-    } while (result->NextRow());
+        const auto effIndex = fields[1].asUint8();
+        if (effIndex >= MAX_SPELL_EFFECTS)
+        {
+            sLogger.failure("Table `spell_coefficient_override` has invalid effect index {} for spell {}, skipped", effIndex, spellInfo->getId());
+            continue;
+        }
 
-    sLogger.info("SpellMgr : Loaded {} override values from `spell_coefficient_override` table", overridenCoeffs);
+        std::optional<float> spCoefficient;
+        if (fields[2].isSet())
+        {
+            spCoefficient = fields[2].asFloat();
+            // Store coeff value as per missile for channeled spells
+            if (spellInfo->isChanneled())
+                spCoefficient = modifyCoefficientForChanneledSpell(*spCoefficient, spellInfo, effIndex);
+        }
+
+        std::optional<float> apCoefficient;
+        if (fields[3].isSet())
+        {
+            apCoefficient = fields[3].asFloat();
+            // Store coeff value as per missile for channeled spells
+            if (spellInfo->isChanneled())
+                apCoefficient = modifyCoefficientForChanneledSpell(*apCoefficient, spellInfo, effIndex);
+        }
+
+        const auto flags = fields[4].asUint8();
+        const bool applyToAllRanks = ((flags & COEFF_ADD_ONLY_THIS_RANK) == 0 && spellInfo->hasSpellRanks());
+        const bool applyLevel20Penalty = ((flags & COEFF_DISABLE_LEVEL_20_PENALTY) == 0);
+
+        // Set spell power coefficient for this effect
+        if (spCoefficient.has_value())
+        {
+            if (applyToAllRanks)
+            {
+                for (const auto* rankedSpell = spellInfo->getRankInfo()->getFirstSpell(); rankedSpell != nullptr; rankedSpell = rankedSpell->getRankInfo()->getNextSpell())
+                {
+                    auto penaltyCoeff = *spCoefficient;
+                    if (applyLevel20Penalty)
+                        penaltyCoeff = applyCoefficientLevel20Penalty(penaltyCoeff, rankedSpell);
+
+                    if (auto* const mutableSpell = getMutableSpellInfo(rankedSpell->getId()); mutableSpell != nullptr)
+                        mutableSpell->setEffectSpellPowerCoefficient(penaltyCoeff, effIndex);
+
+                    if (isPreWotLK)
+                    {
+                        // Save spell id and effIndex so default calculation will not override DB value
+                        m_calculatedCoefficients.emplace(rankedSpell->getId(), effIndex);
+                    }
+                }
+            }
+            else
+            {
+                auto penaltyCoeff = *spCoefficient;
+                if (applyLevel20Penalty && spellInfo->hasSpellRanks())
+                    penaltyCoeff = applyCoefficientLevel20Penalty(penaltyCoeff, spellInfo);
+
+                spellInfo->setEffectSpellPowerCoefficient(penaltyCoeff, effIndex);
+
+                if (isPreWotLK)
+                {
+                    // Save spell id and effIndex so default calculation will not override DB value
+                    m_calculatedCoefficients.emplace(spellInfo->getId(), effIndex);
+                }
+            }
+        }
+
+        // Attack power coefficient applies to the whole spell
+        if (apCoefficient.has_value())
+        {
+            if (applyToAllRanks)
+            {
+                for (const auto* rankedSpell = spellInfo->getRankInfo()->getFirstSpell(); rankedSpell != nullptr; rankedSpell = rankedSpell->getRankInfo()->getNextSpell())
+                {
+                    if (auto* const mutableSpell = getMutableSpellInfo(rankedSpell->getId()); mutableSpell != nullptr)
+                        mutableSpell->setAttackPowerCoefficient(*apCoefficient);
+                }
+            }
+            else
+            {
+                spellInfo->setAttackPowerCoefficient(*apCoefficient);
+            }
+        }
+
+        ++overriddenCoeffs;
+    } while (result->nextRow());
+
+    sLogger.info("SpellMgr : Loaded {} override values from `spell_coefficient_override` table", overriddenCoeffs);
 }
 
 void SpellMgr::loadSpellCustomOverride()
 {
     //                                                   0                1                         2                     3
-    const auto result = WorldDatabase.Query("SELECT `spell_id`, `assign_on_target_flag`, `assign_self_cast_only`, `assign_c_is_flag` FROM spell_custom_override");
+    const auto result = WorldDatabase.query("SELECT `spell_id`, `assign_on_target_flag`, `assign_self_cast_only`, `assign_c_is_flag` FROM spell_custom_override");
     if (result == nullptr)
     {
         sLogger.debug("SpellMgr::loadSpellCustomOverride : Your `spell_custom_override` table is empty!");
@@ -1241,12 +1443,12 @@ void SpellMgr::loadSpellCustomOverride()
     auto overridenSpells = 0;
     do
     {
-        const auto fields = result->Fetch();
+        const auto fields = result->fetch();
 
         auto spellInfo = getMutableSpellInfo(fields[0].asUint32());
         if (spellInfo == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_SPELL, "Table `spell_custom_override` has unknown spell entry {}, skipped", fields[0].asUint32());
+            sLogger.debugSpell("Table `spell_custom_override` has unknown spell entry {}, skipped.", fields[0].asUint32());
             continue;
         }
 
@@ -1317,14 +1519,14 @@ void SpellMgr::loadSpellCustomOverride()
         }*/
 
         ++overridenSpells;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("SpellMgr : Loaded {} override values from `spell_custom_override` table", overridenSpells);
 }
 
 void SpellMgr::loadSpellAIThreat()
 {
-    const auto result = WorldDatabase.Query("SELECT * FROM ai_threattospellid");
+    const auto result = WorldDatabase.query("SELECT * FROM ai_threattospellid");
     if (result == nullptr)
     {
         sLogger.debug("SpellMgr::loadSpellAIThreat : Your `ai_threattospellid` table is empty!");
@@ -1334,13 +1536,13 @@ void SpellMgr::loadSpellAIThreat()
     auto threatCount = 0;
     do
     {
-        const auto fields = result->Fetch();
+        const auto fields = result->fetch();
         const auto spellId = fields[0].asUint32();
 
         auto spellInfo = getMutableSpellInfo(spellId);
         if (spellInfo == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_SPELL, "Table `ai_threattospellid` has invalid spell entry {}, skipped", spellId);
+            sLogger.debugSpell("Table `ai_threattospellid` has invalid spell entry {}, skipped.", spellId);
             continue;
         }
 
@@ -1348,14 +1550,14 @@ void SpellMgr::loadSpellAIThreat()
         spellInfo->custom_ThreatForSpellCoef = fields[2].asFloat();
 
         ++threatCount;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("SpellMgr : Loaded {} spell ai threat from `ai_threattospellid` table", threatCount);
 }
 
 void SpellMgr::loadSpellEffectOverride()
 {
-    const auto result = WorldDatabase.Query("SELECT * FROM spell_effects_override");
+    const auto result = WorldDatabase.query("SELECT * FROM spell_effects_override");
     if (result == nullptr)
     {
         sLogger.debug("SpellMgr::loadSpellEffectOverride : Your `spell_effects_override` table is empty!");
@@ -1365,7 +1567,7 @@ void SpellMgr::loadSpellEffectOverride()
     auto overridenEffects = 0;
     do
     {
-        const auto fields = result->Fetch();
+        const auto fields = result->fetch();
         uint32_t seo_SpellId = fields[0].asUint32();
         uint8_t seo_EffectId = fields[1].asUint8();
         uint32_t seo_Disable = fields[2].asUint32();
@@ -1382,7 +1584,7 @@ void SpellMgr::loadSpellEffectOverride()
         auto spellInfo = getMutableSpellInfo(seo_SpellId);
         if (spellInfo == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_SPELL_EFF, "Table `spell_effects_override` has invalid spell entry {}, skipped", seo_SpellId);
+            sLogger.debugSpellEffect("Table `spell_effects_override` has invalid spell entry {}, skipped.", seo_SpellId);
             continue;
         }
 
@@ -1417,7 +1619,7 @@ void SpellMgr::loadSpellEffectOverride()
             spellInfo->EffectCustomFlag[seo_Effect] = seo_EffectCustomFlag;
 
         ++overridenEffects;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("SpellMgr : Loaded {} spell effect overrides from `spell_effects_override` table", overridenEffects);
 }
@@ -1425,13 +1627,14 @@ void SpellMgr::loadSpellEffectOverride()
 void SpellMgr::loadSpellAreas()
 {
     mSpellAreaMap.clear();
+    mSpellAreaForAreaMap.clear();
     mSpellAreaForQuestMap.clear();
     mSpellAreaForActiveQuestMap.clear();
     mSpellAreaForQuestEndMap.clear();
     mSpellAreaForAuraMap.clear();
 
     //                                                0     1         2              3               4           5          6        7        8
-    const auto result = WorldDatabase.Query("SELECT spell, area, quest_start, quest_start_active, quest_end, aura_spell, racemask, gender, autocast FROM spell_area");
+    const auto result = WorldDatabase.query("SELECT spell, area, quest_start, quest_start_active, quest_end, aura_spell, racemask, gender, autocast FROM spell_area");
     if (result == nullptr)
     {
         sLogger.debug("SpellMgr::loadSpellAreas : Your `spell_area` table is empty!");
@@ -1441,9 +1644,15 @@ void SpellMgr::loadSpellAreas()
     auto areaCount = 0;
     do
     {
-        const auto fields = result->Fetch();
-
+        const auto fields = result->fetch();
         uint32_t spellId = fields[0].asUint32();
+
+        // Check if spell exists before validating quest/area references (matches loadSpellRequired)
+        if (getSpellInfo(spellId) == nullptr)
+        {
+            sLogger.debug("SpellMgr : spell {} in `spell_area` table is not found, skipped", spellId);
+            continue;
+        }
 
         SpellArea spellArea{};
         spellArea.spellId = spellId;
@@ -1452,7 +1661,7 @@ void SpellMgr::loadSpellAreas()
         spellArea.questStartCanActive = fields[3].asBool();
         spellArea.questEnd = fields[4].asUint32();
         spellArea.auraSpell = fields[5].asInt32();
-        spellArea.raceMask = fields[6].asUint32();
+        spellArea.raceMask = fields[6].asUint64();
         spellArea.gender = Gender(fields[7].asUint32());
         spellArea.autoCast = fields[8].asBool();
 
@@ -1461,19 +1670,18 @@ void SpellMgr::loadSpellAreas()
         const auto spellAreaMapBounds = getSpellAreaMapBounds(spellArea.spellId);
         for (SpellAreaMap::const_iterator itr = spellAreaMapBounds.first; itr != spellAreaMapBounds.second; ++itr)
         {
-            if (spellArea.spellId != itr->second.spellId)
-                continue;
             if (spellArea.areaId != itr->second.areaId)
                 continue;
             if (spellArea.questStart != itr->second.questStart)
                 continue;
             if (spellArea.auraSpell != itr->second.auraSpell)
                 continue;
-            if ((spellArea.raceMask & itr->second.raceMask) == 0)
+            const bool raceOverlap = (spellArea.raceMask == 0 || itr->second.raceMask == 0)
+                || (spellArea.raceMask & itr->second.raceMask) != 0;
+            if (!raceOverlap)
                 continue;
             if (spellArea.gender != itr->second.gender)
                 continue;
-            // Found a duplicate
             duplicate = true;
             break;
         }
@@ -1487,10 +1695,10 @@ void SpellMgr::loadSpellAreas()
         // Check if the area id is a valid area id or zone id
         if (spellArea.areaId > 0)
         {
-            const auto areaEntry = MapManagement::AreaManagement::AreaStorage::GetAreaById(spellArea.areaId);
+            const auto areaEntry = MapManagement::AreaManagement::AreaStorage::getAreaById(spellArea.areaId);
             if (areaEntry == nullptr)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_SPELL, "Table `spell_area` has invalid area id {} for spell entry {}, skipped", spellArea.areaId, spellId);
+                sLogger.debugSpell("Table `spell_area` has invalid area id {} for spell entry {}, skipped.", spellArea.areaId, spellId);
                 continue;
             }
         }
@@ -1505,7 +1713,7 @@ void SpellMgr::loadSpellAreas()
                 continue;
             }
         }
-        
+
         // Check if the end quest is a valid quest
         if (spellArea.questEnd > 0)
         {
@@ -1611,7 +1819,7 @@ void SpellMgr::loadSpellAreas()
             mSpellAreaForAuraMap.insert(SpellAreaForAuraMap::value_type(auraId, spellArea2));
 
         ++areaCount;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("SpellMgr : Loaded {} spell area requirements from `spell_area` table", areaCount);
 }
@@ -1622,7 +1830,7 @@ void SpellMgr::loadSpellRequired()
     mSpellRequired.clear();
 
     //                                                   0         1
-    const auto result = WorldDatabase.Query("SELECT spell_id, req_spell FROM spell_required");
+    const auto result = WorldDatabase.query("SELECT spell_id, req_spell FROM spell_required");
     if (result == nullptr)
     {
         sLogger.debug("SpellMgr : Loaded 0 spell required records. DB table `spell_required` is empty.");
@@ -1632,7 +1840,7 @@ void SpellMgr::loadSpellRequired()
     uint32_t count = 0;
     do
     {
-        auto fields = result->Fetch();
+        auto fields = result->fetch();
 
         auto spell_id = fields[0].asUint32();
         auto spell_req = fields[1].asUint32();
@@ -1661,14 +1869,14 @@ void SpellMgr::loadSpellRequired()
         mSpellRequired.insert(std::pair<uint32_t, uint32_t>(spell_id, spell_req));
         mSpellsRequiringSpell.insert(std::pair<uint32_t, uint32_t>(spell_req, spell_id));
         ++count;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("SpellMgr : Loaded {} spell required records from `spell_required` table", count);
 }
 
 void SpellMgr::loadSpellTargetConstraints()
 {
-    const auto result = WorldDatabase.Query("SELECT * FROM spelltargetconstraints WHERE SpellID > 0 ORDER BY SpellID");
+    const auto result = WorldDatabase.query("SELECT * FROM spelltargetconstraints WHERE SpellID > 0 ORDER BY SpellID");
     if (result != nullptr)
     {
         uint32_t oldspellId = 0;
@@ -1676,7 +1884,7 @@ void SpellMgr::loadSpellTargetConstraints()
 
         do
         {
-            auto fields = result->Fetch();
+            auto fields = result->fetch();
 
             if (fields != nullptr)
             {
@@ -1722,7 +1930,7 @@ void SpellMgr::loadSpellTargetConstraints()
 
                 oldspellId = spellId;
             }
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 
     sLogger.info("SpellMgr : Loaded {} spell target constraints from `spelltargetconstraints` table", static_cast<uint32_t>(mSpellTargetConstraintMap.size()));
@@ -1730,13 +1938,13 @@ void SpellMgr::loadSpellTargetConstraints()
 
 void SpellMgr::loadSpellDisabled()
 {
-    const auto result = WorldDatabase.Query("SELECT * FROM spell_disable");
+    const auto result = WorldDatabase.query("SELECT * FROM spell_disable");
     if (result != nullptr)
     {
         do
         {
-            mDisabledSpells.insert(result->Fetch()[0].asUint32());
-        } while (result->NextRow());
+            mDisabledSpells.insert(result->fetch()[0].asUint32());
+        } while (result->nextRow());
     }
 
     sLogger.info("SpellMgr : Loaded {} disabled spells from `spell_disable` table", static_cast<uint32_t>(mDisabledSpells.size()));
@@ -1744,14 +1952,15 @@ void SpellMgr::loadSpellDisabled()
 
 void SpellMgr::loadSpellRanks()
 {
-#if VERSION_STRING < Mop
-    // Load talent ranks from DBC before spell ranks from database
-    loadTalentRanks();
-#endif
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        // Load talent ranks from DBC before spell ranks from database
+        loadTalentRanks();
+    }
 
     //                                                  0             1          2
-    const auto result = WorldDatabase.Query("SELECT `spell_id`, `first_spell`, `rank` "
-        "FROM spell_ranks WHERE `min_build` <= %u AND `max_build` >= %u ORDER BY `first_spell`, `rank`", VERSION_STRING, VERSION_STRING);
+    const auto result = WorldDatabase.query("SELECT `spell_id`, `first_spell`, `rank` "
+                                            "FROM spell_ranks WHERE `min_expansion` <= %u AND `max_expansion` >= %u AND (timeline_mask & %u) <> 0 ORDER BY `first_spell`, `rank`", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
 
     if (result == nullptr)
     {
@@ -1831,7 +2040,7 @@ void SpellMgr::loadSpellRanks()
             rankInfo.nextSpell = itr != spellRankChain.cend() ? getSpellInfo(itr->second) : nullptr;
 
             // Spell rank data is ready but validate and prepare the entire chain before saving it
-            preparedSpellRanks.insert({ spellId, rankInfo });
+            preparedSpellRanks.insert({spellId, rankInfo});
         }
 
         if (!areChainSpellsValid)
@@ -1844,7 +2053,7 @@ void SpellMgr::loadSpellRanks()
         if (!areChainRanksValid)
         {
             sLogger.failure("SpellMgr::loadSpellRanks : Spell rank chain contains invalid spell rank {} for spell id {} (expected {}), skipping this chain",
-                invalidSpellRank, invalidSpellId, expectedSpellRank);
+                            invalidSpellRank, invalidSpellId, expectedSpellRank);
             spellRankChain.clear();
             return;
         }
@@ -1870,7 +2079,7 @@ void SpellMgr::loadSpellRanks()
     uint32_t lastFetchedSpellId = 0;
     do
     {
-        const auto fields = result->Fetch();
+        const auto fields = result->fetch();
         const auto spellId = fields[0].asUint32();
         const auto firstSpellId = fields[1].asUint32();
         const auto rank = fields[2].asUint8();
@@ -1885,8 +2094,8 @@ void SpellMgr::loadSpellRanks()
             lastFetchedSpellId = firstSpellId;
         }
 
-        spellRankChain.insert({ rank, spellId });
-    } while (result->NextRow());
+        spellRankChain.insert({rank, spellId});
+    } while (result->nextRow());
 
     // Remember to create a rank chain for last chain as well
     createSpellRankChain();
@@ -1896,39 +2105,41 @@ void SpellMgr::loadSpellRanks()
 
 void SpellMgr::setSpellCoefficient(SpellInfo* sp)
 {
-    const auto baseDuration = float(GetDuration(sSpellDurationStore.lookupEntry(sp->getDurationIndex())));
+    if (sp == nullptr)
+        return;
 
-    // Check if coefficient is overriden from database
-    if (sp->spell_coeff_direct != -1)
+    const bool isClassic = !WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC);
+    const auto baseDuration = static_cast<float>(getDuration(sSpellDurationStore.lookupEntry(sp->getDurationIndex())));
+
+    const auto [begin, end] = m_calculatedCoefficients.equal_range(sp->getId());
+    const auto coefficientRange = std::ranges::subrange(begin, end);
+
+    auto isPeriodicTriggerAura = [](uint32_t auraName) -> bool
     {
-        // Store coeff value as per missile for channeled spells
-        if (sp->isChanneled())
+        return auraName == SPELL_AURA_PERIODIC_TRIGGER_SPELL ||
+            auraName == SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE;
+    };
+
+    // Skip non-magic spells unless they trigger a magic spell
+    if (sp->getDmgClass() != SPELL_DMG_TYPE_MAGIC)
+    {
+        bool hasTriggeredMagicSpell = false;
+        for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
         {
-            for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            if (isPeriodicTriggerAura(sp->getEffectApplyAuraName(i)))
             {
-                if (sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL ||
-#if VERSION_STRING >= TBC
-                    sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE ||
-#endif
-                    sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_DAMAGE ||
-                    sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_HEAL ||
-                    sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_LEECH)
+                const auto* const triggeredSpell = getSpellInfo(sp->getEffectTriggerSpell(i));
+                if (triggeredSpell != nullptr && triggeredSpell->getDmgClass() == SPELL_DMG_TYPE_MAGIC)
                 {
-                    sp->spell_coeff_direct /= baseDuration / sp->getEffectAmplitude(i);
+                    hasTriggeredMagicSpell = true;
                     break;
                 }
             }
         }
+
+        if (!hasTriggeredMagicSpell)
+            return;
     }
-
-    // If coefficients are already set, do not alter them
-    // this can happen if this spell is triggered by another spell or coefficients are overriden in database
-    if (sp->spell_coeff_direct != -1 || sp->spell_coeff_overtime != -1)
-        return;
-
-    // Skip non-magic spells
-    if (sp->getDmgClass() != SPELL_DMG_TYPE_MAGIC)
-        return;
 
     // Skip calculation if spell family name isn't any of the player classes
     // Note: some player spells may have generic spell family name but these spells can be added into the SQL table
@@ -1940,408 +2151,198 @@ void SpellMgr::setSpellCoefficient(SpellInfo* sp)
         sp->getSpellFamilyName() != SPELLFAMILY_SHAMAN)
         return;
 
-#if VERSION_STRING >= WotLK
-    // Load spell coefficient values from DBC
-    for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
-    {
-        // If effect triggers another spell, ignore the coefficient value
-        // The spell to be triggered has the coefficient already and later it will be handled in direct spell check
-        if (sp->getEffect(i) == SPELL_EFFECT_TRIGGER_SPELL ||
-            sp->getEffect(i) == SPELL_EFFECT_TRIGGER_SPELL_WITH_VALUE ||
-            sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL ||
-            sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE)
-            continue;
-
-        if (sp->getEffectBonusMultiplier(i) > 0)
-        {
-            const auto coefficientValue = sp->getEffectBonusMultiplier(i);
-            // For channeled and over-time spells, the coefficient is already stored as per tick in DBC
-            if (sp->isChanneled() &&
-                (sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL ||
-                    sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE ||
-                    sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_DAMAGE ||
-                    sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_HEAL ||
-                    sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_LEECH))
-                sp->spell_coeff_direct = coefficientValue;
-
-            else if (sp->isDamagingEffect(i) || sp->isHealingEffect(i) || sp->getEffect(i) == SPELL_EFFECT_HEALTH_LEECH)
-                sp->spell_coeff_direct = coefficientValue;
-
-            else if (sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_DAMAGE ||
-                sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_HEAL ||
-                sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_LEECH)
-                sp->spell_coeff_overtime = coefficientValue;
-        }
-    }
-#else
-    const auto isOverTimeSpell = sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_DAMAGE) || sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_HEAL);
+    // Skip spells that do not belong to players
+    //const auto spellRange = getSkillEntryRangeForSpell(sp->getId());
+    //if (spellRange.empty() || std::ranges::any_of(spellRange, [](const auto& pair) { return pair.second->skilline == 0 || pair.second->class_mask == 0; }))
+    //    return;
 
     // Helper lambda for checking if spell has additional effects
-    auto hasAdditionalEffects = [&](SpellInfo const* sp) -> bool
+    auto hasAdditionalEffects = [](SpellInfo const* spell) -> bool
     {
-        // TODO: is there more? -Appled
-        if (sp->hasEffectApplyAuraName(SPELL_AURA_MOD_DECREASE_SPEED) ||
-            sp->hasEffectApplyAuraName(SPELL_AURA_MOD_ROOT) ||
-            sp->hasEffectApplyAuraName(SPELL_AURA_MOD_HIT_CHANCE) ||
-            sp->hasEffectApplyAuraName(SPELL_AURA_MOD_HASTE))
-            return true;
-        return false;
+        //\todo: Check if additional aura types apply here -Appled
+        return spell->hasEffectApplyAuraName(SPELL_AURA_MOD_DECREASE_SPEED) ||
+            spell->hasEffectApplyAuraName(SPELL_AURA_MOD_ROOT) ||
+            spell->hasEffectApplyAuraName(SPELL_AURA_MOD_HIT_CHANCE) ||
+            spell->hasEffectApplyAuraName(SPELL_AURA_MOD_HASTE);
     };
 
-    // Helper lambda for checking if spell is AoE
-    auto isAoESpell = [&](SpellInfo const* sp) -> bool
+    // Helper lambda for checking if spell effect is AoE
+    auto isAoESpellEffect = [](SpellInfo const* spell, uint8_t effIndex) -> bool
     {
-        for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
-        {
-            if (sp->getEffect(i) == 0)
-                continue;
-            // TODO: is there more? -Appled
-            if (sp->getEffectImplicitTargetA(i) == EFF_TARGET_ALL_ENEMY_IN_AREA ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_ALL_ENEMY_IN_AREA_INSTANT ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_ALL_PARTY_AROUND_CASTER ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_ALL_ENEMIES_AROUND_CASTER ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_IN_FRONT_OF_CASTER ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_ALL_ENEMY_IN_AREA_CHANNELED ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_ALL_PARTY_IN_AREA_CHANNELED ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_ALL_FRIENDLY_IN_AREA ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_ALL_TARGETABLE_AROUND_LOCATION_IN_RADIUS_OVER_TIME ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_ALL_PARTY ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_ENEMIES_IN_AREA_CHANNELED_WITH_EXCEPTIONS ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_SELECTED_ENEMY_DEADLY_POISON ||
-                // Dunno if these are needed (custom parameters)
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_CUSTOM_PARTY_INJURED_MULTI ||
-                sp->getEffectImplicitTargetA(i) == EFF_TARGET_CONE_IN_FRONT)
-                return true;
-
-            if (sp->getEffectImplicitTargetB(i) == EFF_TARGET_ALL_ENEMY_IN_AREA ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_ALL_ENEMY_IN_AREA_INSTANT ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_ALL_PARTY_AROUND_CASTER ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_ALL_ENEMIES_AROUND_CASTER ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_IN_FRONT_OF_CASTER ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_ALL_ENEMY_IN_AREA_CHANNELED ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_ALL_PARTY_IN_AREA_CHANNELED ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_ALL_FRIENDLY_IN_AREA ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_ALL_TARGETABLE_AROUND_LOCATION_IN_RADIUS_OVER_TIME ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_ALL_PARTY ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_ENEMIES_IN_AREA_CHANNELED_WITH_EXCEPTIONS ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_SELECTED_ENEMY_DEADLY_POISON ||
-                // Dunno if these are needed (custom parameters)
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_CUSTOM_PARTY_INJURED_MULTI ||
-                sp->getEffectImplicitTargetB(i) == EFF_TARGET_CONE_IN_FRONT)
-                return true;
-        }
-        return false;
+        const auto effectTargetMask = spell->getRequiredTargetMaskForEffect(effIndex, true);
+        return (effectTargetMask & SPELL_TARGET_AREA_MASK) != 0;
     };
 
-    // Helper lambda for checking if spell is channeled
-    auto hasChanneledEffect = [&](SpellInfo const* sp) -> bool
+    // Helper lambda for checking if spell effect is channeled
+    auto isChanneledEffect = [&isPeriodicTriggerAura](SpellInfo const* spell, uint8_t effIndex) -> bool
     {
-        if (!sp->isChanneled())
+        if (!spell->isChanneled())
             return false;
 
-        if (sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_TRIGGER_SPELL) ||
-#if VERSION_STRING >= TBC
-            sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE) ||
-#endif
-            sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_DAMAGE) ||
-            sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_HEAL) ||
-            sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_LEECH))
-            return true;
-
-        return false;
+        const auto auraName = spell->getEffectApplyAuraName(effIndex);
+        return isPeriodicTriggerAura(auraName) ||
+            auraName == SPELL_AURA_PERIODIC_DAMAGE ||
+            auraName == SPELL_AURA_PERIODIC_HEAL ||
+            auraName == SPELL_AURA_PERIODIC_LEECH;
     };
 
-    // Calculate base spell coefficient
-    auto spellCastTime = float(GetCastTime(sSpellCastTimesStore.lookupEntry(sp->getCastingTimeIndex())));
-    if (spellCastTime < 1500)
-        spellCastTime = 1500;
-#if VERSION_STRING == Classic
-    // Classic has 100% spell coefficient cap
-    else if (spellCastTime > 3500)
-        spellCastTime = 3500;
-#else
-    else if (spellCastTime > 7000)
-        spellCastTime = 7000;
-#endif
+    // Calculate base spell effect coefficient
+    auto spellCastTime = static_cast<float>(getCastTime(sSpellCastTimesStore.lookupEntry(sp->getCastingTimeIndex())));
+    if (spellCastTime < 1500.0f)
+        spellCastTime = 1500.0f;
+    else if (isClassic && spellCastTime > 3500.0f)
+        spellCastTime = 3500.0f; // Classic has a 100% spell coefficient cap
+    else if (!isClassic && spellCastTime > 7000.0f)
+        spellCastTime = 7000.0f;
 
-    // Leech spells (spells that deal damage and heal)
-    const auto hasLeechEffect = sp->hasEffect(SPELL_EFFECT_HEALTH_LEECH);
-    const auto hasLeechAura = sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_LEECH);
-    const auto isLeechSpell = hasLeechEffect || hasLeechAura;
-
-    // Channeled spells
-    if (hasChanneledEffect(sp))
+    for (uint8_t effIndex = 0; effIndex < MAX_SPELL_EFFECTS; ++effIndex)
     {
-        auto spellDuration = baseDuration;
-#if VERSION_STRING == Classic
-        // Classic has 100% spell coefficient cap
-        if (spellDuration > 3500)
-            spellDuration = 3500;
-#endif
-        sp->spell_coeff_direct = spellDuration / 3500;
+        // If coefficient is already set for this effect, do not alter it
+        // this can happen if this spell is triggered by another spell or coefficient was overriden in database
+        if (std::ranges::any_of(coefficientRange, [effIndex](const auto& pair) { return pair.second == effIndex; }))
+            continue;
 
-        // Spells with additional effects receive 5% penalty
-#if VERSION_STRING == Classic
-        if (hasAdditionalEffects(sp))
-            sp->spell_coeff_direct *= 0.95f;
+        const auto auraName = sp->getEffectApplyAuraName(effIndex);
+        const bool isOverTimeEffect = (auraName == SPELL_AURA_PERIODIC_DAMAGE || auraName == SPELL_AURA_PERIODIC_HEAL);
 
-        // In Classic all Area of Effect spells receive 33% of the coefficient
-        if (isAoESpell(sp))
-            sp->spell_coeff_direct /= 3;
-#else
-        if (hasAdditionalEffects(sp))
+        // Leech spells (spells that deal damage and heal)
+        const bool isLeechSpellEffect = (sp->getEffect(effIndex) == SPELL_EFFECT_HEALTH_LEECH);
+        const bool isLeechAuraEffect = (auraName == SPELL_AURA_PERIODIC_LEECH);
+
+        float coefficient = 0.0f;
+        bool calculatePerChanneledMissile = false;
+        bool calculatePerPeriodicTick = false;
+
+        // Channeled spells
+        if (isChanneledEffect(sp, effIndex))
         {
-            sp->spell_coeff_direct *= 0.95f;
-            // In TBC, Area of Effect spells with additional effects receive 33% of the coefficient
-            if (isAoESpell(sp))
-                sp->spell_coeff_direct /= 3;
+            auto spellDuration = baseDuration;
+            if (isClassic && spellDuration > 3500.0f)
+                spellDuration = 3500.0f; // Classic has a 100% spell coefficient cap
+
+            coefficient = spellDuration / 3500.0f;
+            calculatePerChanneledMissile = true;
+        }
+
+        // Direct calculation for hybrid spells (direct + over-time damage or healing)
+        else if ((sp->isDamagingEffect(effIndex) && sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_DAMAGE)) ||
+            (sp->isHealingEffect(effIndex) && sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_HEAL)))
+        {
+            auto spellDuration = baseDuration;
+            if (isClassic && spellDuration > 15000.0f)
+                spellDuration = 15000.0f; // Classic has a 100% spell coefficient cap
+
+            const auto castTime = spellCastTime / 3500.0f;
+            spellDuration /= 15000.0f;
+
+            coefficient = (castTime * castTime) / (spellDuration + castTime);
+        }
+
+        // Over-time calculation for hybrid spells (direct + over-time damage or healing)
+        else if ((sp->hasDamagingEffect() && auraName == SPELL_AURA_PERIODIC_DAMAGE) ||
+            (sp->hasHealingEffect() && auraName == SPELL_AURA_PERIODIC_HEAL))
+        {
+            auto spellDuration = baseDuration;
+            if (isClassic && spellDuration > 15000.0f)
+                spellDuration = 15000.0f; // Classic has a 100% spell coefficient cap
+
+            const auto castTime = spellCastTime / 3500.0f;
+            spellDuration /= 15000.0f;
+
+            coefficient = (spellDuration * spellDuration) / (castTime + spellDuration);
+            calculatePerPeriodicTick = true;
+        }
+
+        // Direct damage and healing spells
+        else if (!isOverTimeEffect &&
+            ((sp->isDamagingEffect(effIndex) && sp->getEffect(effIndex) != SPELL_EFFECT_POWER_BURN) ||
+                (sp->isHealingEffect(effIndex) && sp->getEffect(effIndex) != SPELL_EFFECT_HEAL_MAX_HEALTH) ||
+                isLeechSpellEffect))
+        {
+            coefficient = spellCastTime / 3500.0f;
+        }
+
+        // Damage and healing over-time spells
+        else if ((isOverTimeEffect || isLeechAuraEffect) &&
+            !sp->isDamagingEffect(effIndex) &&
+            !sp->isHealingEffect(effIndex) &&
+            !isChanneledEffect(sp, effIndex))
+        {
+            auto spellDuration = baseDuration;
+            if (isClassic && spellDuration > 15000.0f)
+                spellDuration = 15000.0f; // Classic has a 100% spell coefficient cap
+
+            coefficient = spellDuration / 15000.0f;
+            calculatePerPeriodicTick = true;
         }
         else
         {
-            // and normal Area of Effect spells receive 50% of the coefficient
-            if (isAoESpell(sp))
-                sp->spell_coeff_direct /= 2;
+            continue;
         }
-#endif
+
+        // Spells with additional effects receive a 5% penalty
+        const bool hasExtraEffects = hasAdditionalEffects(sp);
+        if (hasExtraEffects)
+            coefficient *= 0.95f;
+
+        if (isAoESpellEffect(sp, effIndex))
+        {
+            // In Classic, all AoE spells receive 33% of the coefficient.
+            // In TBC+, AoE spells with additional effects receive 33%, normal AoE spells receive 50%.
+            if (isClassic || hasExtraEffects)
+                coefficient /= 3.0f;
+            else
+                coefficient /= 2.0f;
+        }
 
         // Leech spells receive 50% of the coefficient
-        if (isLeechSpell)
-            sp->spell_coeff_direct /= 2;
+        if (isLeechSpellEffect || isLeechAuraEffect)
+            coefficient /= 2.0f;
 
         // Spells below level 20 receive a significant penalty
-        if (sp->getBaseLevel() <= 20)
-        {
-            const auto penalty = 1.0f - ((20.0f - float(sp->getBaseLevel())) * 0.0375f);
-            sp->spell_coeff_direct *= penalty;
-        }
+        coefficient = applyCoefficientLevel20Penalty(coefficient, sp);
 
-        // Store coeff value as per missile / tick
-        for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        if (calculatePerChanneledMissile)
         {
-            if (sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL ||
-#if VERSION_STRING >= TBC
-                sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE ||
-#endif
-                sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_DAMAGE ||
-                sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_HEAL ||
-                sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_LEECH)
+            // Store coeff value as per missile / tick
+            if (const auto amplitude = static_cast<float>(sp->getEffectAmplitude(effIndex)); amplitude > 0.0f)
+                coefficient /= baseDuration / amplitude;
+
+            // For channeled spells which trigger another spell on each "missile", set triggered spell's coeff to match master spell's coeff
+            if (isPeriodicTriggerAura(auraName))
             {
-                sp->spell_coeff_direct /= baseDuration / sp->getEffectAmplitude(i);
-                // For channeled spells which trigger another spell on each "missile", set triggered spell's coeff to match master spell's coeff
-#if VERSION_STRING == Classic
-                if (sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL)
-#else
-                if (sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL ||
-                    sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE)
-#endif
+                // Do not alter its coefficient if it is already overridden in the database
+                auto* const triggeredSpell = getMutableSpellInfo(sp->getEffectTriggerSpell(effIndex));
+                if (triggeredSpell != nullptr && !m_calculatedCoefficients.contains(triggeredSpell->getId()))
                 {
-                    auto triggeredSpell = sSpellMgr.getMutableSpellInfo(sp->getEffectTriggerSpell(i));
-                    // But do not alter its coefficient if it's already overridden in database
-                    if (triggeredSpell != nullptr && triggeredSpell->spell_coeff_direct == -1)
-                        triggeredSpell->spell_coeff_direct = sp->spell_coeff_direct;
+                    for (uint8_t triggEff = 0; triggEff < MAX_SPELL_EFFECTS; ++triggEff)
+                    {
+                        if (triggeredSpell->isDamagingEffect(triggEff) || triggeredSpell->isHealingEffect(triggEff))
+                        {
+                            triggeredSpell->setEffectSpellPowerCoefficient(coefficient, triggEff);
+                            m_calculatedCoefficients.emplace(triggeredSpell->getId(), triggEff);
+                        }
+                    }
                 }
-                break;
             }
         }
-    }
-
-    // Hybrid spells (spells with direct and over-time damage or direct and over-time healing effect)
-    else if ((sp->hasDamagingEffect() && sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_DAMAGE)) ||
-        (sp->hasHealingEffect() && sp->hasEffectApplyAuraName(SPELL_AURA_PERIODIC_HEAL)))
-    {
-        auto spellDuration = baseDuration;
-#if VERSION_STRING == Classic
-        // Classic has 100% spell coefficient cap
-        if (spellDuration > 15000)
-            spellDuration = 15000;
-#endif
-        const auto castTime = spellCastTime / 3500;
-        spellDuration /= 15000;
-
-        sp->spell_coeff_direct = (castTime * castTime) / (spellDuration + castTime);
-        sp->spell_coeff_overtime = (spellDuration * spellDuration) / (castTime + spellDuration);
-
-        // Spells with additional effects receive 5% penalty
-#if VERSION_STRING == Classic
-        if (hasAdditionalEffects(sp))
+        else if (calculatePerPeriodicTick)
         {
-            sp->spell_coeff_direct *= 0.95f;
-            sp->spell_coeff_overtime *= 0.95f;
-        }
-
-        // In Classic all Area of Effect spells receive 33% of the coefficient
-        if (isAoESpell(sp))
-        {
-            sp->spell_coeff_direct /= 3;
-            sp->spell_coeff_overtime /= 3;
-        }
-#else
-        if (hasAdditionalEffects(sp))
-        {
-            sp->spell_coeff_direct *= 0.95f;
-            sp->spell_coeff_overtime *= 0.95f;
-            // In TBC, Area of Effect spells with additional effects receive 33% of the coefficient
-            if (isAoESpell(sp))
+            // Store over-time coeff value as per tick:
+            // If a spell has fewer than 5 ticks, each tick receives one-fifth of the bonus per tick.
+            // If an over-time spell has 5 or more ticks, the spell receives full benefit, divided equally between the number of ticks.
+            if (const auto amplitude = static_cast<float>(sp->getEffectAmplitude(effIndex)); amplitude > 0.0f)
             {
-                sp->spell_coeff_direct /= 3;
-                sp->spell_coeff_overtime /= 3;
-            }
-        }
-        else
-        {
-            // and normal Area of Effect spells receive 50% of the coefficient
-            if (isAoESpell(sp))
-            {
-                sp->spell_coeff_direct /= 2;
-                sp->spell_coeff_overtime /= 2;
-            }
-        }
-#endif
-
-        // Leech spells receive 50% of the coefficient
-        if (isLeechSpell)
-        {
-            sp->spell_coeff_direct /= 2;
-            sp->spell_coeff_overtime /= 2;
-        }
-
-        // Spells below level 20 receive a significant penalty
-        if (sp->getBaseLevel() <= 20)
-        {
-            const auto penalty = 1.0f - ((20.0f - float(sp->getBaseLevel())) * 0.0375f);
-            sp->spell_coeff_direct *= penalty;
-            sp->spell_coeff_overtime *= penalty;
-        }
-
-        // Store over-time coeff value as per tick
-        for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
-        {
-            if (sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_DAMAGE ||
-                sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_HEAL ||
-                sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_LEECH)
-            {
-                /*
-                    If a spell has less than five ticks, each tick receives one-fifth of the bonus per tick.
-                    If an over time spell has 5 or more ticks, the spell receives full benefit, divided equally between the number of ticks.
-                */
-                const auto ticks = baseDuration / sp->getEffectAmplitude(i);
-                if (ticks < 5)
-                    sp->spell_coeff_overtime /= 5;
+                if (const auto ticks = baseDuration / amplitude; ticks < 5.0f)
+                    coefficient /= 5.0f;
                 else
-                    sp->spell_coeff_overtime /= ticks;
-                break;
+                    coefficient /= ticks;
             }
         }
+
+        sp->setEffectSpellPowerCoefficient(coefficient, effIndex);
+        m_calculatedCoefficients.emplace(sp->getId(), effIndex);
     }
-
-    // Direct damage and healing spells
-    else if (!isOverTimeSpell && ((sp->hasDamagingEffect() && !sp->hasEffect(SPELL_EFFECT_POWER_BURN)) || (sp->hasHealingEffect() && !sp->hasEffect(SPELL_EFFECT_HEAL_MAX_HEALTH)) || hasLeechEffect))
-    {
-        sp->spell_coeff_direct = spellCastTime / 3500;
-
-        // Spells with additional effects receive 5% penalty
-#if VERSION_STRING == Classic
-        if (hasAdditionalEffects(sp))
-            sp->spell_coeff_direct *= 0.95f;
-
-        // In Classic all Area of Effect spells receive 33% of the coefficient
-        if (isAoESpell(sp))
-            sp->spell_coeff_direct /= 3;
-#else
-        if (hasAdditionalEffects(sp))
-        {
-            sp->spell_coeff_direct *= 0.95f;
-            // In TBC, Area of Effect spells with additional effects receive 33% of the coefficient
-            if (isAoESpell(sp))
-                sp->spell_coeff_direct /= 3;
-        }
-        else
-        {
-            // and normal Area of Effect spells receive 50% of the coefficient
-            if (isAoESpell(sp))
-                sp->spell_coeff_direct /= 2;
-        }
-#endif
-
-        // Leech spells receive 50% of the coefficient
-        if (isLeechSpell)
-            sp->spell_coeff_direct /= 2;
-
-        // Spells below level 20 receive a significant penalty
-        if (sp->getBaseLevel() <= 20)
-        {
-            const auto penalty = 1.0f - ((20.0f - float(sp->getBaseLevel())) * 0.0375f);
-            sp->spell_coeff_direct *= penalty;
-        }
-    }
-
-    // Damage and healing over-time spells
-    else if ((isOverTimeSpell || hasLeechAura) && !sp->hasDamagingEffect() && !sp->hasHealingEffect() && !hasChanneledEffect(sp))
-    {
-        auto spellDuration = baseDuration;
-#if VERSION_STRING == Classic
-        // Classic has 100% spell coefficient cap
-        if (spellDuration > 15000)
-            spellDuration = 15000;
-#endif
-        sp->spell_coeff_overtime = spellDuration / 15000;
-
-        // Spells with additional effects receive 5% penalty
-#if VERSION_STRING == Classic
-        if (hasAdditionalEffects(sp))
-            sp->spell_coeff_overtime *= 0.95f;
-
-        // In Classic all Area of Effect spells receive 33% of the coefficient
-        if (isAoESpell(sp))
-            sp->spell_coeff_overtime /= 3;
-#else
-        if (hasAdditionalEffects(sp))
-        {
-            sp->spell_coeff_overtime *= 0.95f;
-            // In TBC, Area of Effect spells with additional effects receive 33% of the coefficient
-            if (isAoESpell(sp))
-                sp->spell_coeff_overtime /= 3;
-        }
-        else
-        {
-            // and normal Area of Effect spells receive 50% of the coefficient
-            if (isAoESpell(sp))
-                sp->spell_coeff_overtime /= 2;
-        }
-#endif
-
-        // Leech spells receive 50% of the coefficient
-        if (isLeechSpell)
-            sp->spell_coeff_overtime /= 2;
-
-        // Spells below level 20 receive a significant penalty
-        if (sp->getBaseLevel() <= 20)
-        {
-            const auto penalty = 1.0f - ((20.0f - float(sp->getBaseLevel())) * 0.0375f);
-            sp->spell_coeff_overtime *= penalty;
-        }
-
-        // Store coeff value as per tick
-        for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
-        {
-            if (sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_DAMAGE ||
-                sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_HEAL ||
-                sp->getEffectApplyAuraName(i) == SPELL_AURA_PERIODIC_LEECH)
-            {
-                /*
-                    If a spell has less than five ticks, each tick receives one-fifth of the bonus per tick.
-                    If an over time spell has 5 or more ticks, the spell receives full benefit, divided equally between the number of ticks.
-                */
-                const auto ticks = baseDuration / sp->getEffectAmplitude(i);
-                if (ticks < 5)
-                    sp->spell_coeff_overtime /= 5;
-                else
-                    sp->spell_coeff_overtime /= ticks;
-                break;
-            }
-        }
-    }
-#endif
 }
 
 SpellInfo* SpellMgr::getMutableSpellInfo(const uint32_t spellId) const
@@ -2358,12 +2359,18 @@ SpellInfo* SpellMgr::getMutableSpellInfo(const uint32_t spellId) const
 
 void SpellMgr::addSpellBySpellInfo(SpellInfo* spellInfo, SpellScriptLinker spellScript)
 {
-    spellInfo->spellScriptLink = (void* (*)) spellScript;
+    if (spellInfo == nullptr)
+        return;
+
+    spellInfo->spellScriptLink = reinterpret_cast<decltype(spellInfo->spellScriptLink)>(spellScript);
 }
 
 void SpellMgr::addAuraBySpellInfo(SpellInfo* spellInfo, AuraScriptLinker auraScript)
 {
-    spellInfo->auraScriptLink = (void* (*)) auraScript;
+    if (spellInfo == nullptr)
+        return;
+
+    spellInfo->auraScriptLink = reinterpret_cast<decltype(spellInfo->auraScriptLink)>(auraScript);
 }
 
 void SpellMgr::setupSpellScripts()

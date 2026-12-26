@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -11,10 +11,14 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/WorldSession.h"
 #include "Server/Packets/MsgTabardvendorActivate.h"
 #include "Server/Packets/CmsgBankerActivate.h"
+#include "Server/Packets/SmsgNpcTextUpdate.h"
 #include "Server/Packets/SmsgShowBank.h"
 #include "Server/Packets/MsgAuctionHello.h"
+#include "Server/Packets/CmsgAuctionHello.h"
+#include "Server/Packets/SmsgAuctionHello.h"
 #include "Server/Packets/SmsgSpiritHealerConfirm.h"
 #include "Server/Packets/CmsgTrainerBuySpell.h"
+#include "Server/Packets/SmsgTrainerBuyFailed.h"
 #include "Server/Packets/SmsgTrainerBuySucceeded.h"
 #include "Server/Packets/SmsgPetitionShowlist.h"
 #include "Server/Packets/CmsgPetitionShowlist.h"
@@ -30,6 +34,8 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Map/Maps/WorldMap.hpp"
 #include "Objects/GameObject.h"
 #include "Server/Packets/SmsgBinderConfirm.h"
+#include "Server/Packets/SmsgPlayerbinderror.h"
+#include "Server/Packets/SmsgTrainerList.h"
 #include "Server/Packets/CmsgTrainerList.h"
 #include "Server/Packets/CmsgBinderActivate.h"
 #include "Objects/Units/Creatures/Pet.h"
@@ -53,67 +59,86 @@ using namespace AscEmu::Packets;
 void WorldSession::handleTabardVendorActivateOpcode(WorldPacket& recvPacket)
 {
     MsgTabardvendorActivate srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_TABARDVENDOR_ACTIVATE: {} (guidLowPart)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_TABARDVENDOR_ACTIVATE: {} (guidLowPart).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr)
         return;
 
-    SendPacket(MsgTabardvendorActivate(srlPacket.guid).serialise().get());
+    MsgTabardvendorActivate managedPacket(srlPacket.guid);
+    sendManagedPacket(managedPacket);
 }
 
-//helper
+// helper
 void WorldSession::sendTabardHelp(Creature* creature)
 {
     if (creature == nullptr)
         return;
 
-    SendPacket(MsgTabardvendorActivate(creature->getGuid()).serialise().get());
+    MsgTabardvendorActivate managedPacket(creature->getGuid());
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleBankerActivateOpcode(WorldPacket& recvPacket)
 {
     CmsgBankerActivate srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BANKER_ACTIVATE: {} (guidLowPart)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_BANKER_ACTIVATE: {} (guidLowPart).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr)
         return;
 
-    SendPacket(SmsgShowBank(srlPacket.guid).serialise().get());
+    SmsgShowBank managedPacket(srlPacket.guid);
+    sendManagedPacket(managedPacket);
 }
 
-//helper
+// helper
 void WorldSession::sendBankerList(Creature* creature)
 {
     if (creature == nullptr)
         return;
 
-    SendPacket(SmsgShowBank(creature->getGuid()).serialise().get());
+    SmsgShowBank managedPacket(creature->getGuid());
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleAuctionHelloOpcode(WorldPacket& recvPacket)
 {
     MsgAuctionHello srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUCTION_HELLO: {} (guidLowPart)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received MSG_AUCTION_HELLO: {} (guidLowPart).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr)
         return;
 
     sendAuctionList(creature);
 }
 
-//helper
+void WorldSession::handleAuctionHelloRequestOpcode(WorldPacket& recvPacket)
+{
+    CmsgAuctionHello srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    sLogger.debugOpcode("Received CMSG_AUCTION_HELLO: {} (guidLowPart).", srlPacket.guid.getCounter());
+
+    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getCounter());
+    if (creature == nullptr)
+        return;
+
+    sendAuctionList(creature);
+}
+
+// helper
 void WorldSession::sendAuctionList(Creature* creature)
 {
     if (creature == nullptr)
@@ -123,24 +148,42 @@ void WorldSession::sendAuctionList(Creature* creature)
     if (auctionHouse == nullptr)
         return;
 
-    SendPacket(MsgAuctionHello(creature->getGuid(), auctionHouse->getId(), auctionHouse->isEnabled ? 1U : 0U).serialise().get());
+    if (_socket->getClientProtocol().isMop())
+    {
+        SmsgAuctionHello sendPacket(creature->getGuid(), auctionHouse->getId(), auctionHouse->isEnabled ? 1U : 0U);
+        sendManagedPacket(sendPacket);
+    }
+    else
+    {
+        MsgAuctionHello sendPacket(creature->getGuid(), auctionHouse->getId(), auctionHouse->isEnabled ? 1U : 0U);
+        sendManagedPacket(sendPacket);
+    }
 }
 
 // helper
 void WorldSession::sendSpiritHealerRequest(Creature* creature)
 {
-    SendPacket(SmsgSpiritHealerConfirm(creature->getGuid()).serialise().get());
+    // 10.x and later asked through the gossip option, the confirm packet is gone
+    const auto& protocol = getClientProtocol();
+    if (protocol.isDragonflight() || protocol.isTheWarWithinOrLater())
+    {
+        resurrectAtSpiritHealer();
+        return;
+    }
+
+    SmsgSpiritHealerConfirm managedPacket(creature->getGuid());
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleTrainerBuySpellOpcode(WorldPacket& recvPacket)
 {
     CmsgTrainerBuySpell srlPacket;
-    if (!srlPacket.deserialise((recvPacket)))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_TRAINER_BUY_SPELL: {} (guidLowPart)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_TRAINER_BUY_SPELL: {} (guidLowPart).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr)
         return;
 
@@ -154,8 +197,7 @@ void WorldSession::handleTrainerBuySpellOpcode(WorldPacket& recvPacket)
 
     for (auto& itr : *its)
     {
-        if ((itr.castSpell && itr.castSpell->getId() == srlPacket.spellId) ||
-            (itr.learnSpell && itr.learnSpell->getId() == srlPacket.spellId))
+        if ((itr.castSpell && itr.castSpell->getId() == srlPacket.spellId) || (itr.learnSpell && itr.learnSpell->getId() == srlPacket.spellId))
         {
             trainerSpell = &itr;
             break;
@@ -164,14 +206,20 @@ void WorldSession::handleTrainerBuySpellOpcode(WorldPacket& recvPacket)
 
     if (trainerSpell == nullptr)
     {
-        sCheatLog.writefromsession(this, "%s tried to learn none-obtainable spell - Possibly using WPE", _player->getName().c_str());
+        sCheatLog.writefromsession(this, "Attempted to learn non-obtainable spell. Player: {}.", _player->getName());
         Disconnect();
         return;
     }
 
     const auto spellStatus = trainerGetSpellStatus(trainerSpell);
     if (spellStatus == TRAINER_SPELL_RED || spellStatus == TRAINER_SPELL_GRAY)
+    {
+        // 1 = not enough money, 0 = service unavailable
+        const uint32_t reason = spellStatus == TRAINER_SPELL_RED && trainerSpell->cost != 0 && !_player->hasEnoughCoinage(trainerSpell->cost) ? 1 : 0;
+        SmsgTrainerBuyFailed failedPacket(srlPacket.guid.getRawGuid(), srlPacket.spellId, reason);
+        sendManagedPacket(failedPacket);
         return;
+    }
 
     // teach the spell
     _player->modCoinage(-static_cast<int32_t>(trainerSpell->cost));
@@ -180,6 +228,10 @@ void WorldSession::handleTrainerBuySpellOpcode(WorldPacket& recvPacket)
     if (trainerSpell->castSpell != nullptr)
     {
         _player->castSpell(_player, trainerSpell->castSpell->getId(), true);
+
+        // the skill effects beyond the third effect of the teaching spell
+        for (const auto& [skillLine, step] : sSpellMgr.getExtraSkillSteps(trainerSpell->castSpell->getId()))
+            _player->applySkillStep(skillLine, step);
     }
     else
     {
@@ -199,42 +251,48 @@ void WorldSession::handleTrainerBuySpellOpcode(WorldPacket& recvPacket)
             _player->removeSpell(trainerSpell->deleteSpell, true);
     }
 
-    SendPacket(SmsgTrainerBuySucceeded(srlPacket.guid.getRawGuid(), srlPacket.spellId).serialise().get());
+    // MoP and later have no SMSG_TRAINER_BUY_SUCCEEDED, the client infers success from the learned spell
+    if (srlPacket.getClientProtocol().expansion < WoW::Expansion::_Mop)
+    {
+        SmsgTrainerBuySucceeded managedPacket(srlPacket.guid.getRawGuid(), srlPacket.spellId);
+        sendManagedPacket(managedPacket);
+    }
 }
 
 void WorldSession::handleCharterShowListOpcode(WorldPacket& recvPacket)
 {
     CmsgPetitionShowlist srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_CHARTER_SHOW_LIST: {} (guidLowPart)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_CHARTER_SHOW_LIST: {} (guidLowPart).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr)
         return;
 
     sendCharterRequest(creature);
 }
 
-//helper
+// helper
 void WorldSession::sendCharterRequest(Creature* creature)
 {
     if (creature == nullptr)
         return;
 
-    SendPacket(SmsgPetitionShowlist(creature->getGuid(), creature->isTabardDesigner()).serialise().get());
+    SmsgPetitionShowlist managedPacket(creature->getGuid(), creature->isTabardDesigner());
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleGossipHelloOpcode(WorldPacket& recvPacket)
 {
     CmsgGossipHello srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_GOSSIP_HELLO: {} (guidLowPart)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_GOSSIP_HELLO: {} (guidLowPart).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature != nullptr)
     {
         // makes npc stop when for example on its waypoint path // aaron02
@@ -255,17 +313,17 @@ void WorldSession::handleGossipHelloOpcode(WorldPacket& recvPacket)
 void WorldSession::handleGossipSelectOptionOpcode(WorldPacket& recvPacket)
 {
     CmsgGossipSelectOption srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_GOSSIP_SELECT_OPTION: {} (gossipId), {} (option), {} (guidLow)",
-        srlPacket.gossip_id, srlPacket.option, srlPacket.guid.getGuidLow());
+    sLogger.debugOpcode("Received CMSG_GOSSIP_SELECT_OPTION: {} (gossipId), {} (option), {} (guidLow).",
+        srlPacket.gossip_id, srlPacket.option, srlPacket.guid.getLowGuid());
 
 
     GossipScript* script = nullptr;
     Object* object = nullptr;
 
-    switch (srlPacket.guid.getHigh())
+    switch (srlPacket.guid.getHighType())
     {
         case HighGuid::Item:
         {
@@ -277,7 +335,7 @@ void WorldSession::handleGossipSelectOptionOpcode(WorldPacket& recvPacket)
         } break;
         case HighGuid::Unit:
         {
-            if (const auto creature = dynamic_cast<Creature*>(_player->getWorldMap()->getObject(srlPacket.guid)))
+            if (const auto creature = dynamic_cast<Creature*>(_player->getWorldMapObject(srlPacket.guid.getRawGuid())))
             {
                 script = GossipScript::getInterface(creature);
                 object = creature;
@@ -285,7 +343,7 @@ void WorldSession::handleGossipSelectOptionOpcode(WorldPacket& recvPacket)
         } break;
         case HighGuid::GameObject:
         {
-            if (const auto gameObject = dynamic_cast<GameObject*>(_player->getWorldMap()->getObject(srlPacket.guid)))
+            if (const auto gameObject = dynamic_cast<GameObject*>(_player->getWorldMapObject(srlPacket.guid.getRawGuid())))
             {
                 script = GossipScript::getInterface(gameObject);
                 object = gameObject;
@@ -307,12 +365,12 @@ void WorldSession::handleGossipSelectOptionOpcode(WorldPacket& recvPacket)
 void WorldSession::handleBinderActivateOpcode(WorldPacket& recvPacket)
 {
     CmsgBinderActivate srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BINDER_ACTIVATE: {} (guidLowPart)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_BINDER_ACTIVATE: {} (guidLowPart).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr)
         return;
 
@@ -325,37 +383,40 @@ void WorldSession::sendInnkeeperBind(Creature* creature)
     // but do not send error if player has no Hearthstone
     if (_player->hasItem(6948) && _player->isInRange(_player->getBindPosition(), 10.0f * 10.0f))
     {
-        SendPacket(SmsgGossipComplete().serialise().get());
+        SmsgGossipComplete managedPacket;
+        sendManagedPacket(managedPacket);
 
         // Send "already bound here" packet
-        WorldPacket data(SMSG_PLAYERBINDERROR, 1);
-        data << uint32_t(1);
-        SendPacket(&data);
+        SmsgPlayerbinderror errorPacket(1);
+        sendManagedPacket(errorPacket);
         return;
     }
 
     if (!_player->m_hasBindDialogOpen)
     {
-        SendPacket(SmsgGossipComplete().serialise().get());
+        SmsgGossipComplete managedPacket;
+        sendManagedPacket(managedPacket);
 
-        SendPacket(SmsgBinderConfirm(creature->getGuid(), _player->getZoneId()).serialise().get());
+        SmsgBinderConfirm managedbinderPacket(creature->getGuid(), _player->getZoneId());
+        sendManagedPacket(managedbinderPacket);
 
         _player->m_hasBindDialogOpen = true;
         return;
     }
 
     _player->m_hasBindDialogOpen = false;
-    SendPacket(SmsgGossipComplete().serialise().get());
+    SmsgGossipComplete managedPacket;
+    sendManagedPacket(managedPacket);
     creature->castSpell(_player->getGuid(), 3286, true);
 }
 
 void WorldSession::handleTrainerListOpcode(WorldPacket& recvPacket)
 {
     CmsgTrainerList srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr)
         return;
 
@@ -366,7 +427,7 @@ void WorldSession::handleTrainerListOpcode(WorldPacket& recvPacket)
 void WorldSession::handleStabledPetList(WorldPacket& recvPacket)
 {
     MsgListStabledPets srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (_player->getClass() != HUNTER)
@@ -392,12 +453,17 @@ void WorldSession::sendStabledPetList(uint64_t npcguid)
         stableList.emplace(cachedPet->slot, stablePet);
     }
 
-#if VERSION_STRING >= Cata
     // Since cata all stable slots are automatically unlocked
-    SendPacket(MsgListStabledPets(npcguid, PET_SLOT_MAX_STABLE_SLOT, stableList).serialise().get());
-#else
-    SendPacket(MsgListStabledPets(npcguid, _player->m_stableSlotCount, stableList).serialise().get());
-#endif
+    if (_socket->getClientProtocol().expansion >= WoW::Expansion::_Cata)
+    {
+        MsgListStabledPets sendPacket(npcguid, PET_SLOT_MAX_STABLE_SLOT, stableList);
+        sendManagedPacket(sendPacket);
+    }
+    else
+    {
+        MsgListStabledPets sendPacket(npcguid, _player->m_stableSlotCount, stableList);
+        sendManagedPacket(sendPacket);
+    }
 }
 
 void WorldSession::sendTrainerList(Creature* creature)
@@ -414,115 +480,12 @@ void WorldSession::sendTrainerList(Creature* creature)
 
     std::string uiMessage;
     if (trainer->UIMessage == "DMSG")
-        uiMessage = _player->getSession()->LocalizedWorldSrv(ServerString::SS_WHAT_CAN_I_TEACH_YOU);
+        uiMessage = _player->getSession()->localizedWorldSrv(ServerString::SS_WHAT_CAN_I_TEACH_YOU);
     else
         uiMessage = trainer->UIMessage;
 
-    const size_t size = 8 + 4 + 4 + 4 + uiMessage.size()
-        + (sObjectMgr.getTrainerSpellSetById(trainer->spellset_id)->size() * (4 + 1 + 4 + 4 + 4 + 1 + 4 + 4 + 4 + 4 + 4));
-    WorldPacket data(SMSG_TRAINER_LIST, size);
-
-    data << creature->getGuid();
-    data << uint32_t(trainer->TrainerType);
-
-#if VERSION_STRING >= Cata
-    data << uint32_t(1); // Unk
-#endif
-
-    size_t count_p = data.wpos();
-    data << uint32_t(sObjectMgr.getTrainerSpellSetById(trainer->spellset_id)->size());
-
-    uint32_t count = 0;
-
-    auto its = sObjectMgr.getTrainerSpellSetById(trainer->spellset_id);
-
-    for (auto& spellItr : *sObjectMgr.getTrainerSpellSetById(trainer->spellset_id))
-    {
-        auto trainerSpell = spellItr;
-
-        const auto spellInfo = trainerSpell.castRealSpell != nullptr ? trainerSpell.castSpell : trainerSpell.learnSpell;
-        if (spellInfo == nullptr)
-            continue;
-
-        if (!_player->isSpellFitByClassAndRace(spellInfo->getId()))
-            continue;
-
-        if (spellItr.isStatic == 0)
-        {
-            // trainer has max level to train, skip all spells higher.
-            if (trainer->can_train_max_level)
-                if (spellItr.requiredLevel > trainer->can_train_max_level)
-                    continue;
-
-            // trainer has min_skill_value, skip all spells lower
-            if (trainer->can_train_min_skill_value)
-                if (spellItr.requiredSkillLineValue < trainer->can_train_min_skill_value)
-                    continue;
-
-            // trainer has max_skill_value, skip all spells higher
-            if (trainer->can_train_max_skill_value)
-                if (spellItr.requiredSkillLineValue > trainer->can_train_max_skill_value)
-                    continue;
-        }
-
-        data << uint32_t(spellInfo->getId());
-        data << uint8_t(trainerGetSpellStatus(&trainerSpell));
-        data << uint32_t(trainerSpell.cost);
-#if VERSION_STRING < Cata
-        data << uint32_t(0); // Unk
-        data << uint32_t(trainerSpell.isPrimaryProfession);
-#endif
-        data << uint8_t(trainerSpell.requiredLevel);
-        data << uint32_t(trainerSpell.requiredSkillLine);
-        data << uint32_t(trainerSpell.requiredSkillLineValue);
-
-        // Get the required spells to learn this spell
-        uint8_t requiredSpellCount = 0;
-        const auto maxRequiredCount = TrainerSpell::getMaxRequiredSpellCount();
-        for (const auto requiredSpell : trainerSpell.requiredSpell)
-        {
-            if (requiredSpell == 0)
-                continue;
-
-            data << uint32_t(requiredSpell);
-            ++requiredSpellCount;
-
-            if (requiredSpellCount >= maxRequiredCount)
-                break;
-
-            const auto requiredSpells = sSpellMgr.getSpellsRequiredRangeForSpell(requiredSpell);
-            for (const auto& itr : requiredSpells)
-            {
-                data << uint32_t(itr.second);
-                ++requiredSpellCount;
-
-                if (requiredSpellCount > maxRequiredCount)
-                    break;
-            }
-
-            if (requiredSpellCount >= maxRequiredCount)
-                break;
-        }
-
-        while (requiredSpellCount < maxRequiredCount)
-        {
-            data << uint32_t(0);
-            ++requiredSpellCount;
-        }
-
-#if VERSION_STRING >= Cata
-        data << uint32_t(trainerSpell.isPrimaryProfession && _player->getFreePrimaryProfessionPoints() != 0);
-        data << uint32_t(trainerSpell.isPrimaryProfession);
-#endif
-        ++count;
-    }
-
-    data.put<uint32_t>(count_p, count);
-    data << uiMessage;
-
-    sLogger.info("SendTrainerList : {} TrainerSpells in list", count);
-
-    SendPacket(&data);
+    SmsgTrainerList managedPacket(creature, _player, uiMessage);
+    sendManagedPacket(managedPacket);
 }
 
 TrainerSpellState WorldSession::trainerGetSpellStatus(TrainerSpell const* trainerSpell) const
@@ -572,6 +535,11 @@ TrainerSpellState WorldSession::trainerGetSpellStatus(TrainerSpell const* traine
 
 void WorldSession::handleSpiritHealerActivateOpcode(WorldPacket& /*recvPacket*/)
 {
+    resurrectAtSpiritHealer();
+}
+
+void WorldSession::resurrectAtSpiritHealer()
+{
     if (!_player->isDead())
         return;
 
@@ -604,77 +572,53 @@ void WorldSession::handleSpiritHealerActivateOpcode(WorldPacket& /*recvPacket*/)
 void WorldSession::handleNpcTextQueryOpcode(WorldPacket& recvPacket)
 {
     CmsgNpcTextQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     sLogger.debug("Received: CMSG_NPC_TEXT_QUERY: {} (textId)", srlPacket.text_id);
 
     _player->setTargetGuid(srlPacket.guid);
 
-    const auto localesNpcText = (language > 0) ? sMySQLStore.getLocalizedNpcGossipText(srlPacket.text_id, language) : nullptr;
+    NpcTextUpdateInput input;
+    input.textId = srlPacket.text_id;
 
-    WorldPacket data;
-    data.Initialize(SMSG_NPC_TEXT_UPDATE);
-    data << srlPacket.text_id;
+    const auto localesNpcText = (language > 0) ? sMySQLStore.getLocalizedNpcGossipText(srlPacket.text_id, language) : nullptr;
 
     if (const auto pGossip = sMySQLStore.getNpcGossipText(srlPacket.text_id))
     {
+        input.found = true;
+        input.pages.resize(8);
+
         for (uint8_t i = 0; i < 8; ++i)
         {
-            data << float(pGossip->textHolder[i].probability);
+            NpcTextGossipEntry& page = input.pages[i];
+            page.probability = pGossip->textHolder[i].probability;
 
             if (localesNpcText)
             {
-                if (strlen(localesNpcText->texts[i][0]) == 0)
-                    data << localesNpcText->texts[i][1];
-                else
-                    data << localesNpcText->texts[i][0];
-
-                if (strlen(localesNpcText->texts[i][1]) == 0)
-                    data << localesNpcText->texts[i][0];
-                else
-                    data << localesNpcText->texts[i][1];
+                page.text0 = (strlen(localesNpcText->texts[i][0]) == 0) ? localesNpcText->texts[i][1] : localesNpcText->texts[i][0];
+                page.text1 = (strlen(localesNpcText->texts[i][1]) == 0) ? localesNpcText->texts[i][0] : localesNpcText->texts[i][1];
             }
             else
             {
-                if (pGossip->textHolder[i].texts[0].empty())
-                    data << pGossip->textHolder[i].texts[1];
-                else
-                    data << pGossip->textHolder[i].texts[0];
-
-                if (pGossip->textHolder[i].texts[1].empty())
-                    data << pGossip->textHolder[i].texts[0];
-                else
-                    data << pGossip->textHolder[i].texts[1];
+                page.text0 = pGossip->textHolder[i].texts[0].empty() ? pGossip->textHolder[i].texts[1] : pGossip->textHolder[i].texts[0];
+                page.text1 = pGossip->textHolder[i].texts[1].empty() ? pGossip->textHolder[i].texts[0] : pGossip->textHolder[i].texts[1];
             }
 
-            data << pGossip->textHolder[i].language;
+            page.language = pGossip->textHolder[i].language;
 
             for (uint8_t e = 0; e < GOSSIP_EMOTE_COUNT; ++e)
-            {
-                data << uint32_t(pGossip->textHolder[i].gossipEmotes[e].delay);
-                data << uint32_t(pGossip->textHolder[i].gossipEmotes[e].emote);
-            }
+                page.emotes.push_back({ uint32_t(pGossip->textHolder[i].gossipEmotes[e].delay), uint32_t(pGossip->textHolder[i].gossipEmotes[e].emote) });
         }
     }
     else
     {
-        for (uint8_t i = 0; i < 8; ++i)
-        {
-            data << float(1.0f);              // Prob
-            data << _player->getSession()->LocalizedWorldSrv(ServerString::SS_HEY_HOW_CAN_I_HELP_YOU);
-            data << _player->getSession()->LocalizedWorldSrv(ServerString::SS_HEY_HOW_CAN_I_HELP_YOU);
-            data << uint32_t(0x00);           // Language
-
-            for (uint8_t e = 0; e < GOSSIP_EMOTE_COUNT; e++)
-            {
-                data << uint32_t(0x00);       // Emote delay
-                data << uint32_t(0x00);       // Emote
-            }
-        }
+        input.found = false;
+        input.fallbackGreeting = _player->getSession()->localizedWorldSrv(ServerString::SS_HEY_HOW_CAN_I_HELP_YOU);
     }
 
-    SendPacket(&data);
+    SmsgNpcTextUpdate textUpdatePacket(std::move(input));
+    sendManagedPacket(textUpdatePacket);
 }
 
 namespace BankslotError
@@ -690,15 +634,16 @@ namespace BankslotError
 void WorldSession::handleBuyBankSlotOpcode(WorldPacket& recvPacket)
 {
     CmsgBuyBankSlot srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BUY_BANK_SLOT: {} (guidLow)", srlPacket.guid.getGuidLow());
+    sLogger.debugOpcode("Received CMSG_BUY_BANK_SLOT: {} (guidLow).", srlPacket.guid.getLowGuid());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr || !creature->isBanker())
     {
-        SendPacket(SmsgBuyBankSlotResult(BankslotError::NotABanker).serialise().get());
+        SmsgBuyBankSlotResult managedPacket(BankslotError::NotABanker);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -706,21 +651,20 @@ void WorldSession::handleBuyBankSlotOpcode(WorldPacket& recvPacket)
     const auto bank_bag_slot_prices = sBankBagSlotPricesStore.lookupEntry(slots);
     if (bank_bag_slot_prices == nullptr)
     {
-        SendPacket(SmsgBuyBankSlotResult(BankslotError::TooMany).serialise().get());
+        SmsgBuyBankSlotResult managedPacket(BankslotError::TooMany);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-    const auto price = bank_bag_slot_prices->Price;
+    const auto price = bank_bag_slot_prices->price;
     if (!_player->hasEnoughCoinage(price))
     {
-        SendPacket(SmsgBuyBankSlotResult(BankslotError::InsufficientFunds).serialise().get());
+        SmsgBuyBankSlotResult managedPacket(BankslotError::InsufficientFunds);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     _player->setBankSlots(slots);
     _player->modCoinage(-static_cast<int32_t>(price));
-#if VERSION_STRING > TBC
     _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_BUY_BANK_SLOT, 1, 0, 0);
-#endif
-
 }

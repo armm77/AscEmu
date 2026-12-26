@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -55,19 +55,19 @@ public:
 
     void OnActivate(Player* pPlayer) override
     {
-        if (mPlayerGuid != 0)
+        if (mPlayerGuid)
             return;
 
         pPlayer->castSpell(pPlayer, 24832, true);
         pPlayer->setMoveRoot(true);
         _gameobject->PlaySoundToSet(8476);
-        mPlayerGuid = static_cast<uint32_t>(pPlayer->getGuid());
+        mPlayerGuid = pPlayer->GetNewGUID();
         RegisterAIUpdateEvent(2200);
     }
 
     void AIUpdate() override
     {
-        auto CurrentPlayer = sObjectMgr.getPlayer(mPlayerGuid);
+        auto CurrentPlayer = sObjectMgr.getPlayer(mPlayerGuid.getLowGuid());
         if (CurrentPlayer == nullptr)
         {
             RemoveAIUpdateEvent();
@@ -96,7 +96,7 @@ public:
     }
 
 protected:
-    uint32_t mPlayerGuid;
+    WoWGuid mPlayerGuid;
 };
 
 /*
@@ -136,7 +136,7 @@ void OnActivate(Player* pPlayer)
     tonkConsole->setState(GO_STATE_OPEN);
 
     // Spawn Steam Tonk
-    pPlayer->getWorldMap()->GetInterface()->SpawnCreature(19405, pPlayer->GetPositionX(), pPlayer->GetPositionY(), pPlayer->GetPositionZ(), pPlayer->GetOrientation(), true, false, 0, 0)->Despawn(310000, 0);;
+    pPlayer->getWorldMap()->GetInterface()->SpawnCreature(19405, pPlayer->GetPositionX(), pPlayer->GetPositionY(), pPlayer->GetPositionZ(), pPlayer->GetOrientation())->Despawn(310000, 0);;
 
     // Store the tonk just spawned
     Creature* pTonk = NULL;
@@ -585,7 +585,7 @@ public:
                     const auto [result, returnedItem] = plr->getItemInterface()->SafeAddItem(std::move(item), slotresult.ContainerSlot, slotresult.Slot);
                     if (!result)
                     {
-                        DLLLogDetail("Error while adding item %u to player %s", returnedItem->getEntry(), plr->getName().c_str());
+                        DLLLogDetail("Error while adding item {} to player {}", returnedItem->getEntry(), plr->getName());
                         return;
                     }
                 }

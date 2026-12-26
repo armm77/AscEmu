@@ -1,13 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -31,35 +30,42 @@ namespace AscEmu::Packets
     protected:
         bool internalSerialise(WorldPacket& packet) override
         {
-#if VERSION_STRING == Mop
-            WoWGuid guid = itemGuid;
-            packet.writeBit(guid[5]);
-            packet.writeBit(guid[3]);
-            packet.writeBit(guid[4]);
-            packet.writeBit(guid[1]);
-            packet.writeBit(guid[2]);
-            packet.writeBit(guid[6]);
-            packet.writeBit(guid[0]);
-            packet.writeBit(guid[7]);
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                packet << WoWGuid(itemGuid).toGuid128(m_protocol.realmId, 0);
+                packet << duration;
+                return true;
+            }
 
-            packet.WriteByteSeq(guid[2]);
-            packet.WriteByteSeq(guid[6]);
-            packet.WriteByteSeq(guid[7]);
-            packet.WriteByteSeq(guid[4]);
-            packet.WriteByteSeq(guid[0]);
-            packet.WriteByteSeq(guid[3]);
-            packet.WriteByteSeq(guid[5]);
-            packet.WriteByteSeq(guid[1]);
-            packet << duration;
-#else
-            packet << itemGuid << duration;
-#endif
+            if (m_protocol.expansion == WoW::Expansion::_Mop)
+            {
+                WoWGuid guid = itemGuid;
+                packet.writeBit(guid[5]);
+                packet.writeBit(guid[3]);
+                packet.writeBit(guid[4]);
+                packet.writeBit(guid[1]);
+                packet.writeBit(guid[2]);
+                packet.writeBit(guid[6]);
+                packet.writeBit(guid[0]);
+                packet.writeBit(guid[7]);
+
+                packet.writeByteSeq(guid[2]);
+                packet.writeByteSeq(guid[6]);
+                packet.writeByteSeq(guid[7]);
+                packet.writeByteSeq(guid[4]);
+                packet.writeByteSeq(guid[0]);
+                packet.writeByteSeq(guid[3]);
+                packet.writeByteSeq(guid[5]);
+                packet.writeByteSeq(guid[1]);
+                packet << duration;
+            }
+            else
+            {
+                packet << itemGuid << duration;
+            }
             return true;
         }
 
-        bool internalDeserialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
+        bool internalDeserialise(WorldPacket& /*packet*/) override { return false; }
     };
 }

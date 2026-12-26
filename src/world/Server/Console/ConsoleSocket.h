@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -7,7 +7,7 @@ This file is released under the MIT license. See README-MIT for more information
 
 #include <cstdint>
 
-#include "Network/Network.h"
+#include "Network/Network.hpp"
 #include "BaseConsole.h"
 
 namespace ConsoleDefines
@@ -30,13 +30,20 @@ public:
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // virtual functions (Socket)
-
-    void OnConnect();
-    void OnRead();
-    void OnDisconnect();
+    void onConnect() override;
+    void onRead() override;
+    void onDisconnect() override;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // handle console input
+    void sendLoginMessage();
+    void handleConsoleInput();
+    void closeRemoteConnection();
+
+    void getConsoleAuthResult(bool result);
+
+    void testConsoleLogin(std::string& username, std::string& password, uint32_t requestno);
+
 private:
     std::unique_ptr<RemoteConsole> mRemoteConsole;
 
@@ -52,13 +59,4 @@ private:
 
     uint32_t mRequestId;
     uint8_t mFailedLoginCount;
-
-public:
-    void sendLoginMessage();
-    void handleConsoleInput();
-    void closeRemoteConnection();
-
-    void getConsoleAuthResult(bool result);
-
-    void testConsoleLogin(std::string& username, std::string& password, uint32_t requestno);
 };

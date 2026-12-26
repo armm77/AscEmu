@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2005-2010 MaNGOS <http://getmangos.com/>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -23,7 +23,7 @@
 #include "WorldModel.h"
 #include <G3D/Vector3.h>
 #include "Logging/Logger.hpp"
-#include "Debugging/Errors.h"
+#include "Debugging/Errors.hpp"
 
 #include <iostream>
 #include <iomanip>
@@ -328,7 +328,7 @@ namespace VMAP
                 sLogger.failure("could not load '{}{}.vmo'", basepath, filename);
                 return nullptr;
             }
-            sLogger.debug("VMapManager2 loading file '{}{}'", basepath, filename);
+            sLogger.debugMap("VMapManager2 loading file '{}{}'", basepath, filename);
             model = iLoadedModelFiles.insert(std::pair<std::string, ManagedModel>(filename, ManagedModel())).first;
             model->second.setModel(std::move(worldmodel));
         }
@@ -349,7 +349,7 @@ namespace VMAP
         }
         if (model->second.decRefCount() == 0)
         {
-            sLogger.debug("VMapManager2 unloading file '{}'", filename);
+            sLogger.debugMap("VMapManager2 unloading file '{}'", filename);
             iLoadedModelFiles.erase(model);
         }
     }

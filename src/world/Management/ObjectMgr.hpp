@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -13,15 +13,11 @@ This file is released under the MIT license. See README-MIT for more information
 #include <string>
 #include <atomic>
 
-#if VERSION_STRING >= WotLK
-    #include "AchievementMgr.h"
-#endif
+#include "AchievementMgr.h"
 
 namespace WDB::Structures
 {
-#if VERSION_STRING >= WotLK
     struct DungeonEncounterEntry;
-#endif
     struct SummonPropertiesEntry;
 }
 
@@ -29,6 +25,7 @@ class Field;
 class Object;
 class Corpse;
 class Charter;
+class WoWGuid;
 class ArenaTeam;
 struct ArenaTeamEmblem;
 class SpellInfo;
@@ -50,7 +47,6 @@ enum EncounterCreditType : uint8_t
     ENCOUNTER_CREDIT_CAST_SPELL     = 1
 };
 
-#if VERSION_STRING >= WotLK
 struct DungeonEncounter
 {
     DungeonEncounter(WDB::Structures::DungeonEncounterEntry const* _dbcEntry, EncounterCreditType _creditType, uint32_t _creditEntry, uint32_t _lastEncounterDungeon)
@@ -61,16 +57,6 @@ struct DungeonEncounter
     uint32_t creditEntry;
     uint32_t lastEncounterDungeon;
 };
-#else
-struct DungeonEncounter
-{
-    DungeonEncounter(EncounterCreditType _creditType, uint32_t _creditEntry)
-        : creditEntry(_creditEntry), creditType(_creditType) { }
-
-    uint32_t creditEntry;
-    EncounterCreditType creditType;
-};
-#endif
 
 typedef std::list<std::unique_ptr<DungeonEncounter>> DungeonEncounterList;
 
@@ -100,13 +86,10 @@ struct TrainerSpell
     uint32_t cost;
     uint32_t isStatic;
 
+    // the trainer list names three required spells up to 3.x and two later
     static uint8_t getMaxRequiredSpellCount()
     {
-#if VERSION_STRING < Cata
-        return 3;
-#else
-        return 2;
-#endif
+        return WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) ? 2 : 3;
     }
 };
 
@@ -212,12 +195,12 @@ private:
 public:
     void loadCharters();
     void removeCharter(Charter const*);
-    Charter* createCharter(uint32_t _leaderGuid, CharterTypes _type);
+    Charter* createCharter(const WoWGuid& _leaderGuid, CharterTypes _type);
 
     Charter* getCharterByName(const std::string& _charterName, CharterTypes _type) const;
     Charter const* getCharter(uint32_t _charterId, CharterTypes _type) const;
-    Charter* getCharterByGuid(uint64_t _playerguid, CharterTypes _type) const;
-    Charter* getCharterByItemGuid(uint64_t _guid) const;
+    Charter* getCharterByGuid(const WoWGuid& _playerGuid, CharterTypes _type) const;
+    Charter* getCharterByItemGuid(const WoWGuid& _guid) const;
 
 private:
     std::array<std::unordered_map<uint32_t, std::unique_ptr<Charter>>, NUM_CHARTER_TYPES> m_charters;
@@ -230,7 +213,9 @@ public:
     CachedCharacterInfo* addCachedCharacterInfo(std::unique_ptr<CachedCharacterInfo> _characterInfo);
     CachedCharacterInfo* getCachedCharacterInfo(uint32_t _playerGuid) const;
     CachedCharacterInfo* getCachedCharacterInfoByName(std::string _playerName) const;
+    CachedCharacterInfo* getCachedCharacterInfoByNameAndSurname(std::string _playerName, std::string _playerSurname) const;
     void updateCachedCharacterInfoName(const CachedCharacterInfo* _characterInfo, const std::string& _newName) const;
+    void updateCachedCharacterInfoNameAndSurname(const CachedCharacterInfo* _characterInfo, const std::string& _newName, const std::string& _newSurname) const;
     void deleteCachedCharacterInfo(uint32_t _playerGuid);
 
 private:
@@ -241,21 +226,9 @@ private:
     // Corpse
 public:
     void loadCorpsesForInstance(WorldMap* _worldMap);
-    Corpse* loadCorpseByGuid(uint32_t _corpseGuid);
-
-    Corpse* createCorpse();
-    void removeCorpse(const Corpse*);
-
-    Corpse* getCorpseByGuid(uint32_t _corpseGuid) const;
-    Corpse* getCorpseByOwner(uint32_t _playerGuid) const;
-
-    void unloadCorpseCollector();
     void addCorpseDespawnTime(const Corpse* _corpse) const;
+    void deleteCorpseRecordsForPlayer(uint64_t ownerGuid) const;
     void delinkCorpseForPlayer(const Player* _player) const;
-
-private:
-    std::unordered_map<uint32_t, std::unique_ptr<Corpse>> m_corpses;
-    mutable std::mutex m_corpseLock;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Vendors
@@ -270,27 +243,19 @@ private:
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Achievement - global achievement information
-#if VERSION_STRING > TBC
 public:
-    void loadAchievementCriteriaList();
     void loadAchievementRewards();
     void loadCompletedAchievements();
 
     AchievementReward const* getAchievementReward(uint32_t _entry, uint8_t _gender);
-    AchievementCriteriaEntryList const& getAchievementCriteriaByType(AchievementCriteriaTypes _type);
 
     void addCompletedAchievement(uint32_t _achievementId);
     bool isInCompletedAchievements(uint32_t _achievementId);
 
 private:
     AchievementRewardsMap m_achievementRewards;
-    AchievementCriteriaEntryList m_AchievementCriteriasByType[ACHIEVEMENT_CRITERIA_TYPE_TOTAL];
-#if VERSION_STRING > WotLK
-    AchievementCriteriaEntryList m_GuildAchievementCriteriasByType[ACHIEVEMENT_CRITERIA_TYPE_TOTAL];
-#endif
 
     std::set<uint32_t> m_allCompletedAchievements;
-#endif
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Reputation Mods
@@ -349,7 +314,6 @@ private:
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Vehicle
-#ifdef FT_VEHICLES
 public:
     void loadVehicleAccessories();
     VehicleAccessoryList const* getVehicleAccessories(uint32_t _entry);
@@ -360,7 +324,6 @@ public:
 private:
     VehicleAccessoryContainer m_vehicleAccessoryStore;
     VehicleSeatAddonContainer m_vehicleSeatAddonStore;
-#endif
     //////////////////////////////////////////////////////////////////////////////////////////
     // EventScripts
 public:
@@ -383,6 +346,9 @@ public:
 
     void loadTrainerSpellSets();
     std::vector<TrainerSpell> const* getTrainerSpellSetById(uint32_t _id) const;
+    // resolves the cast/learn spells of a set row, false when the row teaches nothing
+    bool resolveTrainerSpell(uint32_t _setId, uint32_t _castSpellId, uint32_t _learnSpellId, TrainerSpell& ts) const;
+    void addTrainerSpell(uint32_t _setId, TrainerSpell const& _spell);
 
     void loadTrainers();
     Trainer const* getTrainer(uint32_t _entry) const;
@@ -426,9 +392,7 @@ public:
     uint32_t generateCreatureSpawnId();
     uint32_t generateGameObjectSpawnId();
     uint32_t generateItemPageEntry();
-#if VERSION_STRING > WotLK
     uint64_t generateVoidStorageItemId();
-#endif
 
 private:
     std::unordered_map<uint32_t, std::unique_ptr<std::vector<TrainerSpell>>> m_trainerSpellSet;
@@ -460,9 +424,7 @@ protected:
     std::atomic<unsigned long> m_hiPetGuid = 0;
     std::atomic<unsigned long> m_hiArenaTeamId = 0;
     std::atomic<unsigned long> m_hiPlayerGuid = 1;
-#if VERSION_STRING > WotLK
     std::atomic<unsigned long> m_voidItemId = 1;
-#endif
 };
 
 #define sObjectMgr ObjectMgr::getInstance()

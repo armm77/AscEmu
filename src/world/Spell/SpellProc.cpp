@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -34,19 +34,19 @@ bool SpellProc::checkExtraProcFlags([[maybe_unused]]Unit* procOwner, DamageInfo 
         return true;
 
     // Main hand hits should not proc off-hand enchantments/poisons
-    if (damageInfo.weaponType == MELEE && mExtraProcFlags & EXTRA_PROC_ON_OFF_HAND_HIT_ONLY)
+    if (damageInfo.weaponType == MELEE && (mExtraProcFlags & EXTRA_PROC_ON_OFF_HAND_HIT_ONLY) != 0)
         return false;
     // Off-hand hits should not proc main hand enchantments/poisons
-    if (damageInfo.weaponType == OFFHAND && mExtraProcFlags & EXTRA_PROC_ON_MAIN_HAND_HIT_ONLY)
+    if (damageInfo.weaponType == OFFHAND && (mExtraProcFlags & EXTRA_PROC_ON_MAIN_HAND_HIT_ONLY) != 0)
         return false;
 
-#if VERSION_STRING < WotLK
     // In Classic and TBC weapon enchantments never proc while in feral forms
-    if (procOwner->isPlayer() && static_cast<Player*>(procOwner)->isInFeralForm() &&
-        (mExtraProcFlags & EXTRA_PROC_ON_MAIN_HAND_HIT_ONLY ||
-        mExtraProcFlags & EXTRA_PROC_ON_OFF_HAND_HIT_ONLY))
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) &&
+        procOwner != nullptr && procOwner->isPlayer() && static_cast<Player*>(procOwner)->isInFeralForm() &&
+        (mExtraProcFlags & (EXTRA_PROC_ON_MAIN_HAND_HIT_ONLY | EXTRA_PROC_ON_OFF_HAND_HIT_ONLY)) != 0)
+    {
         return false;
-#endif
+    }
 
     // Check on crit procs
     if (mExtraProcFlags & EXTRA_PROC_ON_CRIT_ONLY && !damageInfo.isCritical)
@@ -65,16 +65,22 @@ bool SpellProc::canDeleteProc(uint32_t spellId, uint64_t casterGuid, uint64_t /*
 
 bool SpellProc::checkClassMask(SpellInfo const* castingSpell) const
 {
-    if (mProcClassMask[0] == 0 && mProcClassMask[1] == 0 && mProcClassMask[2] == 0)
+    // Does not proc on any specific spell
+    if (std::ranges::all_of(mProcClassMask, [](uint32_t mask) { return mask == 0; }))
         return true;
 
-    if (castingSpell->getSpellFamilyFlags(0) == 0 && castingSpell->getSpellFamilyFlags(1) == 0 && castingSpell->getSpellFamilyFlags(2) == 0)
+    if (castingSpell->getSpellFamilyName() != mProcFamilyName)
         return false;
 
-    if (((castingSpell->getSpellFamilyFlags(0) == 0) || (mProcClassMask[0] & castingSpell->getSpellFamilyFlags(0))) &&
-        ((castingSpell->getSpellFamilyFlags(1) == 0) || (mProcClassMask[1] & castingSpell->getSpellFamilyFlags(1))) &&
-        ((castingSpell->getSpellFamilyFlags(2) == 0) || (mProcClassMask[2] & castingSpell->getSpellFamilyFlags(2))))
-        return true;
+    if (std::ranges::all_of(castingSpell->getSpellFamilyFlags(), [](uint32_t mask) { return mask == 0; }))
+        return false;
+
+    // Not spell effect count, it's spell mask field count
+    for (uint8_t i = 0; i < 3; ++i)
+    {
+        if (mProcClassMask[i] & castingSpell->getSpellFamilyFlags(i))
+            return true;
+    }
 
     return false;
 }
@@ -103,12 +109,9 @@ void SpellProc::castSpell(Unit* victim, SpellInfo const* castingSpell)
 
     Unit* caster = getProcOwner();
     if (isCastedByProcCreator())
-    {
-        if (getCasterGuid() == getProcOwner()->getGuid())
-            caster = getProcOwner();
-        else
-            caster = getProcOwner()->getWorldMapUnit(getCasterGuid());
-    }
+        caster = getCasterUnit();
+    else if (isCastedByProcInitiator())
+        caster = victim;
 
     if (caster == nullptr)
         return;
@@ -121,6 +124,8 @@ void SpellProc::castSpell(Unit* victim, SpellInfo const* castingSpell)
     spell->ProcedOnSpell = castingSpell;
     if (mOrigSpell != nullptr)
         spell->pSpellId = mOrigSpell->getId();
+
+    spell->setOriginalCasterGuid(m_originalCasterGuidForProcSpell);
 
     // Final script hook before casting the spell
     const auto scriptResult = sScriptMgr.callScriptedSpellProcCastSpell(this, caster, victim, spell);
@@ -142,6 +147,14 @@ Unit* SpellProc::getProcOwner() const { return mOwner; }
 
 uint64_t SpellProc::getCasterGuid() const { return mCaster; }
 
+Unit* SpellProc::getCasterUnit() const
+{
+    if (mCaster == mOwner->getGuid())
+        return mOwner;
+
+    return mOwner->getWorldMapUnit(mCaster);
+}
+
 uint32_t SpellProc::getProcChance() const { return mProcChance; }
 
 float_t SpellProc::getProcsPerMinute() const { return mProcsPerMinute; }
@@ -153,6 +166,10 @@ SpellExtraProcFlags SpellProc::getExtraProcFlags() const { return mExtraProcFlag
 uint32_t SpellProc::getProcClassMask(uint8_t i) const { return mProcClassMask[i]; }
 
 void SpellProc::setProcClassMask(uint8_t i, uint32_t mask) { mProcClassMask[i] = mask; }
+
+SpellFamily SpellProc::getProcFamilyName() const { return mProcFamilyName; }
+
+void SpellProc::setProcFamilyName(SpellFamily name) { mProcFamilyName = name; }
 
 void SpellProc::setProcFlags(SpellProcFlags procFlags) { mProcFlags = procFlags; }
 
@@ -173,8 +190,14 @@ void SpellProc::setLastTriggerTime(uint32_t time) { mLastTrigger = time; }
 bool SpellProc::isCastedByProcCreator() const { return m_castedByProcCreator; }
 void SpellProc::setCastedByProcCreator(bool enable) { m_castedByProcCreator = enable; }
 
+bool SpellProc::isCastedByProcInitiator() const { return m_castedByProcInitiator; }
+void SpellProc::setCastedByProcInitiator(bool enable) { m_castedByProcInitiator = enable; }
+
 bool SpellProc::isCastedOnProcOwner() const { return m_castOnProcOwner; }
 void SpellProc::setCastedOnProcOwner(bool enable) { m_castOnProcOwner = enable; }
+
+uint64_t SpellProc::getOriginalCasterGuidForProcSpell() const { return m_originalCasterGuidForProcSpell; }
+void SpellProc::setOriginalCasterGuidForProcSpell(uint64_t guid) { m_originalCasterGuidForProcSpell = guid; }
 
 int32_t SpellProc::getOverrideEffectDamage(uint8_t effIndex) const
 {
@@ -269,6 +292,9 @@ std::unique_ptr<SpellProc> SpellProcMgr::newSpellProc(Unit* owner, SpellInfo con
         result->mGroupRelation[1] = 0;
         result->mGroupRelation[2] = 0;
     }
+
+    if (origSpellInfo != nullptr)
+        result->mProcFamilyName = static_cast<SpellFamily>(origSpellInfo->getSpellFamilyName());
 
     if (procClassMask != nullptr)
     {

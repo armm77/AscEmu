@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -40,7 +40,6 @@
 #include "Objects/DynamicObject.hpp"
 #include "Management/ItemInterface.h"
 #include "Management/Battleground/Battleground.hpp"
-#include "Server/WorldSocket.h"
 #include "Storage/MySQLDataStore.hpp"
 #include "Objects/Units/Players/PlayerClasses.hpp"
 #include "Map/Management/MapMgr.hpp"
@@ -54,6 +53,8 @@
 #include "Server/Packets/SmsgSpellFailedOther.h"
 #include "Server/Packets/SmsgResurrectRequest.h"
 #include "Server/Packets/SmsgSpellDelayed.h"
+#include "Server/Packets/SmsgSpellLogExecute.h"
+#include "Server/Packets/SmsgMonsterMove.h"
 #include "Server/Script/CreatureAIScript.hpp"
 #include "Management/Battleground/BattlegroundDefines.hpp"
 #include "Movement/MovementManager.h"
@@ -63,6 +64,8 @@
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Random.hpp"
+#include "Utilities/MathConstants.hpp"
+#include "Server/PacketBroadcast.hpp"
 
 using namespace AscEmu::Packets;
 
@@ -100,7 +103,7 @@ bool Spell::IsInvisibilitySpell()
 
 void Spell::FillSpecifiedTargetsInArea(float srcx, float srcy, float srcz, uint32_t ind, uint32_t specification)
 {
-    FillSpecifiedTargetsInArea(ind, srcx, srcy, srcz, getEffectRadius(ind), specification);
+    FillSpecifiedTargetsInArea(ind, srcx, srcy, srcz, getEffectRadius(static_cast<uint8_t>(ind)), specification);
 }
 
 // for the moment we do invisible targets
@@ -139,7 +142,6 @@ void Spell::FillSpecifiedTargetsInArea(uint32_t i, float srcx, float srcy, float
                     else
                         SafeAddTarget(tmpMap, itr->getGuid());
                 }
-
             }
             else //cast from GO
             {
@@ -162,14 +164,15 @@ void Spell::FillSpecifiedTargetsInArea(uint32_t i, float srcx, float srcy, float
         }
     }
 }
+
 void Spell::FillAllTargetsInArea(LocationVector & location, uint32_t ind)
 {
-    FillAllTargetsInArea(ind, location.x, location.y, location.z, getEffectRadius(ind));
+    FillAllTargetsInArea(ind, location.x, location.y, location.z, getEffectRadius(static_cast<uint8_t>(ind)));
 }
 
 void Spell::FillAllTargetsInArea(float srcx, float srcy, float srcz, uint32_t ind)
 {
-    FillAllTargetsInArea(ind, srcx, srcy, srcz, getEffectRadius(ind));
+    FillAllTargetsInArea(ind, srcx, srcy, srcz, getEffectRadius(static_cast<uint8_t>(ind)));
 }
 
 // We fill all the targets in the area, including the stealth ed one's
@@ -423,7 +426,7 @@ uint8_t Spell::DidHit(uint32_t effindex, Unit* target)
 
     Player* p_victim = target->isPlayer() ? static_cast<Player*>(target) : NULL;
 
-    float baseresist[3] = { 4.0f, 5.0f, 6.0f };
+    float baseresist[3] = {4.0f, 5.0f, 6.0f};
     int32_t lvldiff;
     float resistchance;
 
@@ -444,12 +447,10 @@ uint8_t Spell::DidHit(uint32_t effindex, Unit* target)
     /* Check if the player target is able to deflect spells                 */
     /* Currently (3.3.5a) there is only spell doing that: Deterrence        */
     /************************************************************************/
-#if VERSION_STRING >= WotLK
-    if (p_victim && p_victim->hasAuraWithAuraEffect(SPELL_AURA_DEFLECT_SPELLS))
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && p_victim && p_victim->hasAuraWithAuraEffect(SPELL_AURA_DEFLECT_SPELLS))
     {
         return SPELL_DID_HIT_DEFLECT;
     }
-#endif
 
     // APGL End
     // MIT Start
@@ -464,123 +465,121 @@ uint8_t Spell::DidHit(uint32_t effindex, Unit* target)
         if (target->hasSpellImmunity(SPELL_IMMUNITY_CHARM))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_CHARMED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_CHARMED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_CHARMED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_CONFUSE))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_DISORIENTED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_DISORIENTED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_DISORIENTED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_FEAR))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_FLEEING ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_FLEEING)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_FLEEING)
                 return SPELL_DID_HIT_IMMUNE;
 
             if (getSpellInfo()->getMechanicsType() == MECHANIC_HORRIFIED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_HORRIFIED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_HORRIFIED)
                 return SPELL_DID_HIT_IMMUNE;
 
             if (getSpellInfo()->getMechanicsType() == MECHANIC_TURNED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_TURNED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_TURNED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_ROOT))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_ROOTED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_ROOTED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_ROOTED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_SILENCE))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_SILENCED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_SILENCED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_SILENCED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_STUN))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_STUNNED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_STUNNED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_STUNNED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_POLYMORPH))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_POLYMORPHED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_POLYMORPHED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_POLYMORPHED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_BANISH))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_BANISHED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_BANISHED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_BANISHED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_SAP))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_SAPPED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_SAPPED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_SAPPED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_FROZEN))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_FROZEN ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_FROZEN)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_FROZEN)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_SLOW))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_ENSNARED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_ENSNARED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_ENSNARED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_SLEEP))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_ASLEEP ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_ASLEEP)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_ASLEEP)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_TAUNT))
         {
-            if (getSpellInfo()->getEffect(effindex) == SPELL_EFFECT_ATTACK_ME ||
-                getSpellInfo()->getEffectApplyAuraName(effindex) == SPELL_AURA_MOD_TAUNT)
+            if (getSpellInfo()->getEffect(static_cast<uint8_t>(effindex)) == SPELL_EFFECT_ATTACK_ME ||
+                getSpellInfo()->getEffectApplyAuraName(static_cast<uint8_t>(effindex)) == SPELL_AURA_MOD_TAUNT)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
-#if VERSION_STRING >= TBC
-        if (target->hasSpellImmunity(SPELL_IMMUNITY_SPELL_HASTE))
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) && target->hasSpellImmunity(SPELL_IMMUNITY_SPELL_HASTE))
         {
-            if (getSpellInfo()->getEffectApplyAuraName(effindex) == SPELL_AURA_INCREASE_CASTING_TIME_PCT)
+            if (getSpellInfo()->getEffectApplyAuraName(static_cast<uint8_t>(effindex)) == SPELL_AURA_INCREASE_CASTING_TIME_PCT)
                 return SPELL_DID_HIT_IMMUNE;
         }
-#endif
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_INTERRUPT_CAST))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_INTERRUPTED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_INTERRUPTED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_INTERRUPTED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_MOD_HEALING))
         {
-            if (getSpellInfo()->getEffectApplyAuraName(effindex) == SPELL_AURA_MOD_HEALING_DONE_PERCENT)
+            if (getSpellInfo()->getEffectApplyAuraName(static_cast<uint8_t>(effindex)) == SPELL_AURA_MOD_HEALING_DONE_PERCENT)
             {
                 // Prevent only effects with negative value
-                const auto val = getSpellInfo()->calculateEffectValue(effindex);
+                const auto val = getSpellInfo()->calculateEffectValue(static_cast<uint8_t>(effindex));
                 if (val < 0)
                     return SPELL_DID_HIT_IMMUNE;
             }
@@ -588,10 +587,10 @@ uint8_t Spell::DidHit(uint32_t effindex, Unit* target)
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_TOTAL_STATS))
         {
-            if (getSpellInfo()->getEffectApplyAuraName(effindex) == SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE)
+            if (getSpellInfo()->getEffectApplyAuraName(static_cast<uint8_t>(effindex)) == SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE)
             {
                 // Prevent only effects with negative value
-                const auto val = getSpellInfo()->calculateEffectValue(effindex);
+                const auto val = getSpellInfo()->calculateEffectValue(static_cast<uint8_t>(effindex));
                 if (val < 0)
                     return SPELL_DID_HIT_IMMUNE;
             }
@@ -599,39 +598,39 @@ uint8_t Spell::DidHit(uint32_t effindex, Unit* target)
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_KNOCKBACK))
         {
-            if (getSpellInfo()->getEffect(effindex) == SPELL_EFFECT_KNOCK_BACK
-#if VERSION_STRING >= TBC
-                || getSpellInfo()->getEffect(effindex) == SPELL_EFFECT_KNOCK_BACK_DEST
-#endif
-                )
+            const auto effect = getSpellInfo()->getEffect(static_cast<uint8_t>(effindex));
+            if (effect == SPELL_EFFECT_KNOCK_BACK ||
+                (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) && effect == SPELL_EFFECT_KNOCK_BACK_DEST))
+            {
                 return SPELL_DID_HIT_IMMUNE;
+            }
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_DISARM))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_DISARMED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_DISARMED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_DISARMED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_INCAPACITATE))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_INCAPACIPATED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_INCAPACIPATED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_INCAPACIPATED)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_BLEED))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_BLEEDING ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_BLEEDING)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_BLEEDING)
                 return SPELL_DID_HIT_IMMUNE;
         }
 
         if (target->hasSpellImmunity(SPELL_IMMUNITY_SHACKLE))
         {
             if (getSpellInfo()->getMechanicsType() == MECHANIC_SHACKLED ||
-                getSpellInfo()->getEffectMechanic(effindex) == MECHANIC_SHACKLED)
+                getSpellInfo()->getEffectMechanic(static_cast<uint8_t>(effindex)) == MECHANIC_SHACKLED)
                 return SPELL_DID_HIT_IMMUNE;
         }
     }
@@ -977,7 +976,6 @@ void Spell::castMeOld()
         // special case battleground additional actions
         if (p_caster->getBattleground())
         {
-
             // warsong gulch & eye of the storm flag pickup check
             // also includes check for trying to cast stealth/etc while you have the flag
             switch (getSpellInfo()->getId())
@@ -1136,7 +1134,8 @@ void Spell::AddTime(uint32_t type)
                     delay = 1;
             }
 
-            u_caster->sendMessageToSet(SmsgSpellDelayed(u_caster->GetNewGUID(), delay).serialise().get(), true);
+            SmsgSpellDelayed sendPacket(u_caster->GetNewGUID(), delay);
+            PacketBroadcast::sendToSet(*u_caster, sendPacket, true);
 
             if (p_caster == nullptr)
             {
@@ -1167,25 +1166,16 @@ void Spell::AddTime(uint32_t type)
             m_Delayed = true;
             if (m_timer > 0)
                 sendChannelUpdate(m_timer);
-
         }
     }
 }
 
 //\todo: Not called, should be send after targetting
-void Spell::SendLogExecute(uint32_t spellDamage, uint64_t & targetGuid)
+void Spell::SendLogExecute(uint32_t spellDamage, uint64_t& targetGuid)
 {
-    WorldPacket data(SMSG_SPELLLOGEXECUTE, 37);
-    data << m_caster->GetNewGUID();
-    data << getSpellInfo()->getId();
-    data << uint32_t(1);
-    data << getSpellInfo()->getSpellVisual(0);
-    data << uint32_t(1);
-    if (m_caster->getGuid() != targetGuid)
-        data << targetGuid;
-    if (spellDamage)
-        data << spellDamage;
-    m_caster->sendMessageToSet(&data, true);
+    SmsgSpellLogExecute sendPacket(getSpellInfo()->getId(), m_caster->GetNewGUID(), 1, getSpellInfo()->getSpellVisual(0), 1,
+        m_caster->getGuid() != targetGuid, targetGuid, spellDamage);
+    PacketBroadcast::sendToSet(*m_caster, sendPacket, true);
 }
 
 void Spell::SendInterrupted(uint8_t result)
@@ -1207,10 +1197,14 @@ void Spell::SendInterrupted(uint8_t result)
             plr = u_caster->m_redirectSpellPackets;
 
         if (plr != nullptr && plr->isPlayer())
-            plr->getSession()->SendPacket(SmsgSpellFailure(m_caster->GetNewGUID(), extra_cast_number, getSpellInfo()->getId(), result).serialise().get());
+        {
+            SmsgSpellFailure sendPacket(m_caster->GetNewGUID(), extra_cast_number, getSpellInfo()->getId(), result);
+            plr->getSession()->sendManagedPacket(sendPacket);
+        }
     }
 
-    m_caster->sendMessageToSet(SmsgSpellFailedOther(m_caster->GetNewGUID(), extra_cast_number, getSpellInfo()->getId(), result).serialise().get(), false);
+    SmsgSpellFailedOther sendPacket(m_caster->GetNewGUID(), extra_cast_number, getSpellInfo()->getId(), result);
+    PacketBroadcast::sendToSet(*m_caster, sendPacket);
 }
 
 void Spell::SendResurrectRequest(Player* target)
@@ -1229,7 +1223,12 @@ void Spell::SendResurrectRequest(Player* target)
     if (getSpellInfo()->getAttributesExC() & ATTRIBUTESEXC_IGNORE_RESURRECTION_TIMER)
         overrideTimer = true;
 
-    target->getSession()->SendPacket(SmsgResurrectRequest(m_caster->getGuid(), casterName, resurrectionSickness, overrideTimer, getSpellInfo()->getId()).serialise().get());
+    if (target->getSession())
+    {
+        SmsgResurrectRequest managedPacket(m_caster->getGuid(), casterName, resurrectionSickness, overrideTimer, getSpellInfo()->getId());
+        target->getSession()->sendManagedPacket(managedPacket);
+    }
+
     target->setResurrecterGuid(m_caster->getGuid());
 }
 
@@ -1254,7 +1253,7 @@ void Spell::HandleAddAura(uint64_t guid)
     if (u_caster && u_caster->getGuid() == guid)
         Target = u_caster;
     else if (m_caster->IsInWorld())
-        Target = m_caster->getWorldMap()->getUnit(guid);
+        Target = m_caster->getWorldMapUnit(guid);
 
     if (Target == nullptr)
     {
@@ -1579,7 +1578,7 @@ SpellEntry *spellInfo = sSpellStore.lookupEntry(TriggerSpellId);
 
 if (!spellInfo)
 {
-sLogger.failure("WORLD: unknown spell id {}\n", TriggerSpellId);
+sLogger.failure("WORLD: unknown spell id {}.", TriggerSpellId);
 return;
 }
 
@@ -1699,14 +1698,14 @@ uint32_t Spell::GetMechanic(SpellInfo const* sp)
     return 0;
 }
 
-uint8_t Spell::CanCast(bool /*tolerate*/)
+uint16_t Spell::CanCast(bool /*tolerate*/)
 {
     /**
      * Object cast checks
      */
     if (m_caster && m_caster->IsInWorld())
     {
-        Unit* target = m_caster->getWorldMap()->getUnit(m_targets.getUnitTargetGuid());
+        Unit* target = m_caster->getWorldMapUnit(m_targets.getUnitTargetGuid());
 
         /**
          * Check for valid targets
@@ -1832,7 +1831,7 @@ uint8_t Spell::CanCast(bool /*tolerate*/)
      */
     if (m_targets.getUnitTargetGuid())
     {
-        Unit* target = (m_caster->IsInWorld()) ? m_caster->getWorldMap()->getUnit(m_targets.getUnitTargetGuid()) : NULL;
+        Unit* target = (m_caster->IsInWorld()) ? m_caster->getWorldMapUnit(m_targets.getUnitTargetGuid()) : nullptr;
 
         if (target)
         {
@@ -1887,7 +1886,6 @@ uint8_t Spell::CanCast(bool /*tolerate*/)
             // if the target is not the unit caster and not the masters pet
             if (target != u_caster && !m_caster->isPet())
             {
-
                 /***********************************************************
                 * Inface checks, these are checked in 2 ways
                 * 1e way is check for damage type, as 3 is always ranged
@@ -1930,15 +1928,20 @@ uint8_t Spell::CanCast(bool /*tolerate*/)
                     case 68014:
                     case 68015:
                     case 68016:
-                    {
-                        if (getSpellInfo()->getEffect(0) == SPELL_EFFECT_DUMMY && !u_caster->isFriendlyTo(target))
-                            facing_flags = SPELL_INFRONT_STATUS_REQUIRE_INFRONT;
-                    } break;
+                        {
+                            if (getSpellInfo()->getEffect(0) == SPELL_EFFECT_DUMMY && !u_caster->isFriendlyTo(target))
+                                facing_flags = SPELL_INFRONT_STATUS_REQUIRE_INFRONT;
+                        } break;
+                }
+
+                if (facing_flags & SPELL_INFRONT_STATUS_REQUIRE_INFRONT && !u_caster->isInFront(target))
+                {
+                    return SPELL_FAILED_UNIT_NOT_INFRONT;
                 }
             }
 
             // fishing spells
-            if (getSpellInfo()->getEffectImplicitTargetA(0) == EFF_TARGET_SELF_FISHING)  //||
+            if (getSpellInfo()->getEffectImplicitTargetA(0) == EFF_TARGET_SELF_FISHING) //||
                 //GetProto()->EffectImplicitTargetA[1] == EFF_TARGET_SELF_FISHING ||
                 //GetProto()->EffectImplicitTargetA[2] == EFF_TARGET_SELF_FISHING)
             {
@@ -1951,7 +1954,7 @@ uint8_t Spell::CanCast(bool /*tolerate*/)
                     float posx = 0, posy = 0, posz = 0;
                     float dist = Util::getRandomFloat(minDist, maxDist);
 
-                    float angle = Util::getRandomFloat(0.0f, 1.0f) * static_cast<float>(M_PI * 35.0f / 180.0f) - static_cast<float>(M_PI * 17.5f / 180.0f);
+                    float angle = Util::getRandomFloat(0.0f, 1.0f) * (AscEmu::Math::PiF * 35.0f / 180.0f) - (AscEmu::Math::PiF * 17.5f / 180.0f);
                     m_caster->getClosePoint(posx, posy, posz, 0.388999998569489f, dist, angle);
 
                     float ground = m_caster->getMapHeight(LocationVector(posx, posy, posz));
@@ -1965,11 +1968,11 @@ uint8_t Spell::CanCast(bool /*tolerate*/)
                         return SPELL_FAILED_NOT_FISHABLE;
 
                     if (ground + 0.75 > liquidLevel)
-#if VERSION_STRING > Classic
-                        return SPELL_FAILED_TOO_SHALLOW;
-#else
-                        return SPELL_FAILED_NOT_FISHABLE;
-#endif
+                    {
+                        return WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC)
+                                   ? SPELL_FAILED_TOO_SHALLOW
+                                   : SPELL_FAILED_NOT_FISHABLE;
+                    }
 
                     // if we are already fishing, don't cast it again
                     if (p_caster->getSummonedObject())
@@ -2410,57 +2413,6 @@ int32_t Spell::DoCalculateEffect(uint32_t i, Unit* target, int32_t value)
             }
         } break;
 
-        // SPELL_HASH_SEAL_OF_RIGHTEOUSNESS:
-        case 20154:
-        case 21084:
-        case 25742:
-        {
-            if (p_caster != nullptr)
-            {
-                Item* mit = p_caster->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
-                if (mit != nullptr)
-                    value = (p_caster->getCalculatedAttackPower() * 22 + p_caster->getModDamageDonePositive(SCHOOL_HOLY) * 44) * mit->getItemProperties()->Delay / 1000000;
-            }
-        } break;
-
-        // SPELL_HASH_BLOOD_CORRUPTION:
-        case 53742:
-        // SPELL_HASH_HOLY_VENGEANCE:
-        case 31803:
-        {
-            if (p_caster != nullptr)
-                value = (p_caster->getCalculatedAttackPower() * 25 + p_caster->getModDamageDonePositive(SCHOOL_HOLY) * 13) / 1000;
-        } break;
-
-        // SPELL_HASH_JUDGEMENT:
-        case 10321:
-        case 23590:
-        case 23591:
-        case 35170:
-        case 41467:
-        case 43838:
-        case 54158:
-        {
-            if (p_caster != nullptr)
-                value += (p_caster->getCalculatedAttackPower() * 16 + p_caster->getModDamageDonePositive(SCHOOL_HOLY) * 25) / 100;
-        } break;
-
-        // SPELL_HASH_JUDGEMENT_OF_RIGHTEOUSNESS:
-        case 20187:
-        {
-            if (p_caster != nullptr)
-                value += (p_caster->getCalculatedAttackPower() * 2 + p_caster->getModDamageDonePositive(SCHOOL_HOLY) * 32) / 100;
-        } break;
-
-        // SPELL_HASH_JUDGEMENT_OF_VENGEANCE:
-        case 31804:
-        // SPELL_HASH_JUDGEMENT_OF_CORRUPTION:
-        case 53733:
-        {
-            if (p_caster != nullptr)
-                value += (p_caster->getCalculatedAttackPower() * 14 + p_caster->getModDamageDonePositive(SCHOOL_HOLY) * 22) / 100;
-        } break;
-
         // SPELL_HASH_ENVENOM:
         case 32645:
         case 32684:
@@ -2696,23 +2648,10 @@ void Spell::HandleTeleport(LocationVector pos, uint32_t mapid, Unit* Target)
             return;
         }
 
-        WorldPacket data(SMSG_MONSTER_MOVE, 50);
+        SmsgMonsterMove managedPacket(Target->GetNewGUID(), Target->GetPositionX(), Target->GetPositionY(), Target->GetPositionZ(),
+            Util::getMSTime(), uint32_t(256), uint32_t(1), float(pos.x), float(pos.y), float(pos.z));
+        PacketBroadcast::sendToSet(*Target, managedPacket, true);
 
-        data << Target->GetNewGUID();
-        data << uint8_t(0);
-        data << Target->GetPositionX();
-        data << Target->GetPositionY();
-        data << Target->GetPositionZ();
-        data << Util::getMSTime();
-        data << uint8_t(0x00);
-        data << uint32_t(256);
-        data << uint32_t(1);
-        data << uint32_t(1);
-        data << float(pos.x);
-        data << float(pos.y);
-        data << float(pos.z);
-
-        Target->sendMessageToSet(&data, true);
         Target->SetPosition(pos.x, pos.y, pos.z, pos.o);
     }
 }
@@ -2903,16 +2842,6 @@ uint32_t Spell::getState() const
     return m_spellState;
 }
 
-bool Spell::DuelSpellNoMoreValid() const
-{
-    if (duelSpell && (
-        (p_caster != nullptr && p_caster->getDuelState() != DUEL_STATE_STARTED) ||
-        (u_caster != nullptr && u_caster->isPet() && static_cast<Pet*>(u_caster)->getPlayerOwner() && static_cast<Pet*>(u_caster)->getPlayerOwner()->getDuelState() != DUEL_STATE_STARTED)))
-        return true;
-    else
-        return false;
-}
-
 bool Spell::GetSpellFailed() const
 {
     return m_Spell_Failed;
@@ -2928,13 +2857,8 @@ void Spell::SpellEffectJumpTarget(uint8_t effectIndex)
     if (u_caster == nullptr)
         return;
 
-#ifdef FT_VEHICLES
     if (u_caster->getVehicleKit() || u_caster->isTrainingDummy())
         return;
-#else
-    if (u_caster->isTrainingDummy())
-        return;
-#endif
 
     float x = 0;
     float y = 0;
@@ -2943,7 +2867,7 @@ void Spell::SpellEffectJumpTarget(uint8_t effectIndex)
 
     if (m_targets.getTargetMask() & TARGET_FLAG_UNIT)
     {
-        Object* uobj = m_caster->getWorldMap()->getObject(m_targets.getUnitTargetGuid());
+        Object* uobj = m_caster->getWorldMapObject(m_targets.getUnitTargetGuid());
 
         if (uobj == nullptr || !uobj->isCreatureOrPlayer())
         {
@@ -2963,7 +2887,7 @@ void Spell::SpellEffectJumpTarget(uint8_t effectIndex)
         float alpha = atanf(dy / dx);
         if (dx < 0)
         {
-            alpha += M_PI_FLOAT;
+            alpha += AscEmu::Math::PiF;
         }
 
         x = rad * cosf(alpha) + m_unitTarget->GetPositionX();
@@ -3036,13 +2960,13 @@ void Spell::SpellEffectJumpBehindTarget(uint8_t effectIndex)
 
     if (m_targets.getTargetMask() & TARGET_FLAG_UNIT)
     {
-        Object* uobj = m_caster->getWorldMap()->getObject(m_targets.getUnitTargetGuid());
+        Object* uobj = m_caster->getWorldMapObject(m_targets.getUnitTargetGuid());
 
         if (uobj == nullptr || !uobj->isCreatureOrPlayer())
             return;
         Unit* un = static_cast<Unit*>(uobj);
         float rad = un->getBoundingRadius() + u_caster->getBoundingRadius();
-        float angle = float(un->GetOrientation() + M_PI); //behind
+        float angle = un->GetOrientation() + AscEmu::Math::PiF; //behind
         float x = un->GetPositionX() + cosf(angle) * rad;
         float y = un->GetPositionY() + sinf(angle) * rad;
         float z = un->GetPositionZ();

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -7,21 +7,27 @@ This file is released under the MIT license. See README-MIT for more information
 
 #include "ObjectDefines.hpp"
 #include "Server/UpdateMask.h"
-#include "CommonTypes.hpp"
+#include "Version/ObjectLayout.hpp"
+#include "Platform/SymbolVisibility.hpp"
 #include "Server/EventableObject.h"
-#include "CommonDefines.hpp"
 #include "Units/Creatures/CreatureDefines.hpp"
 #include "MovementInfo.hpp"
 #include "Macros/MapsMacros.hpp"
 #include "Spell/Definitions/ProcFlags.hpp"
 #include "Units/UnitDefines.hpp"
+#include "Map/Visibility/VisibilityTypes.hpp"
+#include "Map/Management/TerrainMgr.hpp"
 
+#include <cstring>
 #include <set>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <atomic>
 
 #include "DamageInfo.hpp"
+#include "GameObjectDefines.hpp"
+#include "Data/Flags.hpp"
 
 namespace WDB::Structures
 {
@@ -30,7 +36,6 @@ namespace WDB::Structures
     struct FactionTemplateEntry;
 }
 
-struct WoWObject;
 class SpellInfo;
 struct FactionDBC;
 struct AuraEffectModifier;
@@ -73,66 +78,141 @@ enum CurrentSpellType : uint8_t
 class SERVER_DECL Object : public EventableObject
 {
 public:
-    Object();
-    virtual ~Object();
+    Object() = default;
+    ~Object() override;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Essential functions (mostly inherited by other classes)
 
     // updated by EventableObject
-    void Update(unsigned long /*time_passed*/) {}
+    virtual void Update(unsigned long /*time_passed*/) {}
 
-    // adds/queues object to world and links WorldMap to it if possible
-    virtual void AddToWorld();
+    virtual void onPreAttachToWorld() {}
+    virtual void onAttachToWorld();
 
-    // adds/queues objext to world and links WorldMap to it
-    virtual void AddToWorld(WorldMap* pMapMgr);
-
-    // Unlike addtoworld it pushes it directly ignoring add pool this can only be called from the thread of WorldMap!
-    void PushToWorld(WorldMap*);
-
-    // removes object from world and queue
-    virtual void RemoveFromWorld(bool free_guid);
+    virtual void onPreDetachFromWorld() {}
+    virtual void onDetachFromWorld() {}
 
     // True if object exists in world, else false
-    bool IsInWorld() const { return m_WorldMap != NULL; }
+    bool IsInWorld() const { return m_WorldMap != nullptr; }
 
-    // is called BEFORE pushing the Object in the game world
-    virtual void OnPrePushToWorld() {}
+    void registerToWorld(WorldMap& map);
+    void unregisterFromWorld();
 
-    // is called AFTER pushing the Object in the game world
-    virtual void OnPushToWorld() {}
+    void PushToWorld(WorldMap* map);
+    void AddToWorld(WorldMap* map);
+    void RemoveFromWorld(bool freeGuid = false);
 
-    // is called BEFORE removing the Object from the game world
-    virtual void OnPreRemoveFromWorld() {}
+    // destroys teh current Object
+    virtual void destroy();
 
-    // is called AFTER removing the Object from the game world
-    virtual void OnRemoveFromWorld() {}
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Object values
 
 protected:
+    // the object values, one uint32 per update field; the layout tables map field ids to offsets
     union
     {
         uint8_t* wow_data_ptr;
-        WoWObject* wow_data;
         uint32_t* m_uint32Values = nullptr;
     };
 
-    const WoWObject* objectData() const { return wow_data; }
+public:
+    //////////////////////////////////////////////////////////////////////////////////////////
+    // Layout based field access. The field id enum selects the layout table of the server
+    // expansion, so the same code reads and writes the object values of every client version.
+    // A field that does not exist in the active version reads as zero and ignores writes.
+
+    /// value index of a field (or array element) inside the object values, kNoField when absent
+    template <typename FieldId>
+    [[nodiscard]] uint32_t fieldIndex(FieldId id, uint32_t arrayIndex = 0) const noexcept
+    {
+        return Version::layoutFor<FieldId>().index(id, arrayIndex);
+    }
+
+    template <typename FieldId>
+    [[nodiscard]] bool hasField(FieldId id) const noexcept
+    {
+        return Version::layoutFor<FieldId>().has(id);
+    }
+
+    /// reads a field, an array element (arrayIndex) or a part of it (byteOffset inside the element)
+    template <typename T, typename FieldId>
+    [[nodiscard]] T getField(FieldId id, uint32_t arrayIndex = 0, uint32_t byteOffset = 0) const noexcept
+    {
+        const Version::FieldDesc& desc = Version::layoutFor<FieldId>().get(id);
+        if (desc.offset == Version::kNoField)
+            return T{};
+
+        const uint32_t position = desc.offset + arrayIndex * desc.stride + byteOffset;
+        const uint32_t bytes = fieldBytes<T>(desc, byteOffset);
+        if (bytes == 0 || position + bytes > static_cast<uint32_t>(m_valuesCount) * sizeof(uint32_t))
+            return T{};
+
+        T value{};
+        std::memcpy(&value, wow_data_ptr + position, bytes);
+        return value;
+    }
+
+    /// writes a field, marks the touched values in the update mask, returns true when the value changed
+    template <typename T, typename FieldId>
+    bool setField(FieldId id, T value, uint32_t arrayIndex = 0, uint32_t byteOffset = 0, bool skipObjectUpdate = false)
+    {
+        const Version::FieldDesc& desc = Version::layoutFor<FieldId>().get(id);
+        if (desc.offset == Version::kNoField)
+            return false;
+
+        const uint32_t position = desc.offset + arrayIndex * desc.stride + byteOffset;
+        const uint32_t bytes = fieldBytes<T>(desc, byteOffset);
+        if (bytes == 0 || position + bytes > static_cast<uint32_t>(m_valuesCount) * sizeof(uint32_t))
+            return false;
+
+        T current{};
+        std::memcpy(&current, wow_data_ptr + position, bytes);
+        if (current == value)
+            return false;
+
+        std::memcpy(wow_data_ptr + position, &value, bytes);
+
+        for (uint32_t index = position / sizeof(uint32_t); index <= (position + bytes - 1) / sizeof(uint32_t); ++index)
+            m_updateMask.SetBit(index);
+
+        if (!skipObjectUpdate)
+            updateObject();
+
+        return true;
+    }
+
+    /// marks a field as changed although its server-side value stays (a value the update builds from elsewhere, e.g. the
+    /// item count of a quest objective), so the next update sends it
+    template <typename FieldId>
+    void markFieldChanged(FieldId id, uint32_t arrayIndex = 0)
+    {
+        const Version::FieldDesc& desc = Version::layoutFor<FieldId>().get(id);
+        if (desc.offset == Version::kNoField || desc.size == 0)
+            return;
+
+        const uint32_t position = desc.offset + arrayIndex * desc.stride;
+        if (position + desc.size > static_cast<uint32_t>(m_valuesCount) * sizeof(uint32_t))
+            return;
+
+        for (uint32_t index = position / sizeof(uint32_t); index <= (position + desc.size - 1) / sizeof(uint32_t); ++index)
+            m_updateMask.SetBit(index);
+
+        updateObject();
+    }
+
+private:
+    /// bytes a typed access covers: the type size, capped by what is left of the field behind byteOffset
+    template <typename T>
+    static constexpr uint32_t fieldBytes(const Version::FieldDesc& desc, uint32_t byteOffset) noexcept
+    {
+        const uint32_t remaining = desc.size > byteOffset ? desc.size - byteOffset : 0;
+        return remaining < sizeof(T) ? remaining : static_cast<uint32_t>(sizeof(T));
+    }
 
 public:
-    bool write(const uint8_t& member, uint8_t val, bool skipObjectUpdate = false);
-    bool write(const uint16_t& member, uint16_t val, bool skipObjectUpdate = false);
-    bool write(const float& member, float val, bool skipObjectUpdate = false);
-    bool write(const int32_t& member, int32_t val, bool skipObjectUpdate = false);
-    bool write(const uint32_t& member, uint32_t val, bool skipObjectUpdate = false);
-    bool write(const uint64_t& member, uint64_t val, bool skipObjectUpdate = false);
-    bool write(const uint64_t& member, uint32_t low, uint32_t high, bool skipObjectUpdate = false);
-    bool writeLow(const uint64_t& member, uint32_t val, bool skipObjectUpdate = false);
-    bool writeHigh(const uint64_t& member, uint32_t val, bool skipObjectUpdate = false);
-
     //////////////////////////////////////////////////////////////////////////////////////////
     // WoWData
     uint64_t getGuid() const;
@@ -145,21 +225,13 @@ public:
     uint32_t getGuidHigh() const;
     void setGuidHigh(uint32_t high);
 
-    //\todo choose one function!
-#if VERSION_STRING < Cata
-    uint32_t getOType() const;
-    void setOType(uint32_t type);
+    [[nodiscard]] constexpr uint16_t getOType() const noexcept { return m_objectType; }
     void setObjectType(uint8_t objectTypeId);
-#else
-    uint16_t getOType() const;
-    void setOType(uint16_t type);
-    void setObjectType(uint8_t objectTypeId);
-#endif
 
     void setEntry(uint32_t entry);
     uint32_t getEntry() const;
 
-#if VERSION_STRING >= Mop
+    // dynamic flags of the object data field (since Mop), units and game objects layer their own fields on top
     uint16_t getDynamicFlags() const;
     int16_t getDynamicPathProgress() const;
     void setDynamicFlags(uint16_t dynamicFlags);
@@ -167,7 +239,8 @@ public:
     void removeDynamicFlags(uint16_t dynamicFlags);
     bool hasDynamicFlags(uint16_t dynamicFlags) const;
     void setDynamicPathProgress(int16_t pathProgress);
-#endif
+
+    [[nodiscard]] uint32_t getViewerDynamicFlags(Player* target);
 
     float getScale() const;
     void setScale(float scaleX);
@@ -179,6 +252,15 @@ public:
     //! This includes any nested objects we have, inventory for example.
     virtual uint32_t buildCreateUpdateBlockForPlayer(ByteBuffer* data, Player* target);
 
+    // Called immediately before a create update block is built for a viewer.
+    // Use this to make sure zero-valued-but-required create fields are present.
+    virtual void prepareInitialCreateForPlayer(Player* target);
+
+    // Called immediately after the create update block was queued.
+    // Use this only for packets that the client expects after object creation
+    // (for example initial aura packets).
+    virtual void queueInitialVisiblePacketsForPlayer(Player* target);
+
     // Forces update for WoWData field
     void forceBuildUpdateValueForField(uint32_t field, Player* target);
     // Forces update for multiple WoWData fields
@@ -187,24 +269,33 @@ public:
     //////////////////////////////////////////////////////////////////////////////////////////
     // Object Type Id
 protected:
-    uint8_t m_objectTypeId = TYPEID_UNIT;
+    uint8_t m_objectTypeId = TYPEID_OBJECT;
 
 public:
-    uint8_t getObjectTypeId() const;
+    [[nodiscard]] constexpr uint8_t getObjectTypeId() const noexcept { return m_objectTypeId; }
+    [[nodiscard]] constexpr bool hasObjectType(uint16_t typeMask) const noexcept { return (m_objectType & typeMask) != 0; }
 
-    bool isCreatureOrPlayer() const;
-    bool isPlayer() const;
-    bool isCreature() const;
-    bool isItem() const;
-    bool isGameObject() const;
-    bool isCorpse() const;
-    bool isContainer() const;
+    // Hierarchy checks (via bitmask)
+    [[nodiscard]] constexpr bool isCreatureOrPlayer() const noexcept { return hasObjectType(TYPE_UNIT); }
+    [[nodiscard]] constexpr bool isItemOrContainer() const noexcept { return hasObjectType(TYPE_ITEM); }
 
-    virtual bool isPet() const { return false; }
-    virtual bool isTotem() const { return false; }
-    virtual bool isSummon() const { return false; }
-    virtual bool isVehicle() const { return false; }
-    virtual bool isTransporter() const { return false; }
+    // Exact type checks (via TYPEID)
+    [[nodiscard]] constexpr bool isPlayer() const noexcept { return m_objectTypeId == TYPEID_PLAYER; }
+    [[nodiscard]] constexpr bool isCreature() const noexcept { return m_objectTypeId == TYPEID_UNIT; }
+    [[nodiscard]] constexpr bool isItem() const noexcept { return m_objectTypeId == TYPEID_ITEM; }
+    [[nodiscard]] constexpr bool isContainer() const noexcept { return m_objectTypeId == TYPEID_CONTAINER; }
+    [[nodiscard]] constexpr bool isGameObject() const noexcept { return m_objectTypeId == TYPEID_GAMEOBJECT; }
+    [[nodiscard]] constexpr bool isDynamicObject() const noexcept { return m_objectTypeId == TYPEID_DYNAMICOBJECT; }
+    [[nodiscard]] constexpr bool isCorpse() const noexcept { return m_objectTypeId == TYPEID_CORPSE; }
+    [[nodiscard]] constexpr bool isAreaTrigger() const noexcept { return m_objectTypeId == TYPEID_AREATRIGGER; }
+    [[nodiscard]] constexpr bool isSceneObject() const noexcept { return m_objectTypeId == TYPEID_SCENEOBJECT; }
+    [[nodiscard]] constexpr bool isConversation() const noexcept { return m_objectTypeId == TYPEID_CONVERSATION; }
+
+    [[nodiscard]] virtual bool isPet() const { return false; }
+    [[nodiscard]] virtual bool isTotem() const { return false; }
+    [[nodiscard]] virtual bool isSummon() const { return false; }
+    [[nodiscard]] virtual bool isVehicle() const { return false; }
+    [[nodiscard]] virtual bool isTransporter() const { return false; }
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Position functions
@@ -238,9 +329,9 @@ public:
 
     // Deals magic damage to target with proper logging, used with periodic damage effects and direct damage effects
     // Returns damage info structure
-    DamageInfo doSpellDamage(Unit* victim, uint32_t spellId, float_t damage, uint8_t effIndex, bool isTriggered = false, bool isPeriodic = false, bool isLeech = false, bool forceCrit = false, Spell* spell = nullptr, Aura* aur = nullptr, AuraEffectModifier* aurEff = nullptr);
+    DamageInfo doSpellDamage(Unit* victim, uint32_t spellId, float_t damage, uint8_t effIndex, bool isTriggered = false, bool isPeriodic = false, bool isLeech = false, std::optional<float> critChance = std::nullopt, Spell* spell = nullptr, Aura* aur = nullptr, AuraEffectModifier* aurEff = nullptr);
     // Heals target with proper logging, used with periodic heal effects and direct healing
-    DamageInfo doSpellHealing(Unit* victim, uint32_t spellId, float_t heal, bool isTriggered = false, bool isPeriodic = false, bool isLeech = false, bool forceCrit = false, Spell* spell = nullptr, Aura* aur = nullptr, AuraEffectModifier* aurEff = nullptr);
+    DamageInfo doSpellHealing(Unit* victim, uint32_t spellId, float_t heal, bool isTriggered = false, bool isPeriodic = false, bool isLeech = false, std::optional<float> critChance = std::nullopt, Spell* spell = nullptr, Aura* aur = nullptr, AuraEffectModifier* aurEff = nullptr);
 
     void _UpdateSpells(uint32_t time);
 
@@ -252,24 +343,16 @@ public:
     void removeSpellModifierFromCurrentSpells(AuraEffectModifier const* aur);
 
     //////////////////////////////////////////////////////////////////////////////////////////
-    // InRange sets
-private:
-    std::vector<Object*> mInRangeObjectsSet;
-    std::vector<Object*> mInRangePlayersSet;
-    std::vector<Object*> mInRangeOppositeFactionSet;
-    std::vector<Object*> mInRangeSameFactionSet;
-
-    mutable std::mutex m_inRangeSetMutex;
-    mutable std::mutex m_inRangeFactionSetMutex;
-    mutable std::shared_mutex m_inRangePlayerSetMutex;
-
+    // Legacy in-range query API
+    //
+    // The old per-object in-range vectors were removed. These methods now return
+    // snapshots from the map SpatialIndex so the SpatialIndex/VisibilitySystem stays
+    // the single source of truth.
 public:
-    // general
-    virtual void clearInRangeSets();
-    virtual void addToInRangeObjects(Object* pObj);
-    virtual void onRemoveInRangeObject(Object* /*pObj*/) {}
-
-    void removeSelfFromInrangeSets();
+    // Called by the new visibility/spatial bridge when another object leaves this object's
+    // effective visibility/range. This keeps the old side effects (summon cleanup, escort
+    // cleanup, charm cleanup, dynamic aura target cleanup) without keeping old in-range sets.
+    virtual void onRemoveInRangeObject(Object* pObj);
 
     // Objects
     std::vector<Object*> getInRangeObjectsSet() const;
@@ -278,7 +361,6 @@ public:
     size_t getInRangeObjectsCount() const;
 
     bool isObjectInInRangeObjectsSet(Object* pObj) const;
-    void removeObjectFromInRangeObjectsSet(Object* pObj);
 
     // Players
     std::vector<Object*> getInRangePlayersSet() const;
@@ -286,21 +368,11 @@ public:
 
     // Opposite Faction
     std::vector<Object*> getInRangeOppositeFactionSet() const;
-
     bool isObjectInInRangeOppositeFactionSet(Object* pObj) const;
-    void updateInRangeOppositeFactionSet();
 
-    void addInRangeOppositeFaction(Object* obj);
-    void removeObjectFromInRangeOppositeFactionSet(Object* obj);
-
-    // same faction
+    // Same Faction
     std::vector<Object*> getInRangeSameFactionSet() const;
-
     bool isObjectInInRangeSameFactionSet(Object* pObj) const;
-    void updateInRangeSameFactionSet();
-
-    void addInRangeSameFaction(Object* obj);
-    void removeObjectFromInRangeSameFactionSet(Object* obj);
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Object faction
@@ -322,7 +394,7 @@ public:
     bool isNeutralTo(Object const* target) const;
     bool isNeutralToAll() const;
 
-    bool isValidAttackableTarget(Object const* target, SpellInfo const* bySpell = nullptr) const;
+    bool isValidAttackableTarget(Object const* target, SpellInfo const* bySpell = nullptr, bool requireVisibility = true) const;
     bool isValidAssistableTarget(Object const* target, SpellInfo const* bySpell = nullptr) const;
 
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -355,7 +427,7 @@ public:
 
         // Guid always comes first
 
-        const WoWGuid & GetNewGUID() const { return m_wowGuid; }
+        const WoWGuid& GetNewGUID() const { return m_wowGuid; }
 
     uint32_t GetTypeFromGUID() const { return (getGuidHigh() & HIGHGUID_TYPE_MASK); }
     uint32_t GetUIdFromGUID() const { return (getGuidLow() & LOWGUID_ENTRY_MASK); }
@@ -372,29 +444,29 @@ public:
         void updatePositionData();
 
         bool SetPosition(float newX, float newY, float newZ, float newOrientation, bool allowPorting = false);
-        bool SetPosition(const LocationVector & v, bool allowPorting = false);
+        bool SetPosition(const LocationVector& v, bool allowPorting = false);
 
-        const float & GetPositionX() const { return m_position.x; }
-        const float & GetPositionY() const { return m_position.y; }
-        const float & GetPositionZ() const { return m_position.z; }
-        const float & GetOrientation() const { return m_position.o; }
+        const float& GetPositionX() const { return m_position.x; }
+        const float& GetPositionY() const { return m_position.y; }
+        const float& GetPositionZ() const { return m_position.z; }
+        const float& GetOrientation() const { return m_position.o; }
         void SetOrientation(float o) { m_position.o = o; }
 
         void SetSpawnLocation(float newX, float newY, float newZ, float newOrientation) { m_spawnLocation.changeCoords(newX, newY, newZ, newOrientation); }
-        void SetSpawnLocation(LocationVector loc) { m_spawnLocation.ChangeCoords(loc); }
-        const float & GetSpawnX() const { return m_spawnLocation.x; }
-        const float & GetSpawnY() const { return m_spawnLocation.y; }
-        const float & GetSpawnZ() const { return m_spawnLocation.z; }
-        const float & GetSpawnO() const { return m_spawnLocation.o; }
+        void SetSpawnLocation(LocationVector loc) { m_spawnLocation.changeCoords(loc); }
+        const float& GetSpawnX() const { return m_spawnLocation.x; }
+        const float& GetSpawnY() const { return m_spawnLocation.y; }
+        const float& GetSpawnZ() const { return m_spawnLocation.z; }
+        const float& GetSpawnO() const { return m_spawnLocation.o; }
         LocationVector GetSpawnPosition() const { return m_spawnLocation; }
 
         ::WDB::Structures::AreaTableEntry const* GetArea() const;
 
-        void getPosition(float &x, float &y) const { x = GetPositionX(); y = GetPositionY(); }
-        void getPosition(float &x, float &y, float &z) const { getPosition(x, y); z = GetPositionZ(); }
-        void getPosition(float &x, float &y, float &z, float &o) const { getPosition(x, y, z); o = GetOrientation(); }
+        void getPosition(float& x, float& y) const { x = GetPositionX(); y = GetPositionY(); }
+        void getPosition(float& x, float& y, float& z) const { getPosition(x, y); z = GetPositionZ(); }
+        void getPosition(float& x, float& y, float& z, float& o) const { getPosition(x, y, z); o = GetOrientation(); }
         LocationVector GetPosition() const { return LocationVector(m_position); }
-        LocationVector & GetPositionNC() { return m_position; }
+        LocationVector& GetPositionNC() { return m_position; }
         LocationVector* GetPositionV() { return &m_position; }
 
         // TransporterInfo
@@ -406,11 +478,11 @@ public:
         float GetTransOffsetZ() const { return obj_movement_info.transport_position.z; }
         float GetTransOffsetO() const { return obj_movement_info.transport_position.o; }
         uint32_t GetTransTime() const { return obj_movement_info.transport_time; }
-#ifdef FT_VEHICLES
+
         // TODO check if this is in BC
         uint8_t GetTransSeat() const { return obj_movement_info.transport_seat; }
-#endif
 
+        //\todo: Move implementation to Object.cpp using static_cast instead of reinterpret_cast / C-style cast (and rename to toPlayer)
         Player* ToPlayer() { if (isPlayer()) return reinterpret_cast<Player*>(this); else return nullptr; }
         Player const* ToPlayer() const { if (isPlayer()) return (Player*)this; else return nullptr; }
         Creature* ToCreature() { if (isCreature()) return reinterpret_cast<Creature*>(this); else return nullptr; }
@@ -428,6 +500,7 @@ public:
             float dy = y - GetPositionY();
             return dx * dx + dy * dy;
         }
+
         float getExactDist2dSq(LocationVector const& pos) const { return getExactDist2dSq(pos.x, pos.y); }
         float getExactDist2dSq(LocationVector const* pos) const { return getExactDist2dSq(*pos); }
 
@@ -440,6 +513,7 @@ public:
             float dz = z - GetPositionZ();
             return getExactDist2dSq(x, y) + dz * dz;
         }
+
         float getExactDistSq(LocationVector const& pos) const { return getExactDistSq(pos.x, pos.y, pos.z); }
         float getExactDistSq(LocationVector const* pos) const { return getExactDistSq(*pos); }
 
@@ -468,29 +542,26 @@ public:
         bool IsWithinLOS(LocationVector location);
 
         // Only for WorldMap use
-        MapCell* GetMapCell() const;
-        uint32_t GetMapCellX() { return m_mapCell_x; }
-        uint32_t GetMapCellY() { return m_mapCell_y; }
-        // Only for WorldMap use
-        void SetMapCell(MapCell* cell);
-        // Only for WorldMap use
         WorldMap* getWorldMap() const { return m_WorldMap; }
+        void setWorldMap(WorldMap* map) { m_WorldMap = map; }
+        WorldMap* getLifecycleMap() const { return m_lifecycleMap; }
+        void setLifecycleMap(WorldMap* map) { m_lifecycleMap = map; }
 
-        Object* getWorldMapObject(const uint64_t & guid) const;
-        Pet* getWorldMapPet(const uint64_t & guid) const;
-        Unit* getWorldMapUnit(const uint64_t & guid) const;
-        Player* getWorldMapPlayer(const uint64_t & guid) const;
-        Creature* getWorldMapCreature(const uint64_t & guid) const;
-        GameObject* getWorldMapGameObject(const uint64_t & guid) const;
-        DynamicObject* getWorldMapDynamicObject(const uint64_t & guid) const;
+        Object* getWorldMapObject(const uint64_t& guid) const;
+        Pet* getWorldMapPet(const uint64_t& guid) const;
+        Unit* getWorldMapUnit(const uint64_t& guid) const;
+        Player* getWorldMapPlayer(const uint64_t& guid) const;
+        Creature* getWorldMapCreature(const uint64_t& guid) const;
+        GameObject* getWorldMapGameObject(const uint64_t& guid) const;
+        DynamicObject* getWorldMapDynamicObject(const uint64_t& guid) const;
 
-        void SetMapId(uint32_t newMap) { m_mapId = newMap; }
+        void SetMapId(uint32_t newMap) { m_mapId = newMap; obj_movement_info.mapId = newMap; }
         void setZoneId(uint32_t newZone);
         void setAreaId(uint32_t area) { m_areaId = area; }
 
         uint32_t GetMapId() const { return m_mapId; }
-        const uint32_t & getZoneId() const { return m_zoneId; }
-        const uint32_t & getAreaId() const { return m_areaId; }
+        const uint32_t& getZoneId() const { return m_zoneId; }
+        const uint32_t& getAreaId() const { return m_areaId; }
 
         bool isOutdoors() const { return m_outdoors; }
         ZLiquidStatus getLiquidStatus() const { return m_liquidStatus; }
@@ -515,12 +586,12 @@ public:
             return false;
         }
 
-        // Use this to check if a object is in range of another
+        // Use this to check if an object is in range of another
         bool isInRange(Object* target, float range);
 
-        // Use this to Check if a object is in front of another object.
+        // Use this to Check if an object is in front of another object.
         bool isInFront(Object const* target) const;
-        // Use this to Check if a object is in back of another object.
+        // Use this to Check if an object is in back of another object.
         bool isInBack(Object* target);
         // Check to see if an object is in front of a target in a specified arc (in degrees)
         bool isInArc(Object* target, float degrees);
@@ -537,15 +608,15 @@ public:
         {
             float dx = x - GetPositionX();
             float dy = y - GetPositionY();
-            return normalizeOrientation(std::atan2(dy, dx));
-            
+            return LocationVector::normalizeOrientation(std::atan2(dy, dx));
         }
+
         float getAbsoluteAngle(LocationVector const& pos) { return getAbsoluteAngle(pos.x, pos.y); }
         float getAbsoluteAngle(Object const* obj) { return getAbsoluteAngle(obj->GetPosition()); }
         float getAbsoluteAngle(LocationVector const* pos) const { return getAbsoluteAngle(pos->x, pos->y); }
-        float toAbsoluteAngle(float relAngle) const { return normalizeOrientation(relAngle + GetOrientation()); }
+        float toAbsoluteAngle(float relAngle) const { return LocationVector::normalizeOrientation(relAngle + GetOrientation()); }
 
-        float toRelativeAngle(float absAngle) const { return normalizeOrientation(absAngle - GetOrientation()); }
+        float toRelativeAngle(float absAngle) const { return LocationVector::normalizeOrientation(absAngle - GetOrientation()); }
         float getRelativeAngle(Object const* obj) { return getRelativeAngle(obj->GetPosition()); }
         float getRelativeAngle(float x, float y) const { return toRelativeAngle(getAbsoluteAngle(x, y)); }
         float getRelativeAngle(LocationVector const& pos) const { return toRelativeAngle(getAbsoluteAngle(pos.x, pos.y)); }
@@ -563,35 +634,35 @@ public:
         void getHitSpherePointFor(LocationVector const& dest, float& x, float& y, float& z) const;
         LocationVector getHitSpherePointFor(LocationVector const& dest) const;
         void updateGroundPositionZ(float x, float y, float& z);
-        void updateAllowedPositionZ(float x, float y, float &z, float* groundZ = nullptr);
+        void updateAllowedPositionZ(float x, float y, float& z, float* groundZ = nullptr);
         float getMapWaterOrGroundLevel(float x, float y, float z, float* ground = nullptr);
         float getFloorZ();
         float getMapHeight(LocationVector pos, bool vmap = true, float distanceToSearch = 50.0f);
-        void movePositionToFirstCollision(LocationVector &pos, float dist, float angle);
+        void movePositionToFirstCollision(LocationVector& pos, float dist, float angle);
         LocationVector getFirstCollisionPosition(float dist, float angle);
 
         virtual float getCombatReach() const { return 0.0f; } // overridden (only) in Unit
 
-        GameObject* summonGameObject(uint32_t entryID, LocationVector pos, QuaternionData const& rot, uint32_t spawnTime = 0, GOSummonType summonType = GO_SUMMON_TIMED_OR_CORPSE_DESPAWN);
+        GameObject* summonGameObject(uint32_t entryID, LocationVector pos, QuaternionData const& rot, uint32_t durationMs = 0, GameObjectSummonType summonType = GO_SUMMON_TIMED_OR_CORPSE_DESPAWN);
         Creature* summonCreature(uint32_t entry, LocationVector position, CreatureSummonDespawnType despawnType = MANUAL_DESPAWN, uint32_t duration = 0, uint32_t spellId = 0);
 
         float getDistanceSq(Object const* obj) const
         {
             if (obj->GetMapId() != m_mapId)
-                return 40000.0f;                        // enough for out of range
+                return 40000.0f; // enough for out of range
             return m_position.distanceSquare(obj->GetPosition());
         }
 
-        float CalcDistance(LocationVector & comp)
+        float CalcDistance(LocationVector& comp)
         {
-            return comp.Distance(m_position);
+            return comp.distance(m_position);
         }
 
         float GetDistance2dSq(Object* obj)
         {
             if (obj->GetMapId() != m_mapId)
-                return 40000.0f;                        // enough for out of range
-            return m_position.Distance2DSq(obj->m_position);
+                return 40000.0f; // enough for out of range
+            return m_position.distance2DSq(obj->m_position);
         }
 
         virtual float getCollisionHeight() const { return 0.0f; }
@@ -654,10 +725,12 @@ public:
 
         MovementInfo obj_movement_info;
 
-        uint32_t m_phase = 1;         // This stores the phase, if two objects have the same bit set, then they can see each other. The default phase is 0x1.
+        uint32_t m_phase = 1; // This stores the phase, if two objects have the same bit set, then they can see each other. The default phase is 0x1.
 
         uint32_t GetPhase() const { return m_phase; }
         virtual void Phase(uint8_t command = PHASE_SET, uint32_t newphase = 1);
+        // Phase visibility check - consults the map script (InstanceScript::arePhasesLinked) when one exists
+        bool isInSamePhase(Object const* other) const;
 
         // SpellLog packets just to keep the code cleaner and better to read
         void SendSpellLog(Object* Caster, Object* Target, uint32_t Ability, uint8_t SpellLogType);
@@ -673,20 +746,10 @@ public:
         bool Active = false;
 
     public:
-        bool IsActive() { return Active; }
-        virtual bool CanActivate();
-        virtual void Activate(WorldMap* mgr);
-        virtual void deactivate(WorldMap* mgr);
-        // Player is in pvp queue.
-        bool m_inQueue = false;
-        void SetMapMgr(WorldMap* mgr) { m_WorldMap = mgr; }
+        bool isActive() { return Active; }
+        virtual void activate();
+        virtual void deactivate();
 
-        void Delete()
-        {
-            if (IsInWorld())
-                RemoveFromWorld(true);
-            delete this;
-        }
         // Play's a sound to players in range.
         void PlaySoundToSet(uint32_t sound_entry);
         // Is the player in a battleground?
@@ -704,26 +767,28 @@ public:
         virtual void setCreateBits(UpdateMask* updateMask, Player* target) const;
 
         // Create updates that player will see
-#if VERSION_STRING < WotLK
-        void buildMovementUpdate(ByteBuffer* data, uint8_t updateFlags, Player* target);
-#else
         void buildMovementUpdate(ByteBuffer* data, uint16_t updateFlags, Player* target);
-#endif
-
+        void buildMovementUpdateClassic(ByteBuffer* data, uint16_t updateFlags, Player* target);
+        void buildMovementUpdateTBC(ByteBuffer* data, uint16_t updateFlags, Player* target);
+        void buildMovementUpdateWotLK(ByteBuffer* data, uint16_t updateFlags, Player* target);
+        void buildMovementUpdateCata(ByteBuffer* data, uint16_t updateFlags, Player* target);
+        void buildMovementUpdateMop(ByteBuffer* data, uint16_t updateFlags, Player* target);
+        void buildMovementUpdateModern(ByteBuffer* data, uint16_t updateFlags, Player* target);
         void buildValuesUpdate(uint8_t updateType, ByteBuffer* data, UpdateMask* updateMask, Player* target);
+        void writeFieldUpdate(ByteBuffer& buf, uint32_t index, uint32_t value, Player* target, uint32_t mapId);
 
         // WoWGuid class
         WoWGuid m_wowGuid;
 
         // Type mask
-        uint16_t m_objectType;
+        uint16_t m_objectType = TYPE_OBJECT;
 
         //update flag
-        uint16_t m_updateFlag;
+        uint16_t m_updateFlag = UPDATEFLAG_NONE;
 
         // indoorcheck
-        bool m_outdoors;
-        ZLiquidStatus m_liquidStatus;
+        bool m_outdoors = false;
+        ZLiquidStatus m_liquidStatus = LIQUID_MAP_NO_WATER;
 
         float m_staticFloorZ = -100000.0f;
 
@@ -734,6 +799,7 @@ public:
         uint32_t m_mapId = MAPID_NOT_IN_WORLD;
         // Map manager
         WorldMap* m_WorldMap = nullptr;
+        WorldMap* m_lifecycleMap = nullptr;
         // Current map cell row and column
         uint32_t m_mapCell_x = uint32_t(-1);
         uint32_t m_mapCell_y = uint32_t(-1);
@@ -743,7 +809,7 @@ public:
 
         LocationVector m_position = {0, 0, 0, 0};
         LocationVector m_lastMapUpdatePosition;
-        LocationVector m_spawnLocation = { 0, 0, 0, 0 };
+        LocationVector m_spawnLocation = {0, 0, 0, 0};
 
         // Number of properties
         uint16_t m_valuesCount = 0;
@@ -760,13 +826,39 @@ public:
         Transporter* m_transport = nullptr;
 
     public:
-
         bool m_loadedFromDB = false;
 
         // Andy's crap
         std::set<Spell*> m_pendingSpells;
 
-        bool GetPoint(float angle, float rad, float & outx, float & outy, float & outz, bool sloppypath = false);
-        bool GetRandomPoint(float rad, float & outx, float & outy, float & outz);
-        bool GetRandomPoint(float rad, LocationVector & out);
+        bool GetPoint(float angle, float rad, float& outx, float& outy, float& outz, bool sloppypath = false);
+        bool GetRandomPoint(float rad, float& outx, float& outy, float& outz);
+        bool GetRandomPoint(float rad, LocationVector& out);
+
+        //////////////////////////////////////////////////////////////////////////////////////////////////////
+        // WorldObjectRegistry RAII Logic
+        //////////////////////////////////////////////////////////////////////////////////////////////////////
+    public:
+        // RAII-Pin
+        struct UpdatePin
+        {
+            explicit UpdatePin(Object* o) : obj(o)
+            {
+                if (obj)
+                    obj->update_pin_.fetch_add(1, std::memory_order_acq_rel);
+            }
+
+            ~UpdatePin()
+            {
+                if (obj)
+                    obj->update_pin_.fetch_sub(1, std::memory_order_acq_rel);
+            }
+
+            Object* obj;
+        };
+
+        uint32_t updatePinCount() const { return update_pin_.load(std::memory_order_acquire); }
+
+    private:
+        std::atomic<uint32_t> update_pin_{0};
 };

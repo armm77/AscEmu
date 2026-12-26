@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -213,7 +213,7 @@ public:
 protected:
     TrialOfTheCrusaderInstanceScript* mInstance;
     uint32_t RangeCheckTimer;
-    std::vector<uint32_t> stalkerGUIDS;
+    std::vector<WoWGuid> stalkerGUIDS;
 };
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -257,7 +257,7 @@ protected:
     uint32_t darkCounter = 0;
 
     TrialOfTheCrusaderInstanceScript* mInstance;
-    std::vector<uint32_t> stalkerGUIDS;
+    std::vector<WoWGuid> stalkerGUIDS;
 };
 
 

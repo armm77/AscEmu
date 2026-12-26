@@ -1,92 +1,47 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "AEVersion.hpp"
+#include "Server/ClientProtocol.hpp"
 
-//////////////////////////////////////////////////////////////////////////////////////////
-// DBC_NUM_RACES
-//
-// \param max num races + 1
-//
-// Vanilla = 10
-// The Burning Crusade = 19
-// Wrath of the Lich King = 22
-// Cataclysm = 24
-// Mists of Pandaria = 27
-// Warlords of Draenor = ??
-// Legion = ??
-//
-//////////////////////////////////////////////////////////////////////////////////////////
+inline constexpr uint32_t DBC_NUM_RACES = 97;
 
-#if VERSION_STRING == Classic
-    #define DBC_NUM_RACES 10
-#elif VERSION_STRING == TBC
-    #define DBC_NUM_RACES 19
-#elif VERSION_STRING == WotLK
-    #define DBC_NUM_RACES 22
-#elif VERSION_STRING == Cata
-    #define DBC_NUM_RACES 24
-#elif VERSION_STRING == Mop
-    #define DBC_NUM_RACES 27
-#endif
+inline constexpr size_t MAX_TAXI_MASK_SIZE = 512;
 
-//////////////////////////////////////////////////////////////////////////////////////////
-// DBC_TAXI_MASK_SIZE
-//
-// \param max taxi mask
-//
-// Vanilla = ??
-// The Burning Crusade = ??
-// Wrath of the Lich King = 12
-// Cataclysm = 114
-// Mists of Pandaria = ??
-// Warlords of Draenor = ??
-// Legion = ??
-//
-//////////////////////////////////////////////////////////////////////////////////////////
+[[nodiscard]] constexpr size_t getTaxiMaskSize(WoW::Expansion expansion) noexcept
+{
+    // own client data has node ids above the 258 byte mask
+    if (WoW::hasOwnClientData(expansion))
+        return MAX_TAXI_MASK_SIZE;
 
-#if VERSION_STRING == Classic
-    #define DBC_TAXI_MASK_SIZE 12
-#elif VERSION_STRING == TBC
-    #define DBC_TAXI_MASK_SIZE 12
-#elif VERSION_STRING == WotLK
-    #define DBC_TAXI_MASK_SIZE 14
-#elif VERSION_STRING == Cata
-    #define DBC_TAXI_MASK_SIZE 114
-#elif VERSION_STRING == Mop
-    #define DBC_TAXI_MASK_SIZE 255
-#endif
+    switch (expansion)
+    {
+        case WoW::Expansion::_Vanilla:
+        case WoW::Expansion::_TBC:
+            return 12;
+        case WoW::Expansion::_WotLK:
+            return 14;
+        case WoW::Expansion::_Cata:
+            return 114;
+        case WoW::Expansion::_Mop:
+            return 255;
+        case WoW::Expansion::_WoD:
+            return 217;
+        default: // Legion to The War Within (incl. fallback)
+            return 258;
+    }
+}
 
-//////////////////////////////////////////////////////////////////////////////////////////
-// DBC_PLAYER_LEVEL_CAP
-//
-// \param level cap
-//
-// Vanilla = 60
-// The Burning Crusade = 70
-// Wrath of the Lich King = 80
-// Cataclysm = 85
-// Mists of Pandaria = 90
-// Warlords of Draenor = 100
-// Legion = 110
-//
-//////////////////////////////////////////////////////////////////////////////////////////
+[[nodiscard]] inline size_t getTaxiMaskSize() noexcept
+{
+    return getTaxiMaskSize(WoW::getServerExpansion());
+}
 
-#if VERSION_STRING == Classic
-    #define DBC_PLAYER_LEVEL_CAP 60
-#elif VERSION_STRING == TBC
-    #define DBC_PLAYER_LEVEL_CAP 70
-#elif VERSION_STRING == WotLK
-    #define DBC_PLAYER_LEVEL_CAP 80
-#elif VERSION_STRING == Cata
-    #define DBC_PLAYER_LEVEL_CAP 85
-#elif VERSION_STRING == Mop
-    #define DBC_PLAYER_LEVEL_CAP 90
-#endif
+// Highest level of all expansions (BfA)
+inline constexpr uint32_t MAX_LEVEL_CAP = 120;
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // DBC_STAT_LEVEL_CAP
@@ -100,94 +55,16 @@ This file is released under the MIT license. See README-MIT for more information
 // Mists of Pandaria = ??
 // Warlords of Draenor = ??
 // Legion = ??
+// Battle for Azeroth = ??
+// Shadowlands = ??
 //
 //////////////////////////////////////////////////////////////////////////////////////////
 
 #define DBC_STAT_LEVEL_CAP 100
 
-//////////////////////////////////////////////////////////////////////////////////////////
-// DBC_PLAYER_SKILL_MAX
-//
-// \param skill max
-//
-// Vanilla = 300
-// The Burning Crusade = 375
-// Wrath of the Lich King = 450
-// Cataclysm = 525
-// Mists of Pandaria = 600
-// Warlords of Draenor = 700
-// Legion = 800
-//
-//////////////////////////////////////////////////////////////////////////////////////////
-
-#if VERSION_STRING == Classic
-    #define DBC_PLAYER_SKILL_MAX 300
-#elif VERSION_STRING == TBC
-    #define DBC_PLAYER_SKILL_MAX 375
-#elif VERSION_STRING == WotLK
-    #define DBC_PLAYER_SKILL_MAX 450
-#elif VERSION_STRING == Cata
-    #define DBC_PLAYER_SKILL_MAX 525
-#elif VERSION_STRING == Mop
-    #define DBC_PLAYER_SKILL_MAX 600
-#endif
-
-//////////////////////////////////////////////////////////////////////////////////////////
-// PLAYER_ACTION_BUTTON_COUNT
-// 
-// \param Action bar / button defines 
-// 
-// Vanilla = 
-// The Burning Crusade = 
-// Wrath of the Lich King = 
-// Cataclysm = 
-// Mists of Pandaria = 
-// Warlords of Draenor = 
-// Legion = 
-//
-//////////////////////////////////////////////////////////////////////////////////////////
-
-#if VERSION_STRING == Classic
-    #define PLAYER_ACTION_BUTTON_COUNT 120
-#elif VERSION_STRING == TBC
-    #define PLAYER_ACTION_BUTTON_COUNT 132
-#elif VERSION_STRING == WotLK
-    #define PLAYER_ACTION_BUTTON_COUNT 136
-#elif VERSION_STRING == Cata
-    #define PLAYER_ACTION_BUTTON_COUNT 144
-#elif VERSION_STRING == Mop
-    #define PLAYER_ACTION_BUTTON_COUNT 132
-#endif
-
-// \param -
-#define PLAYER_ACTION_BUTTON_SIZE PLAYER_ACTION_BUTTON_COUNT * sizeof(ActionButton)
-
-//////////////////////////////////////////////////////////////////////////////////////////
-// GLYPHS_COUNT
-// 
-// \param Action bar / button defines 
-// 
-// Vanilla = 
-// The Burning Crusade = 
-// Wrath of the Lich King = 
-// Cataclysm = 
-// Mists of Pandaria = 
-// Warlords of Draenor = 
-// Legion = 
-//
-//////////////////////////////////////////////////////////////////////////////////////////
-
-#if VERSION_STRING == Classic
-    #define GLYPHS_COUNT 6
-#elif VERSION_STRING == TBC
-    #define GLYPHS_COUNT 6
-#elif VERSION_STRING == WotLK
-    #define GLYPHS_COUNT 6
-#elif VERSION_STRING == Cata
-    #define GLYPHS_COUNT 9
-#elif VERSION_STRING == Mop
-    #define GLYPHS_COUNT 6
-#endif
+// Max-Capacity for internal structures (Dragonflight to Midnight need 180)
+inline constexpr uint8_t PLAYER_ACTION_BUTTON_COUNT = 180;
+inline constexpr size_t MIN_PLAYER_ACTION_BUTTON_PACKET_SIZE = 120 * 4;
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Minimum level required arena
@@ -196,29 +73,14 @@ This file is released under the MIT license. See README-MIT for more information
 /// -
 #define PLAYER_HONORLESS_TARGET_SPELL 2479
 
-/// -
-#if VERSION_STRING > Classic
-#define PLAYER_EXPLORED_ZONES_LENGTH 128
-#else
-#define PLAYER_EXPLORED_ZONES_LENGTH 64
-#endif
-
 // #define ACHIEVEMENT_SEND_DELAY 1000 // we have this delay of sending auras to other players so client will have time to create object first
 #define LOGIN_CIENT_SEND_DELAY 1000 // we have this delay of sending auras to other players so client will have time to create object first
 
 /// -
-#ifdef FT_DUAL_SPEC
 #define MAX_SPEC_COUNT 2
-#else
-#define MAX_SPEC_COUNT 1
-#endif
 
-/// -
-#if VERSION_STRING == Classic
-#define MAX_QUEST_SLOT 20
-#else
-#define MAX_QUEST_SLOT 25
-#endif
+/// Maximum number of glyphs a player can have in a single spec (25 since TBC)
+inline constexpr uint32_t MAX_QUEST_SLOT = 25;
 
 //#define TOTAL_NORMAL_RUNE_TYPES 3
 //#define TOTAL_USED_RUNES (TOTAL_NORMAL_RUNE_TYPES * 2)

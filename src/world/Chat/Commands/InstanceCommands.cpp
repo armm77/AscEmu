@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -215,10 +215,11 @@ bool ChatCommandHandler::HandleResetInstanceCommand(const char* args, WorldSessi
     instance->reset(INSTANCE_RESET_GLOBAL);
 
     // tell player the instance was reset
-    plr->getSession()->SendPacket(SmsgInstanceReset(instance->getBaseMap()->getMapId()).serialise().get());
+    SmsgInstanceReset managedPacket(instance->getBaseMap()->getMapId());
+    plr->getSession()->sendManagedPacket(managedPacket);
 
-    //    redSystemMessage(m_session, "Resetting single non-persistent instances is not available yet.");
-    sGMLog.writefromsession(m_session, "used reset instance command on %s, instance %u,", plr->getName().c_str(), instanceId);
+    redSystemMessage(m_session, "Used reset instance command on {}, instance {} is not available.", plr->getName(), instanceId);
+    sGMLog.writefromsession(m_session, "Used reset instance command on {}, instance {}.", plr->getName(), instanceId);
     return true;
 }
 
@@ -251,7 +252,7 @@ bool ChatCommandHandler::HandleResetAllInstancesCommand(const char* args, WorldS
     player->resetInstances(INSTANCE_RESET_ALL, false);
     systemMessage(m_session, "...done");
 
-    sGMLog.writefromsession(m_session, "used reset all instances command on %s,", player->getName().c_str());
+    sGMLog.writefromsession(m_session, "Used reset all instances command on {}.", player->getName());
     return true;
 }
 
@@ -283,7 +284,7 @@ bool ChatCommandHandler::HandleShutdownInstanceCommand(const char* args, WorldSe
 
     systemMessage(m_session, "...done");
 
-    sGMLog.writefromsession(m_session, "used shutdown instance command on instance %u,", instanceId);
+    sGMLog.writefromsession(m_session, "Used shutdown instance command on instance {}.", instanceId);
     return true;
 }
 

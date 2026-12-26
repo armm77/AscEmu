@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -17,7 +17,6 @@ enum WarriorSpells
     SPELL_FLURRY_PROC_R1    = 12966,
 };
 
-#if VERSION_STRING < Mop
 class Flurry : public SpellScript
 {
 public:
@@ -31,7 +30,7 @@ public:
         // Make the proc aura proc its mother spell
         // This is only needed to consume proc charges from this aura on melee attacks
         // DBC data also have PROC_ON_DONE_MELEE_HIT flag set so this is not probably far-fetched
-        motherAuraId = aur->pSpellId;
+        motherAuraId = aur->getTriggeredBySpellId();
         spellProc = aur->getOwner()->addProcTriggerSpell(sSpellMgr.getSpellInfo(motherAuraId), aur, aur->getCasterGuid());
         if (spellProc != nullptr)
             spellProc->skipOnNextHandleProc(true);
@@ -66,15 +65,16 @@ class FlurryDummy : public SpellScript
         return SpellScriptExecuteState::EXECUTE_PREVENT;
     }
 };
-#endif
 
 void setupWarriorSpells(ScriptMgr* mgr)
 {
     // Call legacy script setup
     SetupLegacyWarriorSpells(mgr);
 
-#if VERSION_STRING < Mop
-    mgr->register_spell_script(SPELL_FLURRY_PROC_R1, new Flurry);
-    mgr->register_spell_script(SPELL_FLURRY_DUMMY_R1, new FlurryDummy);
-#endif
+    // the Flurry procs exist up to Cata
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+    {
+        mgr->register_spell_script(SPELL_FLURRY_PROC_R1, new Flurry);
+        mgr->register_spell_script(SPELL_FLURRY_DUMMY_R1, new FlurryDummy);
+    }
 }

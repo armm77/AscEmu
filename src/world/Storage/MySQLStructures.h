@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -12,8 +12,10 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Map/Maps/InstanceDefines.hpp"
 #include "Map/SpawnGroups.hpp"
 #include "Objects/ObjectDefines.hpp"
-#include "LocationVector.h"
+#include "Utilities/LocationVector.hpp"
 #include <G3D/Quat.h>
+
+#include "Objects/GameObjectDefines.hpp"
 
 // related to table areatriggers
 enum AreaTriggerType
@@ -131,14 +133,11 @@ namespace MySQLStructure
     struct CreatureSpawn
     {
         uint32_t id;
-        //min_build
-        //max_build
+        //min_expansion
+        //max_expansion
         uint32_t entry;
         uint32_t mapId;
-        float x;
-        float y;
-        float z;
-        float o;
+        LocationVector spawnPoint;
         uint8_t movetype;
         uint32_t displayid;
         uint32_t factionid;
@@ -218,10 +217,10 @@ namespace MySQLStructure
         uint32_t entry = 0;
         uint32_t map = 0;
         uint32_t phase = 0;
-        LocationVector spawnPoint = {0,0,0, 0};
-        QuaternionData rotation = { 0,0,0, 0 };
+        LocationVector spawnPoint = {0, 0, 0, 0};
+        QuaternionData rotation = {0, 0, 0, 0};
         uint32_t spawntimesecs = 0;
-        GameObject_State state = GO_STATE_OPEN;
+        GameObjectState state = GO_STATE_OPEN;
         std::string origine;
         //uint32_t event_entry
     };
@@ -237,6 +236,20 @@ namespace MySQLStructure
         float scale;
         uint32_t faction;
         uint32_t flags;
+    };
+
+    //quest_properties_currencies (Cata+, CurrencyTypes.dbc-driven quest currency rewards)
+    struct QuestPropertiesCurrencyReward
+    {
+        uint32_t reward_currency_id[4] = {0, 0, 0, 0};
+        uint32_t reward_currency_count[4] = {0, 0, 0, 0};
+    };
+
+    //currency_creature_onkill (Cata+, currency awarded on kill)
+    struct CurrencyCreatureOnKill
+    {
+        uint32_t currency_id = 0;
+        uint32_t currency_count = 0;
     };
 
     //gameobject_teleports
@@ -581,8 +594,6 @@ namespace MySQLStructure
         uint32_t race_specific_id;
     };
 
-    //trainer_spells
-
     //transport_data
     struct TransportData
     {
@@ -770,5 +781,4 @@ namespace MySQLStructure
     //social_friends
     //social_ignores
     //tutorials
-
 }

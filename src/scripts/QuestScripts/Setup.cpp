@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -44,6 +44,7 @@ extern "C" SCRIPT_DECL void _exp_script_register(ScriptMgr* mgr)
     SetupDurotar(mgr);
     SetupDesolace(mgr);
     SetupDragonblight(mgr);
+    SetupDunMorogh(mgr);
     SetupDuskwood(mgr);
     SetupDustwallowMarsh(mgr);
     SetupEasternPlaguelands(mgr);
@@ -80,6 +81,11 @@ extern "C" SCRIPT_DECL void _exp_script_register(ScriptMgr* mgr)
     SetupBoreanTundra(mgr);
     SetupSholazarBasin(mgr);
 
+    if (WoW::isServerContentAtLeast(WoW::Expansion::_Mop))
+    {
+        SetupWanderingIsle(mgr);
+    }
+
     //////////////////////////////////////////////////////////////////////////////////////////
     // Misc
     SetupQuestGossip(mgr);
@@ -87,8 +93,10 @@ extern "C" SCRIPT_DECL void _exp_script_register(ScriptMgr* mgr)
     SetupUnsorted(mgr);
 }
 
-#ifdef WIN32
-BOOL APIENTRY DllMain(HANDLE /*hModule*/, DWORD  /*ul_reason_for_call*/, LPVOID /*lpReserved*/)
+#ifdef _WIN32
+#include <Windows.h>
+
+BOOL APIENTRY DllMain(HANDLE /*hModule*/, DWORD /*ul_reason_for_call*/, LPVOID /*lpReserved*/)
 {
     return TRUE;
 }

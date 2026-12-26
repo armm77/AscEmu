@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -20,11 +20,12 @@
 #include "Setup.h"
 #include "EyeOfTheStorm.h"
 
-#include "CommonDefines.hpp"
 #include "Chat/ChatDefines.hpp"
 #include "Management/HonorHandler.h"
 #include "Management/WorldStates.hpp"
 #include "Map/Maps/BattleGroundMap.hpp"
+#include "Map/Management/SpawnManager.hpp"
+#include "Map/Management/ObjectFactory.hpp"
 #include "Objects/GameObjectProperties.hpp"
 #include "Server/Master.h"
 #include "Server/WorldSessionLog.hpp"
@@ -36,85 +37,99 @@
 #include "Server/EventMgr.h"
 #include "Spell/Spell.hpp"
 #include "Storage/MySQLDataStore.hpp"
-#include "CommonTime.hpp"
+#include "Utilities/CommonTime.hpp"
 #include "Utilities/Random.hpp"
 #include "Utilities/Util.hpp"
+#include "Utilities/MathConstants.hpp"
 
 static float EOTSBuffCoordinates[4][4] =
 {
-    { 2050.54f, 1372.66f, 1194.56f, 1.67f },  // BE Tower
-    { 2047.72f, 1749.73f, 1190.19f, 4.76f },  // Fel Reaver Ruins
-    { 2283.39f, 1748.89f, 1189.77f, 4.88f },  // Mage Tower
-    { 2302.68f, 1391.27f, 1197.79f, 2.05f },  // Draenei Ruins
+    {2050.54f, 1372.66f, 1194.56f, 1.67f}, // BE Tower
+    {2047.72f, 1749.73f, 1190.19f, 4.76f}, // Fel Reaver Ruins
+    {2283.39f, 1748.89f, 1189.77f, 4.88f}, // Mage Tower
+    {2302.68f, 1391.27f, 1197.79f, 2.05f}, // Draenei Ruins
 };
 
 static float EOTSBuffRotations[4][2] =
 {
-    { 0.681998f, -0.731354f },
-    { 0.771625f, 0.636078f },
-    { 0.422618f, -0.906308f },
-    { 0.743145f, 0.669131f },
+    {0.681998f, -0.731354f},
+    {0.771625f, 0.636078f},
+    {0.422618f, -0.906308f},
+    {0.743145f, 0.669131f},
 };
 
-uint32_t EOTSbuffentrys[3] = { 184971, 184978, 184973 };
+uint32_t EOTSbuffentrys[3] = {184971, 184978, 184973};
 
 const float EOTSGraveyardLocations[EOTS_TOWER_COUNT][3] =
 {
-    { 2012.403442f, 1455.412354f, 1172.201782f },      // BE Tower
-    { 2013.061890f, 1677.238037f, 1182.125732f },      // Fel Reaver Ruins
-    { 2355.297852f, 1683.713989f, 1173.153687f },      // Mage Tower
-    { 2351.785400f, 1455.399048f, 1185.333374f },      // Draenei Ruins
+    {2012.403442f, 1455.412354f, 1172.201782f}, // BE Tower
+    {2013.061890f, 1677.238037f, 1182.125732f}, // Fel Reaver Ruins
+    {2355.297852f, 1683.713989f, 1173.153687f}, // Mage Tower
+    {2351.785400f, 1455.399048f, 1185.333374f}, // Draenei Ruins
 };
 
 const float EOTSCPLocations[EOTS_TOWER_COUNT][4] =
 {
-    { 2047.19f, 1349.19f, 1189.11f, 1.5f },            // BE Tower 1
-    { 2057.46f, 1735.07f, 1188.51f, 1.5f },            // Fel Reaver Ruins 1
-    { 2270.84f, 1784.08f, 1186.76f, 1.5f },            // Mage Tower 1
-    { 2276.81f, 1400.41f, 1196.74f, 2.8f },            // Draenei Ruins 1
+    {2047.19f, 1349.19f, 1189.11f, 1.5f}, // BE Tower 1
+    {2057.46f, 1735.07f, 1188.51f, 1.5f}, // Fel Reaver Ruins 1
+    {2270.84f, 1784.08f, 1186.76f, 1.5f}, // Mage Tower 1
+    {2276.81f, 1400.41f, 1196.74f, 2.8f}, // Draenei Ruins 1
 };
 
 const float EOTSCPLocations2[EOTS_TOWER_COUNT][4] =
 {
-    { 2074.07f, 1383.77f, 1195.16f, 0.4f },            // BE Tower 2
-    { 2032.25f, 1729.53f, 1191.48f, 1.5f },            // Fel Reaver Ruins 2
-    { 2269.13f, 1737.71f, 1186.66f, 4.2f },            // Mage Tower 2
-    { 2305.78f, 1404.56f, 1199.73f, 1.5f },            // Draenei Ruins 2
+    {2074.07f, 1383.77f, 1195.16f, 0.4f}, // BE Tower 2
+    {2032.25f, 1729.53f, 1191.48f, 1.5f}, // Fel Reaver Ruins 2
+    {2269.13f, 1737.71f, 1186.66f, 4.2f}, // Mage Tower 2
+    {2305.78f, 1404.56f, 1199.73f, 1.5f}, // Draenei Ruins 2
 };
 
 const float EOTSCPLocations3[EOTS_TOWER_COUNT][4] =
 {
-    { 2025.13f, 1386.12f, 1192.81f, 2.2f },            // BE Tower 3
-    { 2092.35f, 1775.46f, 1187.71f, 5.8f },            // Fel Reaver Ruins 3
-    { 2300.86f, 1741.25f, 1187.96f, 5.3f },            // Mage Tower 3
-    { 2245.42f, 1366.41f, 1195.49f, 2.8f },            // Draenei Ruins 3
+    {2025.13f, 1386.12f, 1192.81f, 2.2f}, // BE Tower 3
+    {2092.35f, 1775.46f, 1187.71f, 5.8f}, // Fel Reaver Ruins 3
+    {2300.86f, 1741.25f, 1187.96f, 5.3f}, // Mage Tower 3
+    {2245.42f, 1366.41f, 1195.49f, 2.8f}, // Draenei Ruins 3
 };
 
 const float EOTSTCLocations[EOTS_TOWER_COUNT][3] =
 {
-    { 2050.49f, 1372.23f, 1194.56f },                  // BE Tower
-    { 2024.24f, 1742.48f, 1195.15f },                  // Fel Reaver Ruins
-    { 2282.12f, 1755.00f, 1189.70f },                  // Mage Tower
-    { 2301.01f, 1386.93f, 1197.18f },                  // Draenei Ruins
+    {2050.49f, 1372.23f, 1194.56f}, // BE Tower
+    {2024.24f, 1742.48f, 1195.15f}, // Fel Reaver Ruins
+    {2282.12f, 1755.00f, 1189.70f}, // Mage Tower
+    {2301.01f, 1386.93f, 1197.18f}, // Draenei Ruins
 };
 
-const float EOTSFlagLocation[3] = { 2174.718750f, 1568.766113f, 1159.958740f };
+const float EOTSFlagLocation[3] = {2174.718750f, 1568.766113f, 1159.958740f};
 const float EOTSStartLocations[2][4] =
 {
-    { 2523.686035f, 1596.597290f, 1269.347656f, 3.191859f },
-    { 1807.735962f, 1539.415649f, 1267.627319f, 0.0f },
+    {2523.686035f, 1596.597290f, 1269.347656f, 3.191859f},
+    {1807.735962f, 1539.415649f, 1267.627319f, 0.0f},
 };
 
-const float EOTSBubbleLocations[2][5] =
-{
-    { 184719, 1803.21f, 1539.49f, 1261.09f, M_PI_FLOAT },
-    { 184720, 2527.6f, 1596.91f, 1262.13f, -3.12414f },
+constexpr float EOTSBubbleLocationsLegacy[2][5] = {
+    {184719, 1803.21f, 1539.49f, 1261.09f, AscEmu::Math::PiF},
+    {184720, 2527.6f, 1596.91f, 1262.13f, -3.12414f}
 };
+
+// The force fields sit lower on the 5.x terrain
+constexpr float EOTSBubbleLocationsMoP[2][5] = {
+    {184719, 1803.21f, 1539.49f, 1242.19f, AscEmu::Math::PiF},
+    {184720, 2527.6f, 1596.91f, 1240.7f, -3.12414f}
+};
+
+inline const auto& getEOTSBubbleLocations()
+{
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        return EOTSBubbleLocationsMoP;
+
+    return EOTSBubbleLocationsLegacy;
+}
 
 const float EOTSBubbleRotations[2][4] =
 {
-    { -0.173642f, -0.001515f, 0.984770f, -0.008594f },
-    { -0.173642f, -0.001515f, 0.984770f, -0.008594f },
+    {0.173648f, 0.0f, 0.984808f, 0.0f},
+    {-0.173642f, -0.001515f, 0.984770f, -0.008594f},
 };
 
 static const char* EOTSControlPointNames[EOTS_TOWER_COUNT] =
@@ -127,7 +142,7 @@ static const char* EOTSControlPointNames[EOTS_TOWER_COUNT] =
 
 static uint32_t resourcesToGainBH = 330;
 
-const uint32_t EOTSTowerIds[EOTS_TOWER_COUNT] = { EOTS_GO_BE_TOWER, EOTS_GO_FELREAVER, EOTS_GO_MAGE_TOWER, EOTS_GO_DRAENEI_TOWER };
+const uint32_t EOTSTowerIds[EOTS_TOWER_COUNT] = {EOTS_GO_BE_TOWER, EOTS_GO_FELREAVER, EOTS_GO_MAGE_TOWER, EOTS_GO_DRAENEI_TOWER};
 
 const uint32_t m_iconsStates[EOTS_TOWER_COUNT][3] =
 {
@@ -245,10 +260,10 @@ bool EyeOfTheStorm::HandleFinishBattlegroundRewardCalculation(PlayerTeam winning
 
 void EyeOfTheStorm::RepopPlayersOfTeam(int32_t team, Creature* sh)
 {
-    std::map<Creature*, std::set<uint32_t> >::iterator itr = m_resurrectMap.find(sh);
+    std::map<Creature*, std::set<WoWGuid>>::iterator itr = m_resurrectMap.find(sh);
     if (itr != m_resurrectMap.end())
     {
-        for (std::set<uint32_t>::iterator it2 = itr->second.begin(); it2 != itr->second.end(); ++it2)
+        for (std::set<WoWGuid>::iterator it2 = itr->second.begin(); it2 != itr->second.end(); ++it2)
         {
             Player* r_plr = m_mapMgr->getPlayer(*it2);
             if (r_plr != nullptr && (team < 0 || (int32_t)r_plr->getTeam() == team) && r_plr->isDead())
@@ -264,7 +279,7 @@ bool EyeOfTheStorm::HookHandleRepop(Player* plr)
     float distcur;
     LocationVector dest;
 
-    dest.ChangeCoords({ EOTSStartLocations[t][0], EOTSStartLocations[t][1], EOTSStartLocations[t][2] });
+    dest.changeCoords({ EOTSStartLocations[t][0], EOTSStartLocations[t][1], EOTSStartLocations[t][2] });
 
     for (uint8_t i = 0; i < EOTS_TOWER_COUNT; ++i)
     {
@@ -272,11 +287,11 @@ bool EyeOfTheStorm::HookHandleRepop(Player* plr)
             (((m_CPBanner[i]->getEntry() == EOTS_BANNER_ALLIANCE) && (t == TEAM_ALLIANCE)) ||
                 ((m_CPBanner[i]->getEntry() == EOTS_BANNER_HORDE) && (t == TEAM_HORDE))))
         {
-            distcur = plr->GetPositionNC().Distance2DSq({ EOTSGraveyardLocations[i][0], EOTSGraveyardLocations[i][1] });
+            distcur = plr->GetPositionNC().distance2DSq({ EOTSGraveyardLocations[i][0], EOTSGraveyardLocations[i][1] });
             if (distcur < dist)
             {
                 dist = distcur;
-                dest.ChangeCoords({ EOTSGraveyardLocations[i][0], EOTSGraveyardLocations[i][1], EOTSGraveyardLocations[i][2] });
+                dest.changeCoords({ EOTSGraveyardLocations[i][0], EOTSGraveyardLocations[i][1], EOTSGraveyardLocations[i][2] });
             }
         }
     }
@@ -324,12 +339,12 @@ void EyeOfTheStorm::HookOnAreaTrigger(Player* plr, uint32_t id)
         case 5866:
             break;
         default:
-            DLLLogDetail("Encountered unhandled areatrigger id %u", id);
+            DLLLogDetail("Encountered unhandled areatrigger id {}", id);
             return;
             break;
     }
 
-    if (plr->isDead())        // on ne buff pas les joueurs morts ;)
+    if (plr->isDead()) // on ne buff pas les joueurs morts ;)
         return;
 
     if (bonusid > -1)
@@ -355,17 +370,17 @@ void EyeOfTheStorm::HookOnAreaTrigger(Player* plr, uint32_t id)
 
     if (!m_hasStarted)
     {
-        Anticheat_Log->writefromsession(plr->getSession(), "%s tried to hook the flag in eye of the storm before battleground (ID %u) started.", plr->getName().c_str(), this->m_id);
-        sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, plr->getGuid(), "%s will be removed from the game for cheating.", plr->getName().c_str());
+        sCheatLog.writefromsession(plr->getSession(), "{} attempted to pick up the Eye of the Storm flag before the battleground started (ID: {})", plr->getName(), this->m_id);
+        sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, plr->getGuid(), "{} attempted to pick up the Eye of the Storm flag before the battleground started and will be removed for cheating.", plr->getName());
         // Remove player from battleground.
         this->removePlayer(plr, false);
-        // Kick    player from server.
+        // Kick player from server.
         plr->kickFromServer(TimeVarsMs::Second * 6);
         return;
     }
 
     const auto team = plr->getTeam();
-    if (plr->getGuidLow() != m_flagHolder)
+    if (plr->GetNewGUID() != m_flagHolder)
         return;
 
     int32_t val;
@@ -377,7 +392,7 @@ void EyeOfTheStorm::HookOnAreaTrigger(Player* plr, uint32_t id)
         val = EOTS_BANNER_HORDE;
 
     if (!m_CPBanner[tid] || m_CPBanner[tid]->getEntry() != static_cast<uint32_t>(val))
-        return;            // not captured by our team
+        return; // not captured by our team
 
     for (uint8_t i = 0; i < EOTS_TOWER_COUNT; ++i)
     {
@@ -387,17 +402,17 @@ void EyeOfTheStorm::HookOnAreaTrigger(Player* plr, uint32_t id)
 
     /*
     Points from flag captures
-    * 1 towers controlled = 75 points
+    * 1 tower controlled = 75 points
     * 2 towers controlled = 85 points
     * 3 towers controlled = 100 points
     * 4 towers controlled = 500 points
     */
 
     // 25 is guessed
-    const static uint32_t points[5] = { 25, 75, 85, 100, 500 };
-    const char* msgs[2] = { "The Alliance have captured the flag.", "The Horde have captured the flag." };
+    const static uint32_t points[5] = {25, 75, 85, 100, 500};
+    const char* msgs[2] = {"The Alliance have captured the flag.", "The Horde have captured the flag."};
 
-    sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE + team, 0, msgs[team]);
+    sendChatMessage(static_cast<uint8_t>(CHAT_MSG_BG_EVENT_ALLIANCE) + static_cast<uint8_t>(team), 0, msgs[team]);
     GivePoints(team, points[towers]);
 
     DropFlag2(plr, id);
@@ -412,7 +427,7 @@ void EyeOfTheStorm::HookOnPlayerDeath(Player* plr)
 {
     plr->m_bgScore.Deaths++;
 
-    if (m_flagHolder == plr->getGuidLow())
+    if (m_flagHolder == plr->GetNewGUID())
         HookOnFlagDrop(plr);
 
     updatePvPData();
@@ -423,19 +438,16 @@ void EyeOfTheStorm::HookFlagDrop(Player* plr, GameObject* /*obj*/)
     if (!m_dropFlag->IsInWorld())
         return;
 
-    std::map<uint32_t, Standing>::iterator itr = plr->m_forcedReactions.find(1059);
-    if (itr != plr->m_forcedReactions.end())
-    {
+    if (plr->getForcedReputationRank(1059).has_value())
         return;
-    }
 
     m_dropFlag->RemoveFromWorld(false);
     plr->castSpell(plr->getGuid(), EOTS_NETHERWING_FLAG_SPELL, true);
 
     setWorldState(EOTS_NETHERWING_FLAG_READY, 0);
     playSoundToAll(plr->isTeamHorde() ? BattlegroundDef::HORDE_CAPTURE : BattlegroundDef::ALLIANCE_CAPTURE);
-    sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE + plr->getTeam(), plr->getGuid(), "%s has taken the flag!", plr->getName().c_str());
-    m_flagHolder = plr->getGuidLow();
+    sendChatMessage(static_cast<uint8_t>(CHAT_MSG_BG_EVENT_ALLIANCE) + static_cast<uint8_t>(plr->getTeam()), plr->getGuid(), "{} has taken the flag!", plr->getName());
+    m_flagHolder = plr->GetNewGUID();
 
     event_RemoveEvents(EVENT_EOTS_RESET_FLAG);
 }
@@ -446,7 +458,7 @@ void EyeOfTheStorm::HookFlagStand(Player* /*plr*/, GameObject* /*obj*/)
 
 bool EyeOfTheStorm::HookSlowLockOpen(GameObject* /*pGo*/, Player* pPlayer, Spell* /*pSpell*/)
 {
-    if (m_flagHolder != 0)
+    if (m_flagHolder)
         return false;
 
     m_standFlag->RemoveFromWorld(false);
@@ -454,14 +466,14 @@ bool EyeOfTheStorm::HookSlowLockOpen(GameObject* /*pGo*/, Player* pPlayer, Spell
 
     setWorldState(EOTS_NETHERWING_FLAG_READY, 0);
     playSoundToAll(pPlayer->isTeamHorde() ? BattlegroundDef::HORDE_CAPTURE : BattlegroundDef::ALLIANCE_CAPTURE);
-    sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE + pPlayer->getTeam(), pPlayer->getGuid(), "%s has taken the flag!", pPlayer->getName().c_str());
-    m_flagHolder = pPlayer->getGuidLow();
+    sendChatMessage(static_cast<uint8_t>(CHAT_MSG_BG_EVENT_ALLIANCE) + static_cast<uint8_t>(pPlayer->getTeam()), pPlayer->getGuid(), "{} has taken the flag!", pPlayer->getName());
+    m_flagHolder = pPlayer->GetNewGUID();
     return true;
 }
 
 void EyeOfTheStorm::HookOnMount(Player* plr)
 {
-    if (m_flagHolder == plr->getGuidLow())
+    if (m_flagHolder == plr->GetNewGUID())
     {
         HookOnFlagDrop(plr);
     }
@@ -484,7 +496,7 @@ void EyeOfTheStorm::OnRemovePlayer(Player* plr)
         m_CPDisplay[i].erase(plr);
     }
 
-    if (m_flagHolder == plr->getGuidLow())
+    if (m_flagHolder == plr->GetNewGUID())
     {
         HookOnFlagDrop(plr);
     }
@@ -495,7 +507,7 @@ void EyeOfTheStorm::OnRemovePlayer(Player* plr)
 
 void EyeOfTheStorm::DropFlag2(Player* plr, uint32_t id)
 {
-    if (m_flagHolder != plr->getGuidLow())
+    if (m_flagHolder != plr->GetNewGUID())
         return;
 
     switch (id)
@@ -527,7 +539,7 @@ void EyeOfTheStorm::DropFlag2(Player* plr, uint32_t id)
 
 void EyeOfTheStorm::HookOnFlagDrop(Player* plr)
 {
-    if (m_flagHolder != plr->getGuidLow())
+    if (m_flagHolder != plr->GetNewGUID())
         return;
 
     plr->removeAllAurasById(EOTS_NETHERWING_FLAG_SPELL);
@@ -537,7 +549,7 @@ void EyeOfTheStorm::HookOnFlagDrop(Player* plr)
     m_dropFlag->PushToWorld(m_mapMgr);
     m_flagHolder = 0;
     playSoundToAll(BattlegroundDef::FLAG_RETURNED);
-    sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE + plr->getTeam(), plr->getGuid(), "%s has dropped the flag!", plr->getName().c_str());
+    sendChatMessage(static_cast<uint8_t>(CHAT_MSG_BG_EVENT_ALLIANCE) + static_cast<uint8_t>(plr->getTeam()), plr->getGuid(), "{} has dropped the flag!", plr->getName());
 
     sEventMgr.AddEvent(this, &EyeOfTheStorm::EventResetFlag, EVENT_EOTS_RESET_FLAG, 10000, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
 }
@@ -572,8 +584,9 @@ void EyeOfTheStorm::OnCreate()
             return;
         }
 
-        m_CPStatusGO[i] = m_mapMgr->createGameObject(gameobject_info->entry);
-        m_CPStatusGO[i]->create(gameobject_info->entry, m_mapMgr, 0, LocationVector(EOTSTCLocations[i][0], EOTSTCLocations[i][1], EOTSTCLocations[i][2]), QuaternionData(), GO_STATE_CLOSED);
+        m_CPStatusGO[i] = m_mapMgr->getSpawnManager().createGameObject(
+            gameobject_info->entry,
+            LocationVector(EOTSTCLocations[i][0], EOTSTCLocations[i][1], EOTSTCLocations[i][2]));
         m_CPStatusGO[i]->PushToWorld(m_mapMgr);
 
         gameobject_info = sMySQLStore.getGameObjectProperties(EOTS_BANNER_NEUTRAL);
@@ -584,27 +597,35 @@ void EyeOfTheStorm::OnCreate()
             return;
         }
 
-        m_CPBanner[i] = m_mapMgr->createGameObject(gameobject_info->entry);
-        m_CPBanner[i]->create(gameobject_info->entry, m_mapMgr, 0, LocationVector(EOTSCPLocations[i][0], EOTSCPLocations[i][1], EOTSCPLocations[i][2], EOTSCPLocations[i][3]), QuaternionData(), GO_STATE_CLOSED);
+        m_CPBanner[i] = m_mapMgr->getSpawnManager().createGameObject(
+            gameobject_info->entry,
+            LocationVector(EOTSCPLocations[i][0], EOTSCPLocations[i][1], EOTSCPLocations[i][2], EOTSCPLocations[i][3]));
         m_CPBanner[i]->setScale(1.7f);
         m_CPBanner[i]->PushToWorld(m_mapMgr);
 
-        m_CPBanner2[i] = m_mapMgr->createGameObject(gameobject_info->entry);
-        m_CPBanner2[i]->create(gameobject_info->entry, m_mapMgr, 0, LocationVector(EOTSCPLocations2[i][0], EOTSCPLocations2[i][1], EOTSCPLocations2[i][2], EOTSCPLocations2[i][3]), QuaternionData(), GO_STATE_CLOSED);
+        m_CPBanner2[i] = m_mapMgr->getSpawnManager().createGameObject(
+            gameobject_info->entry,
+            LocationVector(EOTSCPLocations2[i][0], EOTSCPLocations2[i][1], EOTSCPLocations2[i][2], EOTSCPLocations2[i][3]));
         m_CPBanner2[i]->setScale(1.7f);
         m_CPBanner2[i]->PushToWorld(m_mapMgr);
 
-        m_CPBanner3[i] = m_mapMgr->createGameObject(gameobject_info->entry);
-        m_CPBanner3[i]->create(gameobject_info->entry, m_mapMgr, 0, LocationVector(EOTSCPLocations3[i][0], EOTSCPLocations3[i][1], EOTSCPLocations3[i][2], EOTSCPLocations3[i][3]), QuaternionData(), GO_STATE_CLOSED);
+        m_CPBanner3[i] = m_mapMgr->getSpawnManager().createGameObject(
+            gameobject_info->entry,
+            LocationVector(EOTSCPLocations3[i][0], EOTSCPLocations3[i][1], EOTSCPLocations3[i][2], EOTSCPLocations3[i][3]));
         m_CPBanner3[i]->setScale(1.7f);
         m_CPBanner3[i]->PushToWorld(m_mapMgr);
     }
 
+    const auto& bubbleLocations = getEOTSBubbleLocations();
+
     // BUBBLES
     for (uint8_t i = 0; i < 2; ++i)
     {
-        m_bubbles[i] = m_mapMgr->createGameObject((uint32_t)EOTSBubbleLocations[i][0]);
-        if (!m_bubbles[i]->create((uint32_t)EOTSBubbleLocations[i][0], m_mapMgr, 0, LocationVector(EOTSBubbleLocations[i][1], EOTSBubbleLocations[i][2], EOTSBubbleLocations[i][3], EOTSBubbleLocations[i][4]), QuaternionData(), GO_STATE_CLOSED))
+        m_bubbles[i] = m_mapMgr->getSpawnManager().createGameObject(
+            static_cast<uint32_t>(bubbleLocations[i][0]),
+            LocationVector(bubbleLocations[i][1], bubbleLocations[i][2], bubbleLocations[i][3], bubbleLocations[i][4]),
+            QuaternionData(bubbleLocations[i][0], bubbleLocations[i][1], bubbleLocations[i][2], bubbleLocations[i][3]));
+        if (m_bubbles[i] == nullptr)
         {
             DLLLogDetail("EOTS is being created and you are missing gameobjects. Terminating.");
             abort();
@@ -626,30 +647,30 @@ void EyeOfTheStorm::OnCreate()
     SpawnBuff(EOTS_TOWER_BE);
 
     // Flag
-    m_standFlag = m_mapMgr->createGameObject(184141);
-    m_standFlag->create(184141, m_mapMgr, 0, LocationVector(2174.284912f, 1569.466919f, 1159.960083f, 4.4892f), QuaternionData(), GO_STATE_CLOSED);
+    m_standFlag = m_mapMgr->getSpawnManager().createGameObject(
+        184141, LocationVector(2174.284912f, 1569.466919f, 1159.960083f, 4.4892f));
     m_standFlag->setScale(2.0f);
     m_standFlag->PushToWorld(m_mapMgr);
 
-    m_dropFlag = m_mapMgr->createGameObject(184142);
-    m_dropFlag->create(184142, m_mapMgr, 0, LocationVector(2174.284912f, 1569.466919f, 1159.960083f, 0.1641f), QuaternionData(), GO_STATE_CLOSED);
+    m_dropFlag = m_mapMgr->getSpawnManager().createGameObject(
+        184142, LocationVector(2174.284912f, 1569.466919f, 1159.960083f, 0.1641f));
     m_dropFlag->setScale(2.0f);
 }
 
 void EyeOfTheStorm::RespawnCPFlag(uint32_t i, uint32_t id)
 {
     m_CPBanner[i]->RemoveFromWorld(false);
-    m_CPBanner[i]->SetNewGuid(m_mapMgr->generateGameobjectGuid());
+    m_mapMgr->getSpawnManager().regenerateGameObjectGuid(m_CPBanner[i], id);
     m_CPBanner[i]->create(id, m_mapMgr, 0, LocationVector(m_CPBanner[i]->GetPositionX(), m_CPBanner[i]->GetPositionY(), m_CPBanner[i]->GetPositionZ(), m_CPBanner[i]->GetOrientation()), QuaternionData(), GO_STATE_CLOSED);
     m_CPBanner[i]->PushToWorld(m_mapMgr);
 
     m_CPBanner2[i]->RemoveFromWorld(false);
-    m_CPBanner2[i]->SetNewGuid(m_mapMgr->generateGameobjectGuid());
+    m_mapMgr->getSpawnManager().regenerateGameObjectGuid(m_CPBanner2[i], id);
     m_CPBanner2[i]->create(id, m_mapMgr, 0, LocationVector(m_CPBanner2[i]->GetPositionX(), m_CPBanner2[i]->GetPositionY(), m_CPBanner2[i]->GetPositionZ(), m_CPBanner2[i]->GetOrientation()), QuaternionData(), GO_STATE_CLOSED);
     m_CPBanner2[i]->PushToWorld(m_mapMgr);
 
     m_CPBanner3[i]->RemoveFromWorld(false);
-    m_CPBanner3[i]->SetNewGuid(m_mapMgr->generateGameobjectGuid());
+    m_mapMgr->getSpawnManager().regenerateGameObjectGuid(m_CPBanner3[i], id);
     m_CPBanner3[i]->create(id, m_mapMgr, 0, LocationVector(m_CPBanner3[i]->GetPositionX(), m_CPBanner3[i]->GetPositionY(), m_CPBanner3[i]->GetPositionZ(), m_CPBanner3[i]->GetOrientation()), QuaternionData(), GO_STATE_CLOSED);
     m_CPBanner3[i]->PushToWorld(m_mapMgr);
 }
@@ -720,7 +741,7 @@ void EyeOfTheStorm::UpdateCPs()
                     setWorldState(m_iconsStates[i][0], 0);
                     setWorldState(m_iconsStates[i][1], 0);
                     setWorldState(m_iconsStates[i][2], 1);
-                    sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, 0, "The Horde has taken the %s !", EOTSControlPointNames[i]);
+                    sendChatMessage(CHAT_MSG_BG_EVENT_HORDE, 0, "The Horde has taken the {}!", EOTSControlPointNames[i]);
                     playSoundToAll(BattlegroundDef::HORDE_CAPTURE);
                 }
             }
@@ -743,7 +764,7 @@ void EyeOfTheStorm::UpdateCPs()
                     setWorldState(m_iconsStates[i][0], 0);
                     setWorldState(m_iconsStates[i][1], 1);
                     setWorldState(m_iconsStates[i][2], 0);
-                    sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, 0, "The Alliance has taken the %s", EOTSControlPointNames[i]);
+                    sendChatMessage(CHAT_MSG_BG_EVENT_ALLIANCE, 0, "The Alliance has taken the {}", EOTSControlPointNames[i]);
                     playSoundToAll(BattlegroundDef::ALLIANCE_CAPTURE);
                 }
             }
@@ -753,11 +774,11 @@ void EyeOfTheStorm::UpdateCPs()
                 {
                     if (m_CPBanner[i]->getEntry() == EOTS_BANNER_ALLIANCE)
                     {
-                        sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, 0, "The Alliance has lost the control of the %s.", EOTSControlPointNames[i]);
+                        sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, 0, "The Alliance has lost the control of the {}.", EOTSControlPointNames[i]);
                     }
                     else if (m_CPBanner[i]->getEntry() == EOTS_BANNER_HORDE)
                     {
-                        sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, 0, "The Horde has lost the control of the %s.", EOTSControlPointNames[i]);
+                        sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, 0, "The Horde has lost the control of the {}.", EOTSControlPointNames[i]);
                     }
                     RespawnCPFlag(i, EOTS_BANNER_NEUTRAL);
                     if (m_spiritGuides[i] != nullptr)
@@ -857,6 +878,7 @@ bool EyeOfTheStorm::GivePoints(uint32_t team, uint32_t points)
         {
             (*itr)->m_bgScore.BonusHonor += honorToAdd;
             HonorHandler::AddHonorPointsToPlayer((*itr), honorToAdd);
+            HonorHandler::AddBattlegroundObjectiveXp((*itr), 1);
         }
 
         updatePvPData();
@@ -901,7 +923,7 @@ void EyeOfTheStorm::SpawnBuff(uint32_t x)
 
     if (EOTSm_buffs[x] == nullptr)
     {
-        EOTSm_buffs[x] = spawnGameObject(chosen_buffid, LocationVector(EOTSBuffCoordinates[x][0], EOTSBuffCoordinates[x][1], EOTSBuffCoordinates[x][2], EOTSBuffCoordinates[x][3]), 0, 114, 1);
+        EOTSm_buffs[x] = createGameObject(chosen_buffid, LocationVector(EOTSBuffCoordinates[x][0], EOTSBuffCoordinates[x][1], EOTSBuffCoordinates[x][2], EOTSBuffCoordinates[x][3]), 0, 114, 1);
 
         EOTSm_buffs[x]->setLocalRotation(0.f, 0.f, EOTSBuffRotations[x][0], EOTSBuffRotations[x][1]);
         EOTSm_buffs[x]->setState(GO_STATE_CLOSED);
@@ -916,7 +938,7 @@ void EyeOfTheStorm::SpawnBuff(uint32_t x)
 
         if (chosen_buffid != EOTSm_buffs[x]->getEntry())
         {
-            EOTSm_buffs[x]->SetNewGuid(m_mapMgr->generateGameobjectGuid());
+            m_mapMgr->getSpawnManager().regenerateGameObjectGuid(EOTSm_buffs[x], chosen_buffid);
             EOTSm_buffs[x]->setEntry(chosen_buffid);
             EOTSm_buffs[x]->SetGameObjectProperties(goi);
         }

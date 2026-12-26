@@ -1,17 +1,21 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
 #include "ChatDefines.hpp"
-#include "CommonTypes.hpp"
-#include "AEVersion.hpp"
-#include "Logging/StringFormat.hpp"
+#include "Platform/SymbolVisibility.hpp"
+#include "fmt/core.h"
 
-#include <string>
+#include <cstdint>
+#include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
 
 class SkillNameMgr;
 class Creature;
@@ -24,7 +28,6 @@ class SERVER_DECL ChatCommandHandler
 {
     friend class CommandTableStorage;
 
-private:
     ChatCommandHandler();
     ~ChatCommandHandler();
 
@@ -40,50 +43,70 @@ public:
 
     int ParseCommands(const char* text, WorldSession* session);
 
-    void sendSystemMessagePacket(WorldSession* _session, std::string& _message);
+    static void sendSystemMessagePacket(WorldSession* session, std::string_view message);
+
+    static void systemMessage(WorldSession* session, std::string_view message)
+    {
+        sendSystemMessagePacket(session, message);
+    }
 
     // Variadic template version of systemMessage
-    template<typename... Args>
-    void systemMessage(WorldSession* _session, const std::string& _format, Args&&... _args)
+    template <typename... Args>
+    void systemMessage(WorldSession* session, fmt::format_string<Args...> format, Args&&... args)
     {
-        // Use the custom StringFormat function to format the string
-        std::string formattedMessage = AscEmu::StringFormat(_format, std::forward<Args>(_args)...);
-
         // Send the formatted message via packet
-        sendSystemMessagePacket(_session, formattedMessage);
+        sendSystemMessagePacket(session, fmt::format(fmt::runtime(format), std::forward<Args>(args)...));
+    }
+
+    static void colorSystemMessage(WorldSession* session, std::string_view colorCode, std::string_view message)
+    {
+        sendSystemMessagePacket(session, fmt::format("{}{}|r", colorCode, message));
+    }
+
+    // Variadic template version of colorSystemMessage
+    template <typename... Args>
+    void colorSystemMessage(WorldSession* session, std::string_view colorCode, fmt::format_string<Args...> fmt, Args&&... args)
+    {
+        // Send the formatted message via packet
+        std::string formattedMessage = fmt::format(fmt::runtime(fmt), std::forward<Args>(args)...);
+        sendSystemMessagePacket(session, fmt::format("{}{}|r", colorCode, formattedMessage));
+    }
+
+    // Plain text overloads
+    static void redSystemMessage(WorldSession* session, std::string_view message)
+    {
+        colorSystemMessage(session, MSG_COLOR_LIGHTRED, message);
+    }
+
+    static void greenSystemMessage(WorldSession* session, std::string_view message)
+    {
+        colorSystemMessage(session, MSG_COLOR_GREEN, message);
+    }
+
+    static void blueSystemMessage(WorldSession* session, std::string_view message)
+    {
+        colorSystemMessage(session, MSG_COLOR_LIGHTBLUE, message);
     }
 
     // Variadic template version of redSystemMessage
-    template<typename... Args>
-    void colorSystemMessage(WorldSession* _session, const std::string _colorCode, const std::string& _format, Args&&... _args)
+    template <typename... Args>
+    void redSystemMessage(WorldSession* session, fmt::format_string<Args...> fmt, Args&&... args)
     {
-        // Use the custom StringFormat function to format the string
-        const std::string formattedMessage = AscEmu::StringFormat(_format, std::forward<Args>(_args)...);
-        std::string coloredMessage = _colorCode + formattedMessage + "|r";
-
-        // Send the formatted message via packet
-        sendSystemMessagePacket(_session, coloredMessage);
-    }
-
-    // Variadic template version of redSystemMessage
-    template<typename... Args>
-    void redSystemMessage(WorldSession* _session, const std::string& _format, Args&&... _args)
-    {
-        colorSystemMessage(_session, MSG_COLOR_LIGHTRED, _format, std::forward<Args>(_args)...);
+        colorSystemMessage(session, MSG_COLOR_LIGHTRED, fmt, std::forward<Args>(args)...);
     }
 
     // Variadic template version of greenSystemMessage
-    template<typename... Args>
-    void greenSystemMessage(WorldSession* _session, const std::string& _format, Args&&... _args)
+    template <typename... Args>
+    void greenSystemMessage(WorldSession* session, fmt::format_string<Args...> fmt, Args&&... args)
     {
-        colorSystemMessage(_session, MSG_COLOR_GREEN, _format, std::forward<Args>(_args)...);
+        colorSystemMessage(session, MSG_COLOR_GREEN, fmt, std::forward<Args>(args)...);
     }
 
     // Variadic template version of blueSystemMessage
-    template<typename... Args>
-    void blueSystemMessage(WorldSession* _session, const std::string& _format, Args&&... _args)
+    template <typename... Args>
+    void blueSystemMessage(WorldSession* session, fmt::format_string<Args...> fmt, Args&&... args)
     {
-        colorSystemMessage(_session, MSG_COLOR_LIGHTBLUE, _format, std::forward<Args>(_args)...);
+        colorSystemMessage(session, MSG_COLOR_LIGHTBLUE, fmt, std::forward<Args>(args)...);
     }
 
     void SendMultilineMessage(WorldSession* m_session, const char* str);
@@ -93,7 +116,7 @@ public:
     bool executeCommandFlat(std::string_view text, WorldSession* m_session);
     bool executeCommand(std::string_view text, WorldSession* m_session);
 
-    void SendHighlightedName(WorldSession* m_session, const char* prefix, const char* full_name, std::string & lowercase_name, std::string & highlight, uint32_t id);
+    void SendHighlightedName(WorldSession* m_session, const char* prefix, const char* full_name, std::string& lowercase_name, std::string& highlight, uint32_t id);
 
     // Helper
     static Player* GetSelectedPlayer(WorldSession* m_session, bool showerror = true, bool auto_self = false);
@@ -118,12 +141,10 @@ public:
     bool handleAccountUnmuteCommand(const char* args, WorldSession* m_session);
     bool handleAccountGetAccountID(const char* args, WorldSession* m_session);
 
-#if VERSION_STRING > TBC
     // Achievement
     bool handleAchievementCompleteCommand(const char* args, WorldSession* m_session);
     bool handleAchievementCriteriaCommand(const char* args, WorldSession* m_session);
     bool handleAchievementResetCommand(const char* args, WorldSession* m_session);
-#endif
 
     // Admin commands
     bool HandleAdminCastAllCommand(const char* args, WorldSession* m_session);
@@ -145,7 +166,7 @@ public:
     bool HandleBGMenuCommand(const char* args, WorldSession* m_session);
     bool HandleBGPauseCommand(const char* /*args*/, WorldSession* m_session);
     bool HandleBGPlaySoundCommand(const char* args, WorldSession* m_session);
-    bool HandleBGStartCommand(const char* /*args*/, WorldSession* m_session);
+    bool handleBGStartCommand(std::string_view /*args*/, WorldSession* session);
     bool HandleBGSendStatusCommand(const char* args, WorldSession* m_session);
     bool HandleBGSetScoreCommand(const char* args, WorldSession* m_session);
     bool HandleBGSetWorldStateCommand(const char* args, WorldSession* m_session);
@@ -188,6 +209,7 @@ public:
     bool HandleCharAddHonorKillCommand(const char* args, WorldSession* m_session);
     bool HandleCharAddItemCommand(const char* args, WorldSession* m_session);
     bool HandleCharAddItemSetCommand(const char* args, WorldSession* m_session);
+    bool HandleCharAddCurrencyCommand(const char* args, WorldSession* m_session);
 
     // Character set commands
     bool HandleCharSetAllExploredCommand(const char* /*args*/, WorldSession* m_session);
@@ -207,9 +229,7 @@ public:
     bool HandleCharSetRaceChangeCommand(const char* args, WorldSession* m_session);
     bool HandleCharResetTalentsCommand(const char* /*args*/, WorldSession* m_session);
 
-#if VERSION_STRING >= TBC // support classic
     bool HandleCharResetSkillsCommand(const char* /*args*/, WorldSession* m_session);
-#endif
 
     bool HandleCharRemoveItemCommand(const char* args, WorldSession* m_session);
     bool HandleCharIncreaseWeaponSkill(const char* args, WorldSession* m_session);
@@ -228,6 +248,13 @@ public:
     bool HandleMoveDBCItemSetsToDB(const char* args, WorldSession* session);
     bool HandleMoveDB2ItemsToDB(const char* args, WorldSession* session);
     bool HandleDebugDumpState(const char* args, WorldSession* session);
+    bool HandleDebugMapStats(const char* args, WorldSession* session);
+    bool HandleDebugGridPosition(const char* args, WorldSession* session);
+    bool HandleDebugGrid(const char* args, WorldSession* session);
+    bool HandleDebugObjectVisibility(const char* args, WorldSession* session);
+    bool HandleDebugSpawnAudit(const char* args, WorldSession* session);
+    bool HandleDebugSummonCreature(const char* args, WorldSession* session);
+    bool HandleDebugSummonGameObject(const char* args, WorldSession* session);
     bool HandleDebugMoveInfo(const char* /*args*/, WorldSession* m_session);
     bool HandleDebugHover(const char* /*args*/, WorldSession* m_session);
     bool HandleDebugState(const char* /*args*/, WorldSession* m_session);
@@ -260,6 +287,8 @@ public:
 
     bool HandleDebugDumpMovementCommand(const char* args, WorldSession* session);
     bool HandleDebugInFrontCommand(const char* args, WorldSession* m_session);
+    bool HandleDebugOffMeshCommand(const char* args, WorldSession* m_session);
+    bool HandleDebugShowPathCommand(const char* args, WorldSession* m_session);
     bool HandleShowReactionCommand(const char* args, WorldSession* m_session);
     bool HandleDistanceCommand(const char* args, WorldSession* m_session);
     bool HandleAIMoveCommand(const char* args, WorldSession* m_session);
@@ -314,7 +343,7 @@ public:
     // GameObjectCommands
     bool HandleGODamageCommand(const char* args, WorldSession* session);
     bool HandleGODeleteCommand(const char* /*args*/, WorldSession* m_session);
-    bool HandleGOEnableCommand(const char*  /*args*/, WorldSession* m_session);
+    bool HandleGOEnableCommand(const char* /*args*/, WorldSession* m_session);
     bool HandleGOExportCommand(const char* args, WorldSession* m_session);
     bool HandleGOInfoCommand(const char* /*args*/, WorldSession* m_session);
     bool HandleGORotateCommand(const char* args, WorldSession* m_session);
@@ -331,6 +360,7 @@ public:
     bool HandleGOSetPhaseCommand(const char* args, WorldSession* m_session);
     bool HandleGOSetScaleCommand(const char* args, WorldSession* m_session);
     bool HandleGOSetAnimProgressCommand(const char* args, WorldSession* m_session);
+    bool HandleGOCustomAnimCommand(const char* args, WorldSession* m_session);
     bool HandleGOSetOverridesCommand(const char* args, WorldSession* m_session);
 
     //old GMTicket commands
@@ -338,21 +368,12 @@ public:
     bool HandleGMTicketListCommand(const char* args, WorldSession* m_session);
     bool HandleGMTicketGetByIdCommand(const char* args, WorldSession* m_session);
     bool HandleGMTicketRemoveByIdCommand(const char* args, WorldSession* m_session);
-#ifndef GM_TICKET_MY_MASTER_COMPATIBLE
-    void SendGMSurvey();
-    bool HandleGMTicketAssignToCommand(const char* args, WorldSession* m_session);
-    bool HandleGMTicketReleaseCommand(const char* args, WorldSession* m_session);
-    bool HandleGMTicketCommentCommand(const char* args, WorldSession* m_session);
-    bool HandleGMTicketDeletePermanentCommand(const char* args, WorldSession* m_session);
-#endif
     bool HandleGMTicketToggleTicketSystemStatusCommand(const char* args, WorldSession* m_session);
 
     //Guild Command
     bool HandleGuildCreateCommand(const char* args, WorldSession* m_session);
     bool HandleGuildDisbandCommand(const char* /*args*/, WorldSession* m_session);
-#if VERSION_STRING >= Cata
     bool HandleGuildInfoCommand(const char* /*args*/, WorldSession* m_session);
-#endif
     bool HandleGuildJoinCommand(const char* /*args*/, WorldSession* m_session);
     bool HandleGuildListMembersCommand(const char* /*args*/, WorldSession* m_session);
     bool HandleRenameGuildCommand(const char* args, WorldSession* m_session);
@@ -407,9 +428,7 @@ public:
     bool HandleModifyFlags(const char* args, WorldSession* session);
     bool HandleModifyFaction(const char* args, WorldSession* session);
     bool HandleModifyDynamicflags(const char* args, WorldSession* session);
-#if VERSION_STRING < Cata
     bool HandleModifyHappiness(const char* args, WorldSession* session);
-#endif
     bool HandleModifyBoundingradius(const char* args, WorldSession* session);
     bool HandleModifyCombatreach(const char* args, WorldSession* session);
     bool HandleModifyEmotestate(const char* args, WorldSession* session);
@@ -424,7 +443,7 @@ public:
     std::string getNpcFlagString(Creature* creature);
 
     bool HandleNpcAddAgentCommand(const char* args, WorldSession* m_session);
-    bool HandleNpcAppearCommand(const char * _, WorldSession * __);
+    bool HandleNpcAppearCommand(const char* _, WorldSession* __);
     bool HandleNpcAddTrainerSpellCommand(const char* args, WorldSession* m_session);
     bool HandleNpcCastCommand(const char* args, WorldSession* m_session);
     bool HandleNpcComeCommand(const char* /*args*/, WorldSession* m_session);
@@ -465,12 +484,12 @@ public:
     bool HandleServerSaveCommand(const char* args, WorldSession* m_session);
     bool HandleServerSaveAllCommand(const char* /*args*/, WorldSession* m_session);
     bool HandleServerSetMotdCommand(const char* args, WorldSession* m_session);
-    bool HandleServerShutdownCommand(const char* args, WorldSession* m_session);
+    bool handleServerShutdownCommand(std::string_view args, WorldSession* m_session);
     bool HandleServerCancelShutdownCommand(const char* /*args*/, WorldSession* m_session);
-    bool HandleServerRestartCommand(const char* args, WorldSession* m_session);
+    bool handleServerRestartCommand(std::string_view args, WorldSession* m_session);
     bool HandleServerReloadScriptsCommand(const char* /*args*/, WorldSession* m_session);
 
-    //Server reload commands
+    // Server reload commands
     bool HandleReloadGameobjectsCommand(const char* /*args*/, WorldSession* m_session);
     bool HandleReloadCreaturesCommand(const char* /*args*/, WorldSession* m_session);
     bool HandleReloadAreaTriggersCommand(const char* /*args*/, WorldSession* m_session);
@@ -525,7 +544,7 @@ public:
     bool HandleAppearCommand(const char* args, WorldSession* m_session);
     bool HandleBlockAppearCommand(const char* args, WorldSession* m_session);
     bool HandleAnnounceCommand(const char* args, WorldSession* m_session);
-    bool HandleWAnnounceCommand(const char* args, WorldSession* m_session);
+    bool handleWAnnounceCommand(std::string_view args, WorldSession* m_session);
     bool HandlePlayerInfo(const char* args, WorldSession* m_session);
     bool HandleIPUnBanCommand(const char* args, WorldSession* m_session);
     bool HandleUnBanCharacterCommand(const char* args, WorldSession* m_session);
@@ -576,13 +595,11 @@ public:
     bool HandleRecallPortPlayerCommand(const char* args, WorldSession* m_session);
     bool HandleRecallPortUsCommand(const char* args, WorldSession* m_session);
 
-#ifdef FT_VEHICLES
     // Vehicle
     bool HandleVehicleEjectPassengerCommand(const char* args, WorldSession* session);
     bool HandleVehicleEjectAllPassengersCommand(const char* /*args*/, WorldSession* session);
     bool HandleVehicleInstallAccessoriesCommand(const char* /*args*/, WorldSession* session);
     bool HandleVehicleAddPassengerCommand(const char* args, WorldSession* session);
-#endif
 
     // Waypoint
     bool HandleWayPointAddCommand(const char* args, WorldSession* m_session);

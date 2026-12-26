@@ -1,21 +1,22 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "AEVersion.hpp"
 #include "EventableObject.h"
 #include "WorldConfig.h"
 
 #include <set>
 #include <string>
+#include <mutex>
 #include <unordered_map>
 
-#include "PerformanceCounter.hpp"
-#include "Utilities/CallBack.h"
+#include "Platform/PerformanceCounter.hpp"
+#include "Utilities/CallBack.hpp"
 #include "Chat/CommandTableStorage.hpp"
+#include "Server/ClientProtocol.hpp"
 
 class WorldPacket;
 class WorldSocket;
@@ -51,13 +52,19 @@ enum ServerMessageType
 class SpellInfo;
 class Object;
 
+namespace AscEmu::Packets
+{
+    class PacketBroadcast;
+}
+
 typedef std::set<WorldSession*> SessionSet;
 
 class SERVER_DECL World : public EventableObject
 {
-private:
+    friend class AscEmu::Packets::PacketBroadcast;
+
     World();
-    ~World();
+    ~World() override;
 
 public:
     static World& getInstance();
@@ -74,6 +81,7 @@ public:
     WorldConfig settings;
 
     void loadWorldConfigValues(bool reload = false);
+    void applyConfigExpansion();
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Player statistic
@@ -101,7 +109,7 @@ public:
     //////////////////////////////////////////////////////////////////////////////////////////
     // InfoCore
 private:
-    Ascemu::PerformanceCounter perfcounter;
+    AscEmu::Platform::PerformanceCounter m_perfcounter;
 
     double mTotalTrafficInKB = 0;
     double mTotalTrafficOutKB = 0;
@@ -147,7 +155,7 @@ public:
     size_t getSessionCount();
 
     void deleteSession(WorldSession* worldSession);
-    void deleteSessions(std::list<WorldSession*> &slist);
+    void deleteSessions(std::list<WorldSession*>& slist);
 
     void disconnectSessionByAccountName(const std::string& accountName, WorldSession* worldSession);
     void disconnectSessionByIp(const std::string& ipString, WorldSession* worldSession);
@@ -157,9 +165,11 @@ public:
     // GlobalSession functions
 private:
     SessionSet globalSessionSet;
+    std::mutex globalSessionMutex;
 
 public:
     void addGlobalSession(WorldSession* worldSession);
+    void removeGlobalSession(WorldSession* worldSession);
     void updateGlobalSession(uint32_t diff);
 
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -195,14 +205,14 @@ public:
     void sendZoneUnderAttackMessage(uint32_t areaId, uint8_t teamId);
 
     void sendBroadcastMessageById(uint32_t broadcastId);
-    
+
     //////////////////////////////////////////////////////////////////////////////////////////
     // General Functions
 private:
     std::unique_ptr<EventableObjectHolder> mEventableObjectHolder;
-#if VERSION_STRING < Cata
-    uint8_t mDbcLocaleId = 0;
-#endif
+    uint8_t m_dbcLocaleId{0};
+
+    WoW::ServerProtocol m_protocol;
 
 public:
     std::list<std::unique_ptr<SpellInfo>> dummySpellList;
@@ -211,13 +221,9 @@ public:
     void resetCharacterLoginBannState();
     bool loadDbcDb2Stores();
 
-    // TODO: figure out how to get it for cata/mop
-    // although this is probably not needed anymore after wotlk
-#if VERSION_STRING < Cata
-    // Loads correct localization id used in name columns in DBC files
-    void loadDbcLocaleLanguage();
-    uint8_t getDbcLocaleLanguageId() const;
-#endif
+    // Loads correct localization id used in name columns in DBC files before Cata expansion
+    void setDbcLocaleLanguageId(uint8_t id) { m_dbcLocaleId = id; }
+    [[nodiscard]] uint8_t getDbcLocaleLanguageId() const noexcept;
 
     void loadMySQLStores();
     void loadMySQLTablesByTask();
@@ -230,6 +236,8 @@ public:
     void logoutAllPlayers();
 
     void deleteObject(Object* object);
+
+    [[nodiscard]] const WoW::ServerProtocol& getProtocol() const noexcept { return m_protocol; }
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // GM Ticket System

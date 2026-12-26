@@ -1,19 +1,19 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 
 #ifdef SCRIPTLIB
 
-#include <git_version.hpp>
+#include "BuildInfo.hpp"
 
 extern "C" SCRIPT_DECL const char* _exp_get_version()
 {
-    return AE_BUILD_HASH;
+    return BuildInfo::hash.c_str();
 }
 
 #endif

@@ -1,17 +1,19 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
-#include "Common.hpp"
-#include "git_version.hpp"
+#include "BuildInfo.hpp"
+#include "Server/ClientProtocol.hpp"
 #include "Chat/ChatDefines.hpp"
 #include "Server/WorldSession.h"
+#include "Utilities/Random.hpp"
 #include "Server/Packets/CmsgSetFactionAtWar.h"
 #include "Server/Packets/CmsgSetFactionInactive.h"
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/Packets/CmsgCharDelete.h"
 #include "Server/Packets/SmsgCharDelete.h"
+#include "Server/Packets/SmsgHotfixNotifyBlob.h"
 #include "Server/Packets/CmsgCharFactionChange.h"
 #include "Server/Packets/SmsgCharFactionChange.h"
 #include "Server/Packets/SmsgCharacterLoginFailed.h"
@@ -19,33 +21,47 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/CmsgCharRename.h"
 #include "Server/Packets/SmsgCharRename.h"
 #include "Management/ObjectMgr.hpp"
+#include "Management/Group.h"
 #include "Storage/MySQLDataStore.hpp"
 #include "Server/Packets/SmsgCharCreate.h"
 #include "Server/Packets/CmsgCharCreate.h"
+#include "Server/Packets/CmsgCheckCharacterNameAvailability.h"
+#include "Server/Packets/SmsgCheckCharacterNameAvailabilityResult.h"
+#include "Server/Packets/CmsgGetRegionwideCharacterRestrictionAndMailData.h"
+#include "Server/Packets/CmsgSetForeverExperiencePreset.h"
+#include "Server/Packets/CmsgSelectForeverExperiencePreset.h"
 #include "Server/Packets/CmsgCharCustomize.h"
 #include "Server/Packets/SmsgCharCustomize.h"
 #include "Server/LogonCommClient/LogonCommHandler.h"
 #include "Server/Packets/SmsgLearnedDanceMoves.h"
 #include "Server/Packets/SmsgFeatureSystemStatus.h"
+#include "Server/Packets/SmsgInitialSetup.h"
 #include "Server/Packets/CmsgSetPlayerDeclinedNames.h"
 #include "Server/Packets/SmsgSetPlayerDeclinedNamesResult.h"
 #include "Server/Packets/SmsgEnumCharactersResult.h"
+#include "Server/Packets/SmsgAccountItemCollectionData.h"
+#include "Server/Packets/SmsgRegionwideCharacterRestrictionsData.h"
+#include "Server/Packets/SmsgSetTimeZoneInformation.h"
+#include "Server/Packets/SmsgSetupCurrency.h"
 #include "Management/Guild/GuildMgr.hpp"
 #include "Server/CharacterErrors.h"
-#include "Cryptography/AuthCodes.h"
+#include "AuthCodes.hpp"
 #include "Logging/Logger.hpp"
 #include "Management/ArenaTeam.hpp"
 #include "Management/Charter.hpp"
 #include "Objects/Units/Creatures/Corpse.hpp"
 #include "Server/DatabaseDefinition.hpp"
-#include "Server/OpcodeTable.hpp"
+#include "Version/VersionRegistry.hpp"
 #include "Server/World.h"
 #include "Server/WorldSessionLog.hpp"
+#include "Server/Packets/SmsgLoginVerifyWorld.h"
 #include "Server/Script/HookInterface.hpp"
 #include "Storage/WDB/WDBStores.hpp"
 #include "Server/Script/ScriptMgr.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Strings.hpp"
+
+#include <sstream>
 
 using namespace AscEmu::Packets;
 
@@ -79,7 +95,7 @@ CharacterErrorCodes VerifyName(utf8_string name)
 void WorldSession::handleSetFactionAtWarOpcode(WorldPacket& recvPacket)
 {
     CmsgSetFactionAtWar srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     _player->setFactionAtWar(srlPacket.id, srlPacket.state == 1);
@@ -88,7 +104,7 @@ void WorldSession::handleSetFactionAtWarOpcode(WorldPacket& recvPacket)
 void WorldSession::handleSetFactionInactiveOpcode(WorldPacket& recvPacket)
 {
     CmsgSetFactionInactive srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     _player->setFactionInactive(srlPacket.id, srlPacket.state == 1);
@@ -97,40 +113,43 @@ void WorldSession::handleSetFactionInactiveOpcode(WorldPacket& recvPacket)
 void WorldSession::handleCharDeleteOpcode(WorldPacket& recvPacket)
 {
     CmsgCharDelete srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const uint8_t deleteResult = deleteCharacter(srlPacket.guid);
-    SendPacket(SmsgCharDelete(deleteResult).serialise().get());
+
+    SmsgCharDelete managedPacket(deleteResult);
+    sendManagedPacket(managedPacket);
 }
 
 
 // \todo port player to a main city of his new faction
 void WorldSession::handleCharFactionOrRaceChange(WorldPacket& recvPacket)
 {
-#if VERSION_STRING > TBC
     CmsgCharFactionChange srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    const auto playerInfoPacket = sObjectMgr.getCachedCharacterInfo(srlPacket.guid.getGuidLow());
+    const auto playerInfoPacket = sObjectMgr.getCachedCharacterInfo(srlPacket.guid.getLowGuid());
     if (playerInfoPacket == nullptr)
     {
-        SendPacket(SmsgCharFactionChange(E_CHAR_CREATE_ERROR).serialise().get());
+        SmsgCharFactionChange managedPacket(E_CHAR_CREATE_ERROR);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-    const auto opcode = sOpcodeTables.getInternalIdForHex(recvPacket.GetOpcode());
+    const auto opcode = Version::opcodeIdForHex(recvPacket.getOpcode(), getClientProtocol());
     const uint32_t used_loginFlag = ((opcode == CMSG_CHAR_RACE_CHANGE) ? LOGIN_CUSTOMIZE_RACE : LOGIN_CUSTOMIZE_FACTION);
     uint32_t newflags = 0;
 
-    const auto loginFlagsQuery = CharacterDatabase.Query("SELECT login_flags FROM characters WHERE guid = %u", srlPacket.guid.getGuidLow());
+    const auto loginFlagsQuery = CharacterDatabase.query("SELECT login_flags FROM characters WHERE guid = %u", srlPacket.guid.getLowGuid());
     if (loginFlagsQuery)
     {
-        uint16_t loginFlags = loginFlagsQuery->Fetch()[0].asUint16();
+        uint16_t loginFlags = loginFlagsQuery->fetch()[0].asUint16();
         if (!(loginFlags & used_loginFlag))
         {
-            SendPacket(SmsgCharFactionChange(E_CHAR_CREATE_ERROR).serialise().get());
+            SmsgCharFactionChange managedPacket(E_CHAR_CREATE_ERROR);
+            sendManagedPacket(managedPacket);
             return;
         }
         newflags = loginFlags - used_loginFlag;
@@ -138,35 +157,39 @@ void WorldSession::handleCharFactionOrRaceChange(WorldPacket& recvPacket)
 
     if (!sMySQLStore.getPlayerCreateInfo(srlPacket.charCreate._race, playerInfoPacket->cl))
     {
-        SendPacket(SmsgCharFactionChange(E_CHAR_CREATE_ERROR).serialise().get());
+        SmsgCharFactionChange managedPacket(E_CHAR_CREATE_ERROR);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     const auto loginErrorCode = VerifyName(srlPacket.charCreate.name);
     if (loginErrorCode != E_CHAR_NAME_SUCCESS)
     {
-        SendPacket(SmsgCharFactionChange(loginErrorCode).serialise().get());
+        SmsgCharFactionChange managedPacket(loginErrorCode);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (!HasGMPermissions())
     {
-        const auto bannedNamesQuery = CharacterDatabase.Query("SELECT COUNT(*) FROM `banned_names` WHERE name = '%s'",
-            CharacterDatabase.EscapeString(srlPacket.charCreate.name).c_str());
+        const auto bannedNamesQuery = CharacterDatabase.query("SELECT COUNT(*) FROM `banned_names` WHERE name = '%s'",
+            CharacterDatabase.escapeString(srlPacket.charCreate.name).c_str());
         if (bannedNamesQuery)
         {
-            if (bannedNamesQuery->Fetch()[0].asUint32() > 0)
+            if (bannedNamesQuery->fetch()[0].asUint32() > 0)
             {
-                SendPacket(SmsgCharFactionChange(E_CHAR_NAME_RESERVED).serialise().get());
+                SmsgCharFactionChange managedPacket(E_CHAR_NAME_RESERVED);
+                sendManagedPacket(managedPacket);
                 return;
             }
         }
     }
 
     const auto playerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.charCreate.name);
-    if (playerInfo != nullptr && playerInfo->guid != srlPacket.guid.getGuidLow())
+    if (playerInfo != nullptr && playerInfo->guid != srlPacket.guid.getLowGuid())
     {
-        SendPacket(SmsgCharFactionChange(E_CHAR_CREATE_NAME_IN_USE).serialise().get());
+        SmsgCharFactionChange managedPacket(E_CHAR_CREATE_NAME_IN_USE);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -181,69 +204,162 @@ void WorldSession::handleCharFactionOrRaceChange(WorldPacket& recvPacket)
 
     _player->setName(newname);
 
-    CharacterDatabase.Execute("UPDATE `characters` set name = '%s', login_flags = %u, race = %u WHERE guid = %u",
-        newname.c_str(), newflags, static_cast<uint32_t>(srlPacket.charCreate._race), srlPacket.guid.getGuidLow());
+    CharacterDatabase.execute("UPDATE `characters` set name = '%s', login_flags = %u, race = %u WHERE guid = %u",
+        newname.c_str(), newflags, static_cast<uint32_t>(srlPacket.charCreate._race), srlPacket.guid.getLowGuid());
 
-    SendPacket(SmsgCharFactionChange(0, srlPacket.guid, srlPacket.charCreate).serialise().get());
-#endif
+    SmsgCharFactionChange managedPacket(0, srlPacket.guid, srlPacket.charCreate);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handlePlayerLoginOpcode(WorldPacket& recvPacket)
 {
     CmsgPlayerLogin srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_PLAYER_LOGIN {} (guidLow)", srlPacket.guid.getGuidLow());
+    sLogger.debugOpcode("Received CMSG_PLAYER_LOGIN {} (guidLow).", srlPacket.guid.getLowGuid());
 
-    if (sObjectMgr.getPlayer(srlPacket.guid.getGuidLow()) != nullptr || m_loggingInPlayer || _player)
+    if (sObjectMgr.getPlayer(srlPacket.guid.getLowGuid()) != nullptr || m_loggingInPlayer || _player)
     {
-        SendPacket(SmsgCharacterLoginFailed(E_CHAR_LOGIN_DUPLICATE_CHARACTER).serialise().get());
+        SmsgCharacterLoginFailed managedPacket(E_CHAR_LOGIN_DUPLICATE_CHARACTER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
+    // 6.x and 7.x clients send movement, queries and interaction through a second connection: the login
+    // continues once the client opened it
+    if (getClientProtocol().expansion >= WoW::Expansion::_WoD && _instanceSocket == nullptr)
+    {
+        constexpr uint32_t firstWorldAttempt = 17;
+
+        m_pendingLoginGuid = srlPacket.guid.getLowGuid();
+        sendConnectToInstance(firstWorldAttempt);
+        return;
+    }
+
+    continuePlayerLogin(srlPacket.guid.getLowGuid());
+}
+
+void WorldSession::continuePlayerLogin(uint32_t guidLow)
+{
     auto query = std::make_unique<AsyncQuery>(std::make_unique<SQLClassCallbackP0<WorldSession>>(this, &WorldSession::loadPlayerFromDBProc));
-    query->AddQuery("SELECT guid,class FROM characters WHERE guid = %u AND login_flags = %u",
-        srlPacket.guid.getGuidLow(), static_cast<uint32_t>(LOGIN_NO_FLAG));
-    CharacterDatabase.QueueAsyncQuery(std::move(query));
+    query->addQuery("SELECT guid,class FROM characters WHERE guid = %u AND login_flags = %u",
+        guidLow, static_cast<uint32_t>(LOGIN_NO_FLAG));
+    CharacterDatabase.queueAsyncQuery(std::move(query));
+}
+
+void WorldSession::sendConnectToInstance(uint32_t serial)
+{
+    // key the client answers with: account (32 bit), connection type (1 bit), random part (31 bit)
+    constexpr uint64_t instanceConnection = 1;
+
+    m_connectToSerial = serial;
+    m_instanceConnectKey = uint64_t(_accountId) | (instanceConnection << 32) | (uint64_t(Util::getRandomUInt(1, 0x7FFFFFFF)) << 33);
+
+    if (_socket != nullptr && _socket->sendConnectTo(m_instanceConnectKey, serial))
+        return;
+
+    m_instanceConnectKey = 0;
+    m_pendingLoginGuid = 0;
+
+    SmsgCharacterLoginFailed managedPacket(E_CHAR_LOGIN_NO_WORLD);
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleAuthContinuedSessionOpcode(WorldPacket& /*recvPacket*/)
+{
+    // queued by the second connection after its authentication
+    if (_instanceSocket == nullptr)
+        return;
+
+    // the client resumes sending on the new connection
+    WorldPacket resumeComms(SMSG_FORCE_SEND_QUEUED_PACKETS, 0);
+    SendPacket(&resumeComms);
+
+    if (m_pendingLoginGuid == 0)
+        return;
+
+    const uint32_t guidLow = m_pendingLoginGuid;
+    m_pendingLoginGuid = 0;
+
+    if (sObjectMgr.getPlayer(guidLow) != nullptr || m_loggingInPlayer || _player)
+    {
+        SmsgCharacterLoginFailed managedPacket(E_CHAR_LOGIN_DUPLICATE_CHARACTER);
+        sendManagedPacket(managedPacket);
+        return;
+    }
+
+    continuePlayerLogin(guidLow);
+}
+
+void WorldSession::handleConnectToFailedOpcode(WorldPacket& recvPacket)
+{
+    uint32_t serial = 0;
+    uint8_t connection = 0;
+    recvPacket >> serial >> connection;
+
+    sLogger.debug("WorldSession: account {} could not open its second connection (serial {})", _accountId, serial);
+
+    if (m_pendingLoginGuid == 0 || serial != m_connectToSerial)
+        return;
+
+    // five attempts with these serials, then the login fails
+    switch (serial)
+    {
+        case 17: sendConnectToInstance(35); break;
+        case 35: sendConnectToInstance(53); break;
+        case 53: sendConnectToInstance(71); break;
+        case 71: sendConnectToInstance(89); break;
+        default:
+        {
+            m_instanceConnectKey = 0;
+            m_pendingLoginGuid = 0;
+
+            SmsgCharacterLoginFailed managedPacket(E_CHAR_LOGIN_NO_WORLD);
+            sendManagedPacket(managedPacket);
+        } break;
+    }
 }
 
 void WorldSession::handleCharRenameOpcode(WorldPacket& recvPacket)
 {
     CmsgCharRename srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    const auto playerInfo = sObjectMgr.getCachedCharacterInfo(srlPacket.guid.getGuidLow());
+    const auto playerInfo = sObjectMgr.getCachedCharacterInfo(srlPacket.guid.getLowGuid());
     if (playerInfo == nullptr)
         return;
 
-    auto result = CharacterDatabase.Query("SELECT login_flags FROM characters WHERE guid = %u AND acct = %u",
-        srlPacket.guid.getGuidLow(), _accountId);
+    auto result = CharacterDatabase.query("SELECT login_flags FROM characters WHERE guid = %u AND acct = %u",
+        srlPacket.guid.getLowGuid(), _accountId);
     if (result == nullptr)
         return;
 
     const auto loginErrorCode = VerifyName(srlPacket.name);
     if (loginErrorCode != E_CHAR_NAME_SUCCESS)
     {
-        SendPacket(SmsgCharRename(srlPacket.size, loginErrorCode, srlPacket.guid, srlPacket.name).serialise().get());
+        SmsgCharRename managedPacket(srlPacket.size, loginErrorCode, srlPacket.guid, srlPacket.name);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-    auto result2 = CharacterDatabase.Query("SELECT COUNT(*) FROM banned_names WHERE name = '%s'",
-        CharacterDatabase.EscapeString(srlPacket.name).c_str());
+    auto result2 = CharacterDatabase.query("SELECT COUNT(*) FROM banned_names WHERE name = '%s'",
+        CharacterDatabase.escapeString(srlPacket.name).c_str());
     if (result2)
     {
-        if (result2->Fetch()[0].asUint32() > 0)
+        if (result2->fetch()[0].asUint32() > 0)
         {
-            SendPacket(SmsgCharRename(srlPacket.size, E_CHAR_NAME_PROFANE, srlPacket.guid, srlPacket.name).serialise().get());
+            SmsgCharRename managedPacket(srlPacket.size, E_CHAR_NAME_PROFANE, srlPacket.guid, srlPacket.name);
+            sendManagedPacket(managedPacket);
             return;
         }
     }
 
     if (sObjectMgr.getCachedCharacterInfoByName(srlPacket.name) != nullptr)
     {
-        SendPacket(SmsgCharRename(srlPacket.size, E_CHAR_CREATE_NAME_IN_USE, srlPacket.guid, srlPacket.name).serialise().get());
+        SmsgCharRename managedPacket(srlPacket.size, E_CHAR_CREATE_NAME_IN_USE, srlPacket.guid, srlPacket.name);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -254,32 +370,35 @@ void WorldSession::handleCharRenameOpcode(WorldPacket& recvPacket)
 
     _player->setName(newName);
 
-    sPlrLog.writefromsession(this, "renamed character %s, %u (guid), to %s.", oldName.c_str(), playerInfo->guid, newName.c_str());
+    sPlrLog.writefromsession(this, "Renamed character {}, {} (guid), to {}.", oldName, playerInfo->guid, newName);
 
-    CharacterDatabase.WaitExecute("UPDATE characters SET name = '%s' WHERE guid = %u",
-        newName.c_str(), srlPacket.guid.getGuidLow());
-    CharacterDatabase.WaitExecute("UPDATE characters SET login_flags = %u WHERE guid = %u",
-        static_cast<uint32_t>(LOGIN_NO_FLAG), srlPacket.guid.getGuidLow());
+    CharacterDatabase.waitExecute("UPDATE characters SET name = '%s' WHERE guid = %u",
+        newName.c_str(), srlPacket.guid.getLowGuid());
+    CharacterDatabase.waitExecute("UPDATE characters SET login_flags = %u WHERE guid = %u",
+        static_cast<uint32_t>(LOGIN_NO_FLAG), srlPacket.guid.getLowGuid());
 
-    SendPacket(SmsgCharRename(srlPacket.size, E_RESPONSE_SUCCESS, srlPacket.guid, newName).serialise().get());
+    SmsgCharRename managedPacket(srlPacket.size, E_RESPONSE_SUCCESS, srlPacket.guid, newName);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::loadPlayerFromDBProc(QueryResultVector& results)
 {
     if (results.empty())
     {
-        SendPacket(SmsgCharacterLoginFailed(E_CHAR_LOGIN_NO_CHARACTER).serialise().get());
+        SmsgCharacterLoginFailed managedPacket(E_CHAR_LOGIN_NO_CHARACTER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     QueryResult* result = results[0].result.get();
     if (result == nullptr)
     {
-        SendPacket(SmsgCharacterLoginFailed(E_CHAR_LOGIN_NO_CHARACTER).serialise().get());
+        SmsgCharacterLoginFailed managedPacket(E_CHAR_LOGIN_NO_CHARACTER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-    Field* fields = result->Fetch();
+    Field* fields = result->fetch();
     const uint32_t playerGuid = fields[0].asUint32();
     const uint8_t _class = fields[1].asUint8();
 
@@ -288,7 +407,8 @@ void WorldSession::loadPlayerFromDBProc(QueryResultVector& results)
     if (player == nullptr)
     {
         sLogger.failure("Unknown class {}!", _class);
-        SendPacket(SmsgCharacterLoginFailed(E_CHAR_LOGIN_NO_CHARACTER).serialise().get());
+        SmsgCharacterLoginFailed managedPacket(E_CHAR_LOGIN_NO_CHARACTER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -302,14 +422,14 @@ void WorldSession::loadPlayerFromDBProc(QueryResultVector& results)
 
 uint8_t WorldSession::deleteCharacter(WoWGuid guid)
 {
-    const auto playerInfo = sObjectMgr.getCachedCharacterInfo(guid.getGuidLow());
+    const auto playerInfo = sObjectMgr.getCachedCharacterInfo(guid.getLowGuid());
     if (playerInfo != nullptr && sObjectMgr.getPlayer(playerInfo->guid) == nullptr)
     {
-        auto result = CharacterDatabase.Query("SELECT name FROM characters WHERE guid = %u AND acct = %u", guid.getGuidLow(), _accountId);
+        auto result = CharacterDatabase.query("SELECT name FROM characters WHERE guid = %u AND acct = %u", guid.getLowGuid(), _accountId);
         if (!result)
             return E_CHAR_DELETE_FAILED;
 
-        std::string name = result->Fetch()[0].asCString();
+        std::string name = result->fetch()[0].asCString();
 
         if (playerInfo->m_guild)
         {
@@ -324,81 +444,154 @@ uint8_t WorldSession::deleteCharacter(WoWGuid guid)
         for (uint8_t i = 0; i < NUM_CHARTER_TYPES; ++i)
         {
             if (const auto charter = sObjectMgr.getCharterByGuid(guid, static_cast<CharterTypes>(i)))
-                charter->removeSignature(guid.getGuidLow());
+                charter->removeSignature(guid);
         }
 
 
         for (uint8_t i = 0; i < NUM_ARENA_TEAM_TYPES; ++i)
         {
-            const auto arenaTeam = sObjectMgr.getArenaTeamByGuid(guid.getGuidLow(), i);
-            if (arenaTeam != nullptr && arenaTeam->m_leader == guid.getGuidLow())
+            const auto arenaTeam = sObjectMgr.getArenaTeamByGuid(guid.getLowGuid(), i);
+            if (arenaTeam != nullptr && arenaTeam->m_leader == guid.getLowGuid())
                 return E_CHAR_DELETE_FAILED_ARENA_CAPTAIN;
 
             if (arenaTeam != nullptr)
                 arenaTeam->removeMember(playerInfo);
         }
 
-        sPlrLog.writefromsession(this, "deleted character %s %u (guidLow))", name.c_str(), guid.getGuidLow());
+        sPlrLog.writefromsession(this, "Deleted character {} (guidLow: {})", name, guid.getLowGuid());
 
-        CharacterDatabase.WaitExecute("DELETE FROM characters WHERE guid = %u", guid.getGuidLow());
+        CharacterDatabase.waitExecute("DELETE FROM characters WHERE guid = %u", guid.getLowGuid());
 
-        const auto corpse = sObjectMgr.getCorpseByOwner(guid.getGuidLow());
-        if (corpse)
-            CharacterDatabase.Execute("DELETE FROM corpses WHERE guid = %u", corpse->getGuidLow());
-
-        CharacterDatabase.Execute("DELETE FROM playeritems WHERE ownerguid=%u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM gm_tickets WHERE playerguid = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM playerpets WHERE ownerguid = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM playerpetspells WHERE ownerguid = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM tutorials WHERE playerId = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM questlog WHERE player_guid = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM playercooldowns WHERE player_guid = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM mailbox WHERE player_guid = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM social_friends WHERE character_guid = %u OR friend_guid = %u",
-            guid.getGuidLow(), guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM social_ignores WHERE character_guid = %u OR ignore_guid = %u",
-            guid.getGuidLow(), guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM character_achievement WHERE guid = %u AND achievement NOT IN "
+        CharacterDatabase.execute("DELETE FROM playeritems WHERE ownerguid=%u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM gm_tickets WHERE playerguid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM playerpets WHERE ownerguid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM playerpetspells WHERE ownerguid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM tutorials WHERE playerId = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM questlog WHERE player_guid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM playercooldowns WHERE player_guid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM mailbox WHERE player_guid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM social_friends WHERE character_guid = %u OR friend_guid = %u",
+            guid.getLowGuid(), guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM social_ignores WHERE character_guid = %u OR ignore_guid = %u",
+            guid.getLowGuid(), guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM character_achievement WHERE guid = %u AND achievement NOT IN "
             "(457, 467, 466, 465, 464, 463, 462, 461, 460, 459, 458, 1404, 1405, 1406, 1407, 1408, 1409, 1410, 1411, 1412, "
             "1413, 1415, 1414, 1416, 1417, 1418, 1419, 1420, 1421, 1422, 1423, 1424, 1425, 1426, 1427, 1463, 1400, 456, 1402)",
-            guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM character_achievement_progress WHERE guid = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM playerspells WHERE GUID = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM playerdeletedspells WHERE GUID = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM playerreputations WHERE guid = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM playerskills WHERE GUID = %u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM playersummons WHERE ownerguid=%u", guid.getGuidLow());
-        CharacterDatabase.Execute("DELETE FROM playersummonspells WHERE ownerguid=%u", guid.getGuidLow());
+            guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM character_achievement_progress WHERE guid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM playerspells WHERE GUID = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM playerdeletedspells WHERE GUID = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM playerreputations WHERE guid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM playerskills WHERE GUID = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM character_customizations WHERE guid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM character_traits WHERE guid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM character_trait_ranks WHERE guid = %u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM playersummons WHERE ownerguid=%u", guid.getLowGuid());
+        CharacterDatabase.execute("DELETE FROM playersummonspells WHERE ownerguid=%u", guid.getLowGuid());
 
-        sObjectMgr.deleteCachedCharacterInfo(guid.getGuidLow());
+        sObjectMgr.deleteCachedCharacterInfo(guid.getLowGuid());
         return E_CHAR_DELETE_SUCCESS;
     }
     return E_CHAR_DELETE_FAILED;
 }
 
+void WorldSession::handleCheckCharacterNameAvailabilityOpcode(WorldPacket& recvPacket)
+{
+    CmsgCheckCharacterNameAvailability srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    // the client asks before it sends the character itself, the same checks as on creation
+    if (srlPacket.surname.size() > 48)
+        srlPacket.surname.clear();
+
+    auto errorCode = VerifyName(srlPacket.name);
+    if (errorCode == E_CHAR_NAME_SUCCESS && !sMySQLStore.isCharacterNameAllowed(srlPacket.name))
+        errorCode = E_CHAR_NAME_PROFANE;
+    if (errorCode == E_CHAR_NAME_SUCCESS &&
+        sObjectMgr.getCachedCharacterInfoByNameAndSurname(srlPacket.name, srlPacket.surname) != nullptr)
+        errorCode = E_CHAR_CREATE_NAME_IN_USE;
+
+    SmsgCheckCharacterNameAvailabilityResult managedPacket(srlPacket.sequenceIndex, errorCode);
+    sendManagedPacket(managedPacket);
+}
+
+void WorldSession::handleGetRegionwideCharacterDataOpcode(WorldPacket& recvPacket)
+{
+    CmsgGetRegionwideCharacterRestrictionAndMailData srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    // the restriction data already follows every list; a list sent right after a creation is sent once more
+    if (!m_characterListRefreshPending)
+        return;
+
+    m_characterListRefreshPending = false;
+    handleCharEnumOpcode(recvPacket);
+}
+
+void WorldSession::handleSetForeverExperiencePresetOpcode(WorldPacket& recvPacket)
+{
+    CmsgSetForeverExperiencePreset srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    m_classicExperiencePreset = srlPacket.classic;
+}
+
+void WorldSession::handleSelectForeverExperiencePresetOpcode(WorldPacket& recvPacket)
+{
+    CmsgSelectForeverExperiencePreset srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    m_classicExperiencePreset = srlPacket.classic;
+}
+
 void WorldSession::handleCharCreateOpcode(WorldPacket& recvPacket)
 {
     CmsgCharCreate srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
+
+    // 9.x and later send the look as customization choices, the stored bytes come from them
+    if (!srlPacket.customizations.empty())
+    {
+        const auto look = CharacterCustomizations::convertChoices(srlPacket.createStruct._race, srlPacket.createStruct._class,
+            srlPacket.createStruct.gender, srlPacket.customizations);
+        srlPacket.createStruct.skin = look.skin;
+        srlPacket.createStruct.face = look.face;
+        srlPacket.createStruct.hairStyle = look.hairStyle;
+        srlPacket.createStruct.hairColor = look.hairColor;
+        srlPacket.createStruct.facialHair = look.facialStyle;
+    }
+
+    if (getClientProtocol().isForever() && srlPacket.createStruct.surname.size() > 48)
+        srlPacket.createStruct.surname.clear();
 
     const auto loginErrorCode = VerifyName(srlPacket.createStruct.name);
     if (loginErrorCode != E_CHAR_NAME_SUCCESS)
     {
-        SendPacket(SmsgCharCreate(loginErrorCode).serialise().get());
+        SmsgCharCreate managedPacket(loginErrorCode);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     const auto isAllowed = sMySQLStore.isCharacterNameAllowed(srlPacket.createStruct.name);
     if (!isAllowed)
     {
-        SendPacket(SmsgCharCreate(E_CHAR_NAME_PROFANE).serialise().get());
+        SmsgCharCreate managedPacket(E_CHAR_NAME_PROFANE);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-    if (sObjectMgr.getCachedCharacterInfoByName(srlPacket.createStruct.name) != nullptr)
+    const auto existingCharacter = getClientProtocol().isForever()
+        ? sObjectMgr.getCachedCharacterInfoByNameAndSurname(srlPacket.createStruct.name, srlPacket.createStruct.surname)
+        : sObjectMgr.getCachedCharacterInfoByName(srlPacket.createStruct.name);
+    if (existingCharacter != nullptr)
     {
-        SendPacket(SmsgCharCreate(E_CHAR_CREATE_NAME_IN_USE).serialise().get());
+        SmsgCharCreate managedPacket(E_CHAR_CREATE_NAME_IN_USE);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -406,35 +599,37 @@ void WorldSession::handleCharCreateOpcode(WorldPacket& recvPacket)
         this, srlPacket.createStruct.name.c_str());
     if (!isValid)
     {
-        SendPacket(SmsgCharCreate(E_CHAR_CREATE_ERROR).serialise().get());
+        SmsgCharCreate managedPacket(E_CHAR_CREATE_ERROR);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-    const auto bannedNamesQuery = CharacterDatabase.Query("SELECT COUNT(*) FROM banned_names WHERE name = '%s'",
-        CharacterDatabase.EscapeString(srlPacket.createStruct.name).c_str());
+    const auto bannedNamesQuery = CharacterDatabase.query("SELECT COUNT(*) FROM banned_names WHERE name = '%s'",
+        CharacterDatabase.escapeString(srlPacket.createStruct.name).c_str());
     if (bannedNamesQuery)
     {
-        if (bannedNamesQuery->Fetch()[0].asUint32() > 0)
+        if (bannedNamesQuery->fetch()[0].asUint32() > 0)
         {
-            SendPacket(SmsgCharCreate(E_CHAR_NAME_PROFANE).serialise().get());
+            SmsgCharCreate managedPacket(E_CHAR_NAME_PROFANE);
+            sendManagedPacket(managedPacket);
             return;
         }
     }
 
-#if VERSION_STRING > TBC
     if (worldConfig.player.deathKnightLimit && has_dk && srlPacket.createStruct._class == DEATHKNIGHT)
     {
-        SendPacket(SmsgCharCreate(E_CHAR_CREATE_UNIQUE_CLASS_LIMIT).serialise().get());
+        SmsgCharCreate managedPacket(E_CHAR_CREATE_UNIQUE_CLASS_LIMIT);
+        sendManagedPacket(managedPacket);
         return;
     }
-#endif
 
-    const auto charactersQuery = CharacterDatabase.Query("SELECT COUNT(*) FROM characters WHERE acct = %u", GetAccountId());
+    const auto charactersQuery = CharacterDatabase.query("SELECT COUNT(*) FROM characters WHERE acct = %u", GetAccountId());
     if (charactersQuery)
     {
-        if (charactersQuery->Fetch()[0].asUint32() >= 10)
+        if (charactersQuery->fetch()[0].asUint32() >= 10)
         {
-            SendPacket(SmsgCharCreate(E_CHAR_CREATE_SERVER_LIMIT).serialise().get());
+            SmsgCharCreate managedPacket(E_CHAR_CREATE_SERVER_LIMIT);
+            sendManagedPacket(managedPacket);
             return;
         }
     }
@@ -447,7 +642,8 @@ void WorldSession::handleCharCreateOpcode(WorldPacket& recvPacket)
         newPlayer->m_isReadyToBeRemoved = true;
         delete newPlayer;
 
-        SendPacket(SmsgCharCreate(E_CHAR_CREATE_FAILED).serialise().get());
+        SmsgCharCreate managedPacket(E_CHAR_CREATE_FAILED);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -459,21 +655,21 @@ void WorldSession::handleCharCreateOpcode(WorldPacket& recvPacket)
             newPlayer->m_isReadyToBeRemoved = true;
             delete newPlayer;
 
-            SendPacket(SmsgCharCreate(E_CHAR_CREATE_PVP_TEAMS_VIOLATION).serialise().get());
+            SmsgCharCreate managedPacket(E_CHAR_CREATE_PVP_TEAMS_VIOLATION);
+            sendManagedPacket(managedPacket);
             return;
         }
     }
 
-#if VERSION_STRING > TBC
     if (worldConfig.player.deathKnightPreReq && !has_level_55_char && srlPacket.createStruct._class == DEATHKNIGHT)
     {
         newPlayer->m_isReadyToBeRemoved = true;
         delete newPlayer;
 
-        SendPacket(SmsgCharCreate(E_CHAR_CREATE_LEVEL_REQUIREMENT).serialise().get());
+        SmsgCharCreate managedPacket(E_CHAR_CREATE_LEVEL_REQUIREMENT);
+        sendManagedPacket(managedPacket);
         return;
     }
-#endif
 
     newPlayer->unsetBanned();
 
@@ -485,6 +681,12 @@ void WorldSession::handleCharCreateOpcode(WorldPacket& recvPacket)
         newPlayer->addSummonSpell(1863, 7814);
     }
 
+    // the look is stored as the customization list of every version
+    if (!srlPacket.customizations.empty())
+        newPlayer->setCustomizations(srlPacket.customizations);
+    else
+        newPlayer->refreshCustomizationsFromLook();
+
     newPlayer->saveToDB(true);
 
     auto playerInfo = std::make_unique<CachedCharacterInfo>();
@@ -492,6 +694,8 @@ void WorldSession::handleCharCreateOpcode(WorldPacket& recvPacket)
     utf8_string name = newPlayer->getName();
     AscEmu::Util::Strings::capitalize(name);
     playerInfo->name = name;
+    playerInfo->surname = srlPacket.createStruct.surname;
+    AscEmu::Util::Strings::capitalize(playerInfo->surname);
     playerInfo->cl = newPlayer->getClass();
     playerInfo->race = newPlayer->getRace();
     playerInfo->gender = newPlayer->getGender();
@@ -508,99 +712,84 @@ void WorldSession::handleCharCreateOpcode(WorldPacket& recvPacket)
     newPlayer->m_isReadyToBeRemoved = true;
     delete newPlayer;
 
-    SendPacket(SmsgCharCreate(E_CHAR_CREATE_SUCCESS).serialise().get());
+    m_characterListRefreshPending = getClientProtocol().isForever();
+
+    SmsgCharCreate managedPacket(E_CHAR_CREATE_SUCCESS);
+    sendManagedPacket(managedPacket);
 
     sLogonCommHandler.updateAccountCount(GetAccountId(), 1);
 }
 
 void WorldSession::handleCharCustomizeLooksOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING > TBC
     CmsgCharCustomize srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     const auto loginErrorCode = VerifyName(srlPacket.createStruct.name);
     if (loginErrorCode != E_CHAR_NAME_SUCCESS)
     {
-        SendPacket(SmsgCharCustomize(loginErrorCode).serialise().get());
+        SmsgCharCustomize managedPacket(loginErrorCode);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-    auto result = CharacterDatabase.Query("SELECT COUNT(*) FROM `banned_names` WHERE name = '%s'",
-        CharacterDatabase.EscapeString(srlPacket.createStruct.name).c_str());
+    auto result = CharacterDatabase.query("SELECT COUNT(*) FROM `banned_names` WHERE name = '%s'",
+        CharacterDatabase.escapeString(srlPacket.createStruct.name).c_str());
     if (result)
     {
-        if (result->Fetch()[0].asUint32() > 0)
+        if (result->fetch()[0].asUint32() > 0)
         {
-            SendPacket(SmsgCharCustomize(E_CHAR_NAME_PROFANE).serialise().get());
+            SmsgCharCustomize managedPacket(E_CHAR_NAME_PROFANE);
+            sendManagedPacket(managedPacket);
             return;
         }
     }
 
     const auto playerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.createStruct.name);
-    if (playerInfo != nullptr && playerInfo->guid != srlPacket.guid.getGuidLow())
+    if (playerInfo != nullptr && playerInfo->guid != srlPacket.guid.getLowGuid())
     {
-        SendPacket(SmsgCharCustomize(E_CHAR_CREATE_NAME_IN_USE).serialise().get());
+        SmsgCharCustomize managedPacket(E_CHAR_CREATE_NAME_IN_USE);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     AscEmu::Util::Strings::capitalize(srlPacket.createStruct.name);
 
-    CharacterDatabase.WaitExecute("UPDATE `characters` set name = '%s' WHERE guid = %u",
-        srlPacket.createStruct.name.c_str(), srlPacket.guid.getGuidLow());
-    CharacterDatabase.WaitExecute("UPDATE `characters` SET login_flags = %u WHERE guid = %u",
-        static_cast<uint32_t>(LOGIN_NO_FLAG), srlPacket.guid.getGuidLow());
+    CharacterDatabase.waitExecute("UPDATE `characters` set name = '%s' WHERE guid = %u",
+        srlPacket.createStruct.name.c_str(), srlPacket.guid.getLowGuid());
+    CharacterDatabase.waitExecute("UPDATE `characters` SET login_flags = %u WHERE guid = %u",
+        static_cast<uint32_t>(LOGIN_NO_FLAG), srlPacket.guid.getLowGuid());
 
     Player::changeLooks(srlPacket.guid, srlPacket.createStruct.gender, srlPacket.createStruct.skin,
         srlPacket.createStruct.face, srlPacket.createStruct.hairStyle, srlPacket.createStruct.hairColor,
         srlPacket.createStruct.facialHair);
 
-    SendPacket(SmsgCharCustomize(E_RESPONSE_SUCCESS, srlPacket.guid, srlPacket.createStruct).serialise().get());
-#endif
-}
-
-void WorldSession::initGMMyMaster()
-{
-#ifndef GM_TICKET_MY_MASTER_COMPATIBLE
-    GM_Ticket* ticket = sTicketMgr.getGMTicketByPlayer(_player->getGuid());
-    if (ticket)
-    {
-        //Send status change to gm_sync_channel
-        const auto channel = sChannelMgr.getChannel(sWorld.getGmClientChannel(), _player);
-        if (channel)
-        {
-            std::stringstream ss;
-            ss << "GmTicket:" << GM_TICKET_CHAT_OPCODE_ONLINESTATE;
-            ss << ":" << ticket->guid;
-            ss << ":1";
-            channel->Say(_player, ss.str().c_str(), nullptr, true);
-        }
-    }
-#endif
+    SmsgCharCustomize managedPacket(E_RESPONSE_SUCCESS, srlPacket.guid, srlPacket.createStruct);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::sendServerStats()
 {
     if (worldConfig.server.sendStatsOnJoin)
     {
-        _player->broadcastMessage("Info: %sAscEmu %s/%s-%s-%s %s(www.ascemu.org)", MSG_COLOR_WHITE, AE_BUILD_HASH, CONFIG, AE_PLATFORM, AE_ARCHITECTURE, MSG_COLOR_SEXBLUE);
-        _player->broadcastMessage("Online Players: %s%u |rPeak: %s%u|r Accepted Connections: %s%u", MSG_COLOR_SEXBLUE, 
-                                   static_cast<uint32_t>(sWorld.getSessionCount()), MSG_COLOR_SEXBLUE, sWorld.getPeakSessionCount(), MSG_COLOR_SEXBLUE, sWorld.getAcceptedConnections());
+        _player->broadcastMessage("Info: {}AscEmu {}/{}-{}-{} {}(www.ascemu.org)", MSG_COLOR_WHITE, BuildInfo::hash,
+            BuildInfo::config.c_str(), BuildInfo::platform.c_str(), BuildInfo::architecture.c_str(), MSG_COLOR_SEXBLUE);
+        _player->broadcastMessage("Online Players: {}{} |rPeak: {}{}|r Accepted Connections: {}{}", MSG_COLOR_SEXBLUE,
+            static_cast<uint32_t>(sWorld.getSessionCount()), MSG_COLOR_SEXBLUE, sWorld.getPeakSessionCount(), MSG_COLOR_SEXBLUE, sWorld.getAcceptedConnections());
 
-        _player->broadcastMessage("Uptime: |r%s", sWorld.getWorldUptimeString().c_str());
+        _player->broadcastMessage("Uptime: |r{}", sWorld.getWorldUptimeString());
     }
 }
 
 void WorldSession::fullLogin(Player* player)
 {
-    sLogger.debug("WorldSession : Fully loading player {}", player->getGuidLow());
+    sLogger.debug("WorldSession : Fully loading player {} ({})", player->getName(), player->getGuidLow());
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // basic setup
     SetPlayer(player);
     m_MoverWoWGuid.init(player->getGuid());
-
     //////////////////////////////////////////////////////////////////////////////////////////
 
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -613,25 +802,25 @@ void WorldSession::fullLogin(Player* player)
     player->setLoginPosition();
     //////////////////////////////////////////////////////////////////////////////////////////
 
-#if VERSION_STRING > TBC
     //////////////////////////////////////////////////////////////////////////////////////////
     // send feature packet... mostly unknown content.
-    SendPacket(SmsgFeatureSystemStatus(2, 0).serialise().get());
+    SmsgFeatureSystemStatus featurePacket(2, 0);
+    sendManagedPacket(featurePacket);
+
+    // 6.x, 7.x and 8.x clients: the expansion of the server (WoD = 5, Legion = 6, BfA = 7)
+    SmsgInitialSetup initialSetupPacket(WoW::getClientExpansionLevel(getClientProtocol().expansion), 0);
+    sendManagedPacket(initialSetupPacket);
     //////////////////////////////////////////////////////////////////////////////////////////
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // dance moves - unknown 2x uint32_t(0)
-#if VERSION_STRING != Mop
-    SendPacket(SmsgLearnedDanceMoves(0, 0).serialise().get());
-#endif
+    SmsgLearnedDanceMoves dancePacket(0, 0);
+    sendManagedPacket(dancePacket);
     //////////////////////////////////////////////////////////////////////////////////////////
-#endif
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // hotfix data for cata
-#if VERSION_STRING >= Cata
     //\todo send Hotfixdata
-#endif
     //////////////////////////////////////////////////////////////////////////////////////////
 
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -656,7 +845,7 @@ void WorldSession::fullLogin(Player* player)
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // set db, time and count - our db now knows that we are online.
-    CharacterDatabase.Execute("UPDATE characters SET online = 1 WHERE guid = %u", player->getGuidLow());
+    CharacterDatabase.execute("UPDATE characters SET online = 1 WHERE guid = %u", player->getGuidLow());
     sLogger.debug("Player {} logged in.", player->getName());
     sWorld.incrementPlayerCount(player->getTeam());
 
@@ -675,17 +864,19 @@ void WorldSession::fullLogin(Player* player)
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // dungeon and raid setup
-#if VERSION_STRING > TBC
-    player->sendDungeonDifficultyPacket();
-    player->sendRaidDifficultyPacket();
-#endif
+    // sent from 3.x on
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        player->sendDungeonDifficultyPacket();
+        player->sendRaidDifficultyPacket();
+    }
     //////////////////////////////////////////////////////////////////////////////////////////
 
     //////////////////////////////////////////////////////////////////////////////////////////
-    // Send Equipment set list - not sure what the intend was here.
-#if VERSION_STRING < Cata
-    player->sendEquipmentSetList();
-#endif
+    // Send Equipment set list - not sure what the intent was here.
+    // sent here up to 3.x
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        player->sendEquipmentSetList();
     //////////////////////////////////////////////////////////////////////////////////////////
 
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -693,28 +884,20 @@ void WorldSession::fullLogin(Player* player)
     // send serverstats (uptime, playerpeak,..)
     // server Message of the day from config (Welcome to the world of warcraft)
 
-    initGMMyMaster();
-
     sendMOTD();
 
     sendServerStats();
 
-#if VERSION_STRING == Mop
-    std::string timeZone = "Etc/UTC";
+    // new since Mop
+    {
+        std::string timeZone = "Etc/UTC";
 
-    WorldPacket data(SMSG_SET_TIME_ZONE_INFORMATION, 2 + timeZone.length() * 2);
-    data.writeBits(timeZone.length(), 7);
-    data.writeBits(timeZone.length(), 7);
-    data.flushBits();
-    data.WriteString(timeZone);
-    data.WriteString(timeZone);
-    SendPacket(&data);
+        SmsgSetTimeZoneInformation timeZonePacket(timeZone);
+        sendManagedPacket(timeZonePacket);
+    }
 
-    data.Initialize(SMSG_HOTFIX_NOTIFY_BLOB);
-    data.writeBits(0, 20);
-    data.flushBits();
-    SendPacket(&data);
-#endif
+    SmsgHotfixNotifyBlob hotfixPacket;
+    sendManagedPacket(hotfixPacket);
 
     //////////////////////////////////////////////////////////////////////////////////////////
 
@@ -741,42 +924,73 @@ void WorldSession::fullLogin(Player* player)
 
     // add us to the world if we are not already added
     if (canEnterWorld && !player->getWorldMap())
-        player->AddToWorld();
+    {
+        const auto mapInfo = sMySQLStore.getWorldMapInfo(player->GetMapId());
+        if (mapInfo == nullptr || player->GetMapId() >= MAX_NUM_MAPS)
+        {
+            sLogger.failure("Player {} can not enter world: map {} has no worldmap_info row or exceeds MAX_NUM_MAPS.", player->getName(), player->GetMapId());
+            return;
+        }
+
+        WorldMap* map = sMapMgr.findWorldMap(player->GetMapId(), player->GetInstanceID());
+
+        // The final login destination must already be resolved before
+        // LOGIN_VERIFY_WORLD. Never switch maps here after loading started.
+        if (map == nullptr)
+        {
+            sLogger.failure("AddToWorld() failed for Object with GUID {} MapId {} InstanceId {}: resolved login map is unavailable.",
+                std::to_string(player->getGuid()), player->GetMapId(), player->GetInstanceID());
+            Disconnect();
+            return;
+        }
+
+        if (!map->onPlayerEnter(player))
+        {
+            sLogger.failure("Cant Enter World: map attach rejected for Object with GUID {} MapId {} InstanceId {}",
+                std::to_string(player->getGuid()), player->GetMapId(), player->GetInstanceID());
+            Disconnect();
+            return;
+        }
+    }
+    else
+    {
+        sLogger.failure("Cant Enter World: failed for Object with GUID {} MapId {} InstanceId {}", std::to_string(player->getGuid()), player->GetMapId(), player->GetInstanceID());
+    }
     //////////////////////////////////////////////////////////////////////////////////////////
 
-#if VERSION_STRING == Mop
-    {
-        WorldPacket packet(SMSG_SETUP_CURRENCY, 4);
-        packet.writeBits(0, 21);
-        packet.flushBits();
-        player->sendPacket(&packet);
-    }
-#endif
+    player->sendSmsgSetupCurrency();
 
     sHookInterface.OnFullLogin(player);
 
+    // Register the player globally only after the world attach/login lifecycle is complete.
     sObjectMgr.addPlayer(player);
+
+    // completeLoading() runs before the player is registered in ObjectMgr, so the
+    // initial Group::Update() skips this member as offline. Refresh the group once
+    // more now that the player is both in world and globally registered.
+    if (Group* group = player->getGroup())
+        group->Update();
 }
 
 void WorldSession::handleSetPlayerDeclinedNamesOpcode(WorldPacket& recvPacket)
 {
     CmsgSetPlayerDeclinedNames srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     //\todo check utf8 and cyrillic chars
     const uint32_t error = 0;     // 0 = success, 1 = error
 
-    SendPacket(SmsgSetPlayerDeclinedNamesResult(error, srlPacket.guid).serialise().get());
+    SmsgSetPlayerDeclinedNamesResult managedPacket(error, srlPacket.guid);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::characterEnumProc(QueryResult* result)
 {
+    sLogger.debug("characterEnumProc called. Result: {}", result ? "Yes" : "No");
     std::vector<CharEnumData> enumData;
 
-#if VERSION_STRING > TBC
     has_dk = false;
-#endif
     _side = 255;
 
     uint8_t charRealCount = 0;
@@ -787,7 +1001,7 @@ void WorldSession::characterEnumProc(QueryResult* result)
     {
         do
         {
-            Field* fields = result->Fetch();
+            Field* fields = result->fetch();
 
             CharEnumData charEnum;
 
@@ -796,10 +1010,12 @@ void WorldSession::characterEnumProc(QueryResult* result)
             charEnum.race = fields[2].asUint8();
             charEnum.Class = fields[3].asUint8();
 
-            if (!isClassRaceCombinationPossible(charEnum.Class, charEnum.race))
+            if (sMySQLStore.getPlayerCreateInfo(charEnum.race, charEnum.Class) == nullptr)
             {
-                sLogger.debug("Class {} and race {} is not a valid combination for Version {} - skipped",
-                    charEnum.Class, charEnum.race, VERSION_STRING);
+                sLogger.debug("Class {} and race {} have no player create info for build {} - skipped",
+                    static_cast<uint32_t>(charEnum.Class),
+                    static_cast<uint32_t>(charEnum.race),
+                    WoW::getDBDataBuildExpansion(WoW::getServerExpansion()));
                 continue;
             }
 
@@ -818,14 +1034,13 @@ void WorldSession::characterEnumProc(QueryResult* result)
             charEnum.loginFlags = fields[16].asUint32();
             charEnum.flags = fields[17].asUint32();
             charEnum.guildId = fields[18].asUint32();
+            charEnum.surname = fields[19].asCString();
 
             if (_side == 255)
                 _side = getSideByRace(charEnum.race);
 
-#if VERSION_STRING >= WotLK
             has_level_55_char = has_level_55_char || (charEnum.level >= 55);
             has_dk = has_dk || (charEnum.Class == DEATHKNIGHT);
-#endif
 
             charEnum.char_flags = 0;
 
@@ -840,7 +1055,7 @@ void WorldSession::characterEnumProc(QueryResult* result)
             if (charEnum.loginFlags == 1)
                 charEnum.char_flags |= CHARACTER_SCREEN_FLAG_FORCED_RENAME;
 
-#if VERSION_STRING >= WotLK
+            // read by the character lists from 3.x on
             switch (charEnum.loginFlags)
             {
                 case LOGIN_CUSTOMIZE_LOOKS:
@@ -855,49 +1070,68 @@ void WorldSession::characterEnumProc(QueryResult* result)
                 default:
                     charEnum.customization_flag = CHAR_CUSTOMIZE_FLAG_NONE;
             }
-#endif
 
             charEnum.pet_data.display_id = 0;
             charEnum.pet_data.level = 0;
             charEnum.pet_data.family = 0;
 
-            if (charEnum.Class == WARLOCK || charEnum.Class == HUNTER
-#if VERSION_STRING >= WotLK
-                || charEnum.Class == DEATHKNIGHT || charEnum.Class == MAGE
-#endif
-                )
+            // death knights and mages have pets from 3.x on
+            const bool hasPetClass = charEnum.Class == WARLOCK || charEnum.Class == HUNTER
+                || (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && (charEnum.Class == DEATHKNIGHT || charEnum.Class == MAGE));
+            if (hasPetClass)
             {
-                auto player_pet_db_result = CharacterDatabase.Query("SELECT entry, model, level FROM playerpets WHERE ownerguid = %u "
-                    "AND active = TRUE AND alive = TRUE LIMIT 1;", WoWGuid::getGuidLowPartFromUInt64(charEnum.guid));
+                auto player_pet_db_result = CharacterDatabase.query("SELECT entry, model, level FROM playerpets WHERE ownerguid = %u "
+                    "AND active = TRUE AND alive = TRUE LIMIT 1;", WoWGuid::getLowGuidFromRaw(charEnum.guid));
                 if (player_pet_db_result)
                 {
-                    if (const auto petInfo = sMySQLStore.getCreatureProperties(player_pet_db_result->Fetch()[0].asUint32()))
+                    if (const auto petInfo = sMySQLStore.getCreatureProperties(player_pet_db_result->fetch()[0].asUint32()))
                     {
-                        charEnum.pet_data.display_id = player_pet_db_result->Fetch()[1].asUint32();
-                        charEnum.pet_data.level = player_pet_db_result->Fetch()[2].asUint32();
+                        charEnum.pet_data.display_id = player_pet_db_result->fetch()[1].asUint32();
+                        charEnum.pet_data.level = player_pet_db_result->fetch()[2].asUint32();
                         charEnum.pet_data.family = petInfo->Family;
                     }
                 }
             }
 
-            auto item_db_result = CharacterDatabase.Query("SELECT slot, entry, enchantments FROM playeritems "
-                "WHERE ownerguid=%u AND containerslot = '-1' AND slot BETWEEN '0' AND '22'",
-                WoWGuid::getGuidLowPartFromUInt64(charEnum.guid));
+            // items outside the inventory (mail, auction) carry slot -1
+            auto item_db_result = CharacterDatabase.query("SELECT slot, entry, enchantments FROM playeritems "
+                "WHERE ownerguid=%u AND containerslot = '-1' AND slot >= 0 AND (slot < %u OR slot BETWEEN %u AND %u)",
+                WoWGuid::getLowGuidFromRaw(charEnum.guid), uint32_t(EQUIPMENT_SLOT_END), uint32_t(INVENTORY_SLOT_BAG_START), uint32_t(INVENTORY_SLOT_BAG_END - 1));
 
-            memset(charEnum.player_items, 0, sizeof(PlayerItem) * INVENTORY_SLOT_BAG_END);
+            memset(charEnum.player_items, 0, sizeof(PlayerItem) * DBC_PLAYER_ITEMS);
 
             if (item_db_result)
             {
                 do
                 {
-                    int8_t item_slot = item_db_result->Fetch()[0].asInt8();
-                    const auto itemProperties = sMySQLStore.getItemProperties(item_db_result->Fetch()[1].asUint32());
+                    int8_t item_slot = item_db_result->fetch()[0].asInt8();
+                    if (item_slot >= INVENTORY_SLOT_BAG_START)
+                        item_slot = static_cast<int8_t>(EQUIPMENT_SLOT_END + (item_slot - INVENTORY_SLOT_BAG_START));   // the bags follow the equipment
+                    if (item_slot < 0 || item_slot >= DBC_PLAYER_ITEMS)
+                        continue;
+                    const uint32_t itemId = item_db_result->fetch()[1].asUint32();
+                    const auto itemProperties = sMySQLStore.getItemProperties(itemId);
                     if (itemProperties)
                     {
+                        charEnum.player_items[item_slot].itemId = itemId;
                         charEnum.player_items[item_slot].displayId = itemProperties->DisplayInfoID;
                         charEnum.player_items[item_slot].inventoryType = static_cast<uint8_t>(itemProperties->InventoryType);
+                        charEnum.player_items[item_slot].subclass = static_cast<uint8_t>(itemProperties->SubClass);
 
-                        std::string enchant_field = item_db_result->Fetch()[2].asCString();
+                        // a client with its own item data numbers the display ids differently than the item table
+                        // (the appearance tables since 7.x), its store carries the ids the client expects
+                        if (WoW::hasOwnClientData(WoW::getServerExpansion()))
+                        {
+                            if (const auto itemEntry = sItemStore.lookupEntry(itemId); itemEntry != nullptr && itemEntry->displayId != 0)
+                            {
+                                charEnum.player_items[item_slot].displayId = itemEntry->displayId;
+                                charEnum.player_items[item_slot].inventoryType = static_cast<uint8_t>(itemEntry->inventoryType);
+                                charEnum.player_items[item_slot].subclass = static_cast<uint8_t>(itemEntry->itemSubClass);
+                                charEnum.player_items[item_slot].sheatheCategory = static_cast<uint8_t>(itemEntry->sheath);
+                            }
+                        }
+
+                        std::string enchant_field = item_db_result->fetch()[2].asCString();
                         if (!enchant_field.empty())
                         {
                             std::vector<std::string> enchants = AscEmu::Util::Strings::split(enchant_field, ";");
@@ -908,14 +1142,12 @@ void WorldSession::characterEnumProc(QueryResult* result)
                             {
                                 if (sscanf(enchant.c_str(), "%u,0,%u", &enchant_id, &enchslot) == 2)
                                 {
-#if VERSION_STRING == Cata
-                                    if (enchslot == TRANSMOGRIFY_ENCHANTMENT_SLOT)
+                                    // 4.x shows the transmogrified look
+                                    if (WoW::isServerExpansion(WoW::Expansion::_Cata) && enchslot == TRANSMOGRIFY_ENCHANTMENT_SLOT)
                                     {
-                                        const auto itemProperties = sMySQLStore.getItemProperties(enchant_id);
-                                        if (itemProperties)
-                                            charEnum.player_items[item_slot].displayId = itemProperties->DisplayInfoID;
+                                        if (const auto properties = sMySQLStore.getItemProperties(enchant_id))
+                                            charEnum.player_items[item_slot].displayId = properties->DisplayInfoID;
                                     }
-#endif
                                     // Only Display Perm Enchants on Weapons
                                     if ((item_slot == EQUIPMENT_SLOT_MAINHAND || item_slot == EQUIPMENT_SLOT_OFFHAND) && enchslot == PERM_ENCHANTMENT_SLOT)
                                     {
@@ -927,44 +1159,84 @@ void WorldSession::characterEnumProc(QueryResult* result)
                             }
                         }
                     }
-                } while (item_db_result->NextRow());
+                } while (item_db_result->nextRow());
             }
 
             // save data to serialize it in packet serialisation SmsgEnumCharactersResult.
             enumData.push_back(charEnum);
 
             ++charRealCount;
-        } while (result->NextRow());
+        } while (result->nextRow());
+    }
+
+    // 9.x and later: the look as the stored customization choices
+    if (!enumData.empty())
+    {
+        std::stringstream guids;
+        for (const auto& data : enumData)
+            guids << (guids.tellp() > 0 ? "," : "") << static_cast<uint32_t>(data.guid);
+
+        if (auto customizationResult = CharacterDatabase.query("SELECT guid, option_id, choice_id FROM character_customizations WHERE guid IN (%s) ORDER BY guid, option_id", guids.str().c_str()))
+        {
+            do
+            {
+                Field* fields = customizationResult->fetch();
+                const auto guid = fields[0].asUint32();
+                for (auto& data : enumData)
+                    if (static_cast<uint32_t>(data.guid) == guid)
+                        data.customizations.push_back({ fields[1].asUint32(), fields[2].asUint32() });
+            } while (customizationResult->nextRow());
+        }
     }
 
     sLogger.debug("Character Enum Built in {} ms.", static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
-    SendPacket(SmsgEnumCharactersResult(charRealCount, enumData).serialise().get());
+    SmsgEnumCharactersResult enumPacket(charRealCount, enumData);
+    sendManagedPacket(enumPacket);
+
+    // 1.60: the restrictions of the listed characters come first
+    if (getClientProtocol().isForever() && !enumData.empty())
+    {
+        std::vector<uint32_t> listedCharacters;
+        for (const auto& data : enumData)
+            listedCharacters.push_back(WoWGuid::getLowGuidFromRaw(data.guid));
+
+        SmsgRegionwideCharacterRestrictionsData restrictions(std::move(listedCharacters));
+        sendManagedPacket(restrictions);
+    }
+
+    // 11.x: the warband scenes of the account follow the character list
+    if (getClientProtocol().isTheWarWithinOrLater())
+    {
+        SmsgAccountItemCollectionData warbandScenes(7);
+        sendManagedPacket(warbandScenes);
+    }
 }
 
 void WorldSession::handleCharEnumOpcode(WorldPacket& /*recvPacket*/)
 {
+    sLogger.debug("handleCharEnumOpcode called");
     auto asyncQuery = std::make_unique<AsyncQuery>(std::make_unique<SQLClassCallbackP1<World, uint32_t>>(&sWorld,
         &World::sendCharacterEnumToAccountSession, GetAccountId()));
 
-    asyncQuery->AddQuery("SELECT guid, level, race, class, gender, bytes, bytes2, name, positionX, positionY, "
-        "positionZ, mapId, zoneId, banned, restState, deathstate, login_flags, player_flags, guild_members.guildId "
+    asyncQuery->addQuery("SELECT guid, level, race, class, gender, bytes, bytes2, name, positionX, positionY, "
+        "positionZ, mapId, zoneId, banned, restState, deathstate, login_flags, player_flags, guild_members.guildId, characters.surname "
         "FROM characters LEFT JOIN guild_members ON characters.guid = guild_members.playerid WHERE acct=%u ORDER BY guid LIMIT 10",
         GetAccountId());
 
-    CharacterDatabase.QueueAsyncQuery(std::move(asyncQuery));
+    CharacterDatabase.queueAsyncQuery(std::move(asyncQuery));
 }
 
 void WorldSession::loadAccountDataProc(QueryResult* result)
 {
     if (result == nullptr)
     {
-        CharacterDatabase.Execute("INSERT INTO account_data VALUES(%u, '', '', '', '', '', '', '', '', '')", _accountId);
+        CharacterDatabase.execute("INSERT INTO account_data VALUES(%u, '', '', '', '', '', '', '', '', '')", _accountId);
         return;
     }
 
     for (uint8_t i = 0; i < 7; ++i)
     {
-        const char* accountData = result->Fetch()[1 + i].asCString();
+        const char* accountData = result->fetch()[1 + i].asCString();
         const size_t length = accountData ? strlen(accountData) : 0;
         if (length > 1)
         {

@@ -1,260 +1,322 @@
 /*
- * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
- * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
- *
- * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU Affero General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU Affero General Public License for more details.
- *
- * You should have received a copy of the GNU Affero General Public License
- * along with this program. If not, see <http://www.gnu.org/licenses/>.
- *
- */
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
+This file is released under the MIT license. See README-MIT for more information.
+*/
 
-#include "MySQLDatabase.h"
+#include "MySQLDatabase.hpp"
 
+#include "../Logging/Logger.hpp"
+#include "DatabaseRuntime.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <mutex>
 #include <sstream>
+#include <thread>
 
-#include "Logging/Logger.hpp"
-
-MySQLDatabase::~MySQLDatabase()
+namespace
 {
-    for (const auto& conn : Connections)
+    std::mutex g_mysqlClientMutex;
+    std::uint32_t g_mysqlClientRefCount = 0;
+
+    void retainMySqlClientLibrary()
     {
-        if (const auto mysqlConn = dynamic_cast<MySQLDatabaseConnection const*>(conn.get()))
-            mysql_close(mysqlConn->MySql);
+        std::scoped_lock lock(g_mysqlClientMutex);
+        if (g_mysqlClientRefCount == 0)
+            mysql_library_init(0, nullptr, nullptr);
+
+        ++g_mysqlClientRefCount;
+    }
+
+    void releaseMySqlClientLibrary()
+    {
+        std::scoped_lock lock(g_mysqlClientMutex);
+
+        if (g_mysqlClientRefCount == 0)
+            return;
+
+        --g_mysqlClientRefCount;
+        if (g_mysqlClientRefCount == 0)
+            mysql_library_end();
     }
 }
 
 MySQLDatabase::MySQLDatabase() : Database()
 {
-
 }
 
-void MySQLDatabase::_BeginTransaction(DatabaseConnection* conn)
+MySQLDatabase::~MySQLDatabase()
 {
-    _SendQuery(conn, "START TRANSACTION", false);
+    shutdown();
 }
 
-void MySQLDatabase::_EndTransaction(DatabaseConnection* conn)
+void MySQLDatabase::_beginTransaction(DatabaseConnection* conn)
 {
-    _SendQuery(conn, "COMMIT", false);
+    _sendQuery(conn, "START TRANSACTION", false);
 }
 
-bool MySQLDatabase::Initialize(const char* Hostname, unsigned int port, const char* Username, const char* Password, const char* DatabaseName, uint32_t ConnectionCount, uint32_t /*BufferSize*/, bool useLegacyAuth)
+void MySQLDatabase::_endTransaction(DatabaseConnection* conn)
 {
-    uint32_t i;
-    MYSQL* temp = NULL;
-    MYSQL* temp2 = NULL;
-    bool my_true = true;
+    _sendQuery(conn, "COMMIT", false);
+}
 
-    mHostname = std::string(Hostname);
-    mConnectionCount = ConnectionCount;
-    mUsername = std::string(Username);
-    mPassword = std::string(Password);
-    mDatabaseName = std::string(DatabaseName);
+bool MySQLDatabase::initialize(const char* hostname, unsigned int port,
+                               const char* username, const char* password, const char* databaseName,
+                               uint32_t connectionCount, uint32_t, bool useLegacyAuth)
+{
+    if (connectionCount == 0)
+        return false;
 
-    sLogger.info("MySQLDatabase : Connecting to `{}`, database `{}`...", Hostname, DatabaseName);
+    retainMySqlClientLibrary();
 
-    Connections.reserve(ConnectionCount);
-    for(i = 0; i < ConnectionCount; ++i)
+    auto rollbackInit = [this]()
     {
-        temp = mysql_init(NULL);
-        if(temp == NULL)
-            continue;
-
-        if(mysql_options(temp, MYSQL_SET_CHARSET_NAME, "utf8"))
-            sLogger.failure("Could not set utf8 character set.");
-
-        if(mysql_options(temp, MYSQL_OPT_RECONNECT, &my_true))
-            sLogger.failure("MYSQL_OPT_RECONNECT could not be set, connection drops may occur but will be counteracted.");
-
-        // Check if we want to use MySQL 8 legacy authentication otherwise use new auth
-        if (!useLegacyAuth)
+        for (const auto& conn : m_connections)
         {
-            // Set authentication to caching_sha2_password (new method)
-            if (mysql_options(temp, MYSQL_DEFAULT_AUTH, "caching_sha2_password"))
+            if (const auto* mysqlConn = dynamic_cast<const MySQLDatabaseConnection*>(conn.get()))
             {
-                sLogger.failure("Could not set default authentication plugin to caching_sha2_password.");
-                mysql_close(temp);
-                return false;
+                if (mysqlConn->MySql != nullptr)
+                    mysql_close(mysqlConn->MySql);
             }
-            sLogger.info("Using new MySQL 8 authentication method (caching_sha2_password).");
-        }
-        else
-        {
-            // No explicit authentication setting; use legacy authentication
-            sLogger.info("Using legacy MySQL authentication method.");
         }
 
-        temp2 = mysql_real_connect(temp, Hostname, Username, Password, DatabaseName, port, NULL, 0);
-        if(temp2 == NULL)
+        m_connections.clear();
+        releaseMySqlClientLibrary();
+    };
+
+    m_hostname = hostname != nullptr ? hostname : "";
+    m_port = port;
+    m_username = username != nullptr ? username : "";
+    m_password = password != nullptr ? password : "";
+    m_databaseName = databaseName != nullptr ? databaseName : "";
+    m_connectionCount = static_cast<int32_t>(connectionCount);
+    m_useLegacyAuth = useLegacyAuth;
+
+    m_connections.clear();
+    m_connections.reserve(connectionCount);
+
+    for (uint32_t i = 0; i < connectionCount; ++i)
+    {
+        MYSQL* connected = _connect();
+        if (connected == nullptr)
         {
-            sLogger.failure("Connection failed due to: `{}`", mysql_error(temp));
-            mysql_close(temp);
+            rollbackInit();
             return false;
         }
 
-        Connections.emplace_back(std::make_unique<MySQLDatabaseConnection>(temp2));
+        m_connections.emplace_back(std::make_unique<MySQLDatabaseConnection>(connected));
     }
 
-    Database::_Initialize();
+    const auto hw = std::thread::hardware_concurrency();
+    const auto maxWorkers = hw == 0U ? connectionCount : std::min<uint32_t>(connectionCount, hw);
+    const auto workerCount = static_cast<uint16_t>(std::max<uint32_t>(1U, maxWorkers));
+
+    m_runtime = std::make_unique<DatabaseRuntime>(*this, workerCount);
+    m_runtime->primeConnections(m_connections);
+    m_runtime->start();
+
     return true;
 }
 
-std::string MySQLDatabase::EscapeString(std::string Escape)
+void MySQLDatabase::shutdown()
 {
-    char a2[16384] = { 0 };
-
-    DatabaseConnection* con = GetFreeConnection();
-    std::string ret;
-    if(mysql_real_escape_string(static_cast<MySQLDatabaseConnection*>(con)->MySql, a2, Escape.c_str(), (unsigned long)Escape.length()) == 0)
-        ret = std::move(Escape);
-    else
-        ret = a2;
-
-    con->Busy.release();
-
-    return std::string(ret);
-}
-
-void MySQLDatabase::EscapeLongString(const char* str, uint32_t len, std::stringstream & out)
-{
-    char a2[65536 * 3] = { 0 };
-
-    DatabaseConnection* con = GetFreeConnection();
-    const char* ret;
-    if(mysql_real_escape_string(static_cast<MySQLDatabaseConnection*>(con)->MySql, a2, str, (unsigned long)len) == 0)
-        ret = str;
-    else
-        ret = a2;
-
-    out.write(a2, (std::streamsize)strlen(a2));
-    con->Busy.release();
-}
-
-std::string MySQLDatabase::EscapeString(const char* esc, DatabaseConnection* con)
-{
-    char a2[16384] = { 0 };
-    const char* ret;
-    if(mysql_real_escape_string(static_cast<MySQLDatabaseConnection*>(con)->MySql, a2, (char*)esc, (unsigned long)strlen(esc)) == 0)
-        ret = esc;
-    else
-        ret = a2;
-
-    return std::string(ret);
-}
-
-void MySQLDatabase::Shutdown()
-{
-    mysql_library_end();
-}
-
-bool MySQLDatabase::_SendQuery(DatabaseConnection* con, const char* Sql, bool Self)
-{
-    //dunno what it does ...leaving untouched
-    int result = mysql_query(static_cast<MySQLDatabaseConnection*>(con)->MySql, Sql);
-    if(result > 0)
+    if (m_runtime)
     {
-        if(Self == false && _HandleError(static_cast<MySQLDatabaseConnection*>(con), mysql_errno(static_cast<MySQLDatabaseConnection*>(con)->MySql)))
+        m_runtime->stop();
+        m_runtime.reset();
+    }
+
+    const bool hadConnections = !m_connections.empty();
+
+    for (const auto& conn : m_connections)
+    {
+        if (const auto* mysqlConn = dynamic_cast<const MySQLDatabaseConnection*>(conn.get()))
         {
-            // Re-send the query, the connection was successful.
-            // The true on the end will prevent an endless loop here, as it will
-            // stop after sending the query twice.
-            result = _SendQuery(con, Sql, true);
+            if (mysqlConn->MySql != nullptr)
+                mysql_close(mysqlConn->MySql);
         }
-        else
-            sLogger.failure("Sql query failed due to [{}], Query: [{}]", mysql_error(static_cast<MySQLDatabaseConnection*>(con)->MySql), Sql);
     }
 
-    return (result == 0 ? true : false);
+    m_connections.clear();
+
+    if (hadConnections)
+        releaseMySqlClientLibrary();
 }
 
-bool MySQLDatabase::_HandleError(MySQLDatabaseConnection* con, uint32_t ErrorNumber)
+std::string MySQLDatabase::escapeString(std::string escape)
 {
-    // Handle errors that should cause a reconnect to the Database.
-    switch(ErrorNumber)
+    if (escape.empty() || !m_runtime)
+        return escape;
+
+    return m_runtime->withConnection([&](DatabaseConnection& connection)
     {
-        case 2006:  // Mysql server has gone away
-        case 2008:  // Client ran out of memory
-        case 2013:  // Lost connection to sql server during query
-        case 2055:  // Lost connection to sql server - system error
-            {
-                // Let's instruct a reconnect to the db when we encounter these errors.
-                return _Reconnect(con);
-            }
-            break;
-    }
-
-    return false;
+        return escapeString(escape.c_str(), &connection);
+    });
 }
 
-MySQLQueryResult::MySQLQueryResult(MYSQL_RES* res, uint32_t FieldCount, uint32_t RowCount) : QueryResult(FieldCount, RowCount), mResult(res)
+void MySQLDatabase::escapeLongString(const char* str, uint32_t len, std::stringstream& out)
 {
-    mCurrentRow = std::make_unique<Field[]>(FieldCount);
+    if (str == nullptr || len == 0 || !m_runtime)
+        return;
+
+    auto writeEscaped = [&](DatabaseConnection& connection)
+    {
+        std::string escaped(static_cast<size_t>(len) * 2U + 1U, '\0');
+        const auto written = mysql_real_escape_string(
+            static_cast<MySQLDatabaseConnection*>(&connection)->MySql,
+            escaped.data(),
+            str,
+            static_cast<unsigned long>(len));
+
+        out.write(escaped.data(), static_cast<std::streamsize>(written));
+    };
+
+    m_runtime->withConnection(writeEscaped);
+}
+
+std::string MySQLDatabase::escapeString(const char* esc, DatabaseConnection* con)
+{
+    if (esc == nullptr || con == nullptr)
+        return {};
+
+    const auto inputLength = std::strlen(esc);
+    std::string escaped(inputLength * 2U + 1U, '\0');
+
+    const auto written = mysql_real_escape_string(
+        static_cast<MySQLDatabaseConnection*>(con)->MySql,
+        escaped.data(),
+        esc,
+        static_cast<unsigned long>(inputLength));
+
+    escaped.resize(static_cast<std::size_t>(written));
+    return escaped;
+}
+
+bool MySQLDatabase::_sendQuery(DatabaseConnection* con, const char* sql, bool self)
+{
+    auto* dbConnection = static_cast<MySQLDatabaseConnection*>(con);
+    int result = mysql_query(dbConnection->MySql, sql);
+
+    if (result > 0)
+    {
+        if (!self && _handleError(dbConnection, mysql_errno(dbConnection->MySql)))
+            result = _sendQuery(con, sql, true);
+        else
+            sLogger.failure("Sql query failed due to [{}], Query: [{}]", mysql_error(dbConnection->MySql), sql);
+    }
+
+    return result == 0;
+}
+
+bool MySQLDatabase::_handleError(MySQLDatabaseConnection* con, uint32_t errorNumber)
+{
+    switch (errorNumber)
+    {
+        case 2006:
+        case 2008:
+        case 2013:
+        case 2055:
+            return _reconnect(con);
+        default:
+            return false;
+    }
+}
+
+MYSQL* MySQLDatabase::_connect()
+{
+    MYSQL* mysql = mysql_init(nullptr);
+    if (mysql == nullptr)
+        return nullptr;
+
+    mysql_options(mysql, MYSQL_SET_CHARSET_NAME, "utf8");
+
+    if (!m_useLegacyAuth)
+        mysql_options(mysql, MYSQL_DEFAULT_AUTH, "caching_sha2_password");
+
+    MYSQL* connected = mysql_real_connect(
+        mysql,
+        m_hostname.c_str(),
+        m_username.c_str(),
+        m_password.c_str(),
+        m_databaseName.c_str(),
+        m_port,
+        nullptr,
+        0);
+
+    if (connected == nullptr)
+    {
+        sLogger.failure("Connection to database `{}` at {}:{} failed due to: `{}`", m_databaseName, m_hostname, m_port, mysql_error(mysql));
+        mysql_close(mysql);
+        return nullptr;
+    }
+
+    return connected;
+}
+
+bool MySQLDatabase::_reconnect(MySQLDatabaseConnection* conn)
+{
+    MYSQL* connected = _connect();
+    if (connected == nullptr)
+        return false;
+
+    if (conn->MySql != nullptr)
+        mysql_close(conn->MySql);
+
+    conn->MySql = connected;
+    return true;
+}
+
+MySQLQueryResult::MySQLQueryResult(MYSQL_RES* res, uint32_t fieldCount, uint32_t rowCount)
+    : QueryResult(fieldCount, rowCount), m_result(res)
+{
+    m_currentRow = std::make_unique<Field[]>(fieldCount);
 }
 
 MySQLQueryResult::~MySQLQueryResult()
 {
-    mysql_free_result(mResult);
+    if (m_result != nullptr)
+        mysql_free_result(m_result);
 }
 
-bool MySQLQueryResult::NextRow()
+bool MySQLQueryResult::nextRow()
 {
-    MYSQL_ROW row = mysql_fetch_row(mResult);
-    if(row == NULL)
+    MYSQL_ROW row = mysql_fetch_row(m_result);
+    if (row == nullptr)
         return false;
 
-    for(uint32_t i = 0; i < mFieldCount; ++i)
-        mCurrentRow[i].setValue(row[i]);
+    unsigned long* lengths = mysql_fetch_lengths(m_result);
+
+    for (uint32_t i = 0; i < m_fieldCount; ++i)
+    {
+        const std::size_t fieldLength = lengths != nullptr ? static_cast<std::size_t>(lengths[i]) : 0U;
+        m_currentRow[i].setValue(row[i], fieldLength);
+    }
 
     return true;
 }
 
-std::unique_ptr<QueryResult> MySQLDatabase::_StoreQueryResult(DatabaseConnection* con)
+std::unique_ptr<QueryResult> MySQLDatabase::_storeQueryResult(DatabaseConnection* con)
 {
-    MySQLDatabaseConnection* db = static_cast<MySQLDatabaseConnection*>(con);
-    MYSQL_RES* pRes = mysql_store_result(db->MySql);
-    uint32_t uRows = (uint32_t)mysql_affected_rows(db->MySql);
-    uint32_t uFields = (uint32_t)mysql_field_count(db->MySql);
+    auto* db = static_cast<MySQLDatabaseConnection*>(con);
+    MYSQL_RES* result = mysql_store_result(db->MySql);
 
-    if(uRows == 0 || uFields == 0 || pRes == 0)
+    const uint32_t fieldCount = static_cast<uint32_t>(mysql_field_count(db->MySql));
+    if (fieldCount == 0U || result == nullptr)
     {
-        if(pRes != NULL)
-            mysql_free_result(pRes);
+        if (result != nullptr)
+            mysql_free_result(result);
 
-        return NULL;
+        return nullptr;
     }
 
-    auto res = std::make_unique<MySQLQueryResult>(pRes, uFields, uRows);
-    res->NextRow();
-
-    return res;
-}
-
-bool MySQLDatabase::_Reconnect(MySQLDatabaseConnection* conn)
-{
-    MYSQL* temp, *temp2;
-
-    temp = mysql_init(NULL);
-    temp2 = mysql_real_connect(temp, mHostname.c_str(), mUsername.c_str(), mPassword.c_str(), mDatabaseName.c_str(), mPort, NULL , 0);
-    if(temp2 == NULL)
+    const uint32_t rowCount = static_cast<uint32_t>(mysql_num_rows(result));
+    if (rowCount == 0U)
     {
-        sLogger.failure("Could not reconnect to database because of `{}`", mysql_error(temp));
-        mysql_close(temp);
-        return false;
+        mysql_free_result(result);
+        return nullptr;
     }
 
-    if(conn->MySql != NULL)
-        mysql_close(conn->MySql);
-
-    conn->MySql = temp;
-    return true;
+    auto queryResult = std::make_unique<MySQLQueryResult>(result, fieldCount, rowCount);
+    queryResult->nextRow();
+    return queryResult;
 }

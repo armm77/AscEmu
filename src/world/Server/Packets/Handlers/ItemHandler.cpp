@@ -1,12 +1,19 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "Logging/Logger.hpp"
 #include "Management/AchievementMgr.h"
 #include "Management/Charter.hpp"
+#include "Server/Packets/SmsgSpellPrepare.h"
 #include "Server/Packets/CmsgSwapItem.h"
+#include "Server/Packets/CmsgTransmogrifyItems.h"
+#include "Server/Packets/CmsgEquipmentSetUse.h"
+#include "Server/Packets/CmsgEquipmentSetSave.h"
+#include "Server/Packets/CmsgEquipmentSetDelete.h"
+#include "Server/Packets/SmsgListInventory.h"
+#include "Server/Packets/SmsgQuestgiverQuestDetails.h"
 #include "Server/WorldSession.h"
 #include "Objects/Units/Players/Player.hpp"
 #include "Management/ItemInterface.h"
@@ -14,6 +21,10 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Management/QuestMgr.h"
 #include "Server/Packets/CmsgItemrefundinfo.h"
 #include "Server/Packets/CmsgItemrefundrequest.h"
+#include "Server/Packets/SmsgItemrefundinfo.h"
+#include "Server/Packets/SmsgItemrefundrequest.h"
+#include "Server/Packets/SmsgReforgeResult.h"
+#include "Server/Packets/SmsgItemQuerySingleResponse.h"
 #include "Server/Packets/CmsgSplitItem.h"
 #include "Server/Packets/SmsgInventoryChangeFailure.h"
 #include "Server/Packets/CmsgAutoequipItem.h"
@@ -56,14 +67,25 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/SpellInfo.hpp"
 #include "Storage/WDB/WDBStores.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
+#include "Management/BattlePets/BattlePetCollection.hpp"
+#include "Management/BattlePets/BattlePetMgr.hpp"
+#include "Server/Packets/SmsgBattlePetError.h"
+#include "Objects/Units/Creatures/AIInterface.h"
 
 using namespace AscEmu::Packets;
 
 void WorldSession::handleUseItemOpcode(WorldPacket& recvPacket)
 {
     CmsgUseItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
+
+    // 7.x and later: the client waits for the cast id of the server before it accepts start, go or failure of its cast
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Legion))
+    {
+        SmsgSpellPrepare spellPrepare(srlPacket.clientCastGuid, _player->getGuid(), srlPacket.spellId);
+        sendManagedPacket(spellPrepare);
+    }
 
     Item* tmpItem = _player->getItemInterface()->GetInventoryItem(srlPacket.containerIndex, srlPacket.inventorySlot);
     if (tmpItem == nullptr)
@@ -77,7 +99,11 @@ void WorldSession::handleUseItemOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    if (tmpItem->getGuid() != srlPacket.itemGuid.getRawGuid())
+    // 6.x and later clients send a container back as item guid, the counter identifies the item
+    const bool isRequestedItem = WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD)
+        ? WoWGuid(tmpItem->getGuid()).getLowGuid() == srlPacket.itemGuid.getLowGuid()
+        : tmpItem->getGuid() == srlPacket.itemGuid.getRawGuid();
+    if (!isRequestedItem)
     {
         _player->getItemInterface()->buildInventoryChangeError(nullptr, nullptr, INV_ERR_ITEM_NOT_FOUND);
         return;
@@ -110,8 +136,8 @@ void WorldSession::handleUseItemOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    if ((itemProto->Flags2 & ITEM_FLAG2_HORDE_ONLY) && _player->getTeam() != TEAM_HORDE ||
-        (itemProto->Flags2 & ITEM_FLAG2_ALLIANCE_ONLY) && _player->getTeam() != TEAM_ALLIANCE)
+    if (((itemProto->Flags2 & ITEM_FLAG2_HORDE_ONLY) && _player->getTeam() != TEAM_HORDE) ||
+        ((itemProto->Flags2 & ITEM_FLAG2_ALLIANCE_ONLY) && _player->getTeam() != TEAM_ALLIANCE))
     {
         _player->getItemInterface()->buildInventoryChangeError(tmpItem, nullptr, INV_ERR_YOU_CAN_NEVER_USE_THAT_ITEM);
         return;
@@ -218,9 +244,8 @@ void WorldSession::handleUseItemOpcode(WorldPacket& recvPacket)
             return;
 
         // Create packet
-        WorldPacket data;
-        sQuestMgr.BuildQuestDetails(&data, quest, tmpItem, 0, language, _player);
-        SendPacket(&data);
+        SmsgQuestgiverQuestDetails detailsPacket(sQuestMgr.buildQuestDetailsInput(quest, tmpItem, _player, language));
+        sendManagedPacket(detailsPacket);
     }
 
     // Anticheat to prevent WDB editing
@@ -228,28 +253,32 @@ void WorldSession::handleUseItemOpcode(WorldPacket& recvPacket)
     uint32_t spellId = 0;
     uint8_t spellIndex = 0;
 
-#if VERSION_STRING == TBC
-    spellIndex = srlPacket.spellIndex;
-    if (spellIndex < MAX_ITEM_PROTO_SPELLS)
+    // 2.x names the spell by its index, the other clients by its id
+    if (WoW::isServerExpansion(WoW::Expansion::_TBC))
     {
-        if (itemProto->Spells[spellIndex].Trigger == USE && itemProto->Spells[spellIndex].Id != 0)
+        spellIndex = srlPacket.spellIndex;
+        if (spellIndex < MAX_ITEM_PROTO_SPELLS)
         {
-            found = true;
-            spellId = itemProto->Spells[spellIndex].Id;
+            if (itemProto->Spells[spellIndex].Trigger == USE && itemProto->Spells[spellIndex].Id != 0)
+            {
+                found = true;
+                spellId = itemProto->Spells[spellIndex].Id;
+            }
         }
     }
-#else
-    for (uint8_t i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+    else
     {
-        if (itemProto->Spells[i].Trigger == USE && itemProto->Spells[i].Id == srlPacket.spellId)
+        for (uint8_t i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
         {
-            found = true;
-            spellId = srlPacket.spellId;
-            spellIndex = i;
-            break;
+            if (itemProto->Spells[i].Trigger == USE && itemProto->Spells[i].Id == srlPacket.spellId)
+            {
+                found = true;
+                spellId = srlPacket.spellId;
+                spellIndex = i;
+                break;
+            }
         }
     }
-#endif
 
     if (tmpItem->hasOnUseSpellIid(spellId))
         found = true;
@@ -258,11 +287,11 @@ void WorldSession::handleUseItemOpcode(WorldPacket& recvPacket)
     if (!found)
     {
         Disconnect();
-        Anticheat_Log->writefromsession(this, "Player tried to use an item with a spell that didn't match the spell in the database.");
-        Anticheat_Log->writefromsession(this, "Possibly corrupted or intentionally altered itemcache.wdb");
-        Anticheat_Log->writefromsession(this, "Itemid: %u", itemProto->ItemId);
-        Anticheat_Log->writefromsession(this, "Spellid: %u", spellId);
-        Anticheat_Log->writefromsession(this, "Player was disconnected.");
+        sCheatLog.writefromsession(this, "Player tried to use an item with a spell that didn't match the spell in the database.");
+        sCheatLog.writefromsession(this, "Possibly corrupted or intentionally altered itemcache.wdb");
+        sCheatLog.writefromsession(this, "Itemid: {}.", itemProto->ItemId);
+        sCheatLog.writefromsession(this, "Spellid: {}.", spellId);
+        sCheatLog.writefromsession(this, "Player was disconnected.");
         return;
     }
 
@@ -286,13 +315,28 @@ void WorldSession::handleUseItemOpcode(WorldPacket& recvPacket)
 
     // In "learning" spells, set the spell id to be taught as spell's forced basepoints
     uint32_t spellToLearn = 0;
-    if (itemProto->Spells[0].Id == 483 || itemProto->Spells[0].Id == 55884)
+    if (spellId == 483 || spellId == 55884)
     {
-        spellId = itemProto->Spells[0].Id;
-        spellToLearn = itemProto->Spells[1].Id;
+        // the item spells are loaded in no fixed order, the taught one carries the learning trigger
+        for (const auto& itemSpell : itemProto->Spells)
+            if (itemSpell.Trigger == LEARNING && itemSpell.Id != 0)
+                spellToLearn = itemSpell.Id;
     }
 
-    SpellCastTargets targets(recvPacket, _player->getGuid());
+    // the item stays when the journal can not take the pet
+    if (const auto* species = sBattlePetMgr.getSpeciesBySpell(spellToLearn))
+    {
+        if (const uint8_t error = getBattlePets().canLearn(species->id))
+        {
+            SmsgBattlePetError errorPacket(error, species->creatureId);
+            sendManagedPacket(errorPacket);
+            return;
+        }
+    }
+
+    if (srlPacket.targets.getTargetMask() == TARGET_SELF)
+        srlPacket.targets.setUnitTarget(_player->getGuid());
+
     const auto spellInfo = sSpellMgr.getSpellInfo(spellId);
     if (spellInfo == nullptr)
     {
@@ -313,7 +357,7 @@ void WorldSession::handleUseItemOpcode(WorldPacket& recvPacket)
     {
         if (itemProto->ForcedPetId == 0)
         {
-            if (targets.getUnitTargetGuid() != _player->getGuid())
+            if (srlPacket.targets.getUnitTargetGuid() != _player->getGuid())
             {
                 _player->sendCastFailedPacket(spellInfo->getId(), SPELL_FAILED_BAD_TARGETS, srlPacket.castCount, 0);
                 return;
@@ -336,53 +380,71 @@ void WorldSession::handleUseItemOpcode(WorldPacket& recvPacket)
     if (spellToLearn != 0)
         spell->forced_basepoints->set(0, spellToLearn);
 
-#if VERSION_STRING >= WotLK
+    // sent from 3.x on, 0 before
     spell->m_glyphslot = srlPacket.glyphIndex;
 
-    // Some spell cast packets include more data
-    if (srlPacket.castFlags & 0x02)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
     {
-        float projectilePitch, projectileSpeed;
-        uint8_t hasMovementData; // 1 or 0
-        recvPacket >> projectilePitch >> projectileSpeed >> hasMovementData;
+        // defaults for the missile math, kept out of the target flags of the 6.x and later clients (see SpellHandler.cpp)
+        uint32_t const requestedTargetMask = srlPacket.targets.getTargetMask();
+        if (!srlPacket.hasSrcLocation)
+        {
+            if (_player->getTransGuid())
+                srlPacket.targets.setSource({_player->GetTransOffsetX(), _player->GetTransOffsetY(), _player->GetTransOffsetZ()});
+            else
+                srlPacket.targets.setSource(_player->GetPosition());
+        }
 
-        LocationVector const spellDestination = targets.getDestination();
-        LocationVector const spellSource = targets.getSource();
+        if (!srlPacket.hasDestLocation)
+        {
+            if (_player->getTransGuid())
+                srlPacket.targets.setDestination({_player->GetTransOffsetX(), _player->GetTransOffsetY(), _player->GetTransOffsetZ()});
+            else
+                srlPacket.targets.setDestination(_player->GetPosition());
+        }
+
+        if (getClientProtocol().expansion >= WoW::Expansion::_WoD)
+            srlPacket.targets.setTargetMask(requestedTargetMask);
+    }
+
+    // Some spell cast packets include more data
+    if (srlPacket.hasAdditionalData)
+    {
+        LocationVector const spellDestination = srlPacket.targets.getDestination();
+        LocationVector const spellSource = srlPacket.targets.getSource();
         float const deltaX = spellDestination.x - spellSource.x; // Calculate change of x position
         float const deltaY = spellDestination.y - spellSource.y; // Calculate change of y position
 
         uint32_t travelTime = 0;
-        if ((projectilePitch != M_PI / 4) && (projectilePitch != -M_PI / 4)) // No division by zero
+        if ((srlPacket.projectilePitch != AscEmu::Math::QuarterPiF) && (srlPacket.projectilePitch != -AscEmu::Math::QuarterPiF)) // No division by zero
         {
             // Calculate projectile's travel time by using Pythagorean theorem to get distance from delta X and delta Y, and divide that with the projectile's velocity
-            travelTime = static_cast<uint32_t>((sqrtf(deltaX * deltaX + deltaY * deltaY) / (cosf(projectilePitch) * projectileSpeed)) * 1000);
+            travelTime = static_cast<uint32_t>((sqrtf(deltaX * deltaX + deltaY * deltaY) / (cosf(srlPacket.projectilePitch) * srlPacket.projectileSpeed)) * 1000);
         }
 
-        if (hasMovementData)
+        // read up to 4.x
+        if (srlPacket.hasMovementData)
         {
-            recvPacket.SetOpcode(recvPacket.read<uint16_t>()); // MSG_MOVE_STOP
+            recvPacket.setOpcode(recvPacket.read<uint16_t>()); // MSG_MOVE_STOP
             handleMovementOpcodes(recvPacket);
         }
 
-        spell->m_missilePitch = projectilePitch;
+        spell->m_missilePitch = srlPacket.projectilePitch;
         spell->m_missileTravelTime = travelTime;
     }
-#endif
 
-    spell->prepare(&targets);
+    spell->prepare(&srlPacket.targets);
 
-#ifdef FT_ACHIEVEMENTS
     _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_USE_ITEM, itemProto->ItemId, 0, 0);
-#endif
 }
 
 void WorldSession::handleSwapItemOpcode(WorldPacket& recvPacket)
 {
     CmsgSwapItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_SWAP_ITEM: destInventorySlot {} destSlot {} srcInventorySlot {} srcInventorySlot {}",
+    sLogger.debugOpcode("Received CMSG_SWAP_ITEM: destInventorySlot {} destSlot {} srcInventorySlot {} srcInventorySlot {}.",
         srlPacket.destInventorySlot, srlPacket.destSlot, srlPacket.srcInventorySlot, srlPacket.srcSlot);
 
     _player->getItemInterface()->SwapItems(srlPacket.destInventorySlot,
@@ -391,191 +453,63 @@ void WorldSession::handleSwapItemOpcode(WorldPacket& recvPacket)
 
 void WorldSession::sendRefundInfo(uint64_t GUID)
 {
-#if VERSION_STRING == WotLK
-    if (!_player || !_player->IsInWorld())
-        return;
-
-    auto item = _player->getItemInterface()->GetItemByGUID(GUID);
-    if (item == nullptr)
-        return;
-
-    if (item->isEligibleForRefund())
-    {
-        std::pair<time_t, uint32_t> RefundEntry = _player->getItemInterface()->LookupRefundable(GUID);
-
-        if (RefundEntry.first == 0 || RefundEntry.second == 0)
-            return;
-
-        auto item_extended_cost = sItemExtendedCostStore.lookupEntry(RefundEntry.second);
-        if (item_extended_cost == nullptr)
-            return;
-
-        ItemProperties const* proto = item->getItemProperties();
-
-        item->setFlags(ITEM_FLAG_REFUNDABLE);
-        
-        WorldPacket packet(SMSG_ITEMREFUNDINFO, 68);
-        packet << uint64_t(GUID);
-        packet << uint32_t(proto->BuyPrice);
-        packet << uint32_t(item_extended_cost->honor_points);
-        packet << uint32_t(item_extended_cost->arena_points);
-
-        for (uint8_t i = 0; i < 5; ++i)
-        {
-            packet << uint32_t(item_extended_cost->item[i]);
-            packet << uint32_t(item_extended_cost->count[i]);
-        }
-
-        packet << uint32_t(0);
-
-        uint32_t* played = _player->getPlayedTime();
-
-        if (played[1] > RefundEntry.first + 60 * 60 * 2)
-            packet << uint32_t(0);
-        else
-            packet << uint32_t(RefundEntry.first);
-
-        this->SendPacket(&packet);
-    }
-#elif VERSION_STRING >= Cata
-
     if (!_player || !_player->IsInWorld())
         return;
 
     Item* item = _player->getItemInterface()->GetItemByGUID(GUID);
-    if (item == nullptr)
+    if (item == nullptr || !item->isEligibleForRefund())
         return;
 
-    if (item->isEligibleForRefund())
-    {
-        std::pair<time_t, uint32_t> refundEntryPair = _player->getItemInterface()->LookupRefundable(GUID);
+    const std::pair<time_t, uint32_t> refundEntry = _player->getItemInterface()->LookupRefundable(GUID);
+    if (refundEntry.first == 0 || refundEntry.second == 0)
+        return;
 
-        if (refundEntryPair.first == 0 || refundEntryPair.second == 0)
-            return;
+    const auto itemExtendedCost = sItemExtendedCostStore.lookupEntry(refundEntry.second);
+    if (itemExtendedCost == nullptr)
+        return;
 
-        auto itemExtendedCostEntry = sItemExtendedCostStore.lookupEntry(refundEntryPair.second);
-        if (itemExtendedCostEntry == nullptr)
-            return;
-
-        ItemProperties const* item_properties = item->getItemProperties();
+    // 3.x sets the item flags to the refund flag, later versions add it
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
         item->addFlags(ITEM_FLAG_REFUNDABLE);
+    else
+        item->setFlags(ITEM_FLAG_REFUNDABLE);
 
-        WoWGuid objectGuid = item->getGuid();
-        WorldPacket data(SMSG_ITEMREFUNDINFO, 68);
-        data.writeBit(objectGuid[3]);
-        data.writeBit(objectGuid[5]);
-        data.writeBit(objectGuid[7]);
-        data.writeBit(objectGuid[6]);
-        data.writeBit(objectGuid[2]);
-        data.writeBit(objectGuid[4]);
-        data.writeBit(objectGuid[0]);
-        data.writeBit(objectGuid[1]);
-        data.flushBits();
-        data.WriteByteSeq(objectGuid[7]);
+    uint32_t* played = _player->getPlayedTime();
 
-        uint32_t* played = _player->getPlayedTime();
-
-        if (played[1] > (refundEntryPair.first + 60 * 60 * 2))
-            data << uint32_t(0);
-        else
-            data << uint32_t(refundEntryPair.first);
-
-        for (uint8_t i = 0; i < 5; ++i)
-        {
-            data << uint32_t(itemExtendedCostEntry->item[i]);
-            data << uint32_t(itemExtendedCostEntry->count[i]);
-        }
-
-        data.WriteByteSeq(objectGuid[6]);
-        data.WriteByteSeq(objectGuid[4]);
-        data.WriteByteSeq(objectGuid[3]);
-        data.WriteByteSeq(objectGuid[2]);
-        for (uint8_t i = 0; i < 5; ++i)
-        {
-            data << uint32_t(itemExtendedCostEntry->reqcurrcount[i]);
-            data << uint32_t(itemExtendedCostEntry->reqcur[i]);
-        }
-
-        data.WriteByteSeq(objectGuid[1]);
-        data.WriteByteSeq(objectGuid[5]);
-        data << uint32_t(0);
-        data.WriteByteSeq(objectGuid[0]);
-        data << uint32_t(item_properties->BuyPrice);
-
-        SendPacket(&data);
+    // the packet writes the costs its client layout knows
+    SmsgItemrefundinfo managedPacket;
+    managedPacket.itemGuid = GUID;
+    managedPacket.buyPrice = uint32_t(item->getItemProperties()->BuyPrice);
+    managedPacket.honorPoints = uint32_t(itemExtendedCost->honorPoints);
+    managedPacket.arenaPoints = uint32_t(itemExtendedCost->arenaPoints);
+    for (uint8_t i = 0; i < 5; ++i)
+    {
+        managedPacket.extendedCostItem[i] = uint32_t(itemExtendedCost->item[i]);
+        managedPacket.extendedCostCount[i] = uint32_t(itemExtendedCost->count[i]);
+        managedPacket.extendedCostReqCurrCount[i] = uint32_t(itemExtendedCost->reqCurrCount[i]);
+        managedPacket.extendedCostReqCur[i] = uint32_t(itemExtendedCost->reqCur[i]);
     }
-#endif
+    managedPacket.refundTime = (played[1] > refundEntry.first + 60 * 60 * 2) ? uint32_t(0) : uint32_t(refundEntry.first);
+    sendManagedPacket(managedPacket);
 }
 
-// todo : Check for MOP
 void WorldSession::handleTransmogrifyItems(WorldPacket& recvData)
 {
-#if VERSION_STRING == Cata
+    if (_socket->getClientProtocol().expansion < WoW::Expansion::_Cata)
+        return;
+
+    CmsgTransmogrifyItems srlPacket;
+    if (!parsePacket(recvData, srlPacket))
+        return;
+
     sLogger.debug("Received CMSG_TRANSMOGRIFY_ITEMS");
     Player* player = GetPlayer();
 
-    // Read data
-    uint32_t count = recvData.readBits(22);
-
-    if (count >= EQUIPMENT_SLOT_END)
-    {
-        sLogger.debug("handleTransmogrifyItems - Player (GUID: {}, name: {}) sent a wrong count ({}) when transmogrifying items.", player->getGuidLow(), player->getName(), count);
-        recvData.rfinish();
-        return;
-    }
-
-    std::vector<WoWGuid> itemGuids(count, 0);
-    std::vector<uint32_t> newEntries(count, 0);
-    std::vector<uint32_t> slots(count, 0);
-
-    for (uint8_t i = 0; i < count; ++i)
-    {
-        itemGuids[i][0] = recvData.readBit();
-        itemGuids[i][5] = recvData.readBit();
-        itemGuids[i][6] = recvData.readBit();
-        itemGuids[i][2] = recvData.readBit();
-        itemGuids[i][3] = recvData.readBit();
-        itemGuids[i][7] = recvData.readBit();
-        itemGuids[i][4] = recvData.readBit();
-        itemGuids[i][1] = recvData.readBit();
-    }
-
-    WoWGuid npcGuid;
-    npcGuid[7] = recvData.readBit();
-    npcGuid[3] = recvData.readBit();
-    npcGuid[5] = recvData.readBit();
-    npcGuid[6] = recvData.readBit();
-    npcGuid[1] = recvData.readBit();
-    npcGuid[4] = recvData.readBit();
-    npcGuid[0] = recvData.readBit();
-    npcGuid[2] = recvData.readBit();
-
-    recvData.flushBits();
-
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        recvData >> newEntries[i];
-
-        recvData.ReadByteSeq(itemGuids[i][1]);
-        recvData.ReadByteSeq(itemGuids[i][5]);
-        recvData.ReadByteSeq(itemGuids[i][0]);
-        recvData.ReadByteSeq(itemGuids[i][4]);
-        recvData.ReadByteSeq(itemGuids[i][6]);
-        recvData.ReadByteSeq(itemGuids[i][7]);
-        recvData.ReadByteSeq(itemGuids[i][3]);
-        recvData.ReadByteSeq(itemGuids[i][2]);
-
-        recvData >> slots[i];
-    }
-
-    recvData.ReadByteSeq(npcGuid[7]);
-    recvData.ReadByteSeq(npcGuid[2]);
-    recvData.ReadByteSeq(npcGuid[5]);
-    recvData.ReadByteSeq(npcGuid[4]);
-    recvData.ReadByteSeq(npcGuid[3]);
-    recvData.ReadByteSeq(npcGuid[1]);
-    recvData.ReadByteSeq(npcGuid[6]);
-    recvData.ReadByteSeq(npcGuid[0]);
+    const uint32_t count = static_cast<uint32_t>(srlPacket.slots.size());
+    const WoWGuid& npcGuid = srlPacket.npcGuid;
+    const std::vector<WoWGuid>& itemGuids = srlPacket.itemGuids;
+    const std::vector<uint32_t>& newEntries = srlPacket.newEntries;
+    const std::vector<uint32_t>& slots = srlPacket.slots;
 
     Creature* creature = player->getWorldMapCreature(npcGuid);
     if (!creature)
@@ -625,7 +559,7 @@ void WorldSession::handleTransmogrifyItems(WorldPacket& recvData)
         }
 
         // transmogrified item
-        Item* itemTransmogrified = player->getItemInterface()->GetInventoryItem(slots[i]);
+        Item* itemTransmogrified = player->getItemInterface()->GetInventoryItem(static_cast<int16_t>(slots[i]));
         if (!itemTransmogrified)
         {
             sLogger.debug("handleTransmogrifyItems - Player (GUID: {}, name: {}) tried to transmogrify an invalid item in a valid slot (slot: {}).", player->getGuidLow(), player->getName(), slots[i]);
@@ -664,12 +598,10 @@ void WorldSession::handleTransmogrifyItems(WorldPacket& recvData)
     // ... unless client was modified
     if (cost) // 0 cost if reverting look
         player->modCoinage(-cost);
-#endif
 }
 
 void WorldSession::handleReforgeItemOpcode(WorldPacket& recvData)
 {
-#if VERSION_STRING == Cata
     uint32_t slot, reforgeEntry;
     WoWGuid guid;
     uint32_t bag;
@@ -686,14 +618,14 @@ void WorldSession::handleReforgeItemOpcode(WorldPacket& recvData)
     guid[7] = recvData.readBit();
     guid[5] = recvData.readBit();
 
-    recvData.ReadByteSeq(guid[2]);
-    recvData.ReadByteSeq(guid[3]);
-    recvData.ReadByteSeq(guid[6]);
-    recvData.ReadByteSeq(guid[4]);
-    recvData.ReadByteSeq(guid[1]);
-    recvData.ReadByteSeq(guid[0]);
-    recvData.ReadByteSeq(guid[7]);
-    recvData.ReadByteSeq(guid[5]);
+    recvData.readByteSeq(guid[2]);
+    recvData.readByteSeq(guid[3]);
+    recvData.readByteSeq(guid[6]);
+    recvData.readByteSeq(guid[4]);
+    recvData.readByteSeq(guid[1]);
+    recvData.readByteSeq(guid[0]);
+    recvData.readByteSeq(guid[7]);
+    recvData.readByteSeq(guid[5]);
 
     Creature* creature = player->getWorldMapCreature(guid);
     if (!creature)
@@ -711,7 +643,7 @@ void WorldSession::handleReforgeItemOpcode(WorldPacket& recvData)
         return;
     }
 
-    Item* item = player->getItemInterface()->GetInventoryItem(bag, slot);
+    Item* item = player->getItemInterface()->GetInventoryItem(static_cast<int8_t>(bag), static_cast<int16_t>(slot));
 
     if (!item)
     {
@@ -727,7 +659,7 @@ void WorldSession::handleReforgeItemOpcode(WorldPacket& recvData)
         sendReforgeResult(true);
         return;
     }
-    
+
     WDB::Structures::ItemReforgeEntry const* stats = sItemReforgeStore.lookupEntry(reforgeEntry);
     if (!stats)
     {
@@ -736,7 +668,7 @@ void WorldSession::handleReforgeItemOpcode(WorldPacket& recvData)
         return;
     }
 
-    if (!item->getReforgableStat(ItemModType(stats->SourceStat)) || item->getReforgableStat(ItemModType(stats->FinalStat))) // Cheating, you cant reforge to a stat that the item already has, nor reforge from a stat that the item does not have
+    if (!item->getReforgableStat(ItemModType(stats->sourceStat)) || item->getReforgableStat(ItemModType(stats->finalStat))) // Cheating, you cant reforge to a stat that the item already has, nor reforge from a stat that the item does not have
     {
         sendReforgeResult(false);
         return;
@@ -753,40 +685,32 @@ void WorldSession::handleReforgeItemOpcode(WorldPacket& recvData)
 
     item->addEnchantment(reforgeEntry, REFORGE_ENCHANTMENT_SLOT, 0);
     sendReforgeResult(true);
-#endif
 }
 
 void WorldSession::sendReforgeResult(bool success)
 {
-#if VERSION_STRING == Cata
-    WorldPacket data(SMSG_REFORGE_RESULT, 1);
-    data.writeBit(success);
-    data.flushBits();
-    SendPacket(&data);
-#endif
+    SmsgReforgeResult managedPacket(success);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleItemRefundInfoOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= WotLK
     CmsgItemrefundinfo srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_ITEMREFUNDINFO.");
+    sLogger.debugOpcode("Received CMSG_ITEMREFUNDINFO.");
 
     this->sendRefundInfo(srlPacket.itemGuid);
-#endif
 }
 
 void WorldSession::handleItemRefundRequestOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= WotLK
     CmsgItemrefundrequest srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_ITEMREFUNDREQUEST.");
+    sLogger.debugOpcode("Received CMSG_ITEMREFUNDREQUEST.");
 
     uint32_t error = 1;
 
@@ -815,8 +739,8 @@ void WorldSession::handleItemRefundRequestOpcode(WorldPacket& recvPacket)
                 for (uint8_t i = 0; i < 5; ++i)
                     _player->getItemInterface()->AddItemById(itemExtendedCostEntry->item[i], itemExtendedCostEntry->count[i], 0);
 
-                _player->getItemInterface()->AddItemById(43308, itemExtendedCostEntry->honor_points, 0);
-                _player->getItemInterface()->AddItemById(43307, itemExtendedCostEntry->arena_points, 0);
+                _player->getItemInterface()->AddItemById(43308, itemExtendedCostEntry->honorPoints, 0);
+                _player->getItemInterface()->AddItemById(43307, itemExtendedCostEntry->arenaPoints, 0);
                 _player->modCoinage(itemProperties->BuyPrice);
 
                 _player->getItemInterface()->RemoveItemAmtByGuid(srlPacket.itemGuid, 1);
@@ -828,27 +752,37 @@ void WorldSession::handleItemRefundRequestOpcode(WorldPacket& recvPacket)
         }
     }
 
-    WorldPacket packet(SMSG_ITEMREFUNDREQUEST, 60);
-    packet << uint64_t(srlPacket.itemGuid);
-    packet << uint32_t(error);
-
     if (error == 0)
     {
-        packet << uint32_t(itemProperties->BuyPrice);
-        packet << uint32_t(itemExtendedCostEntry->honor_points);
-        packet << uint32_t(itemExtendedCostEntry->arena_points);
-
+        uint32_t extendedCostItem[5];
+        uint32_t extendedCostCount[5];
         for (uint8_t i = 0; i < 5; ++i)
         {
-            packet << uint32_t(itemExtendedCostEntry->item[i]);
-            packet << uint32_t(itemExtendedCostEntry->count[i]);
+            extendedCostItem[i] = uint32_t(itemExtendedCostEntry->item[i]);
+            extendedCostCount[i] = uint32_t(itemExtendedCostEntry->count[i]);
         }
+
+        // the currency costs are empty before 4.x
+        uint32_t extendedCostReqCurrCount[5] = {};
+        uint32_t extendedCostReqCur[5] = {};
+        for (uint8_t i = 0; i < 5; ++i)
+        {
+            extendedCostReqCurrCount[i] = uint32_t(itemExtendedCostEntry->reqCurrCount[i]);
+            extendedCostReqCur[i] = uint32_t(itemExtendedCostEntry->reqCur[i]);
+        }
+
+        SmsgItemrefundrequest managedPacket(srlPacket.itemGuid, error, uint32_t(itemProperties->BuyPrice),
+            uint32_t(itemExtendedCostEntry->honorPoints), uint32_t(itemExtendedCostEntry->arenaPoints),
+            extendedCostItem, extendedCostCount, extendedCostReqCurrCount, extendedCostReqCur);
+        sendManagedPacket(managedPacket);
+    }
+    else
+    {
+        SmsgItemrefundrequest managedPacket(srlPacket.itemGuid, error);
+        sendManagedPacket(managedPacket);
     }
 
-    SendPacket(&packet);
-
     sLogger.debug("Sent SMSG_ITEMREFUNDREQUEST.");
-#endif
 }
 
 bool VerifyBagSlots(int8_t containerSlot, int8_t slot)
@@ -868,14 +802,13 @@ bool VerifyBagSlots(int8_t containerSlot, int8_t slot)
 void WorldSession::handleSplitOpcode(WorldPacket& recvPacket)
 {
     CmsgSplitItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    if (srlPacket.itemCount <= 0 || srlPacket.srcInventorySlot <= 0 && srlPacket.srcSlot < INVENTORY_SLOT_ITEM_START)
+    if (srlPacket.itemCount <= 0 || (srlPacket.srcInventorySlot <= 0 && srlPacket.srcSlot < INVENTORY_SLOT_ITEM_START))
     {
-        sCheatLog.writefromsession(this,
-            "tried to split item: srcInventorySlot %d, srcSlot %d, destInventorySlot %d, destSlot %d, itemCount %ld",
-            srlPacket.srcInventorySlot, srlPacket.srcSlot, srlPacket.destInventorySlot, srlPacket.destSlot, srlPacket.itemCount);
+        sCheatLog.writefromsession(this, "Attempted item split: srcInventorySlot: {}, srcSlot: {}, destInventorySlot: {}, destSlot: {}, itemCount: {}.",
+                                          srlPacket.srcInventorySlot, srlPacket.srcSlot, srlPacket.destInventorySlot, srlPacket.destSlot, srlPacket.itemCount);
         return;
     }
 
@@ -896,7 +829,7 @@ void WorldSession::handleSplitOpcode(WorldPacket& recvPacket)
     const uint32_t itemMaxStack1 = inventoryItem1->getOwner()->m_cheats.hasItemStackCheat ? 0x7fffffff : inventoryItem1->getItemProperties()->MaxCount;
     const uint32_t itemMaxStack2 = inventoryItem2 ? (inventoryItem2->getOwner()->m_cheats.hasItemStackCheat
         ? 0x7fffffff : inventoryItem2->getItemProperties()->MaxCount) : 0;
-    if (inventoryItem1->m_wrappedItemId || inventoryItem2 && inventoryItem2->m_wrappedItemId || count > itemMaxStack1)
+    if (inventoryItem1->m_wrappedItemId || (inventoryItem2 && inventoryItem2->m_wrappedItemId) || count > itemMaxStack1)
     {
         _player->getItemInterface()->buildInventoryChangeError(inventoryItem1, inventoryItem2, INV_ERR_ITEM_CANT_STACK);
         return;
@@ -998,10 +931,10 @@ void WorldSession::handleSplitOpcode(WorldPacket& recvPacket)
 void WorldSession::handleSwapInvItemOpcode(WorldPacket& recvPacket)
 {
     CmsgSwapInvItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_SWAP_INV_ITEM src slot: {} dst slot: {}",
+    sLogger.debugOpcode("Received CMSG_SWAP_INV_ITEM src slot: {} dst slot: {}.",
         static_cast<uint32_t>(srlPacket.srcSlot), static_cast<uint32_t>(srlPacket.destSlot));
 
     // player trying to add item to the same slot
@@ -1061,7 +994,9 @@ void WorldSession::handleSwapInvItemOpcode(WorldPacket& recvPacket)
             if (srlPacket.srcSlot < INVENTORY_KEYRING_END)
             {
                 const uint32_t reqLevel = dstItem->getItemProperties()->RequiredLevel;
-                SendPacket(SmsgInventoryChangeFailure(error, srcItem->getGuid(), dstItem->getGuid(), reqLevel, true).serialise().get());
+
+                SmsgInventoryChangeFailure managedPacket(error, srcItem->getGuid(), dstItem->getGuid(), reqLevel, true);
+                sendManagedPacket(managedPacket);
                 return;
             }
         }
@@ -1111,38 +1046,18 @@ void WorldSession::handleSwapInvItemOpcode(WorldPacket& recvPacket)
         return;
     }
 
-#if VERSION_STRING > TBC
     if (dstItem && srlPacket.srcSlot < INVENTORY_SLOT_BAG_END)
     {
         _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_ITEM, dstItem->getItemProperties()->ItemId, 0, 0);
-        if (srlPacket.srcSlot < INVENTORY_SLOT_BAG_START) // check Superior/Epic achievement
-        {
-            // Achievement ID:556 description Equip an epic item in every slot with a minimum item level of 213.
-            // "213" value not found in achievement or criteria entries, have to hard-code it here?
-            // Achievement ID:557 description Equip a superior item in every slot with a minimum item level of 187.
-            // "187" value not found in achievement or criteria entries, have to hard-code it here?
-            if (dstItem->getItemProperties()->Quality == ITEM_QUALITY_RARE_BLUE && dstItem->getItemProperties()->ItemLevel >= 187 ||
-                dstItem->getItemProperties()->Quality == ITEM_QUALITY_EPIC_PURPLE && dstItem->getItemProperties()->ItemLevel >= 213)
-                _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, srlPacket.srcSlot,
-                    dstItem->getItemProperties()->Quality, 0);
-        }
+        if (srlPacket.srcSlot < INVENTORY_SLOT_BAG_START)
+            _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, srlPacket.srcSlot, dstItem->getItemProperties()->ItemId, 0);
     }
     if (srlPacket.destSlot < INVENTORY_SLOT_BAG_END)
     {
         _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_ITEM, srcItem->getItemProperties()->ItemId, 0, 0);
-        if (srlPacket.destSlot < INVENTORY_SLOT_BAG_START) // check Superior/Epic achievement
-        {
-            // Achievement ID:556 description Equip an epic item in every slot with a minimum item level of 213.
-            // "213" value not found in achievement or criteria entries, have to hard-code it here?
-            // Achievement ID:557 description Equip a superior item in every slot with a minimum item level of 187.
-            // "187" value not found in achievement or criteria entries, have to hard-code it here?
-            if (srcItem->getItemProperties()->Quality == ITEM_QUALITY_RARE_BLUE && srcItem->getItemProperties()->ItemLevel >= 187 ||
-                srcItem->getItemProperties()->Quality == ITEM_QUALITY_EPIC_PURPLE && srcItem->getItemProperties()->ItemLevel >= 213)
-                _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, srlPacket.destSlot,
-                    srcItem->getItemProperties()->Quality, 0);
-        }
+        if (srlPacket.destSlot < INVENTORY_SLOT_BAG_START)
+            _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, srlPacket.destSlot, srcItem->getItemProperties()->ItemId, 0);
     }
-#endif
 
     _player->getItemInterface()->SwapItemSlots(srlPacket.srcSlot, srlPacket.destSlot);
 }
@@ -1150,10 +1065,10 @@ void WorldSession::handleSwapInvItemOpcode(WorldPacket& recvPacket)
 void WorldSession::handleDestroyItemOpcode(WorldPacket& recvPacket)
 {
     CmsgDestroyItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_DESTROY_ITEM SrcInv Slot: {} Src slot: {}", srlPacket.srcInventorySlot, srlPacket.srcSlot);
+    sLogger.debugOpcode("Received CMSG_DESTROY_ITEM SrcInv Slot: {} Src slot: {}.", srlPacket.srcInventorySlot, srlPacket.srcSlot);
 
     if (Item* srcItem = _player->getItemInterface()->GetInventoryItem(srlPacket.srcInventorySlot, srlPacket.srcSlot))
     {
@@ -1207,10 +1122,10 @@ void WorldSession::handleDestroyItemOpcode(WorldPacket& recvPacket)
 void WorldSession::handleAutoEquipItemOpcode(WorldPacket& recvPacket)
 {
     CmsgAutoequipItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUTOEQUIP_ITEM Inventory slot: {} Source Slot: {}", srlPacket.srcInventorySlot, srlPacket.srcSlot);
+    sLogger.debugOpcode("Received CMSG_AUTOEQUIP_ITEM Inventory slot: {} Source Slot: {}.", srlPacket.srcInventorySlot, srlPacket.srcSlot);
 
     Item* eitem = _player->getItemInterface()->GetInventoryItem(srlPacket.srcInventorySlot, srlPacket.srcSlot);
 
@@ -1220,12 +1135,17 @@ void WorldSession::handleAutoEquipItemOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    int8_t Slot = _player->getItemInterface()->GetItemSlotByType(eitem->getItemProperties()->InventoryType);
+    int8_t Slot = _player->getItemInterface()->GetItemSlotByType(eitem->getItemProperties());
     if (Slot == ITEM_NO_SLOT_AVAILABLE)
     {
         _player->getItemInterface()->buildInventoryChangeError(eitem, nullptr, INV_ERR_ITEM_CANT_BE_EQUIPPED);
         return;
     }
+
+    // a one-hander goes to the free off hand only for who can dual wield: anyone else swaps the main hand
+    if (Slot == EQUIPMENT_SLOT_OFFHAND && eitem->getItemProperties()->InventoryType == INVTYPE_WEAPON
+        && !_player->canDualWield())
+        Slot = EQUIPMENT_SLOT_MAINHAND;
 
     int8_t error = 0;
 
@@ -1366,25 +1286,14 @@ void WorldSession::handleAutoEquipItemOpcode(WorldPacket& recvPacket)
                 return;
             }
         }
-
     }
 
     if (eitem != nullptr)
     {
         if (eitem->getItemProperties()->Bonding == ITEM_BIND_ON_EQUIP)
             eitem->addFlags(ITEM_FLAG_SOULBOUND);
-#if VERSION_STRING > TBC
-        _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_ITEM,
-            eitem->getItemProperties()->ItemId, 0, 0);
-        // Achievement ID:556 description Equip an epic item in every slot with a minimum item level of 213.
-        // "213" value not found in achievement or criteria entries, have to hard-code it here? :(
-        // Achievement ID:557 description Equip a superior item in every slot with a minimum item level of 187.
-        // "187" value not found in achievement or criteria entries, have to hard-code it here? :(
-        if (eitem->getItemProperties()->Quality == ITEM_QUALITY_RARE_BLUE && eitem->getItemProperties()->ItemLevel >= 187 ||
-            eitem->getItemProperties()->Quality == ITEM_QUALITY_EPIC_PURPLE && eitem->getItemProperties()->ItemLevel >= 213)
-            _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, Slot,
-                eitem->getItemProperties()->Quality, 0);
-#endif
+        _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_ITEM, eitem->getItemProperties()->ItemId, 0, 0);
+        _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, Slot, eitem->getItemProperties()->ItemId, 0);
     }
     //Recalculate Expertise (for Weapon specs)
     _player->calcExpertise();
@@ -1393,10 +1302,10 @@ void WorldSession::handleAutoEquipItemOpcode(WorldPacket& recvPacket)
 void WorldSession::handleAutoEquipItemSlotOpcode(WorldPacket& recvPacket)
 {
     CmsgAutoequipItemSlot srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUTOEQUIP_ITEM_SLOT");
+    sLogger.debugOpcode("Received CMSG_AUTOEQUIP_ITEM_SLOT.");
 
     int8_t srcSlot = static_cast<int8_t>(_player->getItemInterface()->GetInventorySlotByGuid(srlPacket.itemGuid));
     Item* item = _player->getItemInterface()->GetItemByGUID(srlPacket.itemGuid);
@@ -1404,11 +1313,11 @@ void WorldSession::handleAutoEquipItemSlotOpcode(WorldPacket& recvPacket)
     if (item == nullptr)
         return;
 
-    int8_t slotType = _player->getItemInterface()->GetItemSlotByType(item->getItemProperties()->InventoryType);
+    int8_t slotType = _player->getItemInterface()->GetItemSlotByType(item->getItemProperties());
     bool hasDualWield2H = false;
 
     sLogger.debug("CMSG_AUTOEQUIP_ITEM_SLOT ItemGUID: {}, SrcSlot: {}, DestSlot: {}, SlotType: {}",
-        srlPacket.itemGuid, srcSlot, srlPacket.destSlot, slotType);
+        srlPacket.itemGuid.getLowGuid(), srcSlot, srlPacket.destSlot, slotType);
 
     if (srcSlot == srlPacket.destSlot)
         return;
@@ -1478,161 +1387,8 @@ void WorldSession::handleAutoEquipItemSlotOpcode(WorldPacket& recvPacket)
 
 void WorldSession::handleItemQuerySingleOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING == TBC
     CmsgItemQuerySingle srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
-        return;
-
-    ItemProperties const* itemProto = sMySQLStore.getItemProperties(srlPacket.item_id);
-    if (!itemProto)
-    {
-        sLogger.failure("Unknown item id {}", srlPacket.item_id);
-        return;
-    }
-
-    std::string Name;
-    std::string Description;
-
-    MySQLStructure::LocalesItem const* li = (language > 0) 
-    ? sMySQLStore.getLocalizedItem(srlPacket.item_id, language) : nullptr;
-    if (li != nullptr)
-    {
-        Name = li->name;
-        Description = li->description;
-    }
-    else
-    {
-        Name = itemProto->Name;
-        Description = itemProto->Description;
-    }
-
-    WorldPacket data(SMSG_ITEM_QUERY_SINGLE_RESPONSE, 800);
-    data << itemProto->ItemId;
-    data << itemProto->Class;
-    data << uint32_t(itemProto->SubClass);
-    data << itemProto->unknown_bc;  // soundOverride
-    data << Name;
-    data << uint8_t(0);           // name 2?
-    data << uint8_t(0);           // name 3?
-    data << uint8_t(0);           // name 4?
-    data << itemProto->DisplayInfoID;
-    data << itemProto->Quality;
-    data << itemProto->Flags;
-    //data << itemProto->Flags2;
-    data << itemProto->BuyPrice;
-    data << itemProto->SellPrice;
-    data << itemProto->InventoryType;
-    data << itemProto->AllowableClass;
-    data << itemProto->AllowableRace;
-    data << itemProto->ItemLevel;
-    data << itemProto->RequiredLevel;
-    data << uint32_t(itemProto->RequiredSkill);
-    data << itemProto->RequiredSkillRank;
-    data << itemProto->RequiredSpell;
-    data << itemProto->RequiredPlayerRank1;
-    data << itemProto->RequiredPlayerRank2;
-    data << itemProto->RequiredFaction;
-    data << itemProto->RequiredFactionStanding;
-    data << itemProto->Unique;
-    data << itemProto->MaxCount;
-    data << itemProto->ContainerSlots;
-
-    // we have 10 * 8 bytes of stat data
-    auto it = itemProto->generalStatsMap.begin();
-    for (uint8_t i = 0; i < MAX_ITEM_PROTO_STATS; ++i)
-    {
-        if (it != itemProto->generalStatsMap.end())
-        {
-            data << it->first;
-            data << it->second;
-            ++it;
-        }
-        else
-        {
-            data << uint32_t(0);
-            data << int32_t(0);
-        }
-    }
-
-    for (uint8_t i = 0; i < 2; i++)
-    {
-        data << itemProto->Damage[i].Min;
-        data << itemProto->Damage[i].Max;
-        data << itemProto->Damage[i].Type;
-    }
-
-    for (uint8_t i = 0; i < 3; i++)
-    {
-        data << float(0.0f);
-        data << float(0.0f);
-        data << uint32_t(0);
-    }
-
-    data << itemProto->Armor;
-
-    data << uint32_t(itemProto->getStat(ITEM_MOD_HOLY_RESISTANCE));
-    data << uint32_t(itemProto->getStat(ITEM_MOD_FIRE_RESISTANCE));
-    data << uint32_t(itemProto->getStat(ITEM_MOD_NATURE_RESISTANCE));
-    data << uint32_t(itemProto->getStat(ITEM_MOD_FROST_RESISTANCE));
-    data << uint32_t(itemProto->getStat(ITEM_MOD_SHADOW_RESISTANCE));
-    data << uint32_t(itemProto->getStat(ITEM_MOD_ARCANE_RESISTANCE));
-
-    data << itemProto->Delay;
-    data << itemProto->AmmoType;
-    data << itemProto->Range;
-    for (uint8_t i = 0; i < 5; i++)
-    {
-        data << itemProto->Spells[i].Id;
-        data << itemProto->Spells[i].Trigger;
-        data << itemProto->Spells[i].Charges;
-        data << itemProto->Spells[i].Cooldown;
-        data << itemProto->Spells[i].Category;
-        data << itemProto->Spells[i].CategoryCooldown;
-    }
-    data << itemProto->Bonding;
-
-    data << Description;
-
-    data << itemProto->PageId;
-    data << itemProto->PageLanguage;
-    data << itemProto->PageMaterial;
-    data << itemProto->QuestId;
-    data << itemProto->LockId;
-    data << itemProto->LockMaterial;
-    data << itemProto->SheathID;
-    data << itemProto->RandomPropId;
-    data << itemProto->RandomSuffixId;
-    data << itemProto->Block;
-
-    const auto setBonus = sMySQLStore.getItemSetLinkedBonus(itemProto->ItemSet);
-    if (setBonus == 0)
-        data << itemProto->ItemSet;
-    else
-        data << setBonus;
-
-    data << itemProto->MaxDurability;
-    data << itemProto->ZoneNameID;
-    data << itemProto->MapID;
-    data << itemProto->BagFamily;
-    data << itemProto->TotemCategory;
-    data << itemProto->Sockets[0].SocketColor;
-    data << itemProto->Sockets[0].Unk;
-    data << itemProto->Sockets[1].SocketColor;
-    data << itemProto->Sockets[1].Unk;
-    data << itemProto->Sockets[2].SocketColor;
-    data << itemProto->Sockets[2].Unk;
-    data << itemProto->SocketBonus;
-    data << itemProto->GemProperties;
-    data << itemProto->DisenchantReqSkill;
-    data << itemProto->ArmorDamageModifier;
-    data << itemProto->ExistingDuration;                    // 2.4.2 Item duration in seconds
-
-    SendPacket(&data);
-
-#else
-
-    CmsgItemQuerySingle srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     auto itemProperties = sMySQLStore.getItemProperties(srlPacket.item_id);
@@ -1658,125 +1414,17 @@ void WorldSession::handleItemQuerySingleOpcode(WorldPacket& recvPacket)
         Description = itemProperties->Description;
     }
 
-    WorldPacket data(SMSG_ITEM_QUERY_SINGLE_RESPONSE, 800);
-    data << itemProperties->ItemId;
-    data << itemProperties->Class;
-    data << uint32_t(itemProperties->SubClass);
-    data << itemProperties->unknown_bc;  // soundOverride
-    data << Name;
-    data << uint8_t(0);           // name 2?
-    data << uint8_t(0);           // name 3?
-    data << uint8_t(0);           // name 4?
-    data << itemProperties->DisplayInfoID;
-    data << itemProperties->Quality;
-    data << itemProperties->Flags;
-    data << itemProperties->Flags2;
-    data << itemProperties->BuyPrice;
-    data << itemProperties->SellPrice;
-    data << itemProperties->InventoryType;
-    data << itemProperties->AllowableClass;
-    data << itemProperties->AllowableRace;
-    data << itemProperties->ItemLevel;
-    data << itemProperties->RequiredLevel;
-    data << uint32_t(itemProperties->RequiredSkill);
-    data << itemProperties->RequiredSkillRank;
-    data << itemProperties->RequiredSpell;
-    data << itemProperties->RequiredPlayerRank1;
-    data << itemProperties->RequiredPlayerRank2;
-    data << itemProperties->RequiredFaction;
-    data << itemProperties->RequiredFactionStanding;
-    data << itemProperties->Unique;
-    data << itemProperties->MaxCount;
-    data << itemProperties->ContainerSlots;
-
-    data << uint32_t(itemProperties->generalStatsMap.size());
-    for (auto const& stat : itemProperties->generalStatsMap)
-    {
-        data << stat.first;
-        data << stat.second;
-    }
-
-    data << itemProperties->ScalingStatsEntry;
-    data << itemProperties->ScalingStatsFlag;
-
-    // originally this went up to 5, now only to 2
-    for (uint8_t i = 0; i < 2; i++)
-    {
-        data << itemProperties->Damage[i].Min;
-        data << itemProperties->Damage[i].Max;
-        data << itemProperties->Damage[i].Type;
-    }
-    data << itemProperties->Armor;
-
-    data << uint32_t(itemProperties->getStat(ITEM_MOD_HOLY_RESISTANCE));
-    data << uint32_t(itemProperties->getStat(ITEM_MOD_FIRE_RESISTANCE));
-    data << uint32_t(itemProperties->getStat(ITEM_MOD_NATURE_RESISTANCE));
-    data << uint32_t(itemProperties->getStat(ITEM_MOD_FROST_RESISTANCE));
-    data << uint32_t(itemProperties->getStat(ITEM_MOD_SHADOW_RESISTANCE));
-    data << uint32_t(itemProperties->getStat(ITEM_MOD_ARCANE_RESISTANCE));
-
-    data << itemProperties->Delay;
-    data << itemProperties->AmmoType;
-    data << itemProperties->Range;
-    for (uint8_t i = 0; i < 5; i++)
-    {
-        data << itemProperties->Spells[i].Id;
-        data << itemProperties->Spells[i].Trigger;
-        data << itemProperties->Spells[i].Charges;
-        data << itemProperties->Spells[i].Cooldown;
-        data << itemProperties->Spells[i].Category;
-        data << itemProperties->Spells[i].CategoryCooldown;
-    }
-    data << itemProperties->Bonding;
-
-    data << Description;
-
-    data << itemProperties->PageId;
-    data << itemProperties->PageLanguage;
-    data << itemProperties->PageMaterial;
-    data << itemProperties->QuestId;
-    data << itemProperties->LockId;
-    data << itemProperties->LockMaterial;
-    data << itemProperties->SheathID;
-    data << itemProperties->RandomPropId;
-    data << itemProperties->RandomSuffixId;
-    data << itemProperties->Block;
-
-    const auto setBonus = sMySQLStore.getItemSetLinkedBonus(itemProperties->ItemSet);
-    if (setBonus == 0)
-        data << itemProperties->ItemSet;
-    else
-        data << setBonus;
-
-    data << itemProperties->MaxDurability;
-    data << itemProperties->ZoneNameID;
-    data << itemProperties->MapID;
-    data << itemProperties->BagFamily;
-    data << itemProperties->TotemCategory;
-    data << itemProperties->Sockets[0].SocketColor;
-    data << itemProperties->Sockets[0].Unk;
-    data << itemProperties->Sockets[1].SocketColor;
-    data << itemProperties->Sockets[1].Unk;
-    data << itemProperties->Sockets[2].SocketColor;
-    data << itemProperties->Sockets[2].Unk;
-    data << itemProperties->SocketBonus;
-    data << itemProperties->GemProperties;
-    data << itemProperties->DisenchantReqSkill;
-    data << itemProperties->ArmorDamageModifier;
-    data << itemProperties->ExistingDuration;                    // 2.4.2 Item duration in seconds
-    data << itemProperties->ItemLimitCategory;
-    data << itemProperties->HolidayId;                           // HolidayNames.dbc
-    SendPacket(&data);
-#endif
+    SmsgItemQuerySingleResponse managedPacket(itemProperties, Name, Description);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleBuyBackOpcode(WorldPacket& recvPacket)
 {
     CmsgBuyBackItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BUY_BACK_ITEM");
+    sLogger.debugOpcode("Received CMSG_BUY_BACK_ITEM.");
 
     srlPacket.buybackSlot -= 74;
 
@@ -1796,7 +1444,7 @@ void WorldSession::handleBuyBackOpcode(WorldPacket& recvPacket)
         }
 
         // Check for gold
-        uint32_t cost = _player->getBuybackPriceSlot(srlPacket.buybackSlot);
+        uint32_t cost = _player->getBuybackPriceSlot(static_cast<uint8_t>(srlPacket.buybackSlot));
         if (!_player->hasEnoughCoinage(cost))
         {
             sendBuyFailed(srlPacket.buybackSlot, itemid, 2);
@@ -1814,11 +1462,11 @@ void WorldSession::handleBuyBackOpcode(WorldPacket& recvPacket)
 
         int32_t coins = cost * -1;
         _player->modCoinage(coins);
-        auto itemHolder = _player->getItemInterface()->RemoveBuyBackItem(srlPacket.buybackSlot);
+        auto itemHolder = _player->getItemInterface()->RemoveBuyBackItem(static_cast<uint8_t>(srlPacket.buybackSlot));
 
         if (!add)
         {
-            it->m_isDirty = true;            // save the item again on logout
+            it->m_isDirty = true; // save the item again on logout
             const auto [result, _] = _player->getItemInterface()->AddItemToFreeSlot(std::move(itemHolder));
             if (!result)
             {
@@ -1835,32 +1483,22 @@ void WorldSession::handleBuyBackOpcode(WorldPacket& recvPacket)
             it->deleteFromDB();
         }
 
-#if VERSION_STRING < Cata
-        WorldPacket data(16);
-        data.Initialize(SMSG_BUY_ITEM);
-        data << uint64_t(srlPacket.itemGuid);
-        data << Util::getMSTime(); //VLack: seen is Aspire code
-        data << uint32_t(itemid);
-        data << uint32_t(amount);
-#else
-        WorldPacket data(SMSG_BUY_ITEM, 8 + 4 + 4 + 4);
-        data << uint64_t(srlPacket.itemGuid);
-        data << uint32_t(srlPacket.buybackSlot + 1);// numbered from 1 at client
-        data << int32_t(amount);
-        data << uint32_t(amount);
-        data << uint32_t(amount);
-#endif
-        SendPacket(&data);
+        // Mop no longer sends the item guid with the request, so use the buyback item's own guid instead
+        // (works identically to srlPacket.itemGuid for pre-Mop, since it's the same item)
+        // time and entry go to the clients up to 3.x, slot and amounts to the later ones
+        SmsgBuyItem managedPacket(SmsgBuyItem::Variant::BuyBack, it->getGuid(), Util::getMSTime(), itemid, amount,
+            srlPacket.buybackSlot + 1 /*numbered from 1 at client*/, int32_t(amount), amount);
+        sendManagedPacket(managedPacket);
     }
 }
 
 void WorldSession::handleSellItemOpcode(WorldPacket& recvPacket)
 {
     CmsgSellItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_SELL_ITEM");
+    sLogger.debugOpcode("Received CMSG_SELL_ITEM.");
 
     _player->interruptSpell();
 
@@ -1871,7 +1509,7 @@ void WorldSession::handleSellItemOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    Creature* unit = _player->getWorldMap()->getCreature(srlPacket.vendorGuid.getGuidLowPart());
+    Creature* unit = _player->getWorldMapCreature(srlPacket.vendorGuid.getRawGuid());
     // Check if Vendor exists
     if (unit == nullptr)
     {
@@ -1925,6 +1563,7 @@ void WorldSession::handleSellItemOpcode(WorldPacket& recvPacket)
     }
 
     _player->modCoinage(price);
+    _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_MONEY_FROM_VENDORS, static_cast<int32_t>(price));
 
     if (quantity < stackcount)
     {
@@ -1943,16 +1582,17 @@ void WorldSession::handleSellItemOpcode(WorldPacket& recvPacket)
         }
     }
 
-    SendPacket(SmsgSellItem(srlPacket.vendorGuid.getRawGuid(), srlPacket.itemGuid).serialise().get());
+    SmsgSellItem managedPacket(srlPacket.vendorGuid, srlPacket.itemGuid, 0);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleBuyItemInSlotOpcode(WorldPacket& recvPacket)
 {
     CmsgBuyItemInSlot srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BUY_ITEM_IN_SLOT");
+    sLogger.debugOpcode("Received CMSG_BUY_ITEM_IN_SLOT.");
 
     int8_t slot = srlPacket.slot;
     uint8_t amount = srlPacket.amount;
@@ -1965,7 +1605,7 @@ void WorldSession::handleBuyItemInSlotOpcode(WorldPacket& recvPacket)
 
     _player->interruptSpell();
 
-    Creature* unit = _player->getWorldMap()->getCreature(srlPacket.srcGuid.getGuidLowPart());
+    Creature* unit = _player->getWorldMapCreature(srlPacket.srcGuid.getRawGuid());
     if (unit == nullptr || !unit->HasItems())
         return;
 
@@ -2100,20 +1740,12 @@ void WorldSession::handleBuyItemInSlotOpcode(WorldPacket& recvPacket)
 
     _player->sendItemPushResultPacket(false, true, false, bagslot, pItem != oldItem ? slot : 0,
         amount * ci.amount, pItem->getEntry(), pItem->getPropertySeed(),
-        pItem->getRandomPropertiesId(), pItem->getStackCount());
+        pItem->getRandomPropertiesId(), _player->getItemInterface()->GetItemCount(pItem->getEntry()), pItem->getGuid());
 
-    WorldPacket data(SMSG_BUY_ITEM, 22);
-    data << uint64_t(srlPacket.srcGuid.getRawGuid());
-#if VERSION_STRING < Cata
-    data << Util::getMSTime();
-    data << uint32_t(srlPacket.itemId);
-#else
-    data << uint32_t(slot + 1);       // numbered from 1 at client
-    data << int32_t(amount);
-#endif
-    data << uint32_t(amount);
-
-    SendPacket(&data);
+    // time and entry go to the clients up to 3.x, slot and amount to the later ones
+    SmsgBuyItem managedPacket(SmsgBuyItem::Variant::BuyItemInSlot, srlPacket.srcGuid.getRawGuid(), Util::getMSTime(),
+        srlPacket.itemId, uint32_t(amount), slot + 1 /*numbered from 1 at client*/, int32_t(amount), 0);
+    sendManagedPacket(managedPacket);
 
     sLogger.debug("Sent SMSG_BUY_ITEM");
 
@@ -2130,15 +1762,15 @@ void WorldSession::handleBuyItemInSlotOpcode(WorldPacket& recvPacket)
 void WorldSession::handleBuyItemOpcode(WorldPacket& recvPacket)
 {
     CmsgBuyItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_BUY_ITEM");
+    sLogger.debugOpcode("Received CMSG_BUY_ITEM.");
 
     uint8_t error = 0;
     SlotResult slotResult;
 
-    auto creature = _player->getWorldMap()->getCreature(srlPacket.sourceGuid.getGuidLowPart());
+    auto creature = _player->getWorldMapCreature(srlPacket.sourceGuid.getRawGuid());
     if (creature == nullptr || !creature->HasItems())
         return;
 
@@ -2156,6 +1788,12 @@ void WorldSession::handleBuyItemOpcode(WorldPacket& recvPacket)
         _player->getItemInterface()->buildInventoryChangeError(nullptr, nullptr, INV_ERR_DONT_OWN_THAT_ITEM);
         return;
     }
+
+    // WoW Forever clients send the total item count, not the number of vendor stacks:
+    // one right click on a stack of 5 arrives as 5, and multiplying it by the stack size again failed with ITEM_CANT_STACK.
+    if (getClientProtocol().isForever() && creature_item.amount > 1 && srlPacket.amount >= creature_item.amount
+        && srlPacket.amount % creature_item.amount == 0)
+        srlPacket.amount = static_cast<uint8_t>(srlPacket.amount / creature_item.amount);
 
     if (creature_item.max_amount > 0 && creature_item.available_amount < srlPacket.amount)
     {
@@ -2226,11 +1864,11 @@ void WorldSession::handleBuyItemOpcode(WorldPacket& recvPacket)
             {
                 if (item->isEligibleForRefund() && item_extended_cost != nullptr)
                 {
-                    item->getOwner()->getItemInterface()->AddRefundable(item->getGuid(), item_extended_cost->costid);
+                    item->getOwner()->getItemInterface()->AddRefundable(item->getGuid(), item_extended_cost->id);
                 }
                 _player->sendItemPushResultPacket(false, true, false, static_cast<uint8_t>(INVENTORY_SLOT_NOT_SET),
                     slotResult.Result, srlPacket.amount * creature_item.amount, item->getEntry(), item->getPropertySeed(),
-                    item->getRandomPropertiesId(), item->getStackCount());
+                    item->getRandomPropertiesId(), _player->getItemInterface()->GetItemCount(item->getEntry()), item->getGuid());
             }
         }
         else
@@ -2244,11 +1882,11 @@ void WorldSession::handleBuyItemOpcode(WorldPacket& recvPacket)
                 {
                     if (item->isEligibleForRefund() && item_extended_cost != nullptr)
                     {
-                        item->getOwner()->getItemInterface()->AddRefundable(item->getGuid(), item_extended_cost->costid);
+                        item->getOwner()->getItemInterface()->AddRefundable(item->getGuid(), item_extended_cost->id);
                     }
                     _player->sendItemPushResultPacket(false, true, false, slotResult.ContainerSlot,
                         slotResult.Result, 1, item->getEntry(), item->getPropertySeed(),
-                        item->getRandomPropertiesId(), item->getStackCount());
+                        item->getRandomPropertiesId(), _player->getItemInterface()->GetItemCount(item->getEntry()), item->getGuid());
                 }
             }
         }
@@ -2257,16 +1895,20 @@ void WorldSession::handleBuyItemOpcode(WorldPacket& recvPacket)
     {
         addItem->modStackCount(srlPacket.amount * creature_item.amount);
         addItem->m_isDirty = true;
-        _player->sendItemPushResultPacket(false, true, false, 
+        _player->sendItemPushResultPacket(false, true, false,
             static_cast<uint8_t>(_player->getItemInterface()->GetBagSlotByGuid(addItem->getGuid())), 0,
             srlPacket.amount * creature_item.amount, addItem->getEntry(), addItem->getPropertySeed(),
-            addItem->getRandomPropertiesId(), addItem->getStackCount());
+            addItem->getRandomPropertiesId(), _player->getItemInterface()->GetItemCount(addItem->getEntry()), addItem->getGuid());
     }
 
     _player->getItemInterface()->BuyItem(it, srlPacket.amount, creature);
 
-    SendPacket(SmsgBuyItem(srlPacket.sourceGuid.getRawGuid(), Util::getMSTime(), srlPacket.itemEntry,
-        srlPacket.amount * creature_item.amount).serialise().get());
+    SmsgBuyItem managedPacket(srlPacket.sourceGuid.getRawGuid(), Util::getMSTime(), srlPacket.itemEntry,
+        srlPacket.amount * creature_item.amount);
+    // 6.x+: the vendor slot and the stock left behind this purchase
+    managedPacket.slotNumber = srlPacket.slot > 0 ? static_cast<uint32_t>(srlPacket.slot) : 0;
+    managedPacket.signedAmount = creature_item.max_amount > 0 ? static_cast<int32_t>(creature_item.available_amount) - static_cast<int32_t>(srlPacket.amount * creature_item.amount) : -1;
+    sendManagedPacket(managedPacket);
 
     if (creature_item.max_amount)
     {
@@ -2279,13 +1921,13 @@ void WorldSession::handleBuyItemOpcode(WorldPacket& recvPacket)
 void WorldSession::handleListInventoryOpcode(WorldPacket& recvPacket)
 {
     CmsgListInventory srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     WoWGuid wowGuid;
     wowGuid.init(srlPacket.guid);
 
-    Creature* unit = _player->getWorldMap()->getCreature(wowGuid.getGuidLowPart());
+    Creature* unit = _player->getWorldMapCreature(wowGuid.getRawGuid());
     if (unit == nullptr)
         return;
 
@@ -2323,133 +1965,62 @@ void WorldSession::sendInventoryList(Creature* unit)
         return;
     }
 
-#if VERSION_STRING < Cata
-    WorldPacket data((unit->GetSellItemCount() * 28 + 9));       // allocate
-    data.SetOpcode(SMSG_LIST_INVENTORY);
-    data << unit->getGuid();
-    data << uint8_t(0);   // placeholder for item count
-#else
-    WorldPacket data(((unit->GetSellItemCount()) + 12));       // allocate
-    ByteBuffer itemsData(32 * unit->GetSellItemCount());
-    std::vector<bool> enablers;
-    enablers.reserve(2 * unit->GetSellItemCount());
-
-#endif
+    std::vector<VendorListItem> items;
+    items.reserve(unit->GetSellItemCount());
 
     uint32_t counter = 0;
     for (auto sellItem : *unit->getSellItems())
     {
-        if (sellItem.itemid)
+        if (!sellItem.itemid)
+            continue;
+
+        const auto curItem = sMySQLStore.getItemProperties(sellItem.itemid);
+        if (curItem == nullptr)
+            continue;
+
+        // looking up everything for active gms
+        if (!_player->isGMFlagSet() && !worldConfig.player.showAllVendorItems)
         {
-            if (const auto curItem = sMySQLStore.getItemProperties(sellItem.itemid))
-            {
-                // looking up everything for active gms
-                if (!_player->isGMFlagSet() && !worldConfig.player.showAllVendorItems)
-                {
-                    if (curItem->AllowableClass && !(_player->getClassMask() & curItem->AllowableClass))
-                        continue;
+            if (curItem->AllowableClass && !(_player->getClassMask() & curItem->AllowableClass))
+                continue;
 
-                    if (curItem->AllowableRace && !(_player->getRaceMask() & curItem->AllowableRace))
-                        continue;
+            if (curItem->AllowableRace && !(_player->getRaceMask() & curItem->AllowableRace))
+                continue;
 
-                    if (curItem->HasFlag2(ITEM_FLAG2_HORDE_ONLY) && !_player->isTeamHorde())
-                        continue;
+            if (curItem->HasFlag2(ITEM_FLAG2_HORDE_ONLY) && !_player->isTeamHorde())
+                continue;
 
-                    if (curItem->HasFlag2(ITEM_FLAG2_ALLIANCE_ONLY) && !_player->isTeamAlliance())
-                        continue;
-                }
-
-                uint32_t av_am = sellItem.max_amount > 0 ? sellItem.available_amount : 0xFFFFFFFF;
-                uint32_t price = 0;
-                if (sellItem.extended_cost == nullptr || curItem->HasFlag2(ITEM_FLAG2_EXT_COST_REQUIRES_GOLD))
-                {
-                    auto factionStanding = _player->getFactionStandingRank(unit->getServersideFaction());
-                    price = curItem->getBuyPriceForItem(1, static_cast<uint8_t>(factionStanding));
-                }
-
-#if VERSION_STRING < Cata
-                data << uint32_t(counter + 1);    // we start from 0 but client starts from 1
-                data << uint32_t(curItem->ItemId);
-                data << uint32_t(curItem->DisplayInfoID);
-                data << uint32_t(av_am);
-                data << uint32_t(price);
-                data << uint32_t(curItem->MaxDurability);
-                data << uint32_t(sellItem.amount);
-
-
-                if (sellItem.extended_cost != nullptr)
-                    data << uint32_t(sellItem.extended_cost->costid);
-                else
-                    data << uint32_t(0);
-#else
-                itemsData << uint32_t(counter + 1);        // client expects counting to start at 1
-                itemsData << uint32_t(curItem->MaxDurability);
-                if (sellItem.extended_cost != nullptr)
-                {
-                    enablers.push_back(0);
-                    itemsData << uint32_t(sellItem.extended_cost->costid);
-                }
-                else
-                {
-                    enablers.push_back(1);
-                }
-
-                enablers.push_back(1);                 // unk bit
-
-                itemsData << uint32_t(curItem->ItemId);
-                itemsData << uint32_t(1);     // 1 is items, 2 is currency
-                itemsData << uint32_t(price);
-                itemsData << uint32_t(curItem->DisplayInfoID);
-                itemsData << int32_t(av_am);
-                itemsData << uint32_t(sellItem.amount);
-#endif
-
-                ++counter;
-                if (counter >= creatureMaxInventoryItems)
-                    break;
-            }
+            if (curItem->HasFlag2(ITEM_FLAG2_ALLIANCE_ONLY) && !_player->isTeamAlliance())
+                continue;
         }
+
+        const uint32_t av_am = sellItem.max_amount > 0 ? sellItem.available_amount : 0xFFFFFFFF;
+        uint32_t price = 0;
+        if (sellItem.extended_cost == nullptr || curItem->HasFlag2(ITEM_FLAG2_EXT_COST_REQUIRES_GOLD))
+        {
+            const auto factionStanding = _player->getFactionStandingRank(unit->getServersideFaction());
+            price = curItem->getBuyPriceForItem(1, static_cast<uint8_t>(factionStanding));
+        }
+
+        VendorListItem item;
+        item.itemId = curItem->ItemId;
+        item.displayId = curItem->DisplayInfoID;
+        item.availableAmount = av_am;
+        item.price = price;
+        item.maxDurability = curItem->MaxDurability;
+        item.buyCount = sellItem.amount;
+        item.extendedCostId = sellItem.extended_cost != nullptr ? sellItem.extended_cost->id : 0;
+        item.slot = counter + 1; // we start from 0 but client starts from 1
+
+        items.push_back(item);
+
+        ++counter;
+        if (counter >= creatureMaxInventoryItems)
+            break;
     }
 
-#if VERSION_STRING < Cata
-    data.contents()[8] = static_cast<uint8_t>(counter);
-#else
-    WoWGuid guid = unit->getGuid();
-
-    data.SetOpcode(SMSG_LIST_INVENTORY);
-    data.writeBit(guid[1]);
-    data.writeBit(guid[0]);
-
-    data.writeBits(counter, 21); // item count
-
-    data.writeBit(guid[3]);
-    data.writeBit(guid[6]);
-    data.writeBit(guid[5]);
-    data.writeBit(guid[2]);
-    data.writeBit(guid[7]);
-
-    for (std::vector<bool>::const_iterator itr = enablers.begin(); itr != enablers.end(); ++itr)
-        data.writeBit(*itr);
-
-    data.writeBit(guid[4]);
-
-    data.flushBits();
-    data.append(itemsData);
-
-    data.WriteByteSeq(guid[5]);
-    data.WriteByteSeq(guid[4]);
-    data.WriteByteSeq(guid[1]);
-    data.WriteByteSeq(guid[0]);
-    data.WriteByteSeq(guid[6]);
-
-    data << uint8_t(counter == 0); // unk byte, item count 0: 1, item count != 0: 0 or some "random" value below 300
-
-    data.WriteByteSeq(guid[2]);
-    data.WriteByteSeq(guid[3]);
-    data.WriteByteSeq(guid[7]);
-#endif
-
-    SendPacket(&data);
+    SmsgListInventory managedPacket(unit->getGuid(), static_cast<uint32_t>(unit->GetSellItemCount()), unit->isArmorer(), std::move(items));
+    sendManagedPacket(managedPacket);
 
     sLogger.debug("Sent SMSG_LIST_INVENTORY");
 }
@@ -2457,10 +2028,10 @@ void WorldSession::sendInventoryList(Creature* unit)
 void WorldSession::handleAutoStoreBagItemOpcode(WorldPacket& recvPacket)
 {
     CmsgAutostoreBagItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUTOSTORE_BAG_ITEM");
+    sLogger.debugOpcode("Received CMSG_AUTOSTORE_BAG_ITEM.");
 
     Item* srcitem = _player->getItemInterface()->GetInventoryItem(srlPacket.srcContainerSlot, srlPacket.srcSlot);
 
@@ -2563,29 +2134,35 @@ void WorldSession::handleAutoStoreBagItemOpcode(WorldPacket& recvPacket)
 void WorldSession::handleReadItemOpcode(WorldPacket& recvPacket)
 {
     CmsgReadItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_READ_ITEM {}", srlPacket.srcSlot);
+    sLogger.debugOpcode("Received CMSG_READ_ITEM {}.", srlPacket.srcSlot);
 
     Item* item = _player->getItemInterface()->GetInventoryItem(srlPacket.srcContainerSlot, srlPacket.srcSlot);
     if (item)
     {
         // Check if it has pagetext
         if (item->getItemProperties()->PageId)
-            SendPacket(SmsgReadItemOk(item->getGuid()).serialise().get());
+        {
+            SmsgReadItemOk managedPacket(item->getGuid());
+            sendManagedPacket(managedPacket);
+        }
         else
-            SendPacket(SmsgReadItemFailed(item->getGuid(), 2).serialise().get());
+        {
+            SmsgReadItemFailed managedPacket(item->getGuid(), 2);
+            sendManagedPacket(managedPacket);
+        }
     }
 }
 
 void WorldSession::handleRepairItemOpcode(WorldPacket& recvPacket)
 {
     CmsgRepairItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    Creature* pCreature = _player->getWorldMap()->getCreature(srlPacket.creatureGuid.getGuidLowPart());
+    Creature* pCreature = _player->getWorldMapCreature(srlPacket.creatureGuid.getRawGuid());
     if (pCreature == nullptr)
         return;
 
@@ -2649,16 +2226,16 @@ void WorldSession::handleRepairItemOpcode(WorldPacket& recvPacket)
             }
         }
     }
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REPAIR_ITEM {}", srlPacket.itemGuid);
+    sLogger.debugOpcode("Received CMSG_REPAIR_ITEM {}.", srlPacket.itemGuid.getCounter());
 }
 
 void WorldSession::handleAutoBankItemOpcode(WorldPacket& recvPacket)
 {
     CmsgAutobankItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUTO_BANK_ITEM Inventory slot: {} Source Slot: {}",
+    sLogger.debugOpcode("Received CMSG_AUTO_BANK_ITEM Inventory slot: {} Source Slot: {}.",
         static_cast<uint32_t>(srlPacket.srcInventorySlot), static_cast<uint32_t>(srlPacket.srcSlot));
 
     Item* eitem = _player->getItemInterface()->GetInventoryItem(srlPacket.srcInventorySlot, srlPacket.srcSlot);
@@ -2693,10 +2270,10 @@ void WorldSession::handleAutoBankItemOpcode(WorldPacket& recvPacket)
 void WorldSession::handleAutoStoreBankItemOpcode(WorldPacket& recvPacket)
 {
     CmsgAutostoreBankItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUTOSTORE_BANK_ITEM Inventory slot: {} Source Slot: {}",
+    sLogger.debugOpcode("Received CMSG_AUTOSTORE_BANK_ITEM Inventory slot: {} Source Slot: {}.",
         static_cast<uint32_t>(srlPacket.srcInventorySlot), static_cast<uint32_t>(srlPacket.srcSlot));
 
     Item* eitem = _player->getItemInterface()->GetInventoryItem(srlPacket.srcInventorySlot, srlPacket.srcSlot);
@@ -2731,7 +2308,7 @@ void WorldSession::handleAutoStoreBankItemOpcode(WorldPacket& recvPacket)
 void WorldSession::handleCancelTemporaryEnchantmentOpcode(WorldPacket& recvPacket)
 {
     CmsgCancelTempEnchantment srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     Item* item = _player->getItemInterface()->GetInventoryItem(static_cast<int16_t>(srlPacket.inventorySlot));
@@ -2743,9 +2320,8 @@ void WorldSession::handleCancelTemporaryEnchantmentOpcode(WorldPacket& recvPacke
 
 void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING > Classic
     CmsgSocketGems srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     ItemInterface* itemi = _player->getItemInterface();
@@ -2760,9 +2336,9 @@ void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
     uint32_t FilledSlots = 0;
 
     //cheat -> tried to socket same gem multiple times
-    if (srlPacket.gemGuid[0]
-        && (srlPacket.gemGuid[0] == srlPacket.gemGuid[1]  || srlPacket.gemGuid[0] == srlPacket.gemGuid[2])
-        || srlPacket.gemGuid[1] && srlPacket.gemGuid[1] == srlPacket.gemGuid[2])
+    if ((srlPacket.gemGuid[0] && srlPacket.gemGuid[0] == srlPacket.gemGuid[1]) ||
+        srlPacket.gemGuid[0] == srlPacket.gemGuid[2] ||
+        (srlPacket.gemGuid[1] && srlPacket.gemGuid[1] == srlPacket.gemGuid[2]))
     {
         return;
     }
@@ -2782,7 +2358,7 @@ void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
             if (TargetProto->Sockets[i].SocketColor)
                 FilledSlots++;
 
-            ItemProperties const* ip = sMySQLStore.getItemProperties(EI->Enchantment->GemEntry);
+            ItemProperties const* ip = sMySQLStore.getItemProperties(EI->Enchantment->gemEntry);
             if (ip == nullptr)
                 gem_properties = nullptr;
             else
@@ -2791,13 +2367,13 @@ void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
             // Skip checks for enchanting/blacksmithing prismatic socket slots
             // Also skip check if this gem is about to be replaced
             if (gem_properties && TargetProto->Sockets[i].SocketColor && !srlPacket.gemGuid[i] &&
-                !(gem_properties->SocketMask & TargetProto->Sockets[i].SocketColor))
+                !(gem_properties->socketMask & TargetProto->Sockets[i].SocketColor))
             {
                 ColorMatch = false;
             }
         }
 
-        if (srlPacket.gemGuid[i])  //add or replace gem
+        if (srlPacket.gemGuid[i]) //add or replace gem
         {
             Item* it = nullptr;
             ItemProperties const* ip = nullptr;
@@ -2805,12 +2381,8 @@ void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
             // Check if item has socket slot in this slot
             if (!TargetProto->Sockets[i].SocketColor)
             {
-#if VERSION_STRING < WotLK
-                // Tried to add gem to a slot that does not exist in item
-                return;
-#else
-                // Check for prismatic slot enchantment
-                if (!TargetItem->getEnchantment(PRISMATIC_ENCHANTMENT_SLOT))
+                // the prismatic socket came with 3.x, before the slot does not exist in the item
+                if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) || !TargetItem->getEnchantment(PRISMATIC_ENCHANTMENT_SLOT))
                     return;
 
                 // not first not-colored (not normally used) socket
@@ -2819,7 +2391,6 @@ void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
                     return;
 
                 // ok, this is first not colored socket for item with prismatic socket
-#endif
             }
 
             if (apply)
@@ -2844,7 +2415,6 @@ void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
                         continue;
                     }
                 }
-#if VERSION_STRING > TBC
                 if (ip->ItemLimitCategory)
                 {
                     auto item_limit_category = sItemLimitCategoryStore.lookupEntry(ip->ItemLimitCategory);
@@ -2855,12 +2425,11 @@ void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
                         continue;
                     }
                 }
-#endif
             }
 
             auto itemHolder = itemi->SafeRemoveAndRetreiveItemByGuid(srlPacket.gemGuid[i], true);
             if (!itemHolder)
-                return; //someone sending hacked packets to crash server
+                return; // Someone sending hacked packets to crash server
 
             gem_properties = sGemPropertiesStore.lookupEntry(itemHolder->getItemProperties()->GemProperties);
             itemHolder = nullptr;
@@ -2869,18 +2438,18 @@ void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
                 continue;
 
             // Skip checks for enchanting/blacksmithing prismatic socket slots
-            if (TargetProto->Sockets[i].SocketColor && !(gem_properties->SocketMask & TargetProto->Sockets[i].SocketColor))
+            if (TargetProto->Sockets[i].SocketColor && !(gem_properties->socketMask & TargetProto->Sockets[i].SocketColor))
                 ColorMatch = false;
 
-            //this is ok in few cases
-            if (!gem_properties->EnchantmentID)
+            // This is ok in few cases
+            if (!gem_properties->enchantmentId)
                 continue;
 
-            //Meta gems only go in meta sockets.
-            if (TargetProto->Sockets[i].SocketColor != GEM_META_SOCKET && gem_properties->SocketMask == GEM_META_SOCKET)
+            // Meta gems only go in meta sockets.
+            if (TargetProto->Sockets[i].SocketColor != GEM_META_SOCKET && gem_properties->socketMask == GEM_META_SOCKET)
                 continue;
 
-            //replace gem
+            // Replace gem
             if (EI)
             {
                 // Remove previous gem
@@ -2893,13 +2462,13 @@ void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
                     FilledSlots++;
             }
 
-            spell_item_enchant = sSpellItemEnchantmentStore.lookupEntry(gem_properties->EnchantmentID);
+            spell_item_enchant = sSpellItemEnchantmentStore.lookupEntry(gem_properties->enchantmentId);
             if (spell_item_enchant != nullptr)
-                TargetItem->addEnchantment(gem_properties->EnchantmentID, enchantmentSlot, 0);
+                TargetItem->addEnchantment(gem_properties->enchantmentId, enchantmentSlot, 0);
         }
     }
 
-    //Add color match bonus
+    // Add color match bonus
     if (TargetItem->getItemProperties()->SocketBonus)
     {
         if (ColorMatch && FilledSlots >= TargetItem->getSocketSlotCount(false))
@@ -2911,20 +2480,19 @@ void WorldSession::handleInsertGemOpcode(WorldPacket& recvPacket)
             if (spell_item_enchant != nullptr)
                 TargetItem->addEnchantment(TargetItem->getItemProperties()->SocketBonus, BONUS_ENCHANTMENT_SLOT, 0);
         }
-        else  //remove
+        else // remove
         {
             TargetItem->removeSocketBonusEnchant();
         }
     }
 
     TargetItem->m_isDirty = true;
-#endif
 }
 
 void WorldSession::handleWrapItemOpcode(WorldPacket& recvPacket)
 {
     CmsgWrapItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     Item* src = _player->getItemInterface()->GetInventoryItem(srlPacket.srcBagSlot, srlPacket.srcSlot);
@@ -3048,23 +2616,20 @@ void WorldSession::handleWrapItemOpcode(WorldPacket& recvPacket)
 
 void WorldSession::handleEquipmentSetUse(WorldPacket& data)
 {
-#if VERSION_STRING > TBC
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_EQUIPMENT_SET_USE");
+    sLogger.debugOpcode("Received CMSG_EQUIPMENT_SET_USE.");
 
-    WoWGuid guid;
-    int8_t SrcBagID;
-    uint8_t SrcSlotID;
+    CmsgEquipmentSetUse srlPacket;
+    if (!parsePacket(data, srlPacket))
+        return;
+
     uint8_t result = 0;
 
     for (int8_t i = EQUIPMENT_SLOT_START; i < EQUIPMENT_SLOT_END; ++i)
     {
-        guid.clear();
+        const int8_t SrcBagID = srlPacket.srcBag[i];
+        const uint8_t SrcSlotID = srlPacket.srcSlot[i];
 
-        data >> guid;
-        data >> SrcBagID;
-        data >> SrcSlotID;
-
-        const uint64_t ItemGUID = guid.getRawGuid();
+        const uint64_t ItemGUID = srlPacket.itemGuid[i].getRawGuid();
 
         const auto item = _player->getItemInterface()->GetItemByGUID(ItemGUID);
         if (item == nullptr)
@@ -3104,7 +2669,6 @@ void WorldSession::handleEquipmentSetUse(WorldPacket& data)
             {
                 result = 1;
             }
-
         }
         else
         {
@@ -3112,44 +2676,37 @@ void WorldSession::handleEquipmentSetUse(WorldPacket& data)
             if (!_player->getItemInterface()->SwapItems(INVALID_BACKPACK_SLOT, destSlot, SrcBagID, SrcSlotID))
                 result = 1;
         }
-
     }
 
     _player->sendEquipmentSetUseResultPacket(result);
-#endif
 }
 
 void WorldSession::handleEquipmentSetSave(WorldPacket& data)
 {
-#if VERSION_STRING > TBC
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_EQUIPMENT_SET_SAVE");
+    sLogger.debugOpcode("Received CMSG_EQUIPMENT_SET_SAVE.");
 
-    WoWGuid guid;
+    CmsgEquipmentSetSave srlPacket;
+    if (!parsePacket(data, srlPacket))
+        return;
 
-    data >> guid;
-
-    uint32_t setGUID = guid.getGuidLowPart();
+    uint32_t setGUID = srlPacket.setGuid.getCounter();
 
     if (setGUID == 0)
         setGUID = sObjectMgr.generateEquipmentSetId();
 
-    auto equipmentSet = std::make_unique<Arcemu::EquipmentSet>();
+    auto equipmentSet = std::make_unique<EquipmentSet>();
 
-    equipmentSet->SetGUID = setGUID;
+    equipmentSet->setGuid = setGUID;
 
-    data >> equipmentSet->SetID;
-    data >> equipmentSet->SetName;
-    data >> equipmentSet->IconName;
+    equipmentSet->setId = srlPacket.index;
+    equipmentSet->setName = srlPacket.setName;
+    equipmentSet->iconName = srlPacket.iconName;
 
     for (uint32_t i = EQUIPMENT_SLOT_START; i < EQUIPMENT_SLOT_END; ++i)
-    {
-        guid.clear();
-        data >> guid;
-        equipmentSet->ItemGUID[i] = guid.getGuidLowPart();
-    }
+        equipmentSet->itemGuid[i] = srlPacket.itemGuid[i].getCounter();
 
-    const auto setId = equipmentSet->SetID;
-    if (_player->getItemInterface()->m_EquipmentSets.AddEquipmentSet(setGUID, std::move(equipmentSet)))
+    const auto setId = equipmentSet->setId;
+    if (_player->getItemInterface()->m_EquipmentSets.addEquipmentSet(setId, std::move(equipmentSet)))
     {
         sLogger.debug("Player {} successfully stored equipment set {} at slot {} ", _player->getGuidLow(), setGUID, setId);
         _player->sendEquipmentSetSaved(setId, setGUID);
@@ -3158,36 +2715,31 @@ void WorldSession::handleEquipmentSetSave(WorldPacket& data)
     {
         sLogger.debug("Player {} couldn't store equipment set {} at slot {} ", _player->getGuidLow(), setGUID, setId);
     }
-#endif
 }
 
 void WorldSession::handleEquipmentSetDelete(WorldPacket& data)
 {
-#if VERSION_STRING > TBC
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_EQUIPMENT_SET_DELETE");
+    sLogger.debugOpcode("Received CMSG_EQUIPMENT_SET_DELETE.");
 
-    WoWGuid guid;
+    CmsgEquipmentSetDelete srlPacket;
+    if (!parsePacket(data, srlPacket))
+        return;
 
-    data >> guid;
-
-    if (_player->getItemInterface()->m_EquipmentSets.DeleteEquipmentSet(guid.getGuidLowPart()))
-        sLogger.debug("Equipmentset with GUID {} was successfully deleted.", guid.getGuidLowPart());
+    if (_player->getItemInterface()->m_EquipmentSets.deleteEquipmentSet(srlPacket.guid.getCounter()))
+        sLogger.debug("Equipmentset with GUID {} was successfully deleted.", srlPacket.guid.getCounter());
     else
-        sLogger.debug("Equipmentset with GUID {} couldn't be deleted.", guid.getGuidLowPart());
-#endif
+        sLogger.debug("Equipmentset with GUID {} couldn't be deleted.", srlPacket.guid.getCounter());
 }
 
 
 void WorldSession::sendBuyFailed(uint64_t guid, uint32_t itemid, uint8_t error)
 {
-    SendPacket(SmsgBuyFailed(guid, itemid, error).serialise().get());
+    SmsgBuyFailed managed(guid, itemid, error);
+    sendManagedPacket(managed);
 }
 
 void WorldSession::sendSellItem(uint64_t vendorguid, uint64_t itemid, uint8_t error)
 {
-    WorldPacket data(SMSG_SELL_ITEM, 17);
-    data << vendorguid;
-    data << itemid;
-    data << error;
-    SendPacket(&data);
+    SmsgSellItem managedPacket(vendorguid, itemid, error);
+    sendManagedPacket(managedPacket);
 }

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -16,6 +16,9 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/EventMgr.h"
 #include "Server/Script/QuestScript.hpp"
+#include "Server/Packets/SmsgQuestupdateComplete.h"
+
+using namespace AscEmu::Packets;
 
 QuestLogEntry::QuestLogEntry(QuestProperties const* questProperties, Player* player, uint8_t slot) : m_slot(slot), m_questProperties(questProperties), m_player(player)
 {
@@ -106,17 +109,18 @@ void QuestLogEntry::saveToDB(QueryBuffer* queryBuffer)
     ss << "," << m_state << ");";
 
     if (queryBuffer == nullptr)
-        CharacterDatabase.Execute(ss.str().c_str());
+        CharacterDatabase.execute(ss.str().c_str());
     else
-        queryBuffer->AddQueryStr(ss.str());
+        queryBuffer->addQueryStr(ss.str());
 }
 
 uint8_t QuestLogEntry::getSlot() const { return m_slot; }
+
 void QuestLogEntry::setSlot(uint8_t slot)
 {
-    if (slot > MAX_QUEST_LOG_SIZE)
+    if (slot >= MAX_QUEST_LOG_SIZE)
     {
-        sLogger.failure("{} is not a valid questlog slot!", uint32_t(slot));
+        sLogger.failure("{} is not a valid questlog slot!", static_cast<uint32_t>(slot));
         return;
     }
 
@@ -134,6 +138,28 @@ uint32_t QuestLogEntry::getMobCountByIndex(uint8_t index) const
     }
 
     return m_mobcount[index];
+}
+
+uint32_t QuestLogEntry::getObjectiveProgressByStorageIndex(uint8_t storageIndex) const
+{
+    if (storageIndex < 4)
+        return m_mobcount[storageIndex];
+
+    if (m_player == nullptr)
+        return 0;
+
+    uint8_t next = 4;
+    for (uint8_t i = 0; i < MAX_REQUIRED_QUEST_ITEM; ++i)
+    {
+        const uint32_t item = m_questProperties->required_item[i];
+        if (item == 0)
+            continue;
+
+        if (next++ == storageIndex)
+            return std::min(m_player->getItemInterface()->GetItemCount(item, false), m_questProperties->required_itemcount[i]);
+    }
+
+    return 0;
 }
 
 void QuestLogEntry::setMobCountForIndex(uint8_t index, uint32_t count)
@@ -215,7 +241,7 @@ bool QuestLogEntry::canBeFinished() const
 
     if (m_state == QUEST_FAILED)
         return false;
-    
+
     if (m_state == QUEST_COMPLETE)
         return true;
 
@@ -300,11 +326,7 @@ void QuestLogEntry::updatePlayerFields()
     m_player->setQuestLogEntryBySlot(m_slot, m_questProperties->id);
     uint32_t state = QLS_None;
 
-#if VERSION_STRING > TBC
     uint64_t mobOrGoCount = 0;
-#else
-    uint32_t mobOrGoCount = 0;
-#endif
 
     if (m_questProperties->count_requiredtriggers)
     {
@@ -359,21 +381,14 @@ void QuestLogEntry::updatePlayerFields()
 
     if (m_questProperties->count_required_mob)
     {
-#if VERSION_STRING > TBC
+        // a counter takes two bytes from 3.x on, one before
+        const uint8_t counterBytes = WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) ? 2 : 1;
         uint8_t* p = reinterpret_cast<uint8_t*>(&mobOrGoCount);
         for (uint8_t i = 0; i < 4; ++i)
         {
             if (m_questProperties->required_mob_or_go[i] && m_mobcount[i] > 0)
-                p[2 * i] |= static_cast<uint8_t>(m_mobcount[i]);
+                p[counterBytes * i] |= static_cast<uint8_t>(m_mobcount[i]);
         }
-#else
-        uint8_t* p = reinterpret_cast<uint8_t*>(&mobOrGoCount);
-        for (uint8_t i = 0; i < 4; ++i)
-        {
-            if (m_questProperties->required_mob_or_go[i] && m_mobcount[i] > 0)
-                p[i] |= static_cast<uint8_t>(m_mobcount[i]);
-        }
-#endif
     }
 
     if (m_questProperties->time != 0 && m_expirytime < UNIXTIME)
@@ -382,14 +397,17 @@ void QuestLogEntry::updatePlayerFields()
     if (m_state == QUEST_FAILED)
         state |= QLS_Failed;
 
+    if (m_state != QUEST_FAILED && canBeFinished())
+        state = QLS_Completed;
+
     m_player->setQuestLogStateBySlot(m_slot, state);
     m_player->setQuestLogRequiredMobOrGoBySlot(m_slot, mobOrGoCount);
 
     if (m_questProperties->time != 0 && m_state != QUEST_FAILED)
     {
         m_player->setQuestLogExpireTimeBySlot(m_slot, m_expirytime);
-        sEventMgr.AddEvent(m_player, &Player::eventTimedQuestExpire, m_questProperties->id, EVENT_TIMED_QUEST_EXPIRE, 
-            (m_expirytime - UNIXTIME) * 1000, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
+        sEventMgr.AddEvent(m_player, &Player::eventTimedQuestExpire, m_questProperties->id, EVENT_TIMED_QUEST_EXPIRE,
+                           (m_expirytime - UNIXTIME) * 1000, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
     }
     else
     {
@@ -399,9 +417,8 @@ void QuestLogEntry::updatePlayerFields()
 
 void QuestLogEntry::sendQuestComplete()
 {
-    WorldPacket data(SMSG_QUESTUPDATE_COMPLETE, 4);
-    data << m_questProperties->id;
-    m_player->getSession()->SendPacket(&data);
+    SmsgQuestupdateComplete completePacket(m_questProperties->id);
+    m_player->getSession()->sendManagedPacket(completePacket);
 
     m_player->updateNearbyQuestGameObjects();
 
@@ -417,8 +434,8 @@ void QuestLogEntry::sendUpdateAddKill(uint8_t index)
         return;
     }
 
-    sQuestMgr.SendQuestUpdateAddKill(m_player, m_questProperties->id, m_questProperties->required_mob_or_go[index], 
-        m_mobcount[index], m_questProperties->required_mob_or_go_count[index], 0);
+    sQuestMgr.SendQuestUpdateAddKill(m_player, m_questProperties->id, m_questProperties->required_mob_or_go[index],
+                                     m_mobcount[index], m_questProperties->required_mob_or_go_count[index], 0);
 }
 
 QuestScript* QuestLogEntry::getQuestScript() const

@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -65,7 +65,7 @@ private:
     int last_stamp;
     signed char cheat_threat;           /// don't draw quick conclusions. If player is suspicious over time then kill him
     float last_used_speed;              /// we reset if speed changed since our last measure
-    float bigest_hacked_speed_dif;
+    float biggest_hacked_speed_diff;
 };
 
 #endif // SPEEDDETECTOR_H

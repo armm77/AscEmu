@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -26,28 +26,47 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/CmsgGroupAssistantLeader.h"
 #include "Server/Packets/MsgPartyAssign.h"
 #include "Server/Packets/MsgRaidReadyCheck.h"
+#include "Server/Packets/MsgRaidReadyCheckConfirm.h"
+#include "Server/Packets/CmsgGroupInviteResponse.h"
+#include "Server/Packets/CmsgGroupSetRoles.h"
+#include "Server/Packets/SmsgGroupSetRoles.h"
+#include "Server/Packets/SmsgRealGroupUpdate.h"
+#include "Server/Packets/SmsgRoleCheckBegin.h"
+#include "Server/Packets/CmsgGroupRaidConvert.h"
+#include "Server/PacketBroadcast.hpp"
 
-#if VERSION_STRING >= Cata
 #include "Server/Packets/SmsgGroupList.h"
-#endif
+
+#include "Server/Packets/CmsgMinimapPing.h"
+#include "Server/Packets/SmsgMinimapPing.h"
+#include "Server/Packets/CmsgRaidTargetUpdate.h"
+#include "Server/Packets/SmsgRaidTargetUpdateAll.h"
+#include "Server/Packets/SmsgRaidTargetUpdateSingle.h"
+#include "Server/Packets/SmsgRaidReadyCheck.h"
+#include "Server/Packets/CmsgRaidReadyCheckConfirm.h"
+#include "Server/Packets/SmsgRaidReadyCheckConfirm.h"
+#include "Server/Packets/SmsgRaidReadyCheckCompleted.h"
+#include "Server/Packets/CmsgSetPartyAssignment.h"
+#include "Server/Packets/CmsgGroupInitiateRolePoll.h"
+#include "Server/Packets/SmsgGroupRolePollInform.h"
 
 using namespace AscEmu::Packets;
 
 
 void WorldSession::sendEmptyGroupList(Player* player)
 {
-#if VERSION_STRING >= Cata
-    player->sendPacket(SmsgGroupList().serialise().get());
-#endif
+    // 4.x and later, the callers decide
+    SmsgGroupList managedPacket;
+    player->getSession()->sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleGroupInviteResponseOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    recvPacket.readBit();                    //unk
-    bool acceptInvite = recvPacket.readBit();
+    CmsgGroupInviteResponse srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    if (acceptInvite)
+    if (srlPacket.isAccepted)
     {
         if (_player->getGroup() != nullptr)
             return;
@@ -85,123 +104,39 @@ void WorldSession::handleGroupInviteResponseOpcode(WorldPacket& recvPacket)
         group_inviter->setGroupInviterId(0);
         _player->setGroupInviterId(0);
 
-        WorldPacket data(SMSG_GROUP_DECLINE, strlen(_player->getName().c_str()));
-        data << _player->getName().c_str();
-        group_inviter->getSession()->SendPacket(&data);
+        SmsgGroupDecline declinePacket(_player->getName());
+        group_inviter->getSession()->sendManagedPacket(declinePacket);
     }
-#endif
 }
 
 void WorldSession::handleGroupSetRolesOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    uint32_t newRole;
+    CmsgGroupSetRoles srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
 
-    recvPacket >> newRole;
+    WoWGuid playerGuid = _player->getGuid();
 
-    WoWGuid target_guid; // Target GUID
-    WoWGuid player_guid = _player->getGuid();
-
-    target_guid[2] = recvPacket.readBit();
-    target_guid[6] = recvPacket.readBit();
-    target_guid[3] = recvPacket.readBit();
-    target_guid[7] = recvPacket.readBit();
-    target_guid[5] = recvPacket.readBit();
-    target_guid[1] = recvPacket.readBit();
-    target_guid[0] = recvPacket.readBit();
-    target_guid[4] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(target_guid[6]);
-    recvPacket.ReadByteSeq(target_guid[4]);
-    recvPacket.ReadByteSeq(target_guid[1]);
-    recvPacket.ReadByteSeq(target_guid[3]);
-    recvPacket.ReadByteSeq(target_guid[0]);
-    recvPacket.ReadByteSeq(target_guid[5]);
-    recvPacket.ReadByteSeq(target_guid[2]);
-    recvPacket.ReadByteSeq(target_guid[7]);
-
-    WorldPacket data(SMSG_GROUP_SET_ROLE, 24);
-
-    data.writeBit(player_guid[1]);
-
-    data.writeBit(target_guid[0]);
-    data.writeBit(target_guid[2]);
-    data.writeBit(target_guid[4]);
-    data.writeBit(target_guid[7]);
-    data.writeBit(target_guid[3]);
-
-    data.writeBit(player_guid[7]);
-
-    data.writeBit(target_guid[5]);
-
-    data.writeBit(player_guid[5]);
-    data.writeBit(player_guid[4]);
-    data.writeBit(player_guid[3]);
-
-    data.writeBit(target_guid[6]);
-
-    data.writeBit(player_guid[2]);
-    data.writeBit(player_guid[6]);
-
-    data.writeBit(target_guid[1]);
-
-    data.writeBit(player_guid[0]);
-
-    data.WriteByteSeq(player_guid[7]);
-
-    data.WriteByteSeq(target_guid[3]);
-
-    data.WriteByteSeq(player_guid[6]);
-
-    data.WriteByteSeq(target_guid[4]);
-    data.WriteByteSeq(target_guid[0]);
-
-    data << uint32_t(newRole);        // role
-
-    data.WriteByteSeq(target_guid[6]);
-    data.WriteByteSeq(target_guid[2]);
-
-    data.WriteByteSeq(player_guid[0]);
-    data.WriteByteSeq(player_guid[4]);
-
-    data.WriteByteSeq(target_guid[1]);
-
-    data.WriteByteSeq(player_guid[3]);
-    data.WriteByteSeq(player_guid[5]);
-    data.WriteByteSeq(player_guid[2]);
-
-    data.WriteByteSeq(target_guid[5]);
-    data.WriteByteSeq(target_guid[7]);
-
-    data.WriteByteSeq(player_guid[1]);
-
-    data << uint32_t(0);              // unk
+    SmsgGroupSetRoles managedPacket(srlPacket.targetGuid, playerGuid, srlPacket.newRole);
 
     if (_player->getGroup())
-        _player->getGroup()->SendPacketToAll(&data);
+        PacketBroadcast::sendFromGroup(*_player->getGroup(), managedPacket);
     else
-        SendPacket(&data);
-#endif
+        sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleGroupRequestJoinUpdatesOpcode(WorldPacket& /*recvPacket*/)
 {
-#if VERSION_STRING >= Cata
     auto group = _player->getGroup();
     if (group != nullptr)
     {
-        WorldPacket data(SMSG_REAL_GROUP_UPDATE, 13);
-        data << uint8_t(group->getGroupType());
-        data << uint32_t(group->GetMembersCount());
-        data << uint64_t(0);  // unk
-        SendPacket(&data);
+        SmsgRealGroupUpdate managedPacket(uint8_t(group->getGroupType()), uint32_t(group->GetMembersCount()));
+        sendManagedPacket(managedPacket);
     }
-#endif
 }
 
 void WorldSession::handleGroupRoleCheckBeginOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
     auto group = _player->getGroup();
     if (!group)
         return;
@@ -213,229 +148,22 @@ void WorldSession::handleGroupRoleCheckBeginOpcode(WorldPacket& recvPacket)
 
         WoWGuid guid = _player->getGuid();
 
-        WorldPacket data(SMSG_ROLE_CHECK_BEGIN, 8);
-        data.writeBit(guid[1]);
-        data.writeBit(guid[5]);
-        data.writeBit(guid[7]);
-        data.writeBit(guid[3]);
-        data.writeBit(guid[2]);
-        data.writeBit(guid[4]);
-        data.writeBit(guid[0]);
-        data.writeBit(guid[6]);
-
-        data.WriteByteSeq(guid[4]);
-        data.WriteByteSeq(guid[7]);
-        data.WriteByteSeq(guid[0]);
-        data.WriteByteSeq(guid[5]);
-        data.WriteByteSeq(guid[1]);
-        data.WriteByteSeq(guid[6]);
-        data.WriteByteSeq(guid[2]);
-        data.WriteByteSeq(guid[3]);
-
-        group->SendPacketToAll(&data);
+        SmsgRoleCheckBegin managedPacket(guid.getRawGuid());
+        PacketBroadcast::sendFromGroup(*group, managedPacket);
     }
-#endif
 }
 
 void WorldSession::handleGroupInviteOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING >= Cata
-    WoWGuid unk_guid;
-
-    recvPacket.read_skip<uint32_t>();
-    recvPacket.read_skip<uint32_t>();
-
-    unk_guid[2] = recvPacket.readBit();
-    unk_guid[7] = recvPacket.readBit();
-
-    uint8_t realm_name_length = static_cast<uint8_t>(recvPacket.readBits(9));
-
-    unk_guid[3] = recvPacket.readBit();
-
-    uint8_t member_name_length = static_cast<uint8_t>(recvPacket.readBits(10));
-
-    unk_guid[5] = recvPacket.readBit();
-    unk_guid[4] = recvPacket.readBit();
-    unk_guid[6] = recvPacket.readBit();
-    unk_guid[0] = recvPacket.readBit();
-    unk_guid[1] = recvPacket.readBit();
-
-    recvPacket.ReadByteSeq(unk_guid[4]);
-    recvPacket.ReadByteSeq(unk_guid[7]);
-    recvPacket.ReadByteSeq(unk_guid[6]);
-
-    std::string member_name = recvPacket.ReadString(member_name_length);
-    std::string realm_name = recvPacket.ReadString(realm_name_length);
-
-    recvPacket.ReadByteSeq(unk_guid[1]);
-    recvPacket.ReadByteSeq(unk_guid[0]);
-    recvPacket.ReadByteSeq(unk_guid[5]);
-    recvPacket.ReadByteSeq(unk_guid[3]);
-    recvPacket.ReadByteSeq(unk_guid[2]);
-
-    if (_player->isAlreadyInvitedToGroup())
-        return;
-
-    Player* player = sObjectMgr.getPlayer(member_name.c_str(), false);
-    if (player == nullptr)
-    {
-        SendPacket(SmsgPartyCommandResult(0, member_name, ERR_PARTY_CANNOT_FIND).serialise().get());
-        return;
-    }
-
-    if (_player == player)
-        return;
-
-    if (_player->isInGroup() && !_player->isGroupLeader())
-    {
-        SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER).serialise().get());
-        return;
-    }
-
-    auto group = _player->getGroup();
-    if (group != nullptr)
-    {
-        if (group->IsFull())
-        {
-            SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_IS_FULL).serialise().get());
-            return;
-        }
-    }
-
-    WoWGuid inviter_guid = player->getGuid();
-
-    if (player->isInGroup())
-    {
-        SendPacket(SmsgPartyCommandResult(player->getGroup()->getGroupType(), member_name, ERR_PARTY_ALREADY_IN_GROUP).serialise().get());
-        WorldPacket data(SMSG_GROUP_INVITE, 45);
-        data.writeBit(0);
-
-        data.writeBit(inviter_guid[0]);
-        data.writeBit(inviter_guid[3]);
-        data.writeBit(inviter_guid[2]);
-
-        data.writeBit(0);                   //not in group
-
-        data.writeBit(inviter_guid[6]);
-        data.writeBit(inviter_guid[5]);
-
-        data.writeBits(0, 9);
-
-        data.writeBit(inviter_guid[4]);
-
-        data.writeBits(strlen(_player->getName().c_str()), 7);
-
-        data.writeBits(0, 24);
-        data.writeBit(0);
-
-        data.writeBit(inviter_guid[1]);
-        data.writeBit(inviter_guid[7]);
-
-        data.flushBits();
-
-        data.WriteByteSeq(inviter_guid[1]);
-        data.WriteByteSeq(inviter_guid[4]);
-
-        data << int32_t(Util::getMSTime());
-        data << int32_t(0);
-        data << int32_t(0);
-
-        data.WriteByteSeq(inviter_guid[6]);
-        data.WriteByteSeq(inviter_guid[0]);
-        data.WriteByteSeq(inviter_guid[2]);
-        data.WriteByteSeq(inviter_guid[3]);
-        data.WriteByteSeq(inviter_guid[5]);
-        data.WriteByteSeq(inviter_guid[7]);
-
-        data.WriteString(_player->getName());
-
-        data << int32_t(0);
-
-        player->getSession()->SendPacket(&data);
-        return;
-    }
-
-    if (player->getTeam() != _player->getTeam() && !_player->getSession()->hasPermissions() && !sWorld.settings.player.isInterfactionGroupEnabled)
-    {
-        SendPacket(SmsgPartyCommandResult(0, member_name, ERR_PARTY_WRONG_FACTION).serialise().get());
-        return;
-    }
-
-    if (player->isAlreadyInvitedToGroup())
-    {
-        SendPacket(SmsgPartyCommandResult(0, member_name, ERR_PARTY_ALREADY_IN_GROUP).serialise().get());
-        return;
-    }
-
-    if (player->isIgnored(_player->getGuidLow()))
-    {
-        SendPacket(SmsgPartyCommandResult(0, member_name, ERR_PARTY_IS_IGNORING_YOU).serialise().get());
-        return;
-    }
-
-    if (player->isGMFlagSet() && !_player->getSession()->hasPermissions())
-    {
-        SendPacket(SmsgPartyCommandResult(0, member_name, ERR_PARTY_CANNOT_FIND).serialise().get());
-        return;
-    }
-
-    WorldPacket data(SMSG_GROUP_INVITE, 45);
-    data.writeBit(0);
-
-    data.writeBit(inviter_guid[0]);
-    data.writeBit(inviter_guid[3]);
-    data.writeBit(inviter_guid[2]);
-
-    data.writeBit(1);                   //not in group
-
-    data.writeBit(inviter_guid[6]);
-    data.writeBit(inviter_guid[5]);
-
-    data.writeBits(0, 9);
-
-    data.writeBit(inviter_guid[4]);
-
-    data.writeBits(strlen(_player->getName().c_str()), 7);
-    data.writeBits(0, 24);
-    data.writeBit(0);
-
-    data.writeBit(inviter_guid[1]);
-    data.writeBit(inviter_guid[7]);
-
-    data.flushBits();
-
-    data.WriteByteSeq(inviter_guid[1]);
-    data.WriteByteSeq(inviter_guid[4]);
-
-    data << int32_t(Util::getMSTime());
-    data << int32_t(0);
-    data << int32_t(0);
-
-    data.WriteByteSeq(inviter_guid[6]);
-    data.WriteByteSeq(inviter_guid[0]);
-    data.WriteByteSeq(inviter_guid[2]);
-    data.WriteByteSeq(inviter_guid[3]);
-    data.WriteByteSeq(inviter_guid[5]);
-    data.WriteByteSeq(inviter_guid[7]);
-
-    data.WriteString(_player->getName());
-
-    data << int32_t(0);
-
-    player->getSession()->SendPacket(&data);
-
-    SendPacket(SmsgPartyCommandResult(0, member_name, ERR_PARTY_NO_ERROR).serialise().get());
-
-    player->setGroupInviterId(_player->getGuidLow());
-#else
     CmsgGroupInvite srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     auto invitedPlayer = sObjectMgr.getPlayer(srlPacket.name.c_str(), false);
     if (invitedPlayer == nullptr)
     {
-        SendPacket(SmsgPartyCommandResult(0, srlPacket.name, ERR_PARTY_CANNOT_FIND).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, srlPacket.name, ERR_PARTY_CANNOT_FIND);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -444,7 +172,8 @@ void WorldSession::handleGroupInviteOpcode(WorldPacket& recvPacket)
 
     if (_player->isInGroup() && !_player->isGroupLeader())
     {
-        SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -452,48 +181,57 @@ void WorldSession::handleGroupInviteOpcode(WorldPacket& recvPacket)
     {
         if (_player->getGroup()->IsFull())
         {
-            SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_IS_FULL).serialise().get());
+            SmsgPartyCommandResult managedPacket(0, "", ERR_PARTY_IS_FULL);
+            sendManagedPacket(managedPacket);
             return;
         }
     }
 
     if (invitedPlayer->isInGroup())
     {
-        SendPacket(SmsgPartyCommandResult(invitedPlayer->getGroup()->getGroupType(), srlPacket.name, ERR_PARTY_ALREADY_IN_GROUP).serialise().get());
-        invitedPlayer->getSession()->SendPacket(SmsgGroupInvite(0, _player->getName()).serialise().get());
+        SmsgPartyCommandResult managedPacket(invitedPlayer->getGroup()->getGroupType(), srlPacket.name, ERR_PARTY_ALREADY_IN_GROUP);
+        sendManagedPacket(managedPacket);
+
+        SmsgGroupInvite managedInvitePacket(0, _player->getName(), _player->getGuid(), invitedPlayer->getGuid(), "", _player->getGroup() != nullptr);
+        invitedPlayer->getSession()->sendManagedPacket(managedInvitePacket);
         return;
     }
 
     if (invitedPlayer->getTeam() != _player->getTeam() && !_player->getSession()->hasPermissions() && !worldConfig.player.isInterfactionGroupEnabled)
     {
-        SendPacket(SmsgPartyCommandResult(0, srlPacket.name, ERR_PARTY_WRONG_FACTION).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, srlPacket.name, ERR_PARTY_WRONG_FACTION);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (invitedPlayer->isAlreadyInvitedToGroup())
     {
-        SendPacket(SmsgPartyCommandResult(0, srlPacket.name, ERR_PARTY_ALREADY_IN_GROUP).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, srlPacket.name, ERR_PARTY_ALREADY_IN_GROUP);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (invitedPlayer->isIgnored(_player->getGuidLow()))
     {
-        SendPacket(SmsgPartyCommandResult(0, srlPacket.name, ERR_PARTY_IS_IGNORING_YOU).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, srlPacket.name, ERR_PARTY_IS_IGNORING_YOU);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (invitedPlayer->isGMFlagSet() && !_player->getSession()->hasPermissions())
     {
-        SendPacket(SmsgPartyCommandResult(0, srlPacket.name, ERR_PARTY_CANNOT_FIND).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, srlPacket.name, ERR_PARTY_CANNOT_FIND);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-    invitedPlayer->getSession()->SendPacket(SmsgGroupInvite(1, _player->getName()).serialise().get());
+    SmsgGroupInvite managedInvitePacket(1, _player->getName(), _player->getGuid(), invitedPlayer->getGuid(), "", _player->getGroup() != nullptr);
+    invitedPlayer->getSession()->sendManagedPacket(managedInvitePacket);
 
-    SendPacket(SmsgPartyCommandResult(0, srlPacket.name, ERR_PARTY_NO_ERROR).serialise().get());
+    SmsgPartyCommandResult managedPacket(0, srlPacket.name, ERR_PARTY_NO_ERROR);
+    sendManagedPacket(managedPacket);
 
     invitedPlayer->setGroupInviterId(_player->getGuidLow());
-#endif
 }
 
 
@@ -505,7 +243,8 @@ void WorldSession::handleGroupDeclineOpcode(WorldPacket& /*recvPacket*/)
     if (inviter == nullptr)
         return;
 
-    inviter->sendPacket(SmsgGroupDecline(_player->getName()).serialise().get());
+    SmsgGroupDecline managedPacket(_player->getName());
+    inviter->getSession()->sendManagedPacket(managedPacket);
     inviter->setGroupInviterId(0);
     _player->setGroupInviterId(0);
 }
@@ -543,21 +282,23 @@ void WorldSession::handleGroupAcceptOpcode(WorldPacket& /*recvPacket*/)
 void WorldSession::handleGroupUninviteOpcode(WorldPacket& recvPacket)
 {
     CmsgGroupUninvite srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_GROUP_UNINVITE: {} (name)", srlPacket.name);
+    sLogger.debugOpcode("Received CMSG_GROUP_UNINVITE: {} (name).", srlPacket.name);
 
     const auto uninvitePlayer = sObjectMgr.getPlayer(srlPacket.name.c_str(), false);
     if (uninvitePlayer == nullptr)
     {
-        SendPacket(SmsgPartyCommandResult(0, srlPacket.name, ERR_PARTY_CANNOT_FIND).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, srlPacket.name, ERR_PARTY_CANNOT_FIND);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (!_player->isInGroup() || uninvitePlayer->getPlayerInfo()->m_Group != _player->getGroup())
     {
-        SendPacket(SmsgPartyCommandResult(0, srlPacket.name, ERR_PARTY_IS_NOT_IN_YOUR_PARTY).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, srlPacket.name, ERR_PARTY_IS_NOT_IN_YOUR_PARTY);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -565,7 +306,8 @@ void WorldSession::handleGroupUninviteOpcode(WorldPacket& recvPacket)
     {
         if (_player != uninvitePlayer)
         {
-            SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER).serialise().get());
+            SmsgPartyCommandResult managedPacket(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER);
+            sendManagedPacket(managedPacket);
             return;
         }
     }
@@ -578,15 +320,16 @@ void WorldSession::handleGroupUninviteOpcode(WorldPacket& recvPacket)
 void WorldSession::handleGroupUninviteGuidOpcode(WorldPacket& recvPacket)
 {
     CmsgGroupUninviteGuid srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_GROUP_UNINVITE_GUID: {} (guidLow)", srlPacket.guid.getGuidLow());
+    sLogger.debugOpcode("Received CMSG_GROUP_UNINVITE_GUID: {} (guidLow).", srlPacket.guid.getLowGuid());
 
-    const auto uninvitePlayer = sObjectMgr.getPlayer(srlPacket.guid.getGuidLow());
+    const auto uninvitePlayer = sObjectMgr.getPlayer(srlPacket.guid.getLowGuid());
     if (uninvitePlayer == nullptr)
     {
-        SendPacket(SmsgPartyCommandResult(0, "unknown", ERR_PARTY_CANNOT_FIND).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, "unknown", ERR_PARTY_CANNOT_FIND);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -594,7 +337,8 @@ void WorldSession::handleGroupUninviteGuidOpcode(WorldPacket& recvPacket)
 
     if (!_player->isInGroup() || uninvitePlayer->getPlayerInfo()->m_Group != _player->getGroup())
     {
-        SendPacket(SmsgPartyCommandResult(0, name, ERR_PARTY_IS_NOT_IN_YOUR_PARTY).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, name, ERR_PARTY_IS_NOT_IN_YOUR_PARTY);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -602,7 +346,8 @@ void WorldSession::handleGroupUninviteGuidOpcode(WorldPacket& recvPacket)
     {
         if (_player != uninvitePlayer)
         {
-            SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER).serialise().get());
+            SmsgPartyCommandResult managedPacket(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER);
+            sendManagedPacket(managedPacket);
             return;
         }
     }
@@ -626,11 +371,31 @@ void WorldSession::handleGroupDisbandOpcode(WorldPacket& /*recvPacket*/)
 
 void WorldSession::handleMinimapPingOpcode(WorldPacket& recvPacket)
 {
+    if (_socket->getClientProtocol().isMop())
+    {
+        CmsgMinimapPing srlPacket;
+        if (!parsePacket(recvPacket, srlPacket))
+            return;
+
+        sLogger.debugOpcode("Received CMSG_MINIMAP_PING: {} (x), {} (y).", srlPacket.posX, srlPacket.posY);
+
+        if (!_player->isInGroup())
+            return;
+
+        const auto group = _player->getGroup();
+        if (group == nullptr)
+            return;
+
+        SmsgMinimapPing managedPacket(_player->getGuid(), srlPacket.posX, srlPacket.posY);
+        PacketBroadcast::sendFromGroup(*group, managedPacket, _player);
+        return;
+    }
+
     MsgMinimapPing srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_MINIMAP_PING: {} (x), {} (y)", srlPacket.posX, srlPacket.posY);
+    sLogger.debugOpcode("Received CMSG_MINIMAP_PING: {} (x), {} (y).", srlPacket.posX, srlPacket.posY);
 
     if (!_player->isInGroup())
         return;
@@ -639,33 +404,37 @@ void WorldSession::handleMinimapPingOpcode(WorldPacket& recvPacket)
     if (group == nullptr)
         return;
 
-    group->SendPacketToAllButOne(MsgMinimapPing(_player->getGuid(), srlPacket.posX, srlPacket.posY).serialise().get(), _player);
+    MsgMinimapPing managedPacket(_player->getGuid(), srlPacket.posX, srlPacket.posY);
+    PacketBroadcast::sendFromGroup(*group, managedPacket, _player);
 }
 
 void WorldSession::handleGroupSetLeaderOpcode(WorldPacket& recvPacket)
 {
     CmsgGroupSetLeader srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_GROUP_SET_LEADER: {} (guidLow)", srlPacket.guid.getGuidLow());
+    sLogger.debugOpcode("Received CMSG_GROUP_SET_LEADER: {} (guidLow).", srlPacket.guid.getLowGuid());
 
-    const auto targetPlayer = sObjectMgr.getPlayer(srlPacket.guid.getGuidLow());
+    const auto targetPlayer = sObjectMgr.getPlayer(srlPacket.guid.getLowGuid());
     if (targetPlayer == nullptr)
     {
-        SendPacket(SmsgPartyCommandResult(0, _player->getName(), ERR_PARTY_CANNOT_FIND).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, _player->getName(), ERR_PARTY_CANNOT_FIND);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (!_player->isGroupLeader())
     {
-        SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     if (targetPlayer->getGroup() != _player->getGroup())
     {
-        SendPacket(SmsgPartyCommandResult(0, _player->getName(), ERR_PARTY_IS_NOT_IN_YOUR_PARTY).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, _player->getName(), ERR_PARTY_IS_NOT_IN_YOUR_PARTY);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -677,14 +446,15 @@ void WorldSession::handleGroupSetLeaderOpcode(WorldPacket& recvPacket)
 void WorldSession::handleLootMethodOpcode(WorldPacket& recvPacket)
 {
     CmsgLootMethod srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_LOOT_METHOD: {} (method), {} (guidLow), {} (theshold)", srlPacket.method, srlPacket.guid.getGuidLow(), srlPacket.threshold);
+    sLogger.debugOpcode("Received CMSG_LOOT_METHOD: {} (method), {} (guidLow), {} (theshold).", srlPacket.method, srlPacket.guid.getLowGuid(), srlPacket.threshold);
 
     if (!_player->isGroupLeader())
     {
-        SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
@@ -692,21 +462,61 @@ void WorldSession::handleLootMethodOpcode(WorldPacket& recvPacket)
     if (group == nullptr)
         return;
 
-    const auto lootMasterPlayer = sObjectMgr.getPlayer(srlPacket.guid.getGuidLow());
+    const auto lootMasterPlayer = sObjectMgr.getPlayer(srlPacket.guid.getLowGuid());
     if (lootMasterPlayer == nullptr)
         group->SetLooter(_player, static_cast<uint8_t>(srlPacket.method), static_cast<uint16_t>(srlPacket.threshold));
     else
         group->SetLooter(lootMasterPlayer, static_cast<uint8_t>(srlPacket.method), static_cast<uint16_t>(srlPacket.threshold));
-
 }
 
 void WorldSession::handleSetPlayerIconOpcode(WorldPacket& recvPacket)
 {
+    if (_socket->getClientProtocol().isMop())
+    {
+        CmsgRaidTargetUpdate srlPacket;
+        if (!parsePacket(recvPacket, srlPacket))
+            return;
+
+        sLogger.debugOpcode("Received CMSG_RAID_TARGET_UPDATE: {} (icon).", srlPacket.symbol);
+
+        const auto group = _player->getGroup();
+        if (group == nullptr)
+            return;
+
+        if (srlPacket.symbol == 0xFF)
+        {
+            SmsgRaidTargetUpdateAll managedPacket(group);
+            sendManagedPacket(managedPacket);
+        }
+        else if (_player->isGroupLeader())
+        {
+            if (srlPacket.symbol >= 8)
+                return;
+
+            for (uint8_t i = 0; i < 8; ++i)
+            {
+                if (group->m_targetIcons[i] == srlPacket.targetGuid)
+                {
+                    group->m_targetIcons[i] = 0;
+                    SmsgRaidTargetUpdateSingle managedPacket(_player->getGuid(), 0, i, 0);
+                    PacketBroadcast::sendFromGroup(*group, managedPacket);
+                }
+            }
+
+            SmsgRaidTargetUpdateSingle managedPacket(_player->getGuid(), srlPacket.targetGuid, srlPacket.symbol, srlPacket.index);
+            PacketBroadcast::sendFromGroup(*group, managedPacket);
+
+            group->m_targetIcons[srlPacket.symbol] = srlPacket.targetGuid;
+        }
+
+        return;
+    }
+
     MsgRaidTargetUpdate srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_RAID_TARGET_UPDATE: {} (icon)", srlPacket.icon);
+    sLogger.debugOpcode("Received CMSG_RAID_TARGET_UPDATE: {} (icon).", srlPacket.icon);
 
     const auto group = _player->getGroup();
     if (group == nullptr)
@@ -714,23 +524,27 @@ void WorldSession::handleSetPlayerIconOpcode(WorldPacket& recvPacket)
 
     if (srlPacket.icon == 0xFF)
     {
-        SendPacket(MsgRaidTargetUpdate(1, 0, 0, 0, group).serialise().get());
+        MsgRaidTargetUpdate managedPacket(1, 0, 0, 0, group);
+        sendManagedPacket(managedPacket);
     }
     else if (_player->isGroupLeader())
     {
-        if (srlPacket.icon >= iconCount)
+        if (srlPacket.icon >= 8)
             return;
 
-        for (uint8_t i = 0; i < iconCount; ++i)
+        for (uint8_t i = 0; i < 8; ++i)
         {
             if (group->m_targetIcons[i] == srlPacket.guid)
             {
                 group->m_targetIcons[i] = 0;
-                group->SendPacketToAll(MsgRaidTargetUpdate(0, 0, i, 0, nullptr).serialise().get());
+                MsgRaidTargetUpdate managedPacket(0, 0, i, 0, nullptr);
+                PacketBroadcast::sendFromGroup(*group, managedPacket);
             }
         }
 
-        group->SendPacketToAll(MsgRaidTargetUpdate(0, _player->getGuid(), srlPacket.icon, srlPacket.guid, nullptr).serialise().get());
+        MsgRaidTargetUpdate managedPacket(0, _player->getGuid(), srlPacket.icon, srlPacket.guid, nullptr);
+        PacketBroadcast::sendFromGroup(*group, managedPacket);
+
         group->m_targetIcons[srlPacket.icon] = srlPacket.guid;
     }
 }
@@ -739,47 +553,65 @@ void WorldSession::handleSetPlayerIconOpcode(WorldPacket& recvPacket)
 void WorldSession::handlePartyMemberStatsOpcode(WorldPacket& recvPacket)
 {
     CmsgRequestPartyMemberStats srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REQUEST_PARTY_MEMBER_STATS: {} (guidLow)", srlPacket.guid.getGuidLow());
+    sLogger.debugOpcode("Received CMSG_REQUEST_PARTY_MEMBER_STATS: {} (guidLow).", srlPacket.guid.getLowGuid());
 
     if (_player->getWorldMap() == nullptr)
     {
-        sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_REQUEST_PARTY_MEMBER_STATS: But MapMgr is not ready!");
+        sLogger.debugOpcode("Received CMSG_REQUEST_PARTY_MEMBER_STATS: But MapMgr is not ready!");
         return;
     }
 
-    const auto requestedPlayer = _player->getWorldMap()->getPlayer(srlPacket.guid.getGuidLow());
+    const auto requestedPlayer = _player->getWorldMapPlayer(srlPacket.guid.getRawGuid());
     if (_player->getGroup() == nullptr || requestedPlayer == nullptr)
     {
-        SendPacket(SmsgPartyMemberStatsFull(srlPacket.guid, nullptr).serialise().get());
+        // 5.x expects no answer for an unknown member
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        {
+            SmsgPartyMemberStatsFull managedPacket(srlPacket.guid, nullptr);
+            sendManagedPacket(managedPacket);
+        }
         return;
     }
 
     if (!_player->getGroup()->HasMember(requestedPlayer))
         return;
 
-    if (_player->isVisibleObject(requestedPlayer->getGuid()))
+    if (_player->seesGuid(requestedPlayer->GetNewGUID()))
         return;
 
-    SendPacket(SmsgPartyMemberStatsFull(requestedPlayer->getGuid(), requestedPlayer).serialise().get());
+    // SMSG_PARTY_MEMBER_STATS_FULL was replaced by SMSG_PARTY_MEMBER_STATE in Mop, which is not implemented yet
+    if (_socket->getClientProtocol().isMop())
+        return;
+
+    SmsgPartyMemberStatsFull managedPacket(requestedPlayer->getGuid(), requestedPlayer);
+    sendManagedPacket(managedPacket);
 }
 
-void WorldSession::handleConvertGroupToRaidOpcode(WorldPacket& /*recvPacket*/)
+void WorldSession::handleConvertGroupToRaidOpcode(WorldPacket& recvPacket)
 {
+    CmsgGroupRaidConvert srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
     auto const group = _player->getGroup();
     if (group == nullptr)
         return;
 
     if (group->GetLeader() != _player->m_playerInfo)
     {
-        SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
-    group->ExpandToRaid();
-    SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_NO_ERROR).serialise().get());
+    if (srlPacket.toRaid)
+        group->ExpandToRaid();
+
+    SmsgPartyCommandResult managedPacket(0, "", ERR_PARTY_NO_ERROR);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleRequestRaidInfoOpcode(WorldPacket& /*recvPacket*/)
@@ -790,10 +622,12 @@ void WorldSession::handleRequestRaidInfoOpcode(WorldPacket& /*recvPacket*/)
 void WorldSession::handleGroupChangeSubGroup(WorldPacket& recvPacket)
 {
     CmsgGroupChangeSubGroup srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    const auto playerInfo = sObjectMgr.getCachedCharacterInfoByName(srlPacket.name);
+    const auto playerInfo = _socket->getClientProtocol().isMop()
+        ? sObjectMgr.getCachedCharacterInfo(srlPacket.guid.getLowGuid())
+        : sObjectMgr.getCachedCharacterInfoByName(srlPacket.name);
     if (playerInfo == nullptr || playerInfo->m_Group == nullptr)
         return;
 
@@ -811,17 +645,18 @@ void WorldSession::handleGroupAssistantLeader(WorldPacket& recvPacket)
 
     if (group->GetLeader() != _player->getPlayerInfo())
     {
-        SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     CmsgGroupAssistantLeader srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (srlPacket.isActivated)
     {
-        const auto playerInfo = sObjectMgr.getCachedCharacterInfo(srlPacket.guid.getGuidLow());
+        const auto playerInfo = sObjectMgr.getCachedCharacterInfo(srlPacket.guid.getLowGuid());
         if (playerInfo == nullptr)
         {
             group->SetAssistantLeader(nullptr);
@@ -842,18 +677,19 @@ void WorldSession::handleGroupPromote(WorldPacket& recvPacket)
 
     if (group->GetLeader() != _player->getPlayerInfo())
     {
-        SendPacket(SmsgPartyCommandResult(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER).serialise().get());
+        SmsgPartyCommandResult managedPacket(0, "", ERR_PARTY_YOU_ARE_NOT_LEADER);
+        sendManagedPacket(managedPacket);
         return;
     }
 
     MsgPartyAssign srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     CachedCharacterInfo* playerInfo = nullptr;
 
     if (srlPacket.isActivated)
-        playerInfo = sObjectMgr.getCachedCharacterInfo(srlPacket.guid.getGuidLow());
+        playerInfo = sObjectMgr.getCachedCharacterInfo(srlPacket.guid.getLowGuid());
 
     if (srlPacket.promoteType == 1)
         group->SetMainAssist(playerInfo);
@@ -870,22 +706,180 @@ void WorldSession::handleReadyCheckOpcode(WorldPacket& recvPacket)
     if (recvPacket.isEmpty())
     {
         if (group->GetLeader() == _player->getPlayerInfo() || group->GetAssistantLeader() == _player->getPlayerInfo())
-            group->SendPacketToAll(MsgRaidReadyCheck(_player->getGuid(), 0, true).serialise().get());
+        {
+            MsgRaidReadyCheck managedPacket(_player->getGuid(), 0, true);
+            PacketBroadcast::sendFromGroup(*group, managedPacket);
+
+            // offline members can't answer - report them as "not ready" to the leader/assistant
+            for (uint32_t i = 0; i < group->GetSubGroupCount(); ++i)
+            {
+                for (auto* memberInfo : group->GetSubGroup(i)->getGroupMembers())
+                {
+                    const auto memberPlayer = sObjectMgr.getPlayer(memberInfo->guid);
+                    if (memberPlayer != nullptr && memberPlayer->getSession() != nullptr)
+                        continue;
+
+                    MsgRaidReadyCheckConfirm offlineConfirm(memberInfo->guid, 0);
+
+                    if (group->GetLeader())
+                    {
+                        if (Player* leader = sObjectMgr.getPlayer(group->GetLeader()->guid))
+                            if (leader->getSession())
+                                leader->getSession()->sendManagedPacket(offlineConfirm);
+                    }
+
+                    if (group->GetAssistantLeader())
+                    {
+                        if (Player* assistant = sObjectMgr.getPlayer(group->GetAssistantLeader()->guid))
+                            if (assistant->getSession())
+                                assistant->getSession()->sendManagedPacket(offlineConfirm);
+                    }
+                }
+            }
+        }
         else
-            SendNotification("You do not have permission to perform that function.");
+        {
+            sendNotification("You do not have permission to perform that function.");
+        }
     }
     else
     {
         MsgRaidReadyCheck srlPacket;
-        if (!srlPacket.deserialise(recvPacket))
+        if (!parsePacket(recvPacket, srlPacket))
             return;
 
+        MsgRaidReadyCheckConfirm managedPacket(_player->getGuid(), srlPacket.isReady);
+
         if (group->GetLeader())
+        {
             if (Player* leader = sObjectMgr.getPlayer(group->GetLeader()->guid))
-                leader->sendPacket(MsgRaidReadyCheck(_player->getGuid(), srlPacket.isReady, false).serialise().get());
+                if (leader->getSession())
+                    leader->getSession()->sendManagedPacket(managedPacket);
+        }
 
         if (group->GetAssistantLeader())
+        {
             if (Player* assistant = sObjectMgr.getPlayer(group->GetAssistantLeader()->guid))
-                assistant->sendPacket(MsgRaidReadyCheck(_player->getGuid(), srlPacket.isReady, false).serialise().get());
+                if (assistant->getSession())
+                    assistant->getSession()->sendManagedPacket(managedPacket);
+        }
     }
+}
+
+void WorldSession::handleRaidReadyCheckOpcode(WorldPacket& /*recvPacket*/)
+{
+    const auto group = _player->getGroup();
+    if (group == nullptr)
+        return;
+
+    if (group->GetLeader() != _player->getPlayerInfo() && group->GetAssistantLeader() != _player->getPlayerInfo())
+    {
+        sendNotification("You do not have permission to perform that function.");
+        return;
+    }
+
+    if (group->readyCheckInProgress())
+        return;
+
+    const WoWGuid groupGuid(group->GetID(), 0, HIGHGUID_TYPE_GROUP);
+
+    group->readyCheckStart();
+    group->readyCheckMemberResponded(_player->getGuidLow());
+
+    SmsgRaidReadyCheck managedPacket(groupGuid, _player->getGuid(), 35000);
+    PacketBroadcast::sendFromGroup(*group, managedPacket);
+
+    // offline members can't answer - count them as "not ready" immediately
+    for (uint32_t i = 0; i < group->GetSubGroupCount(); ++i)
+    {
+        for (auto* memberInfo : group->GetSubGroup(i)->getGroupMembers())
+        {
+            const auto memberPlayer = sObjectMgr.getPlayer(memberInfo->guid);
+            if (memberPlayer != nullptr && memberPlayer->getSession() != nullptr)
+                continue;
+
+            group->readyCheckMemberResponded(memberInfo->guid);
+
+            const WoWGuid offlinePlayerGuid(memberInfo->guid, 0, HIGHGUID_TYPE_PLAYER);
+            SmsgRaidReadyCheckConfirm offlineConfirm(groupGuid, offlinePlayerGuid, false);
+            PacketBroadcast::sendFromGroup(*group, offlineConfirm);
+        }
+    }
+
+    if (group->readyCheckAllResponded())
+    {
+        group->readyCheckStop();
+
+        SmsgRaidReadyCheckCompleted completedPacket(groupGuid);
+        PacketBroadcast::sendFromGroup(*group, completedPacket);
+    }
+}
+
+void WorldSession::handleRaidReadyCheckConfirmOpcode(WorldPacket& recvPacket)
+{
+    const auto group = _player->getGroup();
+    if (group == nullptr)
+        return;
+
+    if (!group->readyCheckInProgress())
+        return;
+
+    CmsgRaidReadyCheckConfirm srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    const WoWGuid groupGuid(group->GetID(), 0, HIGHGUID_TYPE_GROUP);
+
+    SmsgRaidReadyCheckConfirm managedPacket(groupGuid, _player->getGuid(), srlPacket.status);
+    PacketBroadcast::sendFromGroup(*group, managedPacket);
+
+    group->readyCheckMemberResponded(_player->getGuidLow());
+
+    if (group->readyCheckAllResponded())
+    {
+        group->readyCheckStop();
+
+        SmsgRaidReadyCheckCompleted completedPacket(groupGuid);
+        PacketBroadcast::sendFromGroup(*group, completedPacket);
+    }
+}
+
+void WorldSession::handleSetPartyAssignmentOpcode(WorldPacket& recvPacket)
+{
+    const auto group = _player->getGroup();
+    if (group == nullptr)
+        return;
+
+    if (group->GetLeader() != _player->getPlayerInfo() && group->GetAssistantLeader() != _player->getPlayerInfo())
+        return;
+
+    CmsgSetPartyAssignment srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    CachedCharacterInfo* playerInfo = nullptr;
+    if (srlPacket.apply)
+        playerInfo = sObjectMgr.getCachedCharacterInfo(srlPacket.guid.getLowGuid());
+
+    if (srlPacket.assignment == 1)
+        group->SetMainAssist(playerInfo);
+    else if (srlPacket.assignment == 0)
+        group->SetMainTank(playerInfo);
+}
+
+void WorldSession::handleGroupInitiateRolePollOpcode(WorldPacket& recvPacket)
+{
+    const auto group = _player->getGroup();
+    if (group == nullptr)
+        return;
+
+    if (group->GetLeader() != _player->getPlayerInfo() && group->GetAssistantLeader() != _player->getPlayerInfo())
+        return;
+
+    CmsgGroupInitiateRolePoll srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    SmsgGroupRolePollInform managedPacket(_player->getGuid(), srlPacket.partyIndex);
+    PacketBroadcast::sendFromGroup(*group, managedPacket);
 }

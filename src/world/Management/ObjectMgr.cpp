@@ -1,13 +1,16 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "ObjectMgr.hpp"
+#include "Server/ClientProtocol.hpp"
 
 #include <utility>
+#include <unordered_map>
 
 #include "Charter.hpp"
+#include "shared/WoWGuid.hpp"
 #include "Group.h"
 #include "QuestMgr.h"
 #include "Gossip/GossipMenu.hpp"
@@ -44,9 +47,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Narrow.hpp"
 
-#if VERSION_STRING < Cata
 #include "Management/Guild/Guild.hpp"
-#endif
 
 ObjectMgr::ObjectMgr() = default;
 ObjectMgr::~ObjectMgr() = default;
@@ -64,9 +65,6 @@ void ObjectMgr::initialize()
 
 void ObjectMgr::finalize()
 {
-    sLogger.info("ObjectMgr : Deleting Corpses...");
-    unloadCorpseCollector();
-
     sLogger.info("ObjectMgr : Clearing Vendors...");
     m_vendors.clear();
 
@@ -118,11 +116,9 @@ void ObjectMgr::finalize()
     sLogger.info("ObjectMgr : Clearing Arena Teams...");
     m_arenaTeams.clear();
 
-#ifdef FT_VEHICLES
     sLogger.info("ObjectMgr : Cleaning up vehicle accessories...");
     m_vehicleAccessoryStore.clear();
     m_vehicleSeatAddonStore.clear();
-#endif
 
     sLogger.info("ObjectMgr : Cleaning up worldstate templates...");
     m_worldstateTemplates.clear();
@@ -133,26 +129,26 @@ void ObjectMgr::finalize()
     m_eventScriptMaps.clear();
     m_spellEffectMaps.clear();
 }
+
 //////////////////////////////////////////////////////////////////////////////////////////
 // Arena Team
 void ObjectMgr::loadArenaTeams()
 {
-    auto result = CharacterDatabase.Query("SELECT * FROM arenateams");
+    auto result = CharacterDatabase.query("SELECT * FROM arenateams");
     if (result != nullptr)
     {
-        if (result->GetFieldCount() != 22)
+        if (result->getFieldCount() != 22)
         {
             sLogger.failure("arenateams table format is invalid. Please update your database.");
             return;
         }
         do
         {
-            const auto [arenaItr, _] = m_arenaTeams.emplace(result->Fetch()[0].asUint32(), std::make_unique<ArenaTeam>(result->Fetch()));
+            const auto [arenaItr, _] = m_arenaTeams.emplace(result->fetch()[0].asUint32(), std::make_unique<ArenaTeam>(result->fetch()));
             m_arenaTeamMap[arenaItr->second->m_type].emplace(arenaItr->second->m_id, arenaItr->second.get());
             if (arenaItr->second->m_id > static_cast<uint32_t>(m_hiArenaTeamId.load()))
                 m_hiArenaTeamId = static_cast<uint32_t>(arenaItr->second->m_id);
-
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 
     updateArenaTeamRankings();
@@ -316,11 +312,11 @@ void ObjectMgr::loadCharters()
 {
     m_hiCharterId = 0;
 
-    if (auto result = CharacterDatabase.Query("SELECT * FROM charters"))
+    if (auto result = CharacterDatabase.query("SELECT * FROM charters"))
     {
         do
         {
-            const auto* fields = result->Fetch();
+            const auto* fields = result->fetch();
             const auto id = fields[0].asUint32();
             const auto type = fields[1].asUint8();
             const auto [itr, _] = m_charters[type].try_emplace(id, Util::LazyInstanceCreator([fields] {
@@ -329,8 +325,7 @@ void ObjectMgr::loadCharters()
 
             if (itr->second->getId() > static_cast<int64_t>(m_hiCharterId.load()))
                 m_hiCharterId = itr->second->getId();
-
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
     sLogger.info("ObjectMgr : {} charters loaded.", static_cast<uint32_t>(m_charters[0].size()));
 }
@@ -350,7 +345,7 @@ void ObjectMgr::removeCharter(Charter const* _charter)
     }
 }
 
-Charter* ObjectMgr::createCharter(uint32_t _leaderGuid, CharterTypes _type)
+Charter* ObjectMgr::createCharter(const WoWGuid& _leaderGuid, CharterTypes _type)
 {
     uint32_t charterId = ++m_hiCharterId;
 
@@ -378,7 +373,7 @@ Charter const* ObjectMgr::getCharter(const uint32_t _charterId, const CharterTyp
     return charterPair == m_charters[_type].end() ? nullptr : charterPair->second.get();
 }
 
-Charter* ObjectMgr::getCharterByGuid(const uint64_t _playerGuid, const CharterTypes _type) const
+Charter* ObjectMgr::getCharterByGuid(const WoWGuid& _playerGuid, const CharterTypes _type) const
 {
     std::lock_guard guard(m_charterLock);
     for (auto& charterPair : m_charters[_type])
@@ -386,7 +381,7 @@ Charter* ObjectMgr::getCharterByGuid(const uint64_t _playerGuid, const CharterTy
         if (_playerGuid == charterPair.second->getLeaderGuid())
             return charterPair.second.get();
 
-        for (const uint32_t playerGuid : charterPair.second->getSignatures())
+        for (const auto& playerGuid : charterPair.second->getSignatures())
             if (playerGuid == _playerGuid)
                 return charterPair.second.get();
     }
@@ -394,7 +389,7 @@ Charter* ObjectMgr::getCharterByGuid(const uint64_t _playerGuid, const CharterTy
     return nullptr;
 }
 
-Charter* ObjectMgr::getCharterByItemGuid(const uint64_t _itemGuid) const
+Charter* ObjectMgr::getCharterByItemGuid(const WoWGuid& _itemGuid) const
 {
     std::lock_guard guard(m_charterLock);
     for (auto& charterType : m_charters)
@@ -411,18 +406,18 @@ Charter* ObjectMgr::getCharterByItemGuid(const uint64_t _itemGuid) const
 // CachedCharacterInfo
 void ObjectMgr::loadCharacters()
 {
-    auto result = CharacterDatabase.Query("SELECT guid, name, race, class, level, gender, zoneid, timestamp, acct FROM characters");
+    auto result = CharacterDatabase.query("SELECT guid, name, race, class, level, gender, zoneid, timestamp, acct, surname FROM characters");
     if (result)
     {
         do
         {
-            const auto* fields = result->Fetch();
+            const auto* fields = result->fetch();
             m_cachedCharacterInfo.try_emplace(fields[0].asUint32(), Util::LazyInstanceCreator([fields] {
                 return std::make_unique<CachedCharacterInfo>(fields);
             }));
-
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
+
     sLogger.info("ObjectMgr : {} players loaded.", static_cast<uint32_t>(m_cachedCharacterInfo.size()));
 }
 
@@ -462,6 +457,27 @@ CachedCharacterInfo* ObjectMgr::getCachedCharacterInfoByName(std::string _player
     return nullptr;
 }
 
+CachedCharacterInfo* ObjectMgr::getCachedCharacterInfoByNameAndSurname(std::string _playerName, std::string _playerSurname) const
+{
+    AscEmu::Util::Strings::toLowerCase(_playerName);
+    AscEmu::Util::Strings::toLowerCase(_playerSurname);
+
+    std::lock_guard guard(m_cachedCharacterLock);
+
+    for (const auto& characterPair : m_cachedCharacterInfo)
+    {
+        std::string characterName = characterPair.second->name;
+        std::string characterSurname = characterPair.second->surname;
+        AscEmu::Util::Strings::toLowerCase(characterName);
+        AscEmu::Util::Strings::toLowerCase(characterSurname);
+
+        if (characterName == _playerName && characterSurname == _playerSurname)
+            return characterPair.second.get();
+    }
+
+    return nullptr;
+}
+
 void ObjectMgr::updateCachedCharacterInfoName(const CachedCharacterInfo* _characterInfo, const std::string& _newName) const
 {
     std::lock_guard guard(m_cachedCharacterLock);
@@ -469,6 +485,21 @@ void ObjectMgr::updateCachedCharacterInfoName(const CachedCharacterInfo* _charac
     for (const auto& characterPair : m_cachedCharacterInfo)
         if (_characterInfo == characterPair.second.get())
             characterPair.second->name = _newName;
+}
+
+void ObjectMgr::updateCachedCharacterInfoNameAndSurname(const CachedCharacterInfo* _characterInfo, const std::string& _newName, const std::string& _newSurname) const
+{
+    std::lock_guard guard(m_cachedCharacterLock);
+
+    for (const auto& characterPair : m_cachedCharacterInfo)
+    {
+        if (_characterInfo == characterPair.second.get())
+        {
+            characterPair.second->name = _newName;
+            characterPair.second->surname = _newSurname;
+            return;
+        }
+    }
 }
 
 void ObjectMgr::deleteCachedCharacterInfo(const uint32_t _playerGuid)
@@ -490,114 +521,112 @@ void ObjectMgr::deleteCachedCharacterInfo(const uint32_t _playerGuid)
 // Corpse
 void ObjectMgr::loadCorpsesForInstance(WorldMap* _worldMap)
 {
-    if (auto result = CharacterDatabase.Query("SELECT * FROM corpses WHERE instanceid = %u", _worldMap->getInstanceId()))
+    if (!_worldMap)
+        return;
+
+    if (auto result = CharacterDatabase.query(
+        "SELECT guid, positionx, positiony, positionz, orientation, zoneId, mapId, instanceid, data "
+        "FROM corpses WHERE mapId = %u AND instanceid = %u",
+        _worldMap->getBaseMap()->getMapId(), _worldMap->getInstanceId()))
     {
+        std::unordered_map<uint32_t, Corpse*> loadedCorpseByOwner;
+
         do
         {
-            Field* fields = result->Fetch();
-            auto corpse = std::make_unique<Corpse>(HIGHGUID_TYPE_CORPSE, fields[0].asUint32());
+            Field* fields = result->fetch();
+            const uint64_t rawGuid = (static_cast<uint64_t>(HIGHGUID_TYPE_CORPSE) << 32) | fields[0].asUint32();
+            Corpse* corpse = _worldMap->getObjectFactory().createCorpse(rawGuid);
+            if (!corpse)
+                continue;
+
             corpse->SetPosition(fields[1].asFloat(), fields[2].asFloat(), fields[3].asFloat(), fields[4].asFloat());
             corpse->setZoneId(fields[5].asUint32());
             corpse->SetMapId(fields[6].asUint32());
             corpse->SetInstanceID(fields[7].asUint32());
             corpse->setCorpseDataFromDbString(fields[8].asCString());
+            corpse->setLoadedFromDB(true);
 
             if (corpse->getDisplayId() == 0)
+            {
+                delete corpse;
                 continue;
+            }
 
-            corpse->PushToWorld(_worldMap);
-            std::lock_guard guard(m_corpseLock);
-            m_corpses.try_emplace(corpse->getGuidLow(), std::move(corpse));
-        } while (result->NextRow());
+            WoWGuid owner;
+            owner.init(corpse->getOwnerGuid());
+            const uint32_t ownerLow = owner.getCounter();
+
+            if (ownerLow != 0)
+            {
+                auto duplicateItr = loadedCorpseByOwner.find(ownerLow);
+                if (duplicateItr != loadedCorpseByOwner.end())
+                {
+                    Corpse* keep = duplicateItr->second;
+                    Corpse* drop = corpse;
+
+                    // Crash recovery: if multiple body corpses for the same owner
+                    // exist in the DB, keep the newest/highest corpse guid and
+                    // delink/delete the older one so resurrection never targets a
+                    // stale corpse.
+                    if (corpse->getGuidLow() > keep->getGuidLow())
+                    {
+                        drop = keep;
+                        keep = corpse;
+                        duplicateItr->second = corpse;
+                    }
+
+                    drop->delink();
+
+                    if (drop == corpse)
+                    {
+                        delete corpse;
+                        continue;
+                    }
+
+                    addCorpseDespawnTime(drop);
+                }
+                else
+                {
+                    loadedCorpseByOwner.emplace(ownerLow, corpse);
+                }
+            }
+
+            _worldMap->getObjectFactory().attachToWorld(corpse);
+        } while (result->nextRow());
     }
-}
-
-Corpse* ObjectMgr::loadCorpseByGuid(const uint32_t _corpseGuid)
-{
-    if (auto result = CharacterDatabase.Query("SELECT * FROM corpses WHERE guid =%u ", _corpseGuid))
-    {
-        Field* field = result->Fetch();
-        auto corpse = std::make_unique<Corpse>(HIGHGUID_TYPE_CORPSE, field[0].asUint32());
-        corpse->SetPosition(field[1].asFloat(), field[2].asFloat(), field[3].asFloat(), field[4].asFloat());
-        corpse->setZoneId(field[5].asUint32());
-        corpse->SetMapId(field[6].asUint32());
-        corpse->setCorpseDataFromDbString(field[7].asCString());
-
-        if (corpse->getDisplayId() == 0)
-            return nullptr;
-
-        corpse->setLoadedFromDB(true);
-        corpse->SetInstanceID(field[8].asUint32());
-        corpse->AddToWorld();
-
-        std::lock_guard guard(m_corpseLock);
-        const auto [itr, _] = m_corpses.try_emplace(corpse->getGuidLow(), std::move(corpse));
-        return itr->second.get();
-    }
-
-    return nullptr;
-}
-
-Corpse* ObjectMgr::createCorpse()
-{
-    uint32_t corpseGuid = ++m_hiCorpseGuid;
-
-    std::lock_guard guard(m_corpseLock);
-    const auto [corpseItr, _] = m_corpses.try_emplace(corpseGuid, Util::LazyInstanceCreator([corpseGuid] {
-        return std::make_unique<Corpse>(HIGHGUID_TYPE_CORPSE, corpseGuid);
-    }));
-    return corpseItr->second.get();
-}
-
-void ObjectMgr::removeCorpse(const Corpse* _corpse)
-{
-    std::lock_guard guard(m_corpseLock);
-    m_corpses.erase(_corpse->getGuidLow());
-}
-
-Corpse* ObjectMgr::getCorpseByGuid(uint32_t _corpseGuid) const
-{
-    std::lock_guard guard(m_corpseLock);
-    const auto corpsePair = m_corpses.find(_corpseGuid);
-    return corpsePair != m_corpses.end() ? corpsePair->second.get() : nullptr;
-}
-
-Corpse* ObjectMgr::getCorpseByOwner(const uint32_t _playerGuid) const
-{
-    std::lock_guard guard(m_corpseLock);
-    for (const auto& corpsePair : m_corpses)
-    {
-        WoWGuid wowGuid;
-        wowGuid.init(corpsePair.second->getOwnerGuid());
-
-        if (wowGuid.getGuidLowPart() == _playerGuid)
-            return corpsePair.second.get();
-    }
-
-    return nullptr;
-}
-
-void ObjectMgr::unloadCorpseCollector()
-{
-    std::lock_guard guard(m_corpseLock);
-    for (const auto& corpsePair : m_corpses)
-    {
-        const auto corpse = corpsePair.second.get();
-        if (corpse->IsInWorld())
-            corpse->RemoveFromWorld(false);
-    }
-    m_corpses.clear();
 }
 
 void ObjectMgr::addCorpseDespawnTime(const Corpse* _corpse) const
 {
-    if (_corpse->IsInWorld())
-        _corpse->getWorldMap()->addCorpseDespawn(_corpse->getGuid(), 600000);
+    if (!_corpse || !_corpse->IsInWorld())
+        return;
+
+    auto* corpse = const_cast<Corpse*>(_corpse);
+
+    sEventMgr.AddEvent(corpse, &Corpse::destroy, EVENT_CORPSE_DESPAWN, 600000, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
+}
+
+void ObjectMgr::deleteCorpseRecordsForPlayer(uint64_t ownerGuid) const
+{
+    if (!ownerGuid)
+        return;
+
+    // The corpse owner is stored as the fifth token in the serialized data
+    // column: guid otype entry scale ownerGuid displayId ...
+    // Clean up stale duplicates left behind by crashes before a new body corpse
+    // is saved. This keeps the active invariant: one linked body corpse per
+    // player.
+    CharacterDatabase.execute(
+        "DELETE FROM corpses WHERE data REGEXP '^([^ ]+ ){4}%llu( |$)'",
+        static_cast<unsigned long long>(ownerGuid));
 }
 
 void ObjectMgr::delinkCorpseForPlayer(const Player* _player) const
 {
-    if (const auto corpse = getCorpseByOwner(_player->getGuidLow()))
+    if (!_player || !_player->getWorldMap())
+        return;
+
+    if (Corpse* corpse = _player->getWorldMap()->getRegistry().getCorpseByOwner(_player->getGuidLow()))
     {
         corpse->delink();
         addCorpseDespawnTime(corpse);
@@ -610,40 +639,53 @@ void ObjectMgr::loadVendors()
 {
     m_vendors.clear();
 
-    auto result = sMySQLStore.getWorldDBQuery("SELECT * FROM vendors");
+    // the vendor list of the highest build up to the build of this server
+    auto result = sMySQLStore.getWorldDBQuery("SELECT entry, item, amount, max_amount, inctime, extended_cost, comment FROM vendors base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM vendors buildspecific WHERE base.entry = buildspecific.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
     if (result != nullptr)
     {
         std::vector<CreatureItem>* items = nullptr;
 
-        if (result->GetFieldCount() < 6 + 2)
+        if (result->getFieldCount() < 7)
         {
-            sLogger.failure("Invalid format in vendors ({}/8) columns, not enough data to proceed.", result->GetFieldCount());
+            sLogger.failure("Invalid format in vendors ({}/7) columns, not enough data to proceed.", result->getFieldCount());
             return;
         }
 
         do
         {
-            Field* fields = result->Fetch();
+            Field* fields = result->fetch();
             items = createVendorList(fields[0].asUint32());
 
+            const uint32_t itemId = fields[1].asUint32();
+            if (!sItemStore.lookupEntry(itemId))
+                continue;
+
             CreatureItem itm{};
-            itm.itemid = fields[1].asUint32();
+            itm.itemid = itemId;
             itm.amount = fields[2].asUint32();
             itm.available_amount = fields[3].asUint32();
             itm.max_amount = fields[3].asUint32();
             itm.incrtime = fields[4].asUint32();
             itm.extended_cost = nullptr;
-            if (fields[5].asUint32() > 0)
+            if (const uint32_t ecId = fields[5].asUint32(); ecId > 0)
             {
-                const auto item_extended_cost = sItemExtendedCostStore.lookupEntry(fields[5].asUint32());
-                if (item_extended_cost == nullptr)
-                    sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "LoadVendors : Extendedcost for item {} references nonexistent EC {}", fields[1].asUint32(), fields[5].asUint32());
-                else
-                    itm.extended_cost = item_extended_cost;
+                if (WoW::isServerContentAtLeast(WoW::Expansion::_TBC))
+                {
+                    const auto item_extended_cost = sItemExtendedCostStore.lookupEntry(ecId);
+                    if (item_extended_cost == nullptr)
+                    {
+                        sLogger.debugDbTables("LoadVendors : Extendedcost for item {} references nonexistent EC {}.", itemId, ecId);
+                    }
+                    else
+                    {
+                        itm.extended_cost = item_extended_cost;
+                    }
+                }
             }
 
             items->push_back(itm);
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
     sLogger.info("ObjectMgr : {} vendors loaded.", static_cast<uint32_t>(m_vendors.size()));
 }
@@ -664,30 +706,11 @@ std::vector<CreatureItem>* ObjectMgr::createVendorList(uint32_t _entry)
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Achievement
-#if VERSION_STRING > TBC
-void ObjectMgr::loadAchievementCriteriaList()
-{
-    for (uint32_t rowId = 0; rowId < sAchievementCriteriaStore.getNumRows(); ++rowId)
-    {
-        auto criteria = sAchievementCriteriaStore.lookupEntry(rowId);
-        if (!criteria)
-            continue;
-
-#if VERSION_STRING > WotLK
-        auto achievement = sAchievementStore.lookupEntry(criteria->referredAchievement);
-        if (achievement && achievement->flags & ACHIEVEMENT_FLAG_GUILD)
-            m_GuildAchievementCriteriasByType[criteria->requiredType].push_back(criteria);
-        else
-#endif
-            m_AchievementCriteriasByType[criteria->requiredType].push_back(criteria);
-    }
-}
-
 void ObjectMgr::loadAchievementRewards()
 {
     m_achievementRewards.clear();
 
-    auto result = WorldDatabase.Query("SELECT entry, gender, title_A, title_H, item, sender, subject, text FROM achievement_reward");
+    auto result = WorldDatabase.query("SELECT entry, gender, title_A, title_H, item, sender, subject, text FROM achievement_reward");
     if (result == nullptr)
     {
         sLogger.info("Loaded 0 achievement rewards. DB table `achievement_reward` is empty.");
@@ -698,12 +721,12 @@ void ObjectMgr::loadAchievementRewards()
 
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t entry = fields[0].asUint32();
 
         if (sAchievementStore.lookupEntry(entry) == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "ObjectMgr : Achievement reward entry {} has wrong achievement, ignore", entry);
+            sLogger.debugDbTables("ObjectMgr : Achievement reward entry {} has wrong achievement, ignore.", entry);
             continue;
         }
 
@@ -728,7 +751,7 @@ void ObjectMgr::loadAchievementRewards()
             if (iter.second.gender == GENDER_NONE || reward.gender == GENDER_NONE)
             {
                 dup = true;
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "ObjectMgr : Achievement reward {} must have single GENDER_NONE ({}), ignore duplicate case", entry, GENDER_NONE);
+                sLogger.debugDbTables("ObjectMgr : Achievement reward {} must have single GENDER_NONE ({}), ignore duplicate case.", entry, GENDER_NONE);
                 break;
             }
         }
@@ -739,7 +762,7 @@ void ObjectMgr::loadAchievementRewards()
         // must be title or mail at least
         if (reward.titel_A == 0 && reward.titel_H == 0 && reward.sender == 0)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "ObjectMgr : achievement_reward {} not have any rewards, ignore.", entry);
+            sLogger.debugDbTables("ObjectMgr : achievement_reward {} not have any rewards, ignore.", entry);
             continue;
         }
 
@@ -748,13 +771,13 @@ void ObjectMgr::loadAchievementRewards()
         {
             if (sMySQLStore.getCreatureProperties(reward.sender) == nullptr)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "ObjectMgr : achievement_reward {} has invalid creature entry {} as sender, ignore.", entry, reward.sender);
+                sLogger.debugDbTables("ObjectMgr : achievement_reward {} has invalid creature entry {} as sender, ignore.", entry, reward.sender);
                 continue;
             }
 
             if (reward.subject.empty() || reward.text.empty())
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "ObjectMgr : achievement_reward {} has invalid mail text data (subject, text), ignored", entry);
+                sLogger.debugDbTables("ObjectMgr : achievement_reward {} has invalid mail text data (subject, text), ignored.", entry);
                 continue;
             }
         }
@@ -763,40 +786,39 @@ void ObjectMgr::loadAchievementRewards()
         {
             if (sMySQLStore.getItemProperties(reward.itemId) == nullptr)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "ObjectMgr : achievement_reward {} has invalid item id {}, ignore", entry, reward.itemId);
+                sLogger.debugDbTables("ObjectMgr : achievement_reward {} has invalid item id {}, ignore.", entry, reward.itemId);
                 continue;
             }
 
             if (reward.sender == 0)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "ObjectMgr : achievement_reward {} has item id {} but has no sender, ignore", entry, reward.itemId);
+                sLogger.debugDbTables("ObjectMgr : achievement_reward {} has item id {} but has no sender, ignore.", entry, reward.itemId);
                 continue;
             }
         }
 
         if (reward.titel_A != 0 && sCharTitlesStore.lookupEntry(reward.titel_A) == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "ObjectMgr : achievement_reward {} has invalid title id ({}) in `title_A`, ignore", entry, reward.titel_A);
+            sLogger.debugDbTables("ObjectMgr : achievement_reward {} has invalid title id ({}) in `title_A`, ignore.", entry, reward.titel_A);
             continue;
         }
 
         if (reward.titel_H != 0 && sCharTitlesStore.lookupEntry(reward.titel_H) == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "ObjectMgr : achievement_reward {} has invalid title id ({}) in `title_H`, ignore", entry, reward.titel_H);
+            sLogger.debugDbTables("ObjectMgr : achievement_reward {} has invalid title id ({}) in `title_H`, ignore.", entry, reward.titel_H);
             continue;
         }
 
         m_achievementRewards.emplace(entry, reward);
         ++count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("ObjectMgr : Loaded {} achievement rewards", count);
 }
 
 void ObjectMgr::loadCompletedAchievements()
 {
-    auto result = CharacterDatabase.Query("SELECT achievement FROM character_achievement GROUP BY achievement");
+    auto result = CharacterDatabase.query("SELECT achievement FROM character_achievement GROUP BY achievement");
 
     if (!result)
     {
@@ -806,9 +828,9 @@ void ObjectMgr::loadCompletedAchievements()
 
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         m_allCompletedAchievements.insert(fields[0].asUint32());
-    } while (result->NextRow());
+    } while (result->nextRow());
 }
 
 AchievementReward const* ObjectMgr::getAchievementReward(uint32_t _entry, uint8_t _gender)
@@ -820,11 +842,6 @@ AchievementReward const* ObjectMgr::getAchievementReward(uint32_t _entry, uint8_
             return &reward;
     }
     return nullptr;
-}
-
-AchievementCriteriaEntryList const& ObjectMgr::getAchievementCriteriaByType(AchievementCriteriaTypes _type)
-{
-    return m_AchievementCriteriasByType[_type];
 }
 
 void ObjectMgr::addCompletedAchievement(uint32_t _achievementId)
@@ -839,7 +856,6 @@ bool ObjectMgr::isInCompletedAchievements(uint32_t _achievementId)
         return true;
     return false;
 }
-#endif
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Reputation Mods
@@ -852,12 +868,12 @@ void ObjectMgr::loadReputationModifiers()
 
 void ObjectMgr::loadReputationModifierTable(const char* _tableName, ReputationModMap& _reputationModMap)
 {
-    auto result = WorldDatabase.Query("SELECT * FROM %s", _tableName);
+    auto result = WorldDatabase.query("SELECT * FROM %s", _tableName);
     if (result)
     {
         do
         {
-            const auto entry = result->Fetch()[0].asUint32();
+            const auto entry = result->fetch()[0].asUint32();
 
             const auto [repModItr, createdNew] = _reputationModMap.try_emplace(entry, Util::LazyInstanceCreator([] {
                 return std::make_unique<ReputationModifier>();
@@ -868,33 +884,33 @@ void ObjectMgr::loadReputationModifierTable(const char* _tableName, ReputationMo
             const auto& reputationMod = repModItr->second->mods.emplace_back(std::make_unique<ReputationMod>());
             if (AscEmu::Util::Strings::isEqual(_tableName, "reputation_creature_onkill"))
             {
-                reputationMod->faction[TEAM_ALLIANCE] = result->Fetch()[1].asUint32();
-                reputationMod->faction[TEAM_HORDE] = result->Fetch()[2].asUint32();
-                reputationMod->value = result->Fetch()[3].asInt32();
-                reputationMod->replimit = result->Fetch()[4].asUint32();
+                reputationMod->faction[TEAM_ALLIANCE] = result->fetch()[1].asUint32();
+                reputationMod->faction[TEAM_HORDE] = result->fetch()[2].asUint32();
+                reputationMod->value = result->fetch()[3].asInt32();
+                reputationMod->replimit = result->fetch()[4].asUint32();
             }
 
             if (AscEmu::Util::Strings::isEqual(_tableName, "reputation_faction_onkill"))
             {
-                reputationMod->faction[TEAM_ALLIANCE] = result->Fetch()[1].asUint32();
-                reputationMod->faction[TEAM_HORDE] = result->Fetch()[4].asUint32();
-                reputationMod->value = result->Fetch()[2].asInt32();
-                reputationMod->replimit = result->Fetch()[3].asUint32();
+                reputationMod->faction[TEAM_ALLIANCE] = result->fetch()[1].asUint32();
+                reputationMod->faction[TEAM_HORDE] = result->fetch()[4].asUint32();
+                reputationMod->value = result->fetch()[2].asInt32();
+                reputationMod->replimit = result->fetch()[3].asUint32();
             }
 
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
     sLogger.info("ObjectMgr : {} reputation modifiers on {}.", static_cast<uint32_t>(_reputationModMap.size()), _tableName);
 }
 
 void ObjectMgr::loadInstanceReputationModifiers()
 {
-    auto result = WorldDatabase.Query("SELECT * FROM reputation_instance_onkill");
+    auto result = WorldDatabase.query("SELECT * FROM reputation_instance_onkill");
     if (!result)
         return;
     do
     {
-        Field* field = result->Fetch();
+        Field* field = result->fetch();
 
         const auto mapId = field[0].asUint32();
         const auto [repInstanceItr, createdNew] = m_reputationInstance.try_emplace(mapId, Util::LazyInstanceCreator([] {
@@ -912,7 +928,7 @@ void ObjectMgr::loadInstanceReputationModifiers()
         reputationMod->faction[TEAM_ALLIANCE] = field[5].asUint32();
         reputationMod->faction[TEAM_HORDE] = field[6].asUint32();
 
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("ObjectMgr : {} instance reputation modifiers loaded.", static_cast<uint32_t>(m_reputationInstance.size()));
 }
@@ -978,10 +994,10 @@ bool ObjectMgr::handleInstanceReputationModifiers(Player* _player, Unit* _unitVi
 // Group
 void ObjectMgr::loadGroups()
 {
-    auto result = CharacterDatabase.Query("SELECT * FROM `groups`");
+    auto result = CharacterDatabase.query("SELECT * FROM `groups`");
     if (result)
     {
-        if (result->GetFieldCount() != 52)
+        if (result->getFieldCount() != 52)
         {
             sLogger.failure("groups table format is invalid. Please update your database.");
             return;
@@ -989,9 +1005,9 @@ void ObjectMgr::loadGroups()
         do
         {
             auto group = std::make_unique<Group>(false);
-            group->LoadFromDB(result->Fetch());
+            group->LoadFromDB(result->fetch());
             m_groups.try_emplace(group->GetID(), std::move(group));
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 
     sLogger.info("ObjectMgr : {} groups loaded.", static_cast<uint32_t>(this->m_groups.size()));
@@ -999,9 +1015,9 @@ void ObjectMgr::loadGroups()
 
 void ObjectMgr::loadGroupInstances()
 {
-    CharacterDatabase.Execute("DELETE FROM group_instance WHERE guid NOT IN (SELECT guid FROM `groups`)");
+    CharacterDatabase.execute("DELETE FROM group_instance WHERE guid NOT IN (SELECT guid FROM `groups`)");
 
-    auto result = CharacterDatabase.Query("SELECT gi.guid, i.map, gi.instance, gi.permanent, i.difficulty, i.resettime, (SELECT COUNT(1) FROM character_instance ci LEFT JOIN `groups` g ON ci.guid = g.group1member1 WHERE ci.instance = gi.instance AND ci.permanent = 1 LIMIT 1) FROM group_instance gi LEFT JOIN instance i ON gi.instance = i.id ORDER BY guid");
+    auto result = CharacterDatabase.query("SELECT gi.guid, i.map, gi.instance, gi.permanent, i.difficulty, i.resettime, (SELECT COUNT(1) FROM character_instance ci LEFT JOIN `groups` g ON ci.guid = g.group1member1 WHERE ci.instance = gi.instance AND ci.permanent = 1 LIMIT 1) FROM group_instance gi LEFT JOIN instance i ON gi.instance = i.id ORDER BY guid");
     if (!result)
     {
         sLogger.info("Loaded 0 group-instance saves. DB table `group_instance` is empty!");
@@ -1011,7 +1027,7 @@ void ObjectMgr::loadGroupInstances()
     uint32_t count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         auto* group = sObjectMgr.getGroupById(fields[0].asUint32());
 
         WDB::Structures::MapEntry const* mapEntry = sMapStore.lookupEntry(fields[1].asUint16());
@@ -1022,16 +1038,20 @@ void ObjectMgr::loadGroupInstances()
         }
 
         uint32_t diff = fields[4].asUint8();
-        if (diff >= static_cast<uint32_t>(mapEntry->isRaid() ? InstanceDifficulty::Difficulties::MAX_RAID_DIFFICULTY : InstanceDifficulty::Difficulties::MAX_DUNGEON_DIFFICULTY))
+        bool knownDifficulty = diff < static_cast<uint32_t>(mapEntry->isRaid() ? InstanceDifficulty::maxRaidDifficulty() : InstanceDifficulty::Difficulties::MAX_DUNGEON_DIFFICULTY);
+        // 5.x: the map has to know the difficulty id
+        if (InstanceDifficulty::usesDifficultyIds())
+            knownDifficulty = getMapDifficultyData(mapEntry->id, InstanceDifficulty::Difficulties(diff)) != nullptr;
+        if (!knownDifficulty)
         {
             sLogger.failure("Wrong dungeon difficulty use in group_instance table: {}", diff + 1);
-            diff = 0;                                   // default for both difficaly types
+            diff = mapEntry->isRaid() ? InstanceDifficulty::defaultRaidDifficulty() : InstanceDifficulty::defaultDungeonDifficulty();
         }
 
         InstanceSaved* save = sInstanceMgr.addInstanceSave(mapEntry->id, fields[2].asUint32(), InstanceDifficulty::Difficulties(diff), time_t(fields[5].asUint64()), fields[6].asUint64() == 0, true);
         group->bindToInstance(save, fields[3].asBool(), true);
         ++count;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("Loaded {} group-instance saves", count);
 }
@@ -1088,53 +1108,37 @@ Player* ObjectMgr::createPlayer(uint8_t _class)
 
 Player* ObjectMgr::createPlayerByGuid(uint8_t _class, uint32_t _guid)
 {
-    Player* player;
-
     switch (_class)
     {
         case WARRIOR:
-            player = new Warrior(_guid);
-            break;
+            return new Warrior(_guid);
         case PALADIN:
-            player = new Paladin(_guid);
-            break;
+            return new Paladin(_guid);
         case HUNTER:
-            player = new Hunter(_guid);
-            break;
+            return new Hunter(_guid);
         case ROGUE:
-            player = new Rogue(_guid);
-            break;
+            return new Rogue(_guid);
         case PRIEST:
-            player = new Priest(_guid);
-            break;
-#if VERSION_STRING > TBC
+            return new Priest(_guid);
         case DEATHKNIGHT:
-            player = new DeathKnight(_guid);
-            break;
-#endif
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+                return new DeathKnight(_guid);
+            return nullptr;
         case SHAMAN:
-            player = new Shaman(_guid);
-            break;
+            return new Shaman(_guid);
         case MAGE:
-            player = new Mage(_guid);
-            break;
+            return new Mage(_guid);
         case WARLOCK:
-            player = new Warlock(_guid);
-            break;
-#if VERSION_STRING > Cata
+            return new Warlock(_guid);
         case MONK:
-            player = new Monk(_guid);
-            break;
-#endif
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+                return new Monk(_guid);
+            return nullptr;
         case DRUID:
-            player = new Druid(_guid);
-            break;
+            return new Druid(_guid);
         default:
-            player = nullptr;
-            break;
+            return nullptr;
     }
-
-    return player;
 }
 
 Player* ObjectMgr::getPlayer(const char* _name, bool _caseSensitive)
@@ -1176,7 +1180,11 @@ void ObjectMgr::addPlayer(Player* _player)
 void ObjectMgr::removePlayer(Player* _player)
 {
     std::lock_guard guard(m_playerLock);
-    m_players.erase(_player->getGuidLow());
+    // Erase only this player's own entry: if the character logged in again before the old session's
+    // player was removed, the map already holds the new player under the same guid.
+    const auto it = m_players.find(_player->getGuidLow());
+    if (it != m_players.end() && it->second == _player)
+        m_players.erase(it);
 }
 
 void ObjectMgr::resetDailies()
@@ -1195,48 +1203,53 @@ std::unordered_map<uint32_t, Player*> ObjectMgr::getPlayerStorage()
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Vehicle
-#ifdef FT_VEHICLES
 void ObjectMgr::loadVehicleAccessories()
 {
     m_vehicleAccessoryStore.clear();
 
-    auto result = WorldDatabase.Query("SELECT entry, accessory_entry, seat_id , minion, summontype, summontimer FROM vehicle_accessories;");
-    if (result != nullptr)
+    auto result = WorldDatabase.query("SELECT entry, accessory_entry, seat_id , minion, summontype, summontimer FROM vehicle_accessories;");
+
+    if (result == nullptr)
+        return;
+
+    const auto spellClickInfoStore = sMySQLStore.getSpellClickSpellsStore();
+    if (spellClickInfoStore == nullptr)
     {
-        do
-        {
-            Field* fields = result->Fetch();
-
-            uint32_t entry = fields[0].asUint32();
-            uint32_t accessory = fields[1].asUint32();
-            int8_t seatId = fields[2].asInt8();
-            bool isMinion = fields[3].asBool();
-            uint8_t summonType = fields[4].asUint8();
-            uint32_t summonTimer = fields[5].asUint32();
-
-            if (!sMySQLStore.getCreatureProperties(entry))
-            {
-                sLogger.failure("Table `vehicle_accessories`: creature template entry {} does not exist.", entry);
-                continue;
-            }
-
-            if (!sMySQLStore.getCreatureProperties(accessory))
-            {
-                sLogger.failure("Table `vehicle_accessories`: Accessory {} does not exist.", accessory);
-                continue;
-            }
-
-            const auto spellClickInfoStore = sMySQLStore.getSpellClickSpellsStore();
-            if (!spellClickInfoStore->contains(entry))
-            {
-                sLogger.failure("Table `vehicle_accessories`: creature template entry {} has no data in npc_spellclick_spells", entry);
-                continue;
-            }
-
-            m_vehicleAccessoryStore[entry].push_back(VehicleAccessory(accessory, seatId, isMinion, summonType, summonTimer));
-
-        } while (result->NextRow());
+        sLogger.failure("Table `vehicle_accessories`: npc_spellclick_spells store is null.");
+        return;
     }
+
+    do
+    {
+        Field* fields = result->fetch();
+
+        uint32_t entry = fields[0].asUint32();
+        uint32_t accessory = fields[1].asUint32();
+        int8_t seatId = fields[2].asInt8();
+        bool isMinion = fields[3].asBool();
+        uint8_t summonType = fields[4].asUint8();
+        uint32_t summonTimer = fields[5].asUint32();
+
+        if (!sMySQLStore.getCreatureProperties(entry))
+        {
+            sLogger.failure("Table `vehicle_accessories`: creature template entry {} does not exist.", entry);
+            continue;
+        }
+
+        if (!sMySQLStore.getCreatureProperties(accessory))
+        {
+            sLogger.failure("Table `vehicle_accessories`: Accessory {} does not exist.", accessory);
+            continue;
+        }
+
+        if (!spellClickInfoStore->contains(entry))
+        {
+            sLogger.failure("Table `vehicle_accessories`: creature template entry {} has no data in npc_spellclick_spells", entry);
+            continue;
+        }
+
+        m_vehicleAccessoryStore[entry].emplace_back(accessory, seatId, isMinion, summonType, summonTimer);
+    } while (result->nextRow());
 }
 
 VehicleAccessoryList const* ObjectMgr::getVehicleAccessories(uint32_t _entry)
@@ -1252,12 +1265,12 @@ void ObjectMgr::loadVehicleSeatAddon()
 {
     m_vehicleSeatAddonStore.clear();
 
-    auto result = WorldDatabase.Query("SELECT SeatEntry, SeatOrientation, ExitParamX , ExitParamY, ExitParamZ, ExitParamO, ExitParamValue FROM vehicle_seat_addon;");
+    auto result = WorldDatabase.query("SELECT SeatEntry, SeatOrientation, ExitParamX , ExitParamY, ExitParamZ, ExitParamO, ExitParamValue FROM vehicle_seat_addon;");
     if (result != nullptr)
     {
         do
         {
-            Field* fields = result->Fetch();
+            Field* fields = result->fetch();
 
             uint32_t seatID = fields[0].asUint32();
             float orientation = fields[1].asFloat();
@@ -1269,7 +1282,7 @@ void ObjectMgr::loadVehicleSeatAddon()
 
             m_vehicleSeatAddonStore[seatID] = VehicleSeatAddon(orientation, { exitX, exitY, exitZ, exitO }, exitParam);
 
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 }
 
@@ -1281,7 +1294,6 @@ VehicleSeatAddon const* ObjectMgr::getVehicleSeatAddon(uint32_t _seatId) const
 
     return nullptr;
 }
-#endif
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // EventScripts
@@ -1291,7 +1303,7 @@ void ObjectMgr::loadEventScripts()
 
     bool success = false;
     const char* eventScriptsQuery = "SELECT `event_id`, `function`, `script_type`, `data_1`, `data_2`, `data_3`, `data_4`, `data_5`, `x`, `y`, `z`, `o`, `delay`, `next_event` FROM `event_scripts` WHERE `event_id` > 0 ORDER BY `event_id`";
-    const auto result = WorldDatabase.Query(&success, eventScriptsQuery);
+    const auto result = WorldDatabase.query(&success, eventScriptsQuery);
 
     if (!success)
     {
@@ -1308,7 +1320,7 @@ void ObjectMgr::loadEventScripts()
     uint32_t count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         uint32_t event_id = fields[0].asUint32();
         SimpleEventScript eventscript;
@@ -1335,7 +1347,7 @@ void ObjectMgr::loadEventScripts()
 
         ++count;
 
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("ObjectMgr : Loaded event_scripts for {} events...", count);
 }
@@ -1473,7 +1485,6 @@ void ObjectMgr::generateDatabaseGossipMenu(Object* _object, uint32_t _gossipMenu
 
     sQuestMgr.FillQuestMenu(dynamic_cast<Creature*>(_object), _player, menu);
 
-    typedef MySQLDataStore::GossipMenuItemsContainer::iterator GossipMenuItemsIterator;
     auto gossipEqualRange = sMySQLStore._gossipMenuItemsStores.equal_range(_gossipMenuId);
     for (const auto& itr : std::ranges::subrange(gossipEqualRange.first, gossipEqualRange.second))
     {
@@ -1490,10 +1501,13 @@ void ObjectMgr::generateDatabaseGossipMenu(Object* _object, uint32_t _gossipMenu
             if (gossipMenuItem.requirementType == 1 && !_player->hasQuestInQuestLog(gossipMenuItem.requirementData))
                 continue;
 
+            if (gossipMenuItem.requirementType == 2 && !_player->hasQuestFinished(gossipMenuItem.requirementData))
+                continue;
+
             if (gossipMenuItem.requirementType == 3)
             {
                 if (_player->canGainXp())
-                    menu.addItem(gossipMenuItem.icon, gossipMenuItem.menuOptionText, gossipMenuItem.itemOrder, "", gossipMenuItem.onChooseData, _player->getSession()->LocalizedGossipOption(gossipMenuItem.onChooseData2));
+                    menu.addItem(gossipMenuItem.icon, gossipMenuItem.menuOptionText, gossipMenuItem.itemOrder, "", gossipMenuItem.onChooseData, _player->getSession()->localizedGossipOption(gossipMenuItem.onChooseData2));
 
                 continue;
             }
@@ -1501,7 +1515,7 @@ void ObjectMgr::generateDatabaseGossipMenu(Object* _object, uint32_t _gossipMenu
             if (gossipMenuItem.requirementType == 4)
             {
                 if (!_player->canGainXp())
-                    menu.addItem(gossipMenuItem.icon, gossipMenuItem.menuOptionText, gossipMenuItem.itemOrder, "", gossipMenuItem.onChooseData, _player->getSession()->LocalizedGossipOption(gossipMenuItem.onChooseData2));
+                    menu.addItem(gossipMenuItem.icon, gossipMenuItem.menuOptionText, gossipMenuItem.itemOrder, "", gossipMenuItem.onChooseData, _player->getSession()->localizedGossipOption(gossipMenuItem.onChooseData2));
 
                 continue;
             }
@@ -1513,13 +1527,35 @@ void ObjectMgr::generateDatabaseGossipMenu(Object* _object, uint32_t _gossipMenu
     menu.sendGossipPacket(_player);
 }
 
+// the confirmation of a dual talent specialization purchase out of a database gossip answers with this menu id
+constexpr uint32_t DatabaseGossipDualSpecMenu = 0xFFFFFFF0;
+constexpr uint32_t DualSpecCost = 10000000;
+
 void ObjectMgr::generateDatabaseGossipOptionAndSubMenu(Object* _object, Player* _player, uint32_t _gossipItemId, uint32_t _gossipMenuId)
 {
     sLogger.debug("GossipId: {}  gossipItemId: {}", _gossipMenuId, _gossipItemId);
 
+    if (_gossipMenuId == DatabaseGossipDualSpecMenu)
+    {
+        GossipMenu::senGossipComplete(_player);
+
+        if (!_player->hasEnoughCoinage(DualSpecCost))
+        {
+            _player->getSession()->sendNotification(_player->getSession()->localizedWorldSrv(NOT_ENOUGH_MONEY_DTS));
+            return;
+        }
+
+        _player->modCoinage(-static_cast<int32_t>(DualSpecCost));
+        _player->m_talentSpecsCount = 2;
+        _player->castSpell(_player, 63624, true); // Show activate spec buttons
+        _player->castSpell(_player, 63706, true); // Allow primary spec to be activated
+        _player->castSpell(_player, 63707, true); // Allow secondary spec to be activated
+        _player->saveToDB(false);
+        return;
+    }
+
     // bool openSubMenu = true;
 
-    typedef MySQLDataStore::GossipMenuItemsContainer::iterator GossipMenuItemsIterator;
     auto gossipEqualRange = sMySQLStore._gossipMenuItemsStores.equal_range(_gossipMenuId);
     for (const auto& itr : std::ranges::subrange(gossipEqualRange.first, gossipEqualRange.second))
     {
@@ -1531,11 +1567,27 @@ void ObjectMgr::generateDatabaseGossipOptionAndSubMenu(Object* _object, Player* 
             // 2 = castSpell (on_choose_data = spellId)
             // 3 = sendTaxi (on_choose_data = taxiId, on_choose_data2 = modelId)
             // 4 = required standing (on_choose_data = factionId, on_choose_data2 = standing, on_choose_data3 = broadcastTextId)
-            // 5 = close window
+            // 5 = close window (on_choose_data = poiId or 0)
             // 6 = toggleXPGain
+            // 7 = vendor list
+            // 8 = trainer list
+            // 9 = taxi menu
+            // 10 = spirit healer
+            // 11 = innkeeper bind
+            // 12 = banker
+            // 13 = charter request
+            // 14 = tabard designer
+            // 15 = battlemaster
+            // 16 = auctioneer
+            // 17 = stable master
+            // 18 = talent reset
+            // 19 = pet talent reset
+            // 20 = dual talent specialization purchase
+            // 21 = npc function without server support, closes the window
 
             // onChooseData
             // depending on Action...
+            const auto creature = _object->isCreature() ? _object->ToCreature() : nullptr;
             switch (itr.second.onChooseAction)
             {
             case 1:
@@ -1573,7 +1625,7 @@ void ObjectMgr::generateDatabaseGossipOptionAndSubMenu(Object* _object, Player* 
                     if (_player->getFactionStanding(itr.second.onChooseData) >= static_cast<int32_t>(itr.second.onChooseData2))
                         _player->castSpell(_player, sSpellMgr.getSpellInfo(itr.second.onChooseData3), true);
                     else
-                        _player->broadcastMessage(_player->getSession()->LocalizedWorldSrv(itr.second.onChooseData4));
+                        _player->broadcastMessage(_player->getSession()->localizedWorldSrv(itr.second.onChooseData4));
 
                     GossipMenu::senGossipComplete(_player);
                 }
@@ -1581,6 +1633,9 @@ void ObjectMgr::generateDatabaseGossipOptionAndSubMenu(Object* _object, Player* 
             } break;
             case 5:
             {
+                if (itr.second.onChooseData != 0)
+                    _player->sendPoiById(itr.second.onChooseData);
+
                 GossipMenu::senGossipComplete(_player);
 
             } break;
@@ -1593,6 +1648,87 @@ void ObjectMgr::generateDatabaseGossipOptionAndSubMenu(Object* _object, Player* 
                     GossipMenu::senGossipComplete(_player);
                 }
             } break;
+            case 7:
+            {
+                if (creature != nullptr)
+                    _player->getSession()->sendInventoryList(creature);
+            } break;
+            case 8:
+            {
+                if (creature != nullptr)
+                    _player->getSession()->sendTrainerList(creature);
+            } break;
+            case 9:
+            {
+                if (creature != nullptr)
+                    _player->getSession()->sendTaxiMenu(creature);
+            } break;
+            case 10:
+            {
+                if (creature != nullptr)
+                    _player->getSession()->sendSpiritHealerRequest(creature);
+            } break;
+            case 11:
+            {
+                if (creature != nullptr)
+                    _player->getSession()->sendInnkeeperBind(creature);
+            } break;
+            case 12:
+            {
+                if (creature != nullptr)
+                    _player->getSession()->sendBankerList(creature);
+            } break;
+            case 13:
+            {
+                if (creature != nullptr)
+                    _player->getSession()->sendCharterRequest(creature);
+            } break;
+            case 14:
+            {
+                if (creature != nullptr)
+                    _player->getSession()->sendTabardHelp(creature);
+            } break;
+            case 15:
+            {
+                if (creature != nullptr)
+                    _player->getSession()->sendBattlegroundList(creature, 0);
+            } break;
+            case 16:
+            {
+                if (creature != nullptr)
+                    _player->getSession()->sendAuctionList(creature);
+            } break;
+            case 17:
+            {
+                _player->getSession()->sendStabledPetList(_object->getGuid());
+            } break;
+            case 18:
+            {
+                GossipMenu::senGossipComplete(_player);
+                _player->sendTalentResetConfirmPacket();
+            } break;
+            case 19:
+            {
+                GossipMenu::senGossipComplete(_player);
+                _player->sendPetUnlearnConfirmPacket();
+            } break;
+            case 20:
+            {
+                if (_player->m_talentSpecsCount < 2)
+                {
+                    GossipMenu confirmMenu(_object->getGuid(), TXTID_DUALSPECPURCHASE, _player->getSession()->language, DatabaseGossipDualSpecMenu);
+                    confirmMenu.addItem(GOSSIP_ICON_CHAT, 0, 1, _player->getSession()->localizedWorldSrv(PURCHASE_DTS), DualSpecCost, _player->getSession()->localizedWorldSrv(SURE_TO_PURCHASE_DTS));
+                    confirmMenu.sendGossipPacket(_player);
+                }
+                else
+                {
+                    GossipMenu::senGossipComplete(_player);
+                }
+            } break;
+            case 21:
+            {
+                GossipMenu::senGossipComplete(_player);
+            } break;
             default: // action 0
             {
                 generateDatabaseGossipMenu(_object, itr.second.nextGossipMenu, _player, itr.second.nextGossipMenuText);
@@ -1604,62 +1740,23 @@ void ObjectMgr::generateDatabaseGossipOptionAndSubMenu(Object* _object, Player* 
 
 void ObjectMgr::loadTrainerSpellSets()
 {
-    auto spellSetResult = sMySQLStore.getWorldDBQuery("SELECT * FROM trainer_properties_spellset WHERE min_build <= %u AND max_build >= %u;", VERSION_STRING, VERSION_STRING);
+    auto spellSetResult = sMySQLStore.getWorldDBQuery("SELECT * FROM trainer_properties_spellset WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0;", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (spellSetResult != nullptr)
     {
         std::vector<TrainerSpell>* trainerSpells = nullptr;
 
         do
         {
-            Field* fields = spellSetResult->Fetch();
+            Field* fields = spellSetResult->fetch();
 
             const auto [spellSetItr, _] = m_trainerSpellSet.try_emplace(fields[0].asUint32(), Util::LazyInstanceCreator([] {
                 return std::make_unique<std::vector<TrainerSpell>>();
             }));
             trainerSpells = spellSetItr->second.get();
 
-            auto* const fields2 = spellSetResult->Fetch();
-
-            auto castSpellID = fields2[3].asUint32();
-            auto learnSpellID = fields2[4].asUint32();
+            auto* const fields2 = spellSetResult->fetch();
 
             TrainerSpell ts;
-            auto abrt = false;
-            if (castSpellID != 0)
-            {
-                ts.castSpell = sSpellMgr.getSpellInfo(castSpellID);
-                if (ts.castSpell != nullptr)
-                {
-                    // Check that the castable spell has learn spell effect
-                    for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
-                    {
-                        if (ts.castSpell->getEffect(i) == SPELL_EFFECT_LEARN_SPELL)
-                        {
-                            ts.castRealSpell = sSpellMgr.getSpellInfo(ts.castSpell->getEffectTriggerSpell(i));
-                            if (ts.castRealSpell == nullptr)
-                            {
-                                sLogger.failure("LoadTrainers : TrainerSpellSet {} contains cast spell {} that is non-teaching", fields[0].asUint32(), castSpellID);
-                                abrt = true;
-                            }
-
-                            break;
-                        }
-                    }
-                }
-
-                if (abrt)
-                    continue;
-            }
-
-            if (learnSpellID != 0)
-                ts.learnSpell = sSpellMgr.getSpellInfo(learnSpellID);
-
-            if (ts.castSpell == nullptr && ts.learnSpell == nullptr)
-                continue;
-
-            if (ts.castSpell != nullptr && ts.castRealSpell == nullptr)
-                continue;
-
             ts.cost = fields2[5].asUint32();
             ts.requiredSpell[0] = fields2[6].asUint32();
             ts.requiredSkillLine = fields2[7].asUint16();
@@ -1668,33 +1765,101 @@ void ObjectMgr::loadTrainerSpellSets()
             ts.deleteSpell = fields2[10].asUint32();
             ts.isStatic = fields2[11].asUint32();
 
-            // Check if spell teaches a primary profession skill
-            if (ts.requiredSkillLine == 0 && ts.castRealSpell != nullptr)
-                ts.isPrimaryProfession = ts.castRealSpell->isPrimaryProfession();
-
-            // Add all required spells
-            const auto spellInfo = ts.castRealSpell != nullptr ? ts.castSpell : ts.learnSpell;
-            const auto requiredSpells = sSpellMgr.getSpellsRequiredRangeForSpell(spellInfo->getId());
-            for (const auto& itr : requiredSpells)
-            {
-                for (auto& requiredSpell : ts.requiredSpell)
-                {
-                    if (requiredSpell == itr.second)
-                        break;
-
-                    if (requiredSpell != 0)
-                        continue;
-
-                    requiredSpell = itr.second;
-                    break;
-                }
-            }
+            if (!resolveTrainerSpell(fields[0].asUint32(), fields2[3].asUint32(), fields2[4].asUint32(), ts))
+                continue;
 
             trainerSpells->push_back(ts);
-        } while (spellSetResult->NextRow());
+        } while (spellSetResult->nextRow());
 
         sLogger.info("LoadTrainers : {} TrainerSpellSet loaded", static_cast<uint32_t>(m_trainerSpellSet.size()));
     }
+}
+
+bool ObjectMgr::resolveTrainerSpell(uint32_t _setId, uint32_t _castSpellId, uint32_t _learnSpellId, TrainerSpell& ts) const
+{
+    if (_castSpellId != 0)
+    {
+        ts.castSpell = sSpellMgr.getSpellInfo(_castSpellId);
+        if (ts.castSpell != nullptr)
+        {
+            // Check that the castable spell has learn spell effect
+            for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
+            {
+                if (ts.castSpell->getEffect(i) == SPELL_EFFECT_LEARN_SPELL)
+                {
+                    ts.castRealSpell = sSpellMgr.getSpellInfo(ts.castSpell->getEffectTriggerSpell(i));
+                    if (ts.castRealSpell == nullptr)
+                    {
+                        sLogger.failure("LoadTrainers : TrainerSpellSet {} contains cast spell {} that is non-teaching", _setId, _castSpellId);
+                        return false;
+                    }
+
+                    break;
+                }
+            }
+        }
+    }
+
+    if (_learnSpellId != 0)
+        ts.learnSpell = sSpellMgr.getSpellInfo(_learnSpellId);
+
+    // a teaching spell is cast: its learn effects give the real spells, its skill effects the skill lines
+    if (ts.castSpell == nullptr && ts.learnSpell != nullptr && ts.learnSpell->hasEffect(SPELL_EFFECT_LEARN_SPELL))
+    {
+        ts.castSpell = ts.learnSpell;
+        ts.learnSpell = nullptr;
+        for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (ts.castSpell->getEffect(i) == SPELL_EFFECT_LEARN_SPELL)
+            {
+                ts.castRealSpell = sSpellMgr.getSpellInfo(ts.castSpell->getEffectTriggerSpell(i));
+                break;
+            }
+        }
+    }
+
+    if (ts.castSpell == nullptr && ts.learnSpell == nullptr)
+        return false;
+
+    if (ts.castSpell != nullptr && ts.castRealSpell == nullptr)
+        return false;
+
+    // Check if spell teaches a primary profession skill
+    if (ts.requiredSkillLine == 0 && ts.castRealSpell != nullptr)
+        ts.isPrimaryProfession = ts.castRealSpell->isPrimaryProfession();
+
+    // Add all required spells
+    const auto spellInfo = ts.castRealSpell != nullptr ? ts.castSpell : ts.learnSpell;
+    const auto requiredSpells = sSpellMgr.getSpellsRequiredRangeForSpell(spellInfo->getId());
+    for (const auto& itr : requiredSpells)
+    {
+        for (auto& requiredSpell : ts.requiredSpell)
+        {
+            if (requiredSpell == itr.second)
+                break;
+
+            if (requiredSpell != 0)
+                continue;
+
+            requiredSpell = itr.second;
+            break;
+        }
+    }
+
+    return true;
+}
+
+void ObjectMgr::addTrainerSpell(uint32_t _setId, TrainerSpell const& _spell)
+{
+    const auto [spellSetItr, _] = m_trainerSpellSet.try_emplace(_setId, Util::LazyInstanceCreator([] {
+        return std::make_unique<std::vector<TrainerSpell>>();
+    }));
+    spellSetItr->second->push_back(_spell);
+
+    // every trainer of the set offers one spell more
+    for (const auto& trainer : m_trainers | std::views::values)
+        if (trainer->spellset_id == _setId)
+            trainer->SpellCount = static_cast<uint32_t>(spellSetItr->second->size());
 }
 
 std::vector<TrainerSpell> const* ObjectMgr::getTrainerSpellSetById(uint32_t _id) const
@@ -1705,16 +1870,27 @@ std::vector<TrainerSpell> const* ObjectMgr::getTrainerSpellSetById(uint32_t _id)
 
 void ObjectMgr::loadTrainers()
 {
-#if VERSION_STRING <= Cata
     std::string normalTalkMessage = "DMSG";
 
-    if (auto trainerResult = sMySQLStore.getWorldDBQuery("SELECT * FROM trainer_properties WHERE build <= %u;", VERSION_STRING))
+    // the trainer row of the highest build up to the build of this server
+    if (auto trainerResult = sMySQLStore.getWorldDBQuery("SELECT * FROM trainer_properties base WHERE expansion=(SELECT MAX(expansion) FROM trainer_properties buildspecific "
+        "WHERE base.entry = buildspecific.entry AND (expansion BETWEEN %u AND %u OR expansion = %u));", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion()))
     {
         do
         {
-            auto* const fields = trainerResult->Fetch();
+            auto* const fields = trainerResult->fetch();
             const auto entry = fields[0].asUint32();
-            const auto spellCount = static_cast<uint32_t>(getTrainerSpellSetById(fields[12].asUint32())->size());
+            const auto spellSetId = fields[12].asUint32();
+
+            // a set without rows for this build means the creature does not train in this build
+            const auto* trainerSpellSet = getTrainerSpellSetById(spellSetId);
+            if (trainerSpellSet == nullptr)
+            {
+                sLogger.debugDbTables("ObjectMgr::loadTrainers : trainer {} has no spells in spellset {} for this build, skipping.", entry, spellSetId);
+                continue;
+            }
+
+            const auto spellCount = static_cast<uint32_t>(trainerSpellSet->size());
 
             if (spellCount == 0)
                 continue;
@@ -1751,11 +1927,10 @@ void ObjectMgr::loadTrainers()
 
             trainer->SpellCount = spellCount;
 
-        } while (trainerResult->NextRow());
+        } while (trainerResult->nextRow());
 
         sLogger.info("ObjectMgr : {} trainers loaded.", static_cast<uint32_t>(m_trainers.size()));
     }
-#endif
 }
 
 Trainer const* ObjectMgr::getTrainer(uint32_t _entry) const
@@ -1769,25 +1944,21 @@ Trainer const* ObjectMgr::getTrainer(uint32_t _entry) const
 
 void ObjectMgr::loadCreatureDisplayInfo()
 {
-    for (uint32_t i = 0; i < sCreatureDisplayInfoStore.getNumRows(); ++i)
+    for (const auto& displayInfoEntry : sCreatureDisplayInfoStore | std::views::values)
     {
-        const auto* const displayInfoEntry = sCreatureDisplayInfoStore.lookupEntry(i);
-        if (displayInfoEntry == nullptr)
-            continue;
-
         CreatureDisplayInfoData data;
-        data.id = displayInfoEntry->ID;
-        data.modelId = displayInfoEntry->ModelID;
-        data.extendedDisplayInfoId = displayInfoEntry->ExtendedDisplayInfoID;
-        data.creatureModelScale = displayInfoEntry->CreatureModelScale;
+        data.id = displayInfoEntry.id;
+        data.modelId = displayInfoEntry.modelId;
+        data.extendedDisplayInfoId = displayInfoEntry.extendedDisplayInfoId;
+        data.creatureModelScale = displayInfoEntry.creatureModelScale;
         data.modelInfo = sCreatureModelDataStore.lookupEntry(data.modelId);
         if (data.modelInfo != nullptr)
         {
-            if (strstr(data.modelInfo->ModelName, "InvisibleStalker"))
+            if (data.modelInfo->modelName.find("InvisibleStalker") != std::string::npos)
                 data.isModelInvisibleStalker = true;
         }
 
-        m_creatureDisplayInfoData.insert(std::make_pair(displayInfoEntry->ID, data));
+        m_creatureDisplayInfoData.insert(std::make_pair(displayInfoEntry.id, data));
     }
 }
 
@@ -1884,68 +2055,60 @@ void ObjectMgr::loadInstanceEncounters()
     const auto startTime = Util::TimeNow();
 
     //                                                 0         1            2                3               4       5
-    auto result = WorldDatabase.Query("SELECT entry, creditType, creditEntry, lastEncounterDungeon, comment, mapid FROM instance_encounters");
+    auto result = WorldDatabase.query("SELECT entry, creditType, creditEntry, lastEncounterDungeon, comment, mapid FROM instance_encounters");
     if (result == nullptr)
     {
         sLogger.debug(">> Loaded 0 instance encounters, table is empty!");
         return;
     }
 
-#if VERSION_STRING >= WotLK
+    // before 3.x the encounters have no client data, the table names their map
+    const bool hasEncounterData = WoW::isServerContentAtLeast(WoW::Expansion::_WotLK);
     std::map<uint32_t, WDB::Structures::DungeonEncounterEntry const*> dungeonLastBosses;
-#endif
 
     uint32_t count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         auto entry = fields[0].asUint32();
         auto creditType = fields[1].asUint8();
         auto creditEntry = fields[2].asUint32();
         auto lastEncounterDungeon = fields[3].asUint16();
         auto dungeonEncounterName = fields[4].asCString();
 
-#if VERSION_STRING <= TBC
-        auto mapId = fields[5].asUint32();
-#else
-        const auto dungeonEncounter = sDungeonEncounterStore.lookupEntry(entry);
-        if (dungeonEncounter == nullptr)
-        {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `instance_encounters` has an invalid encounter id {}, skipped!", entry);
-            continue;
-        }
+        const auto mapId = fields[5].asUint32();
 
-#if VERSION_STRING == WotLK
-        dungeonEncounterName = dungeonEncounter->encounterName[sWorld.getDbcLocaleLanguageId()];
-#else
-        dungeonEncounterName = dungeonEncounter->encounterName[0];
-#endif
-#endif
+        WDB::Structures::DungeonEncounterEntry const* dungeonEncounter = nullptr;
+        if (hasEncounterData)
+        {
+            dungeonEncounter = sDungeonEncounterStore.lookupEntry(entry);
+            if (dungeonEncounter == nullptr)
+            {
+                sLogger.debugDbTables("Table `instance_encounters` has an invalid encounter id {}, skipped!", entry);
+                continue;
+            }
+
+            dungeonEncounterName = dungeonEncounter->encounterName;
+        }
 
         if (lastEncounterDungeon && sLfgMgr.GetLFGDungeon(lastEncounterDungeon) == 0)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `instance_encounters` has an encounter {} ({}) marked as final for invalid dungeon id {}, skipped!", entry, dungeonEncounterName, lastEncounterDungeon);
+            sLogger.debugDbTables("Table `instance_encounters` has an encounter {} ({}) marked as final for invalid dungeon id {}, skipped!", entry, dungeonEncounterName, lastEncounterDungeon);
             continue;
         }
 
-#if VERSION_STRING >= WotLK
-        if (lastEncounterDungeon)
+        if (hasEncounterData && lastEncounterDungeon)
         {
             const auto itr = dungeonLastBosses.find(lastEncounterDungeon);
             if (itr != dungeonLastBosses.end())
             {
-#if VERSION_STRING == WotLK
-                const auto itrEncounterName = itr->second->encounterName[sWorld.getDbcLocaleLanguageId()];
-#else
                 const auto itrEncounterName = itr->second->encounterName;
-#endif
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `instance_encounters` specified encounter {} ({}) as last encounter but {} ({}) is already marked as one, skipped!", entry, dungeonEncounterName, itr->second->id, fmt::ptr(itrEncounterName));
+                sLogger.debugDbTables("Table `instance_encounters` specified encounter {} ({}) as last encounter but {} ({}) is already marked as one, skipped!", entry, dungeonEncounterName, itr->second->id, itrEncounterName);
                 continue;
             }
 
             dungeonLastBosses[lastEncounterDungeon] = dungeonEncounter;
         }
-#endif
 
         switch (creditType)
         {
@@ -1954,7 +2117,7 @@ void ObjectMgr::loadInstanceEncounters()
             const auto creatureprop = sMySQLStore.getCreatureProperties(creditEntry);
             if (creatureprop == nullptr)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `instance_encounters` has an invalid creature (entry {}) linked to the encounter {} ({}), skipped!", creditEntry, entry, dungeonEncounterName);
+                sLogger.debugDbTables("Table `instance_encounters` has an invalid creature (entry {}) linked to the encounter {} ({}), skipped!", creditEntry, entry, dungeonEncounterName);
                 continue;
             }
             const_cast<CreatureProperties*>(creatureprop)->extra_a9_flags |= 0x10000000; // Flagged Dungeon Boss
@@ -1964,38 +2127,40 @@ void ObjectMgr::loadInstanceEncounters()
         {
             if (sSpellMgr.getSpellInfo(creditEntry) == nullptr)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `instance_encounters` has an invalid spell (entry {}) linked to the encounter {} ({}), skipped!", creditEntry, entry, dungeonEncounterName);
+                sLogger.debugDbTables("Table `instance_encounters` has an invalid spell (entry {}) linked to the encounter {} ({}), skipped!", creditEntry, entry, dungeonEncounterName);
                 continue;
             }
             break;
         }
         default:
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `instance_encounters` has an invalid credit type ({}) for encounter {} ({}), skipped!", creditType, entry, dungeonEncounterName);
+            sLogger.debugDbTables("Table `instance_encounters` has an invalid credit type ({}) for encounter {} ({}), skipped!", creditType, entry, dungeonEncounterName);
             continue;
         }
         }
 
-#if VERSION_STRING <= TBC
-        DungeonEncounterList& encounters = m_dungeonEncounterStore[mapId];
-        encounters.emplace_back(std::make_unique<DungeonEncounter>(EncounterCreditType(creditType), creditEntry));
-#else
-        DungeonEncounterList& encounters = m_dungeonEncounterStore[static_cast<int32_t>(static_cast<uint16_t>(dungeonEncounter->mapId) | (static_cast<uint32_t>(dungeonEncounter->difficulty) << 16))];
+        // stored by map and difficulty of the client data, by the map of the table without it
+        const uint32_t storeKey = dungeonEncounter != nullptr
+            ? uint32_t(uint16_t(dungeonEncounter->mapId) | (uint32_t(dungeonEncounter->difficulty) << 16))
+            : mapId;
+        DungeonEncounterList& encounters = m_dungeonEncounterStore[storeKey];
         encounters.emplace_back(std::make_unique<DungeonEncounter>(dungeonEncounter, EncounterCreditType(creditType), creditEntry, lastEncounterDungeon));
-#endif
         ++count;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("ObjectMgr : Loaded {} instance encounters in {} ms", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
 
 DungeonEncounterList const* ObjectMgr::getDungeonEncounterList(uint32_t _mapId, uint8_t _difficulty) const
 {
-#if VERSION_STRING >= WotLK
-    std::unordered_map<uint32_t, DungeonEncounterList>::const_iterator itr = m_dungeonEncounterStore.find(uint32_t(uint16_t(_mapId) | (uint32_t(_difficulty) << 16)));
-#else
-    std::unordered_map<uint32_t, DungeonEncounterList>::const_iterator itr = m_dungeonEncounterStore.find(_mapId);
-#endif
+    // from 3.x on the encounters are stored per difficulty
+    const uint32_t storeKey = WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK)
+        ? uint32_t(uint16_t(_mapId) | (uint32_t(_difficulty) << 16))
+        : _mapId;
+    std::unordered_map<uint32_t, DungeonEncounterList>::const_iterator itr = m_dungeonEncounterStore.find(storeKey);
+    // 6.x: an encounter without difficulty counts for every difficulty of its map
+    if (itr == m_dungeonEncounterStore.end() && WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+        itr = m_dungeonEncounterStore.find(uint32_t(uint16_t(_mapId)));
     if (itr != m_dungeonEncounterStore.end())
         return &itr->second;
     return nullptr;
@@ -2008,7 +2173,7 @@ void ObjectMgr::loadCreatureMovementOverrides()
 
     m_creatureMovementOverrides.clear();
 
-    auto result = WorldDatabase.Query("SELECT SpawnId, Ground, Swim, Flight, Rooted, Chase, Random from creature_movement_override");
+    auto result = WorldDatabase.query("SELECT SpawnId, Ground, Swim, Flight, Rooted, Chase, Random from creature_movement_override");
     if (!result)
     {
         sLogger.info("CreatureMovementOverrides : Loaded 0 creature movement overrides. DB table `creature_movement_override` is empty!");
@@ -2017,10 +2182,10 @@ void ObjectMgr::loadCreatureMovementOverrides()
 
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t spawnId = fields[0].asUint32();
 
-        auto spawnResult = WorldDatabase.Query("SELECT * FROM creature_spawns WHERE id = %u", spawnId);
+        auto spawnResult = WorldDatabase.query("SELECT * FROM creature_spawns WHERE id = %u", spawnId);
         if (spawnResult == nullptr)
         {
             sLogger.failure("Creature (SpawnId: {}) does not exist but has a record in `creature_movement_override`", spawnId);
@@ -2038,7 +2203,7 @@ void ObjectMgr::loadCreatureMovementOverrides()
         checkCreatureMovement(spawnId, movement);
         ++count;
 
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("ObjectMgr :  Loaded {} movement overrides in {} ms", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2068,25 +2233,25 @@ CreatureMovementData const* ObjectMgr::getCreatureMovementOverride(uint32_t _spa
 
 void ObjectMgr::loadWorldStateTemplates()
 {
-    auto result = WorldDatabase.QueryNA("SELECT DISTINCT map FROM worldstate_templates ORDER BY map;");
+    auto result = WorldDatabase.queryNA("SELECT DISTINCT map FROM worldstate_templates ORDER BY map;");
     if (result == nullptr)
         return;
 
     do
     {
-        Field* field = result->Fetch();
+        Field* field = result->fetch();
         uint32_t mapId = field[0].asUint32();
 
         m_worldstateTemplates.emplace(mapId, std::make_unique<WorldStateMap>());
-    } while (result->NextRow());
+    } while (result->nextRow());
 
-    result = WorldDatabase.QueryNA("SELECT map, zone, field, value FROM worldstate_templates;");
+    result = WorldDatabase.queryNA("SELECT map, zone, field, value FROM worldstate_templates;");
     if (result == nullptr)
         return;
 
     do
     {
-        Field* field = result->Fetch();
+        Field* field = result->fetch();
         WorldState worldState;
 
         uint32_t mapId = field[0].asUint32();
@@ -2099,7 +2264,7 @@ void ObjectMgr::loadWorldStateTemplates()
             continue;
 
         itr->second->emplace(zone, worldState);
-    } while (result->NextRow());
+    } while (result->nextRow());
 }
 
 WorldStateMap const* ObjectMgr::getWorldStatesForMap(uint32_t _map) const
@@ -2112,14 +2277,14 @@ WorldStateMap const* ObjectMgr::getWorldStatesForMap(uint32_t _map) const
 
 void ObjectMgr::loadCreatureTimedEmotes()
 {
-    auto result = WorldDatabase.Query("SELECT * FROM creature_timed_emotes order by rowid asc");
+    auto result = WorldDatabase.query("SELECT * FROM creature_timed_emotes order by rowid asc");
     if (!result)
         return;
 
     uint32_t count = 0;
     do
     {
-        Field* field = result->Fetch();
+        Field* field = result->fetch();
         uint32_t spawnId = field[0].asUint32();
 
         const auto [timedEmoteItr, _] = m_timedEmotes.try_emplace(spawnId, Util::LazyInstanceCreator([] {
@@ -2135,7 +2300,7 @@ void ObjectMgr::loadCreatureTimedEmotes()
         timedEmotes->expire_after = field[7].asUint32();
 
         ++count;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("ObjectMgr : {} timed emotes cached.", count);
 }
@@ -2146,16 +2311,16 @@ TimedEmoteList* ObjectMgr::getTimedEmoteList(uint32_t _spawnId) const
     if (timedEmotesPair != m_timedEmotes.end())
         return timedEmotesPair->second.get();
 
-     return nullptr;
+    return nullptr;
 }
 
 void ObjectMgr::generateLevelUpInfo()
 {
     struct MissingLevelData
     {
-        uint32_t _level;
-        uint8_t _race;
-        uint8_t _class;
+        uint32_t _level{0};
+        uint8_t _race{};
+        uint8_t _class{};
     };
 
     std::vector<MissingLevelData> _missingHealthLevelData;
@@ -2163,29 +2328,31 @@ void ObjectMgr::generateLevelUpInfo()
 
     uint32_t levelstat_counter = 0;
     uint32_t class_levelstat_counter = 0;
-    for (uint8_t playerClass = WARRIOR; playerClass < MAX_PLAYER_CLASSES; ++playerClass)
+
+    for (uint8_t currentClass = WARRIOR; currentClass < MAX_PLAYER_CLASSES; ++currentClass)
     {
-        for (uint8_t playerRace = RACE_HUMAN; playerRace < DBC_NUM_RACES; ++playerRace)
+        auto playerClass = static_cast<Classes>(currentClass);
+        for (uint32_t raceId : std::views::keys(sChrRacesStore))
         {
-            if (!isClassRaceCombinationPossible(playerClass, playerRace))
+            const auto currentRace = static_cast<uint8_t>(raceId);
+            auto playerRace = static_cast<Races>(currentRace);
+
+            // the player create info of the build decides which class/race pairs exist
+            if (sMySQLStore.getPlayerCreateInfo(currentRace, currentClass) == nullptr)
             {
-                if (sMySQLStore.getPlayerLevelstats(1, playerRace, playerClass))
-                {
-                    sLogger.info("ObjectMgr : Invalid class/race combination! {} class and {} race.", uint32_t(playerClass), uint32_t(playerRace));
-                    sLogger.info("ObjectMgr : But class/race values for level 1 in db!");
-                }
+                sLogger.debugDbTables("ObjectMgr : no player create info for class {} and race {}, no level info generated.", currentClass, currentRace);
                 continue;
             }
 
-            const auto [lvlMapItr, _] = m_levelInfo.insert_or_assign(std::make_pair(playerRace, playerClass), std::make_unique<LevelMap>());
+            const auto [lvlMapItr, mapInserted] = m_levelInfo.insert_or_assign(std::make_pair(playerRace, playerClass), std::make_unique<LevelMap>());
             auto* levelMap = lvlMapItr->second.get();
 
             for (uint32_t level = 1; level <= worldConfig.player.playerLevelCap; ++level)
             {
-                const auto [lvlInfoItr, _] = levelMap->insert_or_assign(level, std::make_unique<LevelInfo>());
+                const auto [lvlInfoItr, infoInserted] = levelMap->insert_or_assign(level, std::make_unique<LevelInfo>());
                 auto* levelInfo = lvlInfoItr->second.get();
 
-                if (auto* playerClassLevelstats = sMySQLStore.getPlayerClassLevelStats(level, playerClass))
+                if (auto* playerClassLevelstats = sMySQLStore.getPlayerClassLevelStats(level, static_cast<uint8_t>(playerClass)))
                 {
                     levelInfo->HP = playerClassLevelstats->health;
                     levelInfo->Mana = playerClassLevelstats->mana;
@@ -2195,10 +2362,10 @@ void ObjectMgr::generateLevelUpInfo()
                 {
                     levelInfo->HP = 0;
                     levelInfo->Mana = 0;
-                    _missingHealthLevelData.push_back({ level, playerRace, playerClass });
+                    _missingHealthLevelData.push_back({level, currentRace, currentClass});
                 }
 
-                if (auto* playerLevelstats = sMySQLStore.getPlayerLevelstats(level, playerRace, playerClass))
+                if (auto* playerLevelstats = sMySQLStore.getPlayerLevelstats(level, static_cast<uint8_t>(playerRace), static_cast<uint8_t>(playerClass)))
                 {
                     levelInfo->Stat[0] = playerLevelstats->strength;
                     levelInfo->Stat[1] = playerLevelstats->agility;
@@ -2212,7 +2379,7 @@ void ObjectMgr::generateLevelUpInfo()
                     for (unsigned int& id : levelInfo->Stat)
                         id = 0;
 
-                    _missingStatLevelData.push_back({ level, playerRace, playerClass });
+                    _missingStatLevelData.push_back({level, currentRace, currentClass});
                 }
             }
         }
@@ -2367,31 +2534,21 @@ LevelInfo* ObjectMgr::getLevelInfo(uint32_t _race, uint32_t _class, uint32_t _le
 Pet* ObjectMgr::createPet(uint32_t _entry, WDB::Structures::SummonPropertiesEntry const* properties)
 {
     const uint32_t guid = ++m_hiPetGuid;
-    return new Pet(WoWGuid(guid, _entry, HIGHGUID_TYPE_PET), properties);
+    return new Pet(WoWGuid(guid, _entry, static_cast<uint32_t>(HIGHGUID_TYPE_PET)), properties);
 }
 
 void ObjectMgr::loadPetSpellCooldowns()
 {
-    for (uint32_t i = 0; i < sCreatureSpellDataStore.getNumRows(); ++i)
+    for (auto const& creatureSpellData : sCreatureSpellDataStore | std::views::values)
     {
-        const auto cretureSpellData = sCreatureSpellDataStore.lookupEntry(i);
-
         for (uint8_t j = 0; j < 3; ++j)
         {
-            if (cretureSpellData == nullptr)
-                continue;
+            uint32_t spellId = creatureSpellData.spells[j];
+            uint32_t cooldown = creatureSpellData.cooldowns[j] * 10;
 
-            uint32_t spellId = cretureSpellData->Spells[j];
-            uint32_t cooldown = cretureSpellData->Cooldowns[j] * 10;
-
-            if (spellId != 0)
+            if (spellId != 0 && cooldown != 0)
             {
-                auto petCooldownPair = m_petSpellCooldowns.find(spellId);
-                if (petCooldownPair == m_petSpellCooldowns.end())
-                {
-                    if (cooldown)
-                        m_petSpellCooldowns.insert(std::make_pair(spellId, cooldown));
-                }
+                m_petSpellCooldowns.try_emplace(spellId, cooldown);
             }
         }
     }
@@ -2416,22 +2573,22 @@ uint32_t ObjectMgr::getPetSpellCooldown(uint32_t _spellId)
 
 std::unique_ptr<Item> ObjectMgr::loadItem(uint32_t _lowGuid)
 {
-    auto result = CharacterDatabase.Query("SELECT * FROM playeritems WHERE guid = %u", _lowGuid);
+    auto result = CharacterDatabase.query("SELECT * FROM playeritems WHERE guid = %u", _lowGuid);
     std::unique_ptr<Item> item = nullptr;
     if (result)
     {
-        if (const auto itemProperties = sMySQLStore.getItemProperties(result->Fetch()[2].asUint32()))
+        if (const auto itemProperties = sMySQLStore.getItemProperties(result->fetch()[2].asUint32()))
         {
             if (itemProperties->InventoryType == INVTYPE_BAG)
             {
                 item = std::make_unique<Container>(HIGHGUID_TYPE_CONTAINER, _lowGuid);
-                dynamic_cast<Container*>(item.get())->loadFromDB(result->Fetch());
+                dynamic_cast<Container*>(item.get())->loadFromDB(result->fetch());
             }
             else
             {
                 item = std::make_unique<Item>();
                 item->init(HIGHGUID_TYPE_ITEM, _lowGuid);
-                item->loadFromDB(result->Fetch(), nullptr, false);
+                item->loadFromDB(result->fetch(), nullptr, false);
             }
         }
     }
@@ -2458,104 +2615,102 @@ std::unique_ptr<Item> ObjectMgr::createItem(uint32_t _entry, Player* _playerOwne
     item->create(_entry, _playerOwner);
     item->setStackCount(1);
 
-#if VERSION_STRING > TBC
     if (_playerOwner != nullptr)
     {
         const uint32_t* playedTime = _playerOwner->getPlayedTime();
         item->setCreatePlayedTime(playedTime[1]);
     }
-#endif
 
     return item;
 }
 
 void ObjectMgr::setHighestGuids()
 {
-    auto result = CharacterDatabase.Query("SELECT MAX(guid) FROM characters");
+    auto result = CharacterDatabase.query("SELECT MAX(guid) FROM characters");
     if (result)
     {
-        m_hiPlayerGuid = result->Fetch()[0].asUint32();
+        m_hiPlayerGuid = result->fetch()[0].asUint32();
     }
 
-    result = CharacterDatabase.Query("SELECT MAX(guid) FROM playeritems");
+    result = CharacterDatabase.query("SELECT MAX(guid) FROM playeritems");
     if (result)
     {
-        m_hiItemGuid = result->Fetch()[0].asUint32();
+        m_hiItemGuid = result->fetch()[0].asUint32();
     }
 
-    result = WorldDatabase.Query("SELECT MAX(entry) FROM item_pages");
+    result = WorldDatabase.query("SELECT MAX(entry) FROM item_pages");
     if (result)
     {
-        m_hiItemPageEntry = result->Fetch()[0].asUint32();
+        m_hiItemPageEntry = result->fetch()[0].asUint32();
     }
 
-    result = CharacterDatabase.Query("SELECT MAX(guid) FROM corpses");
+    result = CharacterDatabase.query("SELECT MAX(guid) FROM corpses");
     if (result)
     {
-        m_hiCorpseGuid = result->Fetch()[0].asUint32();
+        m_hiCorpseGuid = result->fetch()[0].asUint32();
     }
 
-    result = sMySQLStore.getWorldDBQuery("SELECT MAX(id) FROM creature_spawns WHERE min_build <= %u AND max_build >= %u AND event_entry = 0", VERSION_STRING, VERSION_STRING);
-    if (result)
-    {
-        do
-        {
-            m_hiCreatureSpawnId = result->Fetch()[0].asUint32();
-        } while (result->NextRow());
-    }
-
-    result = sMySQLStore.getWorldDBQuery("SELECT MAX(id) FROM gameobject_spawns WHERE min_build <= %u AND max_build >= %u AND event_entry = 0", VERSION_STRING, VERSION_STRING);
+    result = sMySQLStore.getWorldDBQuery("SELECT MAX(id) FROM creature_spawns WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 AND event_entry = 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (result)
     {
         do
         {
-            m_hiGameObjectSpawnId = result->Fetch()[0].asUint32();
-        } while (result->NextRow());
+            m_hiCreatureSpawnId = result->fetch()[0].asUint32();
+        } while (result->nextRow());
     }
 
-    result = CharacterDatabase.Query("SELECT MAX(group_id) FROM `groups`");
+    result = sMySQLStore.getWorldDBQuery("SELECT MAX(id) FROM gameobject_spawns WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 AND event_entry = 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (result)
     {
-        m_hiGroupId = result->Fetch()[0].asUint32();
+        do
+        {
+            m_hiGameObjectSpawnId = result->fetch()[0].asUint32();
+        } while (result->nextRow());
     }
 
-    result = CharacterDatabase.Query("SELECT MAX(charterid) FROM charters");
+    result = CharacterDatabase.query("SELECT MAX(group_id) FROM `groups`");
     if (result)
     {
-        m_hiCharterId = result->Fetch()[0].asUint32();
+        m_hiGroupId = result->fetch()[0].asUint32();
     }
 
-    result = CharacterDatabase.Query("SELECT MAX(guildid) FROM guilds");
+    result = CharacterDatabase.query("SELECT MAX(charterid) FROM charters");
     if (result)
     {
-        m_hiGuildId = result->Fetch()[0].asUint32();
+        m_hiCharterId = result->fetch()[0].asUint32();
     }
 
-    result = CharacterDatabase.Query("SELECT MAX(UID) FROM playerbugreports");
+    result = CharacterDatabase.query("SELECT MAX(guildid) FROM guilds");
+    if (result)
+    {
+        m_hiGuildId = result->fetch()[0].asUint32();
+    }
+
+    result = CharacterDatabase.query("SELECT MAX(UID) FROM playerbugreports");
     if (result != nullptr)
     {
-        m_reportId = result->Fetch()[0].asUint32() + 1;
+        m_reportId = result->fetch()[0].asUint32() + 1;
     }
 
-    result = CharacterDatabase.Query("SELECT MAX(message_id) FROM mailbox");
+    result = CharacterDatabase.query("SELECT MAX(message_id) FROM mailbox");
     if (result)
     {
-        m_mailId = result->Fetch()[0].asUint32() + 1;
+        m_mailId = result->fetch()[0].asUint32() + 1;
     }
 
-    result = CharacterDatabase.Query("SELECT MAX(setGUID) FROM equipmentsets");
+    result = CharacterDatabase.query("SELECT MAX(setGUID) FROM equipmentsets");
     if (result != nullptr)
     {
-        m_setGuid = result->Fetch()[0].asUint32() + 1;
+        m_setGuid = result->fetch()[0].asUint32() + 1;
     }
 
-#if VERSION_STRING > WotLK
-    result = CharacterDatabase.Query("SELECT MAX(itemId) FROM character_void_storage");
-    if (result  != nullptr)
+    // void storage came with 4.x
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
     {
-        m_voidItemId = uint64_t(result->Fetch()[0].asUint32() + 1);
+        result = CharacterDatabase.query("SELECT MAX(itemId) FROM character_void_storage");
+        if (result != nullptr)
+            m_voidItemId = uint64_t(result->fetch()[0].asUint32() + 1);
     }
-#endif
 
     sLogger.info("ObjectMgr : HighGuid(CORPSE) = {}", m_hiCorpseGuid.load());
     sLogger.info("ObjectMgr : HighGuid(PLAYER) = {}", m_hiPlayerGuid.load());
@@ -2594,6 +2749,4 @@ uint32_t ObjectMgr::generateGuildId() { return ++m_hiGuildId; }
 uint32_t ObjectMgr::generateCreatureSpawnId() { return ++m_hiCreatureSpawnId; }
 uint32_t ObjectMgr::generateGameObjectSpawnId() { return ++m_hiGameObjectSpawnId; }
 uint32_t ObjectMgr::generateItemPageEntry() { return ++m_hiItemPageEntry; }
-#if VERSION_STRING > WotLK
 uint64_t ObjectMgr::generateVoidStorageItemId() { return ++m_voidItemId; }
-#endif

@@ -1,17 +1,14 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "AEVersion.hpp"
 #include "VehicleDefines.hpp"
 #include "Objects/TransportBase.hpp"
 
 #include <set>
-
-#ifdef FT_VEHICLES
 
 class WoWGuid;
 class Unit;
@@ -84,6 +81,6 @@ private:
 
     uint32_t _creatureEntry;
     VehicleStatus _status;
+    bool _aiEnabledBeforeControl = false;
     LocationVector _lastShootPos;
 };
-#endif

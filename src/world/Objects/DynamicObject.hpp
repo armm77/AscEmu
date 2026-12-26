@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -7,8 +7,7 @@ This file is released under the MIT license. See README-MIT for more information
 
 #include "Object.hpp"
 #include "Units/Unit.hpp"
-#include "Data/WoWDynamicObject.hpp"
-#include "Server/UpdateFieldInclude.h"
+#include "Version/LayoutLimits.hpp"
 
 enum DynamicObjectType
 {
@@ -18,25 +17,26 @@ enum DynamicObjectType
 };
 
 class SpellInfo;
-struct WoWDynamicObject;
 
 class SERVER_DECL DynamicObject : public Object
 {
 public:
-    DynamicObject(uint32_t high, uint32_t low);
+    DynamicObject(uint64_t guid);
     ~DynamicObject();
 
     void create(Unit* caster, Spell* pSpell, LocationVector lv, uint32_t duration, float radius, uint32_t type);
-    void updateTargets();
+    // Target membership is event-driven. The map feeds changed units into
+    // considerTarget(), while refreshTargets() is used when the area itself
+    // is created, moved or resized.
+    void considerTarget(Unit* target);
+    void removeTarget(Unit* target);
+    void refreshCurrentTargets();
+    void updateLifetime(uint32_t diff);
 
-    void onRemoveInRangeObject(Object* pObj) override;
     void remove();
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // WoWData
-private:
-    const WoWDynamicObject* dynamicObjectData() const { return reinterpret_cast<WoWDynamicObject*>(wow_data); }
-
 public:
     uint64_t getCasterGuid() const;
     void setCasterGuid(uint64_t guid);
@@ -62,10 +62,8 @@ public:
     float getDynamicO() const;
     void setDynamicO(float o);
 
-#if VERSION_STRING > Classic
     uint32_t getCastTime() const;
     void setCastTime(uint32_t time);
-#endif
 
 protected:
     SpellInfo const* m_spellInfo = nullptr;
@@ -73,9 +71,9 @@ protected:
     Player* m_playerCaster = nullptr;
     Spell* m_parentSpell = nullptr;
 
-    std::set<uint64_t> m_targets = { 0 };
+    std::set<uint64_t> m_targets;
 
     uint32_t m_aliveDuration = 0;
 
-    uint32_t _fields[getSizeOfStructure(WoWDynamicObject)];
+    uint32_t _fields[Version::kMaxDynamicObjectValues];
 };

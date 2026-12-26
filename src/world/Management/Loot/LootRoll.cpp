@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -20,12 +20,13 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/WorldSession.h"
 #include "Utilities/Random.hpp"
 #include "Utilities/TimeTracker.hpp"
+#include "Server/PacketBroadcast.hpp"
 
 using namespace AscEmu::Packets;
 
 LootRoll::LootRoll(uint32_t timer, uint32_t groupcount, uint64_t guid, uint8_t slotid, uint32_t itemid, uint32_t randomsuffixid, uint32_t randompropertyid, WorldMap* mgr) :
-    EventableObject(), _mgr(mgr), _groupcount(groupcount), _guid(guid), _slotid(slotid), _itemid(itemid),
-    _randomsuffixid(randomsuffixid), _randompropertyid(randompropertyid), _remaining(groupcount)
+    EventableObject(), _groupcount(groupcount), _slotid(slotid), _itemid(itemid), _randomsuffixid(randomsuffixid), _randompropertyid(randompropertyid),
+    _remaining(groupcount), _guid(guid), _mgr(mgr)
 {
     sEventMgr.AddEvent(this, &LootRoll::finalize, EVENT_LOOT_ROLL_FINALIZE, timer, 1, 0);
 }
@@ -43,26 +44,26 @@ void LootRoll::finalize()
     // in need gets the item.
     uint8_t highest = 0;
     int8_t hightype = -1;
-    uint32_t playerLowGuid = 0;
+    WoWGuid playerGuid;
 
-    for (const auto& [lowPlrGuid, roll] : m_NeedRolls)
+    for (const auto& [guid, roll] : m_NeedRolls)
     {
         if (roll > highest)
         {
             highest = roll;
-            playerLowGuid = lowPlrGuid;
+            playerGuid = guid;
             hightype = ROLL_NEED;
         }
     }
 
     if (highest == 0)
     {
-        for (const auto& [lowPlrGuid, roll] : m_GreedRolls)
+        for (const auto& [guid, roll] : m_GreedRolls)
         {
             if (roll > highest)
             {
                 highest = roll;
-                playerLowGuid = lowPlrGuid;
+                playerGuid = guid;
                 hightype = ROLL_GREED;
             }
         }
@@ -77,12 +78,14 @@ void LootRoll::finalize()
 
     if (wowGuid.isUnit())
     {
-        if (creature = _mgr->getCreature(wowGuid.getGuidLowPart()))
+        creature = _mgr->getCreature(wowGuid);
+        if (creature)
             pLoot = &creature->loot;
     }
     else if (wowGuid.isGameObject())
     {
-        if (gameObject = _mgr->getGameObject(wowGuid.getGuidLowPart()))
+        gameObject = _mgr->getGameObject(wowGuid);
+        if (gameObject)
         {
             if (gameObject->IsLootable())
             {
@@ -109,20 +112,22 @@ void LootRoll::finalize()
         return;
     }
 
-    Player* _player = playerLowGuid != 0 ? _mgr->getPlayer(playerLowGuid) : nullptr;
+    Player* _player = !playerGuid.isEmpty() ? _mgr->getPlayer(playerGuid) : nullptr;
     if (_player == nullptr)
     {
         /* all passed */
         auto pitr = m_passRolls.cbegin();
         while (_player == nullptr && pitr != m_passRolls.cend())
-            _player = _mgr->getPlayer((*(pitr++)));
+            _player = _mgr->getPlayer(*(pitr++));
 
         if (_player != nullptr)
         {
+            SmsgLootAllPassed managedPacket(_guid, _groupcount, _itemid, _randomsuffixid, _randompropertyid);
+
             if (_player->isInGroup())
-                _player->getGroup()->SendPacketToAll(SmsgLootAllPassed(_guid, _groupcount, _itemid, _randomsuffixid, _randompropertyid).serialise().get());
+                PacketBroadcast::sendFromGroup(*_player->getGroup(), managedPacket);
             else
-                _player->getSession()->SendPacket(SmsgLootAllPassed(_guid, _groupcount, _itemid, _randomsuffixid, _randompropertyid).serialise().get());
+                _player->getSession()->sendManagedPacket(managedPacket);
         }
 
         /* item can now be looted by anyone :) */
@@ -132,10 +137,12 @@ void LootRoll::finalize()
         return;
     }
 
+    SmsgLootRollWon managedPacket(_guid, _slotid, _itemid, _randomsuffixid, _randompropertyid, _player->getGuid(), highest, hightype);
+
     if (_player->isInGroup())
-        _player->getGroup()->SendPacketToAll(SmsgLootRollWon(_guid, _slotid, _itemid, _randomsuffixid, _randompropertyid, _player->getGuid(), highest, hightype).serialise().get());
+        PacketBroadcast::sendFromGroup(*_player->getGroup(), managedPacket);
     else
-        _player->getSession()->SendPacket(SmsgLootRollWon(_guid, _slotid, _itemid, _randomsuffixid, _randompropertyid, _player->getGuid(), highest, hightype).serialise().get());
+        _player->getSession()->sendManagedPacket(managedPacket);
 
     LootItem const& item = _slotid >= pLoot->items.size() ? pLoot->quest_items[_slotid - pLoot->items.size()] : pLoot->items[_slotid];
 
@@ -166,31 +173,33 @@ void LootRoll::finalize()
 bool LootRoll::playerRolled(Player* player, uint8_t choice)
 {
     // don't allow cheaters
-    if (m_NeedRolls.find(player->getGuidLow()) != m_NeedRolls.cend() || m_GreedRolls.find(player->getGuidLow()) != m_GreedRolls.cend())
+    if (m_NeedRolls.find(player->GetNewGUID()) != m_NeedRolls.cend() || m_GreedRolls.find(player->GetNewGUID()) != m_GreedRolls.cend())
         return false;
 
     auto roll = static_cast<uint8_t>(Util::getRandomUInt(99) + 1);
     switch (choice)
     {
         case ROLL_PASS:
-            m_passRolls.insert(player->getGuidLow());
+            m_passRolls.insert(player->GetNewGUID());
             roll = 128;
             break;
         case ROLL_GREED:
-            m_GreedRolls.insert({ player->getGuidLow(), roll });
+            m_GreedRolls.insert({ player->GetNewGUID(), roll });
             break;
         case ROLL_NEED:
-            m_NeedRolls.insert({ player->getGuidLow(), roll });
+            m_NeedRolls.insert({ player->GetNewGUID(), roll });
             break;
         case ROLL_DISENCHANT:
             roll = 128;
             break;
     }
 
+    SmsgLootRoll managedPacket(_guid, _slotid, player->getGuid(), _itemid, _randomsuffixid, _randompropertyid, roll, choice);
+
     if (player->isInGroup())
-        player->getGroup()->SendPacketToAll(SmsgLootRoll(_guid, _slotid, player->getGuid(), _itemid, _randomsuffixid, _randompropertyid, roll, choice).serialise().get());
+        PacketBroadcast::sendFromGroup(*player->getGroup(), managedPacket);
     else
-        player->getSession()->SendPacket(SmsgLootRoll(_guid, _slotid, player->getGuid(), _itemid, _randomsuffixid, _randompropertyid, roll, choice).serialise().get());
+        player->getSession()->sendManagedPacket(managedPacket);
 
     // check for early completion
     --_remaining;

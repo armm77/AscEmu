@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -16,7 +16,7 @@ protected:
     std::list<GameObject*> m_gates;
     uint32_t m_reinforcements[2];
     bool m_nearingVictory[2];
-    std::map<Creature*, std::set<uint32_t> > Get_m_resurrectMap() const { return m_resurrectMap; }
+    std::map<Creature*, std::set<WoWGuid>> Get_m_resurrectMap() const { return m_resurrectMap; }
 
 public:
     AlteracValley(BattlegroundMap* mgr, uint32_t id, uint32_t lgroup, uint32_t t);
@@ -56,9 +56,6 @@ public:
     // loot
     bool SupportsPlayerLoot() { return true; }
     void HookGenerateLoot(Player* plr, Object* pCorpse) override;
-
-    // herald
-    void Herald(const char* format, ...);
 
     void HookOnFlagDrop(Player* plr) override;
     void HookOnShadowSight() override;
@@ -115,7 +112,7 @@ public:
         void Capture();
 
         // spawn guards
-        void SpawnGuards(uint32_t x);
+        void SpawnGuards(uint32_t guardType);
 
         // state change
         void ChangeState(uint32_t new_state);

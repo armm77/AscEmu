@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -43,6 +43,6 @@ public:
     void OnSpawnGroupKilled(uint32_t /*groupId*/) override;
 
 protected:
-    uint32_t felIronChestGUID = 0;
-    uint32_t vazrudenHeraldGUID = 0;
+    WoWGuid felIronChestGUID = 0;
+    WoWGuid vazrudenHeraldGUID = 0;
 };

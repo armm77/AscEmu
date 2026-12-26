@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -20,7 +20,7 @@ CreatureAIFunction::CreatureAIFunction(CreatureAIScript* owner, Function pFuncti
     // Set CastTime and SpellDefault CD when its a Spell
     if (const auto spellInfo = sSpellMgr.getSpellInfo(functionArgs.getSpellId()))
     {
-        uint32_t castTime = GetCastTime(sSpellCastTimesStore.lookupEntry(spellInfo->getCastingTimeIndex())) ? GetCastTime(sSpellCastTimesStore.lookupEntry(spellInfo->getCastingTimeIndex())) : 500;
+        uint32_t castTime = getCastTime(sSpellCastTimesStore.lookupEntry(spellInfo->getCastingTimeIndex())) ? getCastTime(sSpellCastTimesStore.lookupEntry(spellInfo->getCastingTimeIndex())) : 500;
         setCastTimer(Milliseconds(castTime));
 
         // Set RecoveryTimer
@@ -59,11 +59,11 @@ Milliseconds CreatureAIFunction::getCastTimer() { return functionArgs.getCastTim
 
 // Usages
 void CreatureAIFunction::setCount(uint32_t count) { mCount = count; }
-const uint32_t CreatureAIFunction::getCount() { return mCount; }
+uint32_t CreatureAIFunction::getCount() { return mCount; }
 void CreatureAIFunction::increaseCount() { ++mCount; }
 bool CreatureAIFunction::usesLeft() { return schedulerArgs.getMaxCount() ? getCount() < schedulerArgs.getMaxCount() : true; }
 
-const bool CreatureAIFunction::isHpInPercentRange(float targetHp)
+bool CreatureAIFunction::isHpInPercentRange(float targetHp)
 {
     if (targetHp >= schedulerArgs.getMinHPRange() && targetHp <= schedulerArgs.getMaxHPRange())
         return true;

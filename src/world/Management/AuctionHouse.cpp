@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -22,23 +22,27 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/SmsgAuctionBidderListResult.h"
 #include "Server/Packets/SmsgAuctionListResult.h"
 #include "Server/Packets/CmsgAuctionListItems.h"
+#include "Server/Packets/SmsgAuctionRemovedNotification.h"
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Strings.hpp"
 
+#include <cinttypes>
+
 using namespace AscEmu::Packets;
 
 Auction::Auction() = default;
+
 Auction::Auction(Field const* fields, std::unique_ptr<Item> pItem)
 {
     Id = fields[0].asUint32();
     auctionItem = std::move(pItem);
     ownerGuid = fields[3].asUint32();
-    startPrice = fields[4].asUint32();
-    buyoutPrice = fields[5].asUint32();
+    startPrice = fields[4].asUint64();
+    buyoutPrice = fields[5].asUint64();
     expireTime = fields[6].asUint32();
     highestBidderGuid = fields[7].asUint32();
-    highestBid = fields[8].asUint32();
+    highestBid = fields[8].asUint64();
     depositAmount = fields[9].asUint32();
 
     removedType = AUCTION_REMOVE_EXPIRED;
@@ -47,19 +51,19 @@ Auction::Auction(Field const* fields, std::unique_ptr<Item> pItem)
 
 void Auction::deleteFromDB()
 {
-    CharacterDatabase.WaitExecute("DELETE FROM auctions WHERE auctionId = %u", Id);
+    CharacterDatabase.waitExecute("DELETE FROM auctions WHERE auctionId = %u", Id);
 }
 
 void Auction::saveToDB(uint32_t auctionHouseId)
 {
-    CharacterDatabase.Execute("INSERT INTO auctions VALUES(%u, %u, %u, %u, %u, %u, %u, %u, %u, %u)", 
-        Id, auctionHouseId, auctionItem->getGuidLow(), ownerGuid.getGuidLow(), startPrice, buyoutPrice, expireTime, highestBidderGuid.getGuidLow(), 
-        highestBid, depositAmount);
+    CharacterDatabase.execute("INSERT INTO auctions VALUES(%u, %u, %u, %u, %" PRIu64 ", %" PRIu64 ", %u, %u, %" PRIu64 ", %u)",
+                              Id, auctionHouseId, auctionItem->getGuidLow(), ownerGuid.getLowGuid(), startPrice, buyoutPrice, expireTime, highestBidderGuid.getLowGuid(),
+                              highestBid, depositAmount);
 }
 
 void Auction::updateInDB()
 {
-    CharacterDatabase.Execute("UPDATE auctions SET bidder = %u, bid = %u WHERE auctionId = %u", highestBidderGuid.getGuidLow(), highestBid, Id);
+    CharacterDatabase.execute("UPDATE auctions SET bidder = %u, bid = %" PRIu64 " WHERE auctionId = %u", highestBidderGuid.getLowGuid(), highestBid, Id);
 }
 
 AuctionPacketList Auction::getListMember()
@@ -87,7 +91,7 @@ AuctionPacketList Auction::getListMember()
     auctionList.outBid = (highestBid ? getAuctionOutBid() : 0);
     auctionList.buyoutPrice = buyoutPrice;
 
-    auctionList.expireTime = static_cast<uint32_t>(((expireTime - UNIXTIME) * 1000));
+    auctionList.expireTime = (expireTime > UNIXTIME) ? static_cast<uint32_t>((expireTime - UNIXTIME) * 1000) : 0;
     auctionList.highestBidderGuid = highestBidderGuid;
     auctionList.highestBid = highestBid;
 
@@ -95,19 +99,11 @@ AuctionPacketList Auction::getListMember()
 }
 
 /// the sum of outbid is (1% from current bid)*5, if bid is very small, it is 1c
-#if VERSION_STRING < Cata
-uint32_t Auction::getAuctionOutBid() const
-{
-    uint32_t outbid = highestBid * 5 / 100;
-    return outbid ? outbid : 1;
-}
-#else
 uint64_t Auction::getAuctionOutBid() const
 {
     uint64_t outbid = highestBid * 5 / 100;
     return outbid ? outbid : 1;
 }
-#endif
 
 AuctionHouse::AuctionHouse(uint32_t id)
 {
@@ -130,25 +126,25 @@ uint32_t AuctionHouse::getId() const { return auctionHouseEntryDbc ? auctionHous
 
 void AuctionHouse::loadAuctionsFromDB()
 {
-    auto result = CharacterDatabase.Query("SELECT * FROM auctions WHERE auctionhouse =%u", getId());
+    auto result = CharacterDatabase.query("SELECT * FROM auctions WHERE auctionhouse =%u", getId());
     if (!result)
         return;
 
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         const auto auctionId = fields[0].asUint32();
 
         auto pItem = sObjectMgr.loadItem(fields[2].asUint32());
         if (!pItem)
         {
-            CharacterDatabase.Execute("DELETE FROM auctions WHERE auctionId=%u", auctionId);
+            CharacterDatabase.execute("DELETE FROM auctions WHERE auctionId=%u", auctionId);
             continue;
         }
 
         auctions.try_emplace(auctionId, std::make_unique<Auction>(fields, std::move(pItem)));
     }
-    while (result->NextRow());
+    while (result->nextRow());
 }
 
 void AuctionHouse::updateAuctions()
@@ -167,10 +163,10 @@ void AuctionHouse::updateAuctions()
 
         if (time >= auction->expireTime)
         {
-            if (auction->highestBidderGuid.getGuidLow() == 0)
+            if (auction->highestBidderGuid.getLowGuid() == 0)
             {
                 auction->removedType = AUCTION_REMOVE_EXPIRED;
-                this->sendAuctionExpiredNotificationPacket(auction.get());
+                sendAuctionExpiredNotificationPacket(auction.get());
             }
             else
             {
@@ -218,7 +214,7 @@ void AuctionHouse::removeAuction(Auction* auction)
             snprintf(subject, 100, "%u:0:1", auction->auctionItem->getEntry());
 
             // <owner player guid>:bid:buyout
-            snprintf(body, 200, "%X:%s:%s", auction->ownerGuid.getGuidLow(), std::to_string(auction->highestBid).c_str(), std::to_string(auction->buyoutPrice).c_str());
+            snprintf(body, 200, "%X:%s:%s", auction->ownerGuid.getLowGuid(), std::to_string(auction->highestBid).c_str(), std::to_string(auction->buyoutPrice).c_str());
 
             // Auction won by highest bidder. He gets the item.
             sMailSystem.SendAutomatedMessage(MAIL_TYPE_AUCTION, auctionHouseEntryDbc->id, auction->highestBidderGuid, subject, body, 0, 0, auction->auctionItem->getGuid(), MAIL_STATIONERY_AUCTION, MAIL_CHECK_MASK_COPIED);
@@ -232,9 +228,9 @@ void AuctionHouse::removeAuction(Auction* auction)
 
             // <hex player guid>:bid:0:deposit:cut
             if (auction->highestBid == auction->buyoutPrice)       // Buyout
-                snprintf(body, 200, "%X:%s:%s:%u:%u", auction->highestBidderGuid.getGuidLow(), std::to_string(auction->highestBid).c_str(), std::to_string(auction->buyoutPrice).c_str(), auction->depositAmount, (unsigned int)auction_cut);
+                snprintf(body, 200, "%X:%s:%s:%u:%u", auction->highestBidderGuid.getLowGuid(), std::to_string(auction->highestBid).c_str(), std::to_string(auction->buyoutPrice).c_str(), auction->depositAmount, (unsigned int)auction_cut);
             else
-                snprintf(body, 200, "%X:%s:0:%u:%u", auction->highestBidderGuid.getGuidLow(), std::to_string(auction->highestBid).c_str(), auction->depositAmount, (unsigned int)auction_cut);
+                snprintf(body, 200, "%X:%s:0:%u:%u", auction->highestBidderGuid.getLowGuid(), std::to_string(auction->highestBid).c_str(), auction->depositAmount, (unsigned int)auction_cut);
 
             // send message away.
             sMailSystem.SendAutomatedMessage(MAIL_TYPE_AUCTION, auctionHouseEntryDbc->id, auction->ownerGuid, subject, body, static_cast<uint32_t>(amount), 0, 0, MAIL_STATIONERY_AUCTION, MAIL_CHECK_MASK_COPIED);
@@ -252,7 +248,7 @@ void AuctionHouse::removeAuction(Auction* auction)
             {
                 snprintf(subject, 100, "%u:0:5", auction->auctionItem->getEntry());
                 const auto cut = Util::float2int32(cutPercent * static_cast<float_t>(auction->highestBid));
-                Player* plr = sObjectMgr.getPlayer(auction->ownerGuid.getGuidLow());
+                Player* plr = sObjectMgr.getPlayer(auction->ownerGuid.getLowGuid());
                 if (cut && plr && plr->hasEnoughCoinage(static_cast<uint32_t>(cut)))
                     plr->modCoinage(-cut);
 
@@ -263,7 +259,6 @@ void AuctionHouse::removeAuction(Auction* auction)
             {
                 sMailSystem.SendAutomatedMessage(MAIL_TYPE_AUCTION, getId(), auction->highestBidderGuid, subject, "", static_cast<uint32_t>(auction->highestBid), 0, 0, MAIL_STATIONERY_AUCTION, MAIL_CHECK_MASK_COPIED);
             }
-
         }
         break;
     }
@@ -313,7 +308,7 @@ void AuctionHouse::queueDeletion(Auction* auction, uint32_t reasonType)
     removalList.push_back(auction);
 }
 
-void AuctionHouse::sendOwnerListPacket(Player* player, WorldPacket* /*packet*/)
+void AuctionHouse::sendOwnerListPacket(Player* player)
 {
     std::vector<AuctionPacketList> auctionPacketList{};
 
@@ -331,7 +326,8 @@ void AuctionHouse::sendOwnerListPacket(Player* player, WorldPacket* /*packet*/)
         }
     }
 
-    player->sendPacket(SmsgAuctionOwnerListResult(static_cast<uint32_t>(auctionPacketList.size()), auctionPacketList, static_cast<uint32_t>(auctionPacketList.size())).serialise().get());
+    SmsgAuctionOwnerListResult managedPacket(static_cast<uint32_t>(auctionPacketList.size()), auctionPacketList, static_cast<uint32_t>(auctionPacketList.size()));
+    player->getSession()->sendManagedPacket(managedPacket);
 }
 
 void AuctionHouse::updateOwner(uint32_t oldGuid, uint32_t newGuid)
@@ -341,10 +337,10 @@ void AuctionHouse::updateOwner(uint32_t oldGuid, uint32_t newGuid)
     for (auto& itr : auctions)
     {
         const auto& auction = itr.second;
-        if (auction->ownerGuid.getGuidLow() == oldGuid)
+        if (auction->ownerGuid.getLowGuid() == oldGuid)
             auction->ownerGuid = newGuid;
 
-        if (auction->highestBidderGuid.getGuidLow() == oldGuid)
+        if (auction->highestBidderGuid.getLowGuid() == oldGuid)
         {
             auction->highestBidderGuid = newGuid;
             auction->updateInDB();
@@ -352,7 +348,7 @@ void AuctionHouse::updateOwner(uint32_t oldGuid, uint32_t newGuid)
     }
 }
 
-void AuctionHouse::sendBidListPacket(Player* player, WorldPacket* /*packet*/)
+void AuctionHouse::sendBidListPacket(Player* player)
 {
     std::vector<AuctionPacketList> auctionPacketList{};
 
@@ -370,58 +366,57 @@ void AuctionHouse::sendBidListPacket(Player* player, WorldPacket* /*packet*/)
         }
     }
 
-    player->sendPacket(SmsgAuctionBidderListResult(static_cast<uint32_t>(auctionPacketList.size()), auctionPacketList, static_cast<uint32_t>(auctionPacketList.size()), 300).serialise().get());
+    SmsgAuctionBidderListResult managedPacket(static_cast<uint32_t>(auctionPacketList.size()), auctionPacketList,
+                                              static_cast<uint32_t>(auctionPacketList.size()), 300);
+    player->getSession()->sendManagedPacket(managedPacket);
 }
 
 void AuctionHouse::sendAuctionBuyOutNotificationPacket(Auction* auction)
 {
-    Player* bidder = sObjectMgr.getPlayer(auction->highestBidderGuid.getGuidLow());
+    Player* bidder = sObjectMgr.getPlayer(auction->highestBidderGuid.getLowGuid());
     if (bidder && bidder->IsInWorld())
     {
         auto outbid = (auction->highestBid / 100) * 5;
         if (!outbid)
             outbid = 1;
 
-        bidder->getSession()->SendPacket(SmsgAuctionBidderNotification(getId(), auction->Id, auction->highestBidderGuid, 0, outbid, auction->auctionItem->getEntry()).serialise().get());
+        SmsgAuctionBidderNotification managedPacket(getId(), auction->Id, auction->highestBidderGuid,
+                                                    0, outbid, auction->auctionItem->getEntry());
+        bidder->getSession()->sendManagedPacket(managedPacket);
     }
 
-    Player* owner = sObjectMgr.getPlayer(auction->ownerGuid.getGuidLow());
+    Player* owner = sObjectMgr.getPlayer(auction->ownerGuid.getLowGuid());
     if (owner && owner->IsInWorld())
     {
-        owner->getSession()->SendPacket(SmsgAuctionOwnerNotification(auction->Id, static_cast<uint32_t>(auction->highestBid), auction->auctionItem->getEntry()).serialise().get());
+        SmsgAuctionOwnerNotification managedPacket(auction->Id, static_cast<uint32_t>(auction->highestBid),
+                                                   auction->auctionItem->getEntry());
+        owner->getSession()->sendManagedPacket(managedPacket);
     }
 }
 
-void AuctionHouse::sendAuctionOutBidNotificationPacket(Auction* auction, uint64_t newBidder, uint32_t newHighestBid)
+void AuctionHouse::sendAuctionOutBidNotificationPacket(Auction* auction, uint64_t newBidder, uint64_t newHighestBid)
 {
-    Player* bidder = sObjectMgr.getPlayer(auction->highestBidderGuid.getGuidLow());
+    Player* bidder = sObjectMgr.getPlayer(auction->highestBidderGuid.getLowGuid());
     if (bidder && bidder->IsInWorld())
     {
-        auto outbid = (auction->highestBid / 100) * 5;
-        if (!outbid)
-            outbid = 1;
-
-        bidder->getSession()->SendPacket(SmsgAuctionBidderNotification(getId(), auction->Id, newBidder, newHighestBid, outbid, auction->auctionItem->getEntry()).serialise().get());
+        SmsgAuctionBidderNotification managedPacket(getId(), auction->Id, newBidder, newHighestBid, auction->getAuctionOutBid(),
+                                                    auction->auctionItem->getEntry());
+        bidder->getSession()->sendManagedPacket(managedPacket);
     }
 }
 
-void AuctionHouse::sendAuctionExpiredNotificationPacket(Auction* /*auct*/)
+void AuctionHouse::sendAuctionExpiredNotificationPacket(Auction* auction)
 {
-    ///\todo I don't know the net code... so: TODO ;-)
-
-    //Player* owner = sObjectMgr.GetPlayer(auct->ownerGuid.getGuidLow());
-    //if (owner && owner->IsInWorld())
-    //{
-    //  WorldPacket data(SMSG_AUCTION_REMOVED_NOTIFICATION, ??);
-    //  data << GetID();
-    //  data << auct->Id;
-    //  data << uint32_t(0);   // I don't have an active blizz account..so I can't get the netcode by myself.
-    //  data << uint32_t(0);
-    //  data << uint32_t(0);
-    //  data << auct->pItem->getEntry();
-    //  data << uint32_t(0);
-    //  owner->getSession()->sendPacket(&data);
-    //}
+    if (auction)
+    {
+        Player* owner = sObjectMgr.getPlayer(auction->ownerGuid.getLowGuid());
+        if (owner && owner->getSession())
+        {
+            SmsgAuctionRemovedNotification managedPacket(auction->Id, auction->auctionItem->getEntry(),
+                                                         auction->auctionItem->getRandomPropertiesId());
+            owner->getSession()->sendManagedPacket(managedPacket);
+        }
+    }
 }
 
 void AuctionHouse::sendAuctionList(Player* player, AscEmu::Packets::CmsgAuctionListItems srlPacket)
@@ -511,5 +506,6 @@ void AuctionHouse::sendAuctionList(Player* player, AscEmu::Packets::CmsgAuctionL
         ++totalcount;
     }
 
-    player->sendPacket(SmsgAuctionListResult(static_cast<uint32_t>(auctionPacketList.size()), auctionPacketList, totalcount, 300).serialise().get());
+    SmsgAuctionListResult managedPacket(static_cast<uint32_t>(auctionPacketList.size()), auctionPacketList, totalcount, 300);
+    player->getSession()->sendManagedPacket(managedPacket);
 }

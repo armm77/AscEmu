@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -17,6 +17,11 @@ public:
 
     void saveGuildLogToDB() const;
     void writeGuildLogPacket(WorldPacket& data, ByteBuffer& content) const;
+
+    GuildEventLogTypes getEventType() const { return mEventType; }
+    uint32_t getPlayerGuid1() const { return mPlayerGuid1; }
+    uint32_t getPlayerGuid2() const { return mPlayerGuid2; }
+    uint8_t getNewRank() const { return mNewRank; }
 
 private:
     GuildEventLogTypes mEventType;

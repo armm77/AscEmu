@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
@@ -124,7 +124,7 @@ bool BestialWrath(uint8_t /*effectIndex*/, Aura* a, bool apply)
 
 bool Misdirection(uint8_t /*effectIndex*/, Aura* a, bool apply)
 {
-    Player* caster = a->GetPlayerCaster();
+    Player* caster = a->getPlayerCaster();
 
     if (caster == NULL)
         return true;
@@ -179,7 +179,7 @@ public:
     void operator()(Aura *a) {
         uint32_t spellId = a->getSpellInfo()->getId();
 
-        Unit *caster = a->GetUnitCaster();
+        Unit *caster = a->getUnitCaster();
         Unit *target = a->getOwner();
 
         if (caster == NULL)

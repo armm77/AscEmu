@@ -1,28 +1,92 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "SpellAura.hpp"
+#include "Management/Achievements/AchievementEvents.hpp"
 
-#include "Spell/Spell.hpp"
-#include "Spell/SpellInfo.hpp"
-#include "Spell/SpellTarget.h"
-#include "SpellCastTargets.hpp"
 #include "Definitions/SpellCastTargetFlags.hpp"
+#include "Definitions/SpellEffects.hpp"
+#include "Definitions/SpellFamily.hpp"
 #include "Definitions/SpellIsFlags.hpp"
 #include "Definitions/SpellMechanics.hpp"
 #include "Definitions/SpellTypes.hpp"
-#include "SpellMgr.hpp"
-#include "Definitions/SpellEffects.hpp"
-#include "Definitions/SpellFamily.hpp"
 #include "Logging/Logger.hpp"
 #include "Objects/Units/Players/Player.hpp"
-#include "Server/EventMgr.h"
 #include "Server/Script/HookInterface.hpp"
 #include "Server/Script/ScriptMgr.hpp"
+#include "Spell.hpp"
+#include "SpellCastTargets.hpp"
+#include "SpellInfo.hpp"
+#include "SpellMgr.hpp"
+#include "SpellTarget.h"
 
 extern const char* SpellAuraNames[TOTAL_SPELL_AURAS];
+
+Aura::Aura(SpellInfo const* proto, int32_t duration, Object* caster, Unit* target, bool temporary, Item* i_caster)
+    : m_auraEffects([]<size_t... indexSeq>(Aura& aur, std::index_sequence<indexSeq...>) {
+          return std::array<AuraEffectModifier, MAX_SPELL_EFFECTS>{((void)indexSeq, AuraEffectModifier(aur))...};
+      }(*this, std::make_index_sequence<MAX_SPELL_EFFECTS>{})), m_temporary(temporary), m_casterGuid(caster->getGuid()),
+      m_target(target), m_spellInfo(proto)
+{
+    if (m_target->isPlayer())
+        p_target = dynamic_cast<Player*>(m_target);
+
+    if (i_caster != nullptr)
+    {
+        m_castedItemId = i_caster->getItemProperties()->ItemId;
+        m_itemCasterGuid = i_caster->getGuid();
+    }
+
+    mPositive = !m_spellInfo->isNegativeAura();
+
+    // TODO: remove variable when not used anymore, kept for legacy code -Appled
+    m_flags = 0;
+
+    // Initialize aura charges
+    auto charges = m_spellInfo->getProcCharges();
+    if (caster->isCreatureOrPlayer())
+        static_cast<Unit*>(caster)->applySpellModifiers(SPELLMOD_CHARGES, &charges, m_spellInfo, nullptr, this);
+
+    m_charges = static_cast<uint16_t>(charges);
+    m_originalCharges = m_charges;
+
+    m_updatingModifiers = true;
+
+    // Initialize aura effect variables
+    //m_auraEffects.fill(AuraEffectModifier(*this));
+
+    if (!isPassive())
+        m_originalDuration = duration;
+
+    // Modifies current aura duration based on its mechanic type
+    // TODO: move it elsewhere from constructor -Appled
+    if (p_target != nullptr && m_originalDuration > 0)
+    {
+        auto DurationModifier = p_target->m_mechanicDurationPctMod[Spell::GetMechanic(proto)];
+        if (DurationModifier < -100)
+            DurationModifier = -100; // Can't reduce by more than 100%
+        m_originalDuration = (m_originalDuration * (100 + DurationModifier)) / 100;
+    }
+
+    _calculateSpellPowerBonus();
+    _calculateAttackPowerBonus();
+    _calculateSpellHaste();
+    calculateCritChance();
+
+    // Set duration after haste calculation
+    setMaxDuration(Util::float2int32(m_originalDuration * m_spellHaste));
+    setTimeLeft(m_maxDuration);
+
+    // Call aura script hook
+    sScriptMgr.callScriptedAuraOnCreate(this);
+}
+
+Aura::~Aura()
+{
+    m_usedModifiers.clear();
+}
 
 AuraEffectModifier const* Aura::getAuraEffect(uint8_t effIndex) const
 {
@@ -45,21 +109,21 @@ bool Aura::hasAuraEffect(AuraEffect auraEffect) const
     return false;
 }
 
-void Aura::addAuraEffect(AuraEffect auraEffect, int32_t damage, int32_t miscValue, float_t effectPctModifier, bool isStaticDamage, uint8_t effIndex, bool reapplying/* = false*/)
+AuraEffectModifier* Aura::addAuraEffect(AuraEffect auraEffect, int32_t damage, int32_t miscValue, float_t effectPctModifier, bool isStaticDamage, uint8_t effIndex, bool reapplying/* = false*/)
 {
     if (effIndex >= MAX_SPELL_EFFECTS)
-        return;
+        return nullptr;
 
     if (auraEffect >= TOTAL_SPELL_AURAS)
     {
         sLogger.failure("Aura::addAuraEffect : Unknown aura effect type {} for spell id {}", auraEffect, getSpellId());
-        return;
+        return nullptr;
     }
 
     if (m_auraEffects[effIndex].getAuraEffectType() != SPELL_AURA_NONE)
     {
         sLogger.failure("Aura::addAuraEffect : Tried to add effect to index {} but effect already exists", effIndex);
-        return;
+        return nullptr;
     }
 
     m_auraEffects[effIndex].setAuraEffectType(auraEffect);
@@ -69,7 +133,6 @@ void Aura::addAuraEffect(AuraEffect auraEffect, int32_t damage, int32_t miscValu
     m_auraEffects[effIndex].setEffectPercentModifier(effectPctModifier);
     m_auraEffects[effIndex].setEffectDamageStatic(isStaticDamage);
     m_auraEffects[effIndex].setEffectIndex(effIndex);
-    m_auraEffects[effIndex].setAura(this);
     ++m_auraEffectCount;
 
     // Add aura effect to unit only if aura has a slot
@@ -79,51 +142,40 @@ void Aura::addAuraEffect(AuraEffect auraEffect, int32_t damage, int32_t miscValu
     if (!reapplying)
     {
         // Calculate effect amplitude
-        _calculateEffectAmplitude(effIndex);
+        m_auraEffects[effIndex].calculateEffectAmplitude();
     }
+
+    return &m_auraEffects[effIndex];
 }
 
-void Aura::addAuraEffect(AuraEffectModifier const* auraEffect, bool reapplying/* = false*/)
+AuraEffectModifier* Aura::addAuraEffect(AuraEffectModifier const* auraEffect, bool reapplying/* = false*/)
 {
     if (auraEffect == nullptr)
-        return;
+        return nullptr;
 
-    addAuraEffect(auraEffect->getAuraEffectType(), auraEffect->getEffectBaseDamage(), auraEffect->getEffectMiscValue(),
-        auraEffect->getEffectPercentModifier(), auraEffect->isEffectDamageStatic(), auraEffect->getEffectIndex(), reapplying);
+    return addAuraEffect(auraEffect->getAuraEffectType(), auraEffect->getEffectBaseDamage(), auraEffect->getEffectMiscValue(),
+                         auraEffect->getEffectPercentModifier(), auraEffect->isEffectDamageStatic(), auraEffect->getEffectIndex(), reapplying);
 }
 
-void Aura::removeAuraEffect(uint8_t effIndex, bool reapplying/* = false*/)
+void Aura::removeAuraEffect(uint8_t effIndex)
 {
     if (effIndex >= MAX_SPELL_EFFECTS)
+        return;
+
+    if (m_auraEffects[effIndex].getAuraEffectType() == SPELL_AURA_NONE)
         return;
 
     // Remove aura effect from unit
     getOwner()->_removeAuraEffect(&m_auraEffects[effIndex]);
 
-    if (!reapplying)
-    {
-        // Unapply the modifier
-        m_auraEffects[effIndex].applyEffect(false);
-    }
+    // Unapply the modifier
+    m_auraEffects[effIndex].applyEffect(false);
 
-    m_auraEffects[effIndex].setAuraEffectType(SPELL_AURA_NONE);
-    m_auraEffects[effIndex].setEffectDamage(0.0f);
-    m_auraEffects[effIndex].setEffectBaseDamage(0);
-    m_auraEffects[effIndex].setEffectFixedDamage(0);
-    m_auraEffects[effIndex].setEffectMiscValue(0);
-    m_auraEffects[effIndex].setEffectAmplitude(0);
-    m_auraEffects[effIndex].setEffectDamageFraction(0.0f);
-    m_auraEffects[effIndex].setEffectPercentModifier(1.0f);
-    m_auraEffects[effIndex].setEffectDamageStatic(false);
-    m_auraEffects[effIndex].setEffectIndex(0);
-    m_auraEffects[effIndex].setAura(nullptr);
+    m_auraEffects[effIndex].resetEffect();
     --m_auraEffectCount;
 
-    if (!reapplying)
-    {
-        // Check aura effects on next update
-        m_checkAuraEffects = true;
-    }
+    // Check aura effects on next update
+    m_checkAuraEffects = true;
 }
 
 void Aura::removeAllAuraEffects()
@@ -152,6 +204,16 @@ void Aura::setAuraSlot(uint16_t slot)
     m_auraSlot = slot;
 }
 
+uint8_t Aura::getVisualSlot() const
+{
+    return m_visualSlot;
+}
+
+void Aura::setVisualSlot(uint8_t visualSlot)
+{
+    m_visualSlot = visualSlot;
+}
+
 int32_t Aura::getEffectDamage(uint8_t effIndex) const
 {
     if (effIndex >= MAX_SPELL_EFFECTS)
@@ -173,8 +235,6 @@ int32_t Aura::getEffectDamageByEffect(AuraEffect auraEffect) const
 
 void Aura::removeAura(AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/)
 {
-    sEventMgr.RemoveEvents(this);
-
     // Check if aura has already been removed
     if (m_isGarbage)
         return;
@@ -182,14 +242,17 @@ void Aura::removeAura(AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/)
     sScriptMgr.callScriptedAuraOnRemove(this, mode);
     sHookInterface.OnAuraRemove(this);
 
-    sLogger.debug("Removing aura {} from unit {}", getSpellId(), getOwner()->getGuid());
+    sLogger.debugAura("Removing aura {} from unit {}", getSpellId(), getOwner()->getGuid());
 
     m_isGarbage = true;
+
+    if (getOwner()->isPlayer())
+        static_cast<Player*>(getOwner())->failAchievementCriteria(Achievements::FailLoseAura, getSpellId());
 
     // Reset diminishing return timer
     getOwner()->removeDiminishingReturnTimer(getSpellInfo());
 
-    const auto caster = GetUnitCaster();
+    const auto caster = getUnitCaster();
     if (caster != nullptr)
     {
         /**********************Cooldown**************************
@@ -215,7 +278,18 @@ void Aura::removeAura(AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/)
                     break;
 
             if (j != MAX_SPELL_EFFECTS)
-                static_cast<Player*>(caster)->setFarsightGuid(0);
+            {
+                auto* player = static_cast<Player*>(caster);
+
+                // Tear down the remote visibility source while PLAYER_FIELD_FARSIGHT
+                // still contains the DynamicObject guid. SpellAuraAddFarSight(false)
+                // runs later in aura teardown and cannot resolve the viewer after the
+                // guid has already been cleared here.
+                if (WorldMap* map = player->getWorldMap())
+                    map->changeFarsightLocation(player, nullptr);
+
+                player->setFarsightGuid(0);
+            }
         }
 
         // If this aura can affect one target at a time, remove this target from the caster map
@@ -238,19 +312,20 @@ void Aura::removeAura(AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/)
     }
 
     // Clear area aura targets
-    if (IsAreaAura() && getCasterGuid() == getOwner()->getGuid())
-        ClearAATargets();
+    if (m_areaAura && m_casterGuid == m_target->getGuid())
+        clearAreaAuraTargets();
 
     // Send packet before removing modifiers
     // Otherwise shapeshift spells can still appear active on stance bar -Appled
-    if (m_visualSlot < AuraSlots::NEGATIVE_VISUAL_SLOT_END)
+    if (m_visualSlot < AuraSlots::getNegativeVisualSlotEnd())
     {
-#if VERSION_STRING < WotLK
-        getOwner()->setAura(this, false);
-        getOwner()->setAuraFlags(this, false);
-        getOwner()->setAuraLevel(this);
-        getOwner()->setAuraApplication(this);
-#endif
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            getOwner()->setAura(this, false);
+            getOwner()->setAuraFlags(this, false);
+            getOwner()->setAuraLevel(this);
+            getOwner()->setAuraApplication(this);
+        }
 
         getOwner()->m_auraVisualList[m_visualSlot] = 0;
         getOwner()->sendAuraUpdate(this, true);
@@ -274,45 +349,39 @@ void Aura::removeAura(AuraRemoveMode mode/* = AURA_REMOVE_BY_SERVER*/)
     getOwner()->addGarbageAura(std::move(auraHolder));
 }
 
-bool Aura::isDeleted() const
+bool Aura::canPeriodicEffectCrit() const
 {
-    return m_isGarbage;
-}
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        // Periodic effects never crit in Classic or TBC
+        return false;
+    }
 
-bool Aura::canPeriodicEffectCrit()
-{
-#if VERSION_STRING < WotLK
-    // Periodic effects never crit in Classic or TBC
-    return false;
-#elif VERSION_STRING == WotLK
-    const auto caster = GetUnitCaster();
+    const auto* const caster = getUnitCaster();
     if (caster == nullptr)
         return false;
 
-    const auto spellInfo = getSpellInfo();
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        // TODO: Confirm whether all periodic effects can crit from Cataclysm onward
+        return caster->isPlayer();
+    }
+
+    // WotLK
+    const auto* const spellInfo = getSpellInfo();
 
     if (caster->isPlayer())
     {
         // Patch 3.3.3 - The damage-over-time component of Rupture can now produce critical strikes
-        if (spellInfo->getSpellFamilyName() == SPELLFAMILY_ROGUE && spellInfo->getSpellFamilyFlags(0) == 0x100000)
+        if (spellInfo->getSpellFamilyName() == SPELLFAMILY_ROGUE && (spellInfo->getSpellFamilyFlags(0) & 0x100000) != 0)
             return true;
     }
 
-    for (const auto& aurEff : caster->getAuraEffectList(SPELL_AURA_ALLOW_DOT_TO_CRIT))
-    {
-        if (aurEff->getAura()->getSpellInfo()->isAuraEffectAffectingSpell(SPELL_AURA_ALLOW_DOT_TO_CRIT, spellInfo))
-            return true;
-    }
-
-    return false;
-#else
-    ///\ todo: confirm can ALL periodic effects crit after cata
-    const auto caster = GetUnitCaster();
-    if (caster != nullptr && caster->isPlayer())
-        return true;
-
-    return false;
-#endif
+    return std::ranges::any_of(caster->getAuraEffectList(SPELL_AURA_ALLOW_DOT_TO_CRIT),
+                               [spellInfo](const auto* aurEff)
+                               {
+                                   return aurEff->getAura()->getSpellInfo()->isAuraEffectAffectingSpell(SPELL_AURA_ALLOW_DOT_TO_CRIT, spellInfo);
+                               });
 }
 
 void Aura::applyModifiers(bool apply, AuraEffect applyOnlyFor/* = SPELL_AURA_NONE*/)
@@ -327,7 +396,7 @@ void Aura::applyModifiers(bool apply, AuraEffect applyOnlyFor/* = SPELL_AURA_NON
 
         m_auraEffects[i].applyEffect(apply);
 
-        sLogger.debugFlag(AscEmu::Logging::LF_AURA, "Aura::applyModifiers : Spell Id {}, Aura Effect {} ({}), Target GUID {}, EffectIndex {}, Duration {}, Damage {}, MiscValue {}",
+        sLogger.debugAura("Aura::applyModifiers : Spell Id {}, Aura Effect {} ({}), Target GUID {}, EffectIndex {}, Duration {}, Damage {}, MiscValue {}.",
             getSpellInfo()->getId(), m_auraEffects[i].getAuraEffectType(), SpellAuraNames[m_auraEffects[i].getAuraEffectType()], getOwner()->getGuid(), i, getTimeLeft(), m_auraEffects[i].getEffectDamage(), m_auraEffects[i].getEffectMiscValue());
     }
 
@@ -340,27 +409,28 @@ void Aura::updateModifiers()
     m_updatingModifiers = true;
     for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
     {
-        switch (m_auraEffects[i].getAuraEffectType())
+        const auto auraType = m_auraEffects[i].getAuraEffectType();
+        if (auraType == SPELL_AURA_NONE)
+            continue;
+
+        if (auraType == SPELL_AURA_MOD_DECREASE_SPEED)
         {
-            case SPELL_AURA_MOD_DECREASE_SPEED:
-                UpdateAuraModDecreaseSpeed(&m_auraEffects[i]);
-                break;
-#if VERSION_STRING >= TBC
-#if VERSION_STRING >= WotLK
-            case SPELL_AURA_MOD_ATTACK_POWER_BY_STAT_PCT:
-#endif
-            case SPELL_AURA_MOD_RANGED_ATTACK_POWER_BY_STAT_PCT:
-                m_auraEffects[i].applyEffect(false);
-                m_auraEffects[i].applyEffect(true);
-                break;
-#endif
-            default:
-                break;
+            UpdateAuraModDecreaseSpeed(&m_auraEffects[i]);
+        }
+        else if ((WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && auraType == SPELL_AURA_MOD_ATTACK_POWER_BY_STAT_PCT) ||
+            (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) && auraType == SPELL_AURA_MOD_RANGED_ATTACK_POWER_BY_STAT_PCT))
+        {
+            m_auraEffects[i].applyEffect(false);
+            m_auraEffects[i].applyEffect(true);
         }
 
+        const char* auraName = (static_cast<size_t>(auraType) < std::size(SpellAuraNames)) ? SpellAuraNames[auraType] : "UNKNOWN";
+        const uint64_t ownerGuid = getOwner() ? getOwner()->getGuid() : 0;
+
         sLogger.debug("Aura::updateModifiers : Spell Id {}, Aura Effect {} ({}), Target GUID {}, EffectIndex {}, Duration {}, Damage {}, MiscValue {}",
-            getSpellInfo()->getId(), m_auraEffects[i].getAuraEffectType(), SpellAuraNames[m_auraEffects[i].getAuraEffectType()], getOwner()->getGuid(), i, getTimeLeft(), m_auraEffects[i].getEffectDamage(), m_auraEffects[i].getEffectMiscValue());
+                      getSpellInfo()->getId(), auraType, auraName, ownerGuid, i, getTimeLeft(), m_auraEffects[i].getEffectDamage(), m_auraEffects[i].getEffectMiscValue());
     }
+
     m_updatingModifiers = false;
 }
 
@@ -430,9 +500,11 @@ void Aura::refreshOrModifyStack([[maybe_unused]]bool saveMods/* = false*/, int16
     int32_t maxStacks = getSpellInfo()->getMaxstack() == 0 ? 1 : static_cast<int32_t>(getSpellInfo()->getMaxstack());
 
     // Check for aura stack cheat
-    const auto plrHolder = getPlayerOwner();
+    const auto* plrHolder = getPlayerOwner();
     if (plrHolder != nullptr && plrHolder->m_cheats.hasAuraStackCheat)
         maxStacks = 255;
+    else
+        maxStacks = std::min(maxStacks, 255);
 
     const auto curStackCount = getStackCount();
     int32_t newStackCount = curStackCount + modifyStackAmount;
@@ -448,21 +520,14 @@ void Aura::refreshOrModifyStack([[maybe_unused]]bool saveMods/* = false*/, int16
     }
     else
     {
-        if (newStackCount >= maxStacks)
-            newStackCount = maxStacks;
+        newStackCount = std::min(newStackCount, maxStacks);
 
-        // Recalculate aura modifiers on reapply or when stack count increases
-#if VERSION_STRING < Cata
-        // Before cata, aura's crit chance, attack power bonus and damage bonuses (NYI) were saved on aura refresh in special situations
-        if (!saveMods)
+        // Before Cataclysm, crit chance and attack power bonuses were preserved on refresh when saveMods is true
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) || !saveMods)
         {
             _calculateAttackPowerBonus();
-            _calculateCritChance();
+            calculateCritChance();
         }
-#else
-        _calculateAttackPowerBonus();
-        _calculateCritChance();
-#endif
         _calculateSpellPowerBonus();
         _calculateSpellHaste();
 
@@ -473,7 +538,7 @@ void Aura::refreshOrModifyStack([[maybe_unused]]bool saveMods/* = false*/, int16
             if (m_auraEffects[i].getAuraEffectType() == SPELL_AURA_NONE)
                 continue;
 
-            _calculateEffectAmplitude(i);
+            m_auraEffects[i].calculateEffectAmplitude();
         }
 
         // Reset charges to max count
@@ -505,13 +570,15 @@ void Aura::refreshOrModifyStack([[maybe_unused]]bool saveMods/* = false*/, int16
     // Call script hook
     sScriptMgr.callScriptedAuraOnRefreshOrGainNewStack(this, unsignedStackCount, curStackCount);
 
-#if VERSION_STRING < WotLK
-    getOwner()->setAuraApplication(this);
-#endif
+    if (auto* const owner = getOwner())
+    {
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            owner->setAuraApplication(this);
 
-    // Send aura update
-    getOwner()->sendAuraUpdate(this, false);
-    getOwner()->updateAuraForGroup(m_visualSlot);
+        // Send aura update
+        owner->sendAuraUpdate(this, false);
+        owner->updateAuraForGroup(m_visualSlot);
+    }
 }
 
 uint8_t Aura::getStackCount() const
@@ -530,13 +597,13 @@ void Aura::setCharges(uint16_t count, bool sendUpdatePacket/* = true*/)
         return;
 
     m_charges = count;
-    if (sendUpdatePacket)
+
+    if (auto* const owner = getOwner(); sendUpdatePacket && owner != nullptr)
     {
-#if VERSION_STRING < WotLK
-        getOwner()->setAuraApplication(this);
-#else
-        getOwner()->sendAuraUpdate(this, false);
-#endif
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            owner->setAuraApplication(this);
+        else
+            owner->sendAuraUpdate(this, false);
     }
 }
 
@@ -561,23 +628,25 @@ uint8_t Aura::getAuraFlags() const
     ///\ todo: these seem to be wrong for tbc
     uint8_t auraFlags = isNegative() ? AFLAG_NEGATIVE : AFLAG_CANCELLABLE;
 
-    for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
+    // Aura flag byte only reserves bits 0..2 (0x01, 0x02, 0x04) for effect indices
+    constexpr uint8_t MAX_AURA_FLAG_EFFECTS = 3;
+    for (uint8_t i = 0; i < std::min<uint8_t>(MAX_SPELL_EFFECTS, MAX_AURA_FLAG_EFFECTS); ++i)
     {
-        // Check if aura has effects in all indexes
         if (m_auraEffects[i].getAuraEffectType() != SPELL_AURA_NONE)
-            auraFlags |= 1 << i;
+            auraFlags |= static_cast<uint8_t>(1u << i);
     }
 
-    if (getCasterGuid() == getOwner()->getGuid())
+    if (const auto* const owner = getOwner(); owner != nullptr && getCasterGuid() == owner->getGuid())
         auraFlags |= AFLAG_IS_CASTER;
 
     if (getMaxDuration() > 0 && !(getSpellInfo()->getAttributesExE() & ATTRIBUTESEXE_HIDE_DURATION))
         auraFlags |= AFLAG_DURATION;
 
-#if VERSION_STRING >= Cata
-    if (getSpellInfo()->getAttributesExH() & ATTRIBUTESEXH_SEND_AURA_EFFECT_AMOUNT)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) &&
+        (getSpellInfo()->getAttributesExH() & ATTRIBUTESEXH_SEND_AURA_EFFECT_AMOUNT))
+    {
         auraFlags |= AFLAG_SEND_EFFECT_AMOUNT;
-#endif
+    }
 
     return auraFlags;
 }
@@ -592,9 +661,50 @@ bool Aura::isNegative() const
     return !mPositive;
 }
 
+bool Aura::isPassive() const
+{
+    return m_spellInfo->isPassive();
+}
+
 float_t Aura::getCritChance() const
 {
     return m_critChance;
+}
+
+void Aura::setCritChance(float_t critChance)
+{
+    m_critChance = critChance;
+}
+
+void Aura::calculateCritChance()
+{
+    const auto casterUnit = getUnitCaster();
+    if (casterUnit == nullptr)
+    {
+        m_critChance = 0.0f;
+        return;
+    }
+
+    const bool hasNonTriggerPeriodicEffect = std::ranges::any_of(m_auraEffects, [](const auto& aurEff)
+    {
+        const auto auraType = aurEff.getAuraEffectType();
+        if (auraType == SPELL_AURA_NONE || !aurEff.isPeriodicEffect())
+            return false;
+
+        // Periodic trigger effects still snapshot caster crit chance even when regular periodic effects cannot crit
+        return auraType != SPELL_AURA_PERIODIC_TRIGGER_SPELL &&
+            auraType != SPELL_AURA_PERIODIC_TRIGGER_DUMMY &&
+            auraType != SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE;
+    });
+
+    if (hasNonTriggerPeriodicEffect && !canPeriodicEffectCrit())
+    {
+        m_critChance = 0.0f;
+        return;
+    }
+
+    // Get snapshot of caster's current crit chance
+    m_critChance = casterUnit->getSpellCriticalChanceDone(m_spellInfo, nullptr, this);
 }
 
 int32_t Aura::getSpellPowerBonus() const
@@ -610,6 +720,148 @@ int32_t Aura::getHealPowerBonus() const
 uint32_t Aura::getAttackPowerBonus() const
 {
     return m_attackPowerBonus;
+}
+
+float_t Aura::getHaste() const
+{
+    return m_spellHaste;
+}
+
+uint32_t Aura::absorbDamage(uint8_t effIndex, uint32_t* dmg, bool initialCheck)
+{
+    if (effIndex >= MAX_SPELL_EFFECTS || dmg == nullptr)
+        return 0;
+
+    auto& aurEff = m_auraEffects[effIndex];
+    if (aurEff.getAuraEffectType() != SPELL_AURA_SCHOOL_ABSORB && aurEff.getAuraEffectType() != SPELL_AURA_MANA_SHIELD)
+        return 0;
+
+    const auto batchedAbsorb = aurEff.getEffectExtraField();
+    uint32_t absorbedDamage = initialCheck ?
+                                  0 :
+                                  static_cast<uint32_t>(batchedAbsorb);
+
+    const auto scriptResult = sScriptMgr.callScriptedAuraOnAbsorb(this, &aurEff, &absorbedDamage, dmg, initialCheck);
+    if (scriptResult == SpellScriptExecuteState::EXECUTE_PREVENT)
+        return absorbedDamage;
+
+    if (m_target == nullptr)
+        return absorbedDamage;
+
+    auto remainingAbsorb = aurEff.getEffectDamage();
+
+    // Handle aura effect 267
+    AuraEffectModifier* aurEff267 = nullptr;
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        for (auto& tmpAurEff : m_auraEffects)
+        {
+            if (tmpAurEff.getAuraEffectType() == SPELL_AURA_IMMUNE_NEGATIVE_AURA_SCHOOL_AND_CANCEL_AURA_WHEN_ABSORBED)
+            {
+                remainingAbsorb = tmpAurEff.getEffectExtraField();
+                aurEff267 = &tmpAurEff;
+                break;
+            }
+        }
+    }
+
+    // Absorb damage is checked before packets are sent but the real absorption happens on health update
+    if (initialCheck)
+    {
+        uint32_t absorbValue = remainingAbsorb <= 0 || batchedAbsorb > remainingAbsorb ?
+                                   0 :
+                                   remainingAbsorb - batchedAbsorb;
+
+        // Unit must have enough mana to absorb damage with mana shields
+        if (absorbValue > 0 && aurEff.getAuraEffectType() == SPELL_AURA_MANA_SHIELD)
+        {
+            const auto manaConvertRate = std::abs(aurEff.getEffectExtra2Field());
+            if (manaConvertRate > 0)
+            {
+                const uint64_t batchedManaCost = static_cast<uint64_t>(std::max(0, batchedAbsorb)) * manaConvertRate / 10;
+                const auto curPower = m_target->getPower(POWER_TYPE_MANA);
+                // Check first if absorb in batch already eats all mana
+                if (batchedManaCost >= curPower)
+                {
+                    absorbValue = 0;
+                }
+                else
+                {
+                    // Unit has enough mana to absorb damage fully or partially
+                    absorbValue = static_cast<uint32_t>(std::min<uint64_t>(absorbValue, curPower * 10 / manaConvertRate));
+                }
+
+                // If mana shield fails due to low mana lets mark the aura for removal
+                // Sometimes unit might recover enough mana before health update and aura will not get removed
+                if (*dmg >= absorbValue)
+                    aurEff.setEffectExtra2Field(-manaConvertRate);
+            }
+        }
+
+        // Check if absorption was already calculated in script
+        if (absorbedDamage != 0)
+        {
+            if (absorbedDamage >= absorbValue)
+            {
+                // If absorption calculated in scripts is higher than aura value,
+                // add remainder back to dmg
+                *dmg += absorbedDamage - absorbValue;
+                absorbedDamage = absorbValue;
+            }
+        }
+        else
+        {
+            if (*dmg >= absorbValue)
+            {
+                absorbedDamage = absorbValue;
+                *dmg -= absorbValue;
+            }
+            else
+            {
+                absorbedDamage = *dmg;
+                *dmg = 0;
+            }
+        }
+
+        aurEff.setEffectExtraField(batchedAbsorb + static_cast<int32_t>(absorbedDamage));
+        return absorbedDamage;
+    }
+    else
+    {
+        if (remainingAbsorb > batchedAbsorb)
+            remainingAbsorb -= batchedAbsorb;
+        else
+            remainingAbsorb = 0;
+
+        if (aurEff.getAuraEffectType() == SPELL_AURA_MANA_SHIELD)
+        {
+            const auto manaConvertRate = aurEff.getEffectExtra2Field();
+            const uint64_t manaCost = static_cast<uint64_t>(std::max(0, batchedAbsorb)) * std::abs(manaConvertRate) / 10;
+            if (manaCost > 0)
+                m_target->modPower(POWER_TYPE_MANA, -static_cast<int32_t>(manaCost));
+
+            // Mana shield was set to destroy due to absorb amount used or low mana, remove it
+            if (manaConvertRate < 0)
+            {
+                removeAura(AURA_REMOVE_ON_ABSORBED);
+                return 0;
+            }
+        }
+
+        aurEff.setEffectExtraField(0);
+        if (remainingAbsorb <= 0)
+        {
+            removeAura(AURA_REMOVE_ON_ABSORBED);
+            return 0;
+        }
+
+        if (aurEff267 != nullptr)
+            aurEff267->setEffectExtraField(remainingAbsorb);
+        else
+            aurEff.setEffectDamage(remainingAbsorb);
+    }
+
+    return 0;
 }
 
 void Aura::addUsedSpellModifier(AuraEffectModifier const* aurEff)
@@ -638,19 +890,52 @@ void Aura::takeUsedSpellModifiers()
     if (m_usedModifiers.empty())
         return;
 
-    for (auto itr = m_usedModifiers.begin(); itr != m_usedModifiers.end();)
+    const auto usedModifiers = std::exchange(m_usedModifiers, {});
+
+    for (const auto& [aurEff, isConsumed] : usedModifiers)
     {
-        auto aurEff = (*itr).first;
         // Check for faulty entry
-        if (aurEff->getAura() == nullptr || (*itr).second)
-        {
-            itr = m_usedModifiers.erase(itr);
+        if (aurEff == nullptr || aurEff->getAura() == nullptr || isConsumed)
             continue;
-        }
 
         aurEff->getAura()->removeCharge();
-        itr = m_usedModifiers.erase(itr);
     }
+}
+
+bool Aura::isAreaAura() const
+{
+    return m_areaAura;
+}
+
+void Aura::setIsAreaAura(bool set)
+{
+    m_areaAura = set;
+}
+
+void Aura::clearAreaAuraTargets()
+{
+    for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
+    {
+        if (m_auraEffects[i].getAuraEffectType() == SPELL_AURA_NONE)
+            continue;
+
+        m_auraEffects[i].clearAreaAuraEffectTargets();
+    }
+}
+
+void Aura::resetAreaAuraTargetTimer()
+{
+    m_areaAuraTargetUpdateTimer = AREA_AURA_UPDATE_INTERVAL;
+}
+
+bool Aura::isDeleted() const
+{
+    return m_isGarbage;
+}
+
+bool Aura::isTemporaryAura() const
+{
+    return m_temporary;
 }
 
 Unit* Aura::getOwner() const
@@ -665,19 +950,52 @@ Player* Aura::getPlayerOwner() const
 
 Object* Aura::getCaster() const
 {
-    if (getOwner() == nullptr)
+    if (m_target == nullptr)
         return nullptr;
-    if (getCasterGuid() == getOwner()->getGuid())
-        return getOwner();
-    if (getOwner()->IsInWorld())
-        return getOwner()->getWorldMapObject(getCasterGuid());
+    if (m_casterGuid == m_target->getGuid())
+        return m_target;
 
-    return nullptr;
+    return m_target->getWorldMapObject(m_casterGuid);
+}
+
+Unit* Aura::getUnitCaster() const
+{
+    if (m_target == nullptr)
+        return nullptr;
+    if (m_casterGuid == m_target->getGuid())
+        return m_target;
+
+    return m_target->getWorldMapUnit(m_casterGuid);
+}
+
+Player* Aura::getPlayerCaster() const
+{
+    if (m_target == nullptr)
+        return nullptr;
+    if (m_casterGuid == m_target->getGuid())
+        return p_target;
+
+    return m_target->getWorldMapPlayer(m_casterGuid);
 }
 
 uint64_t Aura::getCasterGuid() const
 {
     return m_casterGuid;
+}
+
+uint64_t Aura::getItemCasterGuid() const
+{
+    return m_itemCasterGuid;
+}
+
+uint32_t Aura::getCastedItemId() const
+{
+    return m_castedItemId;
+}
+
+void Aura::setCastedItemId(uint32_t itemId)
+{
+    m_castedItemId = itemId;
 }
 
 void Aura::update(unsigned long diff, bool skipDurationCheck/* = false*/)
@@ -703,22 +1021,40 @@ void Aura::update(unsigned long diff, bool skipDurationCheck/* = false*/)
         m_checkAuraEffects = false;
     }
 
-    // Periodic auras
-    for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
+    // Area auras target update
+    auto updateAreaEffectTargets = false;
+    if (m_areaAura)
     {
-        if (m_periodicTimer[i] == 0)
-            continue;
-        if (m_auraEffects[i].getAuraEffectType() == SPELL_AURA_NONE)
-            continue;
-        // Effects with 0 amplitude are not periodic
-        if (m_auraEffects[i].getEffectAmplitude() <= 0)
-            continue;
-
-        m_periodicTimer[i] -= diff;
-        if (m_periodicTimer[i] <= 0)
+        m_areaAuraTargetUpdateTimer -= diff;
+        if (m_areaAuraTargetUpdateTimer <= 0)
         {
-            periodicTick(&m_auraEffects[i]);
-            m_periodicTimer[i] += m_auraEffects[i].getEffectAmplitude();
+            resetAreaAuraTargetTimer();
+
+            const auto* const unitCaster = getUnitCaster();
+            if (unitCaster == nullptr)
+            {
+                // Caster no longer valid -> remove aura
+                removeAura();
+                return;
+            }
+
+            // Update target map only through caster's aura
+            // and update area aura only if caster is in world
+            updateAreaEffectTargets = m_target->getGuid() == unitCaster->getGuid() &&
+                unitCaster->IsInWorld();
+        }
+    }
+
+    // Update each aura effect
+    // Caster updates aura effects for area aura targets
+    if (!m_areaAura || (m_areaAura && m_target->getGuid() == m_casterGuid))
+    {
+        for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (m_auraEffects[i].getAuraEffectType() == SPELL_AURA_NONE)
+                continue;
+
+            m_auraEffects[i].update(diff, updateAreaEffectTargets);
         }
     }
 
@@ -734,9 +1070,29 @@ void Aura::update(unsigned long diff, bool skipDurationCheck/* = false*/)
     }
 }
 
-bool Aura::isAbsorbAura() const
+bool Aura::wasCastedInDuel() const
 {
-    return false;
+    return m_castedInDuel;
+}
+
+void Aura::setCastedInDuel(bool set)
+{
+    m_castedInDuel = set;
+}
+
+bool Aura::isTriggeredBySpellId() const
+{
+    return m_triggeredBySpellId != 0;
+}
+
+uint32_t Aura::getTriggeredBySpellId() const
+{
+    return m_triggeredBySpellId;
+}
+
+void Aura::setTriggeredBySpellId(uint32_t spellId)
+{
+    m_triggeredBySpellId = spellId;
 }
 
 SpellInfo const* Aura::getSpellInfo() const
@@ -749,52 +1105,9 @@ uint32_t Aura::getSpellId() const
     return getSpellInfo()->getId();
 }
 
-void Aura::_calculateCritChance()
-{
-    if (!canPeriodicEffectCrit())
-    {
-        m_critChance = 0.0f;
-        return;
-    }
-
-    const auto casterUnit = GetUnitCaster();
-    if (casterUnit == nullptr)
-    {
-        m_critChance = 0.0f;
-        return;
-    }
-
-    auto usesHealing = false;
-    for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
-    {
-        if (getAuraEffect(i)->getAuraEffectType() == SPELL_AURA_NONE)
-            continue;
-
-        switch (getAuraEffect(i)->getAuraEffectType())
-        {
-            case SPELL_AURA_PERIODIC_HEAL:
-            case SPELL_AURA_PERIODIC_HEAL_PCT:
-            case SPELL_AURA_PERIODIC_HEALTH_FUNNEL:
-                usesHealing = true;
-                break;
-            default:
-                break;
-        }
-
-        if (usesHealing)
-            break;
-    }
-
-    // Get snapshot of caster's current crit chance
-    if (usesHealing)
-        m_critChance = casterUnit->getCriticalChanceForHealSpell(nullptr, this, getOwner());
-    else
-        m_critChance = casterUnit->getCriticalChanceForDamageSpell(nullptr, this, getOwner());
-}
-
 void Aura::_calculateSpellPowerBonus()
 {
-    const auto casterUnit = GetUnitCaster();
+    const auto* const casterUnit = getUnitCaster();
     if (casterUnit == nullptr)
     {
         m_spellPowerBonus = 0;
@@ -809,7 +1122,7 @@ void Aura::_calculateSpellPowerBonus()
 
 void Aura::_calculateAttackPowerBonus()
 {
-    const auto casterUnit = GetUnitCaster();
+    const auto* const casterUnit = getUnitCaster();
     if (casterUnit == nullptr)
     {
         m_attackPowerBonus = 0;
@@ -817,7 +1130,7 @@ void Aura::_calculateAttackPowerBonus()
     }
 
     // Get snapshot of caster's current attack power
-    m_attackPowerBonus = casterUnit->getAttackPower();
+    m_attackPowerBonus = casterUnit->getCalculatedAttackPower();
 }
 
 void Aura::_calculateSpellHaste()
@@ -826,463 +1139,29 @@ void Aura::_calculateSpellHaste()
     m_spellHaste = 1.0f;
 
     // Get snapshot of caster's current haste
-    const auto caster = GetUnitCaster();
+    const auto* const caster = getUnitCaster();
     if (_canHasteAffectDuration() && caster != nullptr)
         m_spellHaste = caster->getModCastSpeed();
 }
 
-void Aura::_calculateEffectAmplitude(uint8_t effIndex)
+bool Aura::_canHasteAffectDuration() const
 {
-    int32_t amplitude = static_cast<int32_t>(getSpellInfo()->getEffectAmplitude(effIndex));
+    const auto* const spellInfo = getSpellInfo();
 
-    const auto caster = GetUnitCaster();
-    if (caster != nullptr)
-    {
-        // Apply modifiers
-        caster->applySpellModifiers(SPELLMOD_AMPTITUDE, &amplitude, getSpellInfo(), nullptr, this);
-    }
-
-    m_auraEffects[effIndex].setEffectAmplitude(static_cast<int32_t>(amplitude * m_spellHaste));
-}
-
-bool Aura::_canHasteAffectDuration()
-{
-    if (getSpellInfo()->getAttributesExE() & ATTRIBUTESEXE_HASTE_AFFECTS_DURATION)
+    if (spellInfo->getAttributesExE() & ATTRIBUTESEXE_HASTE_AFFECTS_DURATION)
         return true;
 
-#if VERSION_STRING >= WotLK
-    const auto caster = GetUnitCaster();
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return false;
+
+    const auto* const caster = getUnitCaster();
     if (caster == nullptr)
         return false;
 
-    for (const auto& aurEff : caster->getAuraEffectList(SPELL_AURA_ALLOW_HASTE_AFFECT_DURATION))
-    {
-        // Check if caster has an aura which allows haste to modify duration
-        if (aurEff->getAura()->getSpellInfo()->isAuraEffectAffectingSpell(SPELL_AURA_ALLOW_HASTE_AFFECT_DURATION, getSpellInfo()))
-            return true;
-    }
-#endif
-
-    return false;
+    // Check if caster has an aura which allows haste to modify duration
+    return std::ranges::any_of(caster->getAuraEffectList(SPELL_AURA_ALLOW_HASTE_AFFECT_DURATION),
+                               [spellInfo](const auto* aurEff)
+                               {
+                                   return aurEff->getAura()->getSpellInfo()->isAuraEffectAffectingSpell(SPELL_AURA_ALLOW_HASTE_AFFECT_DURATION, spellInfo);
+                               });
 }
-
-void Aura::periodicTick(AuraEffectModifier* aurEff)
-{
-    auto effectFloatValue = aurEff->getEffectFloatDamage();
-    const auto scriptResult = sScriptMgr.callScriptedAuraOnPeriodicTick(this, aurEff, &effectFloatValue);
-    // If script prevents default action, do not continue
-    if (scriptResult == SpellScriptExecuteState::EXECUTE_PREVENT)
-        return;
-
-    int32_t customDamage = 0;
-    auto effectIntValue = static_cast<int32_t>(std::ceil(effectFloatValue));
-
-    switch (aurEff->getAuraEffectType())
-    {
-        case SPELL_AURA_PERIODIC_DAMAGE:
-        {
-            const auto casterUnit = GetUnitCaster();
-
-            if (casterUnit != nullptr)
-                casterUnit->doSpellDamage(getOwner(), getSpellId(), effectFloatValue, aurEff->getEffectIndex(), pSpellId != 0, true, false, false, nullptr, this, aurEff);
-            else
-                getOwner()->doSpellDamage(getOwner(), getSpellId(), effectFloatValue, aurEff->getEffectIndex(), pSpellId != 0, true, false, false, nullptr, this, aurEff);
-        } break;
-        case SPELL_AURA_PERIODIC_HEAL:
-        {
-            const auto casterUnit = GetUnitCaster();
-
-            if (casterUnit != nullptr)
-                casterUnit->doSpellHealing(getOwner(), getSpellId(), effectFloatValue, pSpellId != 0, true, false, false, nullptr, this, aurEff);
-            else
-                getOwner()->doSpellHealing(getOwner(), getSpellId(), effectFloatValue, pSpellId != 0, true, false, false, nullptr, this, aurEff);
-
-            // Hackfixes from legacy method
-            if (casterUnit != nullptr)
-            {
-                if (aurEff->getEffectDamage() > 0)
-                {
-                    switch (getSpellInfo()->getId())
-                    {
-                        //SPELL_HASH_HEALTH_FUNNEL
-                        case 755:
-                        case 3698:
-                        case 3699:
-                        case 3700:
-                        case 11693:
-                        case 11694:
-                        case 11695:
-                        case 16569:
-                        case 27259:
-                        case 40671:
-                        case 46467:
-                        case 47856:
-                        case 60829:
-                        {
-                            DamageInfo sdmg;
-
-                            sdmg.fullDamage = aurEff->getEffectDamage();
-                            sdmg.resistedDamage = 0;
-                            sdmg.schoolMask = SchoolMask(getSpellInfo()->getSchoolMask());
-                            casterUnit->dealDamage(casterUnit, static_cast<uint32_t>(aurEff->getEffectDamage()), 0);
-                            casterUnit->sendAttackerStateUpdate(casterUnit->GetNewGUID(), casterUnit->GetNewGUID(), HITSTATUS_NORMALSWING, static_cast<uint32_t>(aurEff->getEffectDamage()), 0, sdmg, 0, VisualState::ATTACK, 0, 0);
-                        } break;
-                        default:
-                            break;
-                    }
-                }
-            }
-        } break;
-        case SPELL_AURA_PERIODIC_HEAL_PCT:
-        {
-            const auto casterUnit = GetUnitCaster();
-
-            if (casterUnit != nullptr)
-                casterUnit->doSpellHealing(getOwner(), getSpellId(), effectFloatValue, pSpellId != 0, true, false, false, nullptr, this, aurEff);
-            else
-                getOwner()->doSpellHealing(getOwner(), getSpellId(), effectFloatValue, pSpellId != 0, true, false, false, nullptr, this, aurEff);
-        } break;
-        case SPELL_AURA_PERIODIC_POWER_PCT:
-        {
-            if (!getOwner()->isAlive())
-                return;
-
-            const auto powerType = static_cast<PowerType>(aurEff->getEffectMiscValue());
-            if (getOwner()->getMaxPower(powerType) == 0)
-                return;
-
-            // Hackfix from legacy method
-            const auto spellId = getSpellId() == 60069 ? 49766 : getSpellId();
-            const auto casterUnit = GetUnitCaster();
-
-            // Send packet first
-            const auto unsignedValue = static_cast<uint32_t>(effectIntValue);
-            getOwner()->sendPeriodicAuraLog(m_casterGuid, getOwner()->GetNewGUID(), getSpellInfo(), unsignedValue, 0, 0, 0, aurEff->getAuraEffectType(), false, powerType);
-
-            if (casterUnit != nullptr)
-                casterUnit->energize(getOwner(), spellId, unsignedValue, powerType, false);
-            else
-                getOwner()->energize(getOwner(), spellId, unsignedValue, powerType, false);
-        } break;
-#if VERSION_STRING >= TBC
-        case SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE:
-        {
-            customDamage = effectIntValue;
-        } [[fallthrough]];
-#endif
-        case SPELL_AURA_PERIODIC_TRIGGER_SPELL:
-        {
-            const auto triggerId = getSpellInfo()->getEffectTriggerSpell(aurEff->getEffectIndex());
-            const auto triggerInfo = sSpellMgr.getSpellInfo(triggerId);
-            if (triggerInfo == nullptr)
-            {
-                sLogger.failure("Aura::periodicTick : Periodic trigger aura effect has invalid spell id ({}) in aura id {}", triggerId, getSpellId());
-                return;
-            }
-
-            auto* const originalCaster = GetUnitCaster();
-            Unit* casterUnit = nullptr;
-
-            if (originalCaster == nullptr)
-            {
-                sLogger.failure("Aura::periodicTick : Unit caster not existing for periodic effect in aura id {}", getSpellId());
-                return;
-            }
-
-            // Note; some spells might need a spell script here to set correct caster and target
-
-            if (triggerInfo->isTriggerSpellCastedByCaster(getSpellInfo()))
-                casterUnit = originalCaster;
-            else
-                casterUnit = m_target;
-
-            SpellCastTargets spellTargets(0);
-
-            // If spell is channeled, periodic target should be the channel object
-            if (getSpellInfo()->isChanneled())
-            {
-                const auto* const channelTarget = originalCaster->getWorldMapObject(originalCaster->getChannelObjectGuid());
-                const auto targetMask = triggerInfo->getRequiredTargetMask(true);
-                if (targetMask & SPELL_TARGET_AREA_MASK && !(targetMask & SPELL_TARGET_AREA_SELF))
-                    spellTargets.setDestination(channelTarget != nullptr ? channelTarget->GetPosition() : m_target->GetPosition());
-
-                if (targetMask & SPELL_TARGET_AREA_SELF)
-                    spellTargets.setSource(originalCaster->GetPosition());
-
-                if (channelTarget != nullptr && channelTarget->isCreatureOrPlayer())
-                    spellTargets.setUnitTarget(channelTarget->getGuid());
-
-                if (spellTargets.isEmpty())
-                {
-                    sLogger.failure("SpellAura::periodicTick : Periodic effect has no channel target or not handled in aura id {}", getSpellId());
-                    return;
-                }
-            }
-            else
-            {
-                spellTargets.setUnitTarget(m_target->getGuid());
-            }
-
-            Spell* triggerSpell = sSpellMgr.newSpell(casterUnit, triggerInfo, true, this);
-#if VERSION_STRING >= TBC
-            if (aurEff->getAuraEffectType() == SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE)
-            {
-                for (uint8_t i = 0; i < MAX_SPELL_EFFECTS; ++i)
-                    triggerSpell->forced_basepoints->set(i, customDamage);
-            }
-#endif
-            triggerSpell->prepare(&spellTargets);
-        } break;
-        case SPELL_AURA_PERIODIC_ENERGIZE:
-        {
-            if (!getOwner()->isAlive())
-                return;
-
-            const auto powerType = static_cast<PowerType>(aurEff->getEffectMiscValue());
-            if (getOwner()->getMaxPower(powerType) == 0)
-                return;
-
-            const auto casterUnit = GetUnitCaster();
-
-            // Send packet first
-            const auto unsignedValue = static_cast<uint32_t>(effectIntValue);
-            getOwner()->sendPeriodicAuraLog(m_casterGuid, getOwner()->GetNewGUID(), getSpellInfo(), unsignedValue, 0, 0, 0, aurEff->getAuraEffectType(), false, powerType);
-
-            if (casterUnit != nullptr)
-                casterUnit->energize(getOwner(), getSpellId(), unsignedValue, powerType, false);
-            else
-                getOwner()->energize(getOwner(), getSpellId(), unsignedValue, powerType, false);
-        } break;
-        case SPELL_AURA_PERIODIC_LEECH:
-        case SPELL_AURA_PERIODIC_HEALTH_FUNNEL:
-        {
-            const auto casterUnit = GetUnitCaster();
-
-            // Deal damage (heal part is called in doSpellDamage)
-            if (casterUnit != nullptr)
-                casterUnit->doSpellDamage(getOwner(), getSpellId(), effectFloatValue, aurEff->getEffectIndex(), pSpellId != 0, true, true, false, nullptr, this, aurEff);
-            else
-                getOwner()->doSpellDamage(getOwner(), getSpellId(), effectFloatValue, aurEff->getEffectIndex(), pSpellId != 0, true, true, false, nullptr, this, aurEff);
-        } break;
-        case SPELL_AURA_PERIODIC_MANA_LEECH:
-        {
-            if (!getOwner()->isAlive())
-                return;
-
-            if (getOwner()->getMaxPower(POWER_TYPE_MANA) == 0)
-                return;
-
-            const auto casterUnit = GetUnitCaster();
-            if (getOwner()->m_schoolImmunityList[getSpellInfo()->getFirstSchoolFromSchoolMask()] != 0)
-            {
-                if (casterUnit != nullptr)
-                    casterUnit->sendSpellOrDamageImmune(getCasterGuid(), getOwner(), getSpellId());
-
-                return;
-            }
-
-            const auto manaLeech = std::min(effectIntValue, static_cast<int32_t>(getOwner()->getPower(POWER_TYPE_MANA)));
-            getOwner()->modPower(POWER_TYPE_MANA, -manaLeech);
-
-            // If caster does not exist or is not alive, mana cannot be leeched
-            if (casterUnit == nullptr || !casterUnit->isAlive())
-                return;
-
-            const auto manaMultiplier = getSpellInfo()->getEffectMultipleValue(aurEff->getEffectIndex());
-            const auto manaReturn = static_cast<int32_t>(manaLeech * manaMultiplier);
-
-            // Add leeched mana to caster
-            const auto curPower = casterUnit->getPower(POWER_TYPE_MANA);
-            const auto maxPower = casterUnit->getMaxPower(POWER_TYPE_MANA);
-            if (curPower + manaReturn >= maxPower)
-                casterUnit->setPower(POWER_TYPE_MANA, maxPower);
-            else
-                casterUnit->modPower(POWER_TYPE_MANA, manaReturn);
-
-            getOwner()->sendPeriodicAuraLog(m_casterGuid, getOwner()->GetNewGUID(), getSpellInfo(), static_cast<uint32_t>(manaReturn), 0, 0, 0, aurEff->getAuraEffectType(), false, POWER_TYPE_MANA, manaMultiplier);
-        } break;
-        case SPELL_AURA_PERIODIC_DAMAGE_PERCENT:
-        {
-            const auto casterUnit = GetUnitCaster();
-
-            if (casterUnit != nullptr)
-                casterUnit->doSpellDamage(getOwner(), getSpellId(), effectFloatValue, aurEff->getEffectIndex(), pSpellId != 0, true, false, false, nullptr, this, aurEff);
-            else
-                getOwner()->doSpellDamage(getOwner(), getSpellId(), effectFloatValue, aurEff->getEffectIndex(), pSpellId != 0, true, false, false, nullptr, this, aurEff);
-        } break;
-        case SPELL_AURA_PERIODIC_POWER_BURN:
-        {
-            if (!getOwner()->isAlive())
-                return;
-
-            const auto casterUnit = GetUnitCaster();
-
-            if (getOwner()->m_schoolImmunityList[getSpellInfo()->getFirstSchoolFromSchoolMask()] != 0)
-            {
-                if (casterUnit != nullptr)
-                    casterUnit->sendSpellOrDamageImmune(getCasterGuid(), getOwner(), getSpellId());
-
-                return;
-            }
-
-            const auto powerType = static_cast<PowerType>(aurEff->getEffectMiscValue());
-
-            // Calculate power amount
-            const auto powerAmount = std::min(effectIntValue, static_cast<int32_t>(getOwner()->getPower(powerType)));
-            getOwner()->modPower(powerType, -powerAmount);
-
-            auto damage = powerAmount * getSpellInfo()->getEffectMultipleValue(aurEff->getEffectIndex());
-            // Should do at least 1 damage (see Chromaggus and Brood Affliction: Blue)
-            ///\ todo: verify this
-            damage = std::max(1.0f, damage);
-
-            if (casterUnit != nullptr)
-                casterUnit->doSpellDamage(getOwner(), getSpellId(), damage, aurEff->getEffectIndex(), pSpellId != 0, true, false, false, nullptr, this, aurEff);
-            else
-                getOwner()->doSpellDamage(getOwner(), getSpellId(), damage, aurEff->getEffectIndex(), pSpellId != 0, true, false, false, nullptr, this, aurEff);
-        } break;
-#if VERSION_STRING >= TBC
-        case SPELL_AURA_PERIODIC_TRIGGER_DUMMY:
-        {
-            // Drink spells use periodic dummy trigger since TBC
-            const auto effIndex = aurEff->getEffectIndex();
-            if (effIndex > 0 && getAuraEffect(effIndex - 1U)->getAuraEffectType() == SPELL_AURA_MOD_POWER_REGEN)
-            {
-                if (getPlayerOwner() == nullptr)
-                    return;
-
-                // Set this effect's value to the mana regen effect, so it will be removed when aura is removed
-                m_auraEffects[effIndex - 1].setEffectDamage(aurEff->getEffectDamage());
-                getPlayerOwner()->updateManaRegeneration();
-
-                // Disable this periodic effect
-                aurEff->setEffectAmplitude(0);
-                return;
-            }
-
-            // Check that the dummy effect is handled properly in spell script
-            // In case it's not, generate warning to debug log
-            const auto dummyResult = sScriptMgr.callScriptedAuraOnDummyEffect(this, aurEff, true);
-            if (dummyResult == SpellScriptCheckDummy::DUMMY_OK)
-                break;
-
-            if (sScriptMgr.CallScriptedDummyAura(getSpellId(), aurEff->getEffectIndex(), this, true))
-                break;
-
-            sLogger.debugFlag(AscEmu::Logging::LF_AURA_EFF, "Spell aura {} has a periodic trigger dummy effect but no handler for it", getSpellId());
-        } break;
-#endif
-        default:
-            break;
-    }
-}
-
-// Absorb aura
-
-AbsorbAura::AbsorbAura(SpellInfo* spellInfo, int32_t duration, Object* caster, Unit* target, bool temporary/* = false*/, Item* i_caster/* = nullptr*/) :
-    Aura(spellInfo, duration, caster, target, temporary, i_caster) {}
-
-Aura* AbsorbAura::Create(SpellInfo* spellInfo, int32_t duration, Object* caster, Unit* target, bool temporary/* = false*/, Item* i_caster/* = nullptr*/)
-{
-    return new AbsorbAura(spellInfo, duration, caster, target, temporary, i_caster);
-}
-
-uint32_t AbsorbAura::absorbDamage(SchoolMask schoolMask, uint32_t* dmg, bool checkOnly)
-{
-    // Check if aura can absorb this school
-    if (!(m_absorbSchoolMask & schoolMask))
-        return 0;
-
-    // Absorb damage is checked before packets are sent but real absorption happens on health update
-    if (checkOnly)
-    {
-        uint32_t absorbedDamage = 0;
-        uint32_t damageToAbsorb = *dmg;
-
-        // Check if aura absorbs only percantage of the damage
-        if (m_pctAbsorbValue < 100)
-            damageToAbsorb = damageToAbsorb * m_pctAbsorbValue / 100;
-
-        auto absorbValue = getRemainingAbsorbAmount();
-        if (damageToAbsorb >= absorbValue)
-        {
-            *dmg -= absorbValue;
-            absorbedDamage = absorbValue;
-
-            m_absorbDamageBatch = m_absorbValue;
-        }
-        else
-        {
-            *dmg -= damageToAbsorb;
-            absorbedDamage = damageToAbsorb;
-
-            m_absorbDamageBatch += damageToAbsorb;
-        }
-
-        return absorbedDamage;
-    }
-    else
-    {
-        if (m_absorbValue > m_absorbDamageBatch)
-            m_absorbValue -= m_absorbDamageBatch;
-        else
-            m_absorbValue = 0;
-
-        m_absorbDamageBatch = 0;
-
-        if (m_absorbValue <= 0)
-            removeAura();
-    }
-
-    return 0;
-}
-
-uint32_t AbsorbAura::getRemainingAbsorbAmount() const
-{
-    if (m_absorbValue == 0 || m_absorbDamageBatch > m_absorbValue)
-        return 0;
-    else
-        return m_absorbValue - m_absorbDamageBatch;
-}
-
-uint32_t AbsorbAura::getTotalAbsorbAmount() const
-{
-    return m_totalAbsorbValue;
-}
-
-void AbsorbAura::spellAuraEffectSchoolAbsorb(AuraEffectModifier* aurEff, bool apply)
-{
-    if (!apply)
-        return;
-
-    auto absorbValue = calcAbsorbAmount(aurEff);
-
-    m_totalAbsorbValue = absorbValue;
-    m_absorbValue = absorbValue;
-    m_pctAbsorbValue = CalcPctDamage();
-    m_absorbSchoolMask = SchoolMask(aurEff->getEffectMiscValue());
-}
-
-bool AbsorbAura::isAbsorbAura() const
-{
-    return true;
-}
-
-uint32_t AbsorbAura::calcAbsorbAmount(AuraEffectModifier* aurEff)
-{
-    // Call for legacy script hook
-    auto val = CalcAbsorbAmount(aurEff);
-
-    const auto unitCaster = GetUnitCaster();
-    if (unitCaster != nullptr && !aurEff->isEffectDamageStatic())
-    {
-        // Apply spell power coefficient
-        val = static_cast<int32_t>(std::ceil(unitCaster->applySpellDamageBonus(getSpellInfo(), val, aurEff->getEffectPercentModifier(), false, nullptr, aurEff->getAura())));
-    }
-
-    return static_cast<uint32_t>(val);
-}
-
-int32_t AbsorbAura::CalcAbsorbAmount(AuraEffectModifier* aurEff) { return aurEff->getEffectDamage(); }
-uint8_t AbsorbAura::CalcPctDamage() { return 100; }
-

@@ -1,26 +1,27 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "Objects/Container.hpp"
 #include "Storage/MySQLDataStore.hpp"
-#include "Data/WoWContainer.hpp"
 #include "Logging/Logger.hpp"
 #include "Management/AchievementMgr.h"
 #include "Units/Players/Player.hpp"
+#include "Version/ObjectLayout.hpp"
+
+using Version::ContainerField;
 
 Container::Container(uint32_t high, uint32_t low) : Item(), m_Slot(nullptr)
 {
-    m_objectType |= TYPE_ITEM | TYPE_CONTAINER;
-    m_objectTypeId = TYPEID_CONTAINER;
+    const uint16_t valueCount = Version::layouts().container.valueCount();
 
-    m_valuesCount = getSizeOfStructure(WoWContainer);
+    m_valuesCount = valueCount;
     m_uint32Values = __fields;
-    memset(m_uint32Values, 0, (getSizeOfStructure(WoWContainer)) * sizeof(uint32_t));
-    m_updateMask.SetCount(getSizeOfStructure(WoWContainer));
+    memset(m_uint32Values, 0, valueCount * sizeof(uint32_t));
+    m_updateMask.SetCount(valueCount);
 
-    setOType(TYPE_CONTAINER | TYPE_ITEM | TYPE_OBJECT);
+    setObjectType(TYPEID_CONTAINER);
     setGuid(low, high);
     setScale(1);
 }
@@ -36,7 +37,7 @@ Container::~Container()
 
 void Container::create(uint32_t itemid, Player* owner)
 {
-    if (m_itemProperties = sMySQLStore.getItemProperties(itemid))
+    if ((m_itemProperties = sMySQLStore.getItemProperties(itemid)))
     {
         setEntry(itemid);
 
@@ -66,7 +67,7 @@ void Container::loadFromDB(Field* fields)
 {
     uint32_t itemId = fields[2].asUint32();
 
-    if (m_itemProperties = sMySQLStore.getItemProperties(itemId))
+    if ((m_itemProperties = sMySQLStore.getItemProperties(itemId)))
     {
         setEntry(itemId);
 
@@ -169,15 +170,19 @@ void Container::forceCreationUpdate(Item* item)
 {
     if (m_owner->IsInWorld() && !item->IsInWorld())
     {
-        item->PushToWorld(m_owner->getWorldMap());
+        // investigate! todo aaron02 maprework
+        //item->PushToWorld(m_owner->getWorldMap());
+        if (m_owner->getWorldMap())
+        {
+            item->registerToWorld(*m_owner->getWorldMap());
+        }
+
         ByteBuffer buf(2500);
         uint32_t count = item->buildCreateUpdateBlockForPlayer(&buf, m_owner);
         m_owner->getUpdateMgr().pushCreationData(&buf, count);
     }
 
-#if VERSION_STRING > TBC
     m_owner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_OWN_ITEM, item->getItemProperties()->ItemId, item->getStackCount(), 0);
-#endif
 }
 
 Item* Container::getItem(int16_t slot)
@@ -318,8 +323,8 @@ bool Container::safeFullRemoveItemFromSlot(int16_t slot)
 //////////////////////////////////////////////////////////////////////////////////////////
 // WoWData
 
-uint32_t Container::getSlotCount() const { return containerData()->slot_count; }
-void Container::setSlotCount(uint32_t count) { write(containerData()->slot_count, count); }
+uint32_t Container::getSlotCount() const { return getField<uint32_t>(ContainerField::SlotCount); }
+void Container::setSlotCount(uint32_t count) { setField<uint32_t>(ContainerField::SlotCount, count); }
 
-uint64_t Container::getSlot(uint16_t slot) const { return containerData()->item_slot[slot].guid; }
-void Container::setSlot(uint16_t slot, uint64_t guid) { write(containerData()->item_slot[slot].guid, guid); }
+uint64_t Container::getSlot(uint16_t slot) const { return getField<uint64_t>(ContainerField::ItemSlot, slot); }
+void Container::setSlot(uint16_t slot, uint64_t guid) { setField<uint64_t>(ContainerField::ItemSlot, guid, slot); }

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -27,6 +27,10 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Strings.hpp"
+#include "Server/WorldSession.h"
+#include "Version/ObjectLayout.hpp"
+
+using Version::ItemField;
 
 using namespace AscEmu::Packets;
 
@@ -35,30 +39,16 @@ Item::Item() : m_loot(nullptr)
     //////////////////////////////////////////////////////////////////////////
     m_objectType |= TYPE_ITEM;
     m_objectTypeId = TYPEID_ITEM;
-    m_valuesCount = getSizeOfStructure(WoWItem);
+    m_valuesCount = Version::layouts().item.valueCount();
     //////////////////////////////////////////////////////////////////////////
 
-#if VERSION_STRING == Classic
-    m_updateFlag = UPDATEFLAG_ALL;
-#endif
-#if VERSION_STRING == TBC
-    m_updateFlag = (UPDATEFLAG_LOWGUID | UPDATEFLAG_HIGHGUID);
-#endif
-#if VERSION_STRING == WotLK
-    m_updateFlag = UPDATEFLAG_LOWGUID;
-#endif
-#if VERSION_STRING == Cata
-    m_updateFlag = UPDATEFLAG_NONE;
-#endif
-#if VERSION_STRING == Mop
-    m_updateFlag = UPDATEFLAG_NONE;
-#endif
+    m_updateFlag = UPDATEFLAG_LEGACY_GUID;
 
     //\todo Why is there a pointer to the same thing in a derived class? ToDo: sort this out..
     m_uint32Values = _fields;
 
-    memset(m_uint32Values, 0, sizeof(WoWItem));
-    m_updateMask.SetCount(getSizeOfStructure(WoWItem));
+    memset(m_uint32Values, 0, Version::layouts().item.valueCount() * sizeof(uint32_t));
+    m_updateMask.SetCount(Version::layouts().item.valueCount());
 }
 
 Item::~Item()
@@ -71,9 +61,7 @@ Item::~Item()
     {
         m_owner->getItemInterface()->RemoveRefundable(getGuid());
         m_owner->getItemInterface()->removeTemporaryEnchantedItem(this);
-#if VERSION_STRING >= WotLK
         m_owner->getItemInterface()->removeTradeableItem(this);
-#endif
     }
 
     if (IsInWorld())
@@ -126,22 +114,22 @@ void Item::create(uint32_t itemId, Player* owner)
 //////////////////////////////////////////////////////////////////////////////////////////
 // WoWData
 
-uint64_t Item::getOwnerGuid() const { return itemData()->owner_guid.guid; }
-uint32_t Item::getOwnerGuidLow() const { return itemData()->owner_guid.parts.low; }
-uint32_t Item::getOwnerGuidHigh() const { return itemData()->owner_guid.parts.high; }
-void Item::setOwnerGuid(uint64_t guid) { write(itemData()->owner_guid.guid, guid); }
+uint64_t Item::getOwnerGuid() const { return getField<uint64_t>(ItemField::OwnerGuid); }
+uint32_t Item::getOwnerGuidLow() const { return getField<uint32_t>(ItemField::OwnerGuidLow); }
+uint32_t Item::getOwnerGuidHigh() const { return getField<uint32_t>(ItemField::OwnerGuidHigh); }
+void Item::setOwnerGuid(uint64_t guid) { setField<uint64_t>(ItemField::OwnerGuid, guid); }
 
-void Item::setContainerGuid(uint64_t guid) { write(itemData()->container_guid.guid, guid); }
-uint64_t Item::getContainerGuid() const { return itemData()->container_guid.guid; }
+void Item::setContainerGuid(uint64_t guid) { setField<uint64_t>(ItemField::ContainerGuid, guid); }
+uint64_t Item::getContainerGuid() const { return getField<uint64_t>(ItemField::ContainerGuid); }
 
-uint64_t Item::getCreatorGuid() const { return itemData()->creator_guid.guid; }
-void Item::setCreatorGuid(uint64_t guid) { write(itemData()->creator_guid.guid, guid); }
+uint64_t Item::getCreatorGuid() const { return getField<uint64_t>(ItemField::CreatorGuid); }
+void Item::setCreatorGuid(uint64_t guid) { setField<uint64_t>(ItemField::CreatorGuid, guid); }
 
-uint64_t Item::getGiftCreatorGuid() const { return itemData()->gift_creator_guid.guid; }
-void Item::setGiftCreatorGuid(uint64_t guid) { write(itemData()->gift_creator_guid.guid, guid); }
+uint64_t Item::getGiftCreatorGuid() const { return getField<uint64_t>(ItemField::GiftCreatorGuid); }
+void Item::setGiftCreatorGuid(uint64_t guid) { setField<uint64_t>(ItemField::GiftCreatorGuid, guid); }
 
-uint32_t Item::getStackCount() const { return itemData()->stack_count; }
-void Item::setStackCount(uint32_t count) { write(itemData()->stack_count, count); }
+uint32_t Item::getStackCount() const { return getField<uint32_t>(ItemField::StackCount); }
+void Item::setStackCount(uint32_t count) { setField<uint32_t>(ItemField::StackCount, count); }
 void Item::modStackCount(int32_t mod)
 {
     int32_t newStackCount = getStackCount();
@@ -153,26 +141,24 @@ void Item::modStackCount(int32_t mod)
     setStackCount(newStackCount);
 }
 
-#ifdef AE_TBC
 void Item::setTextId(const uint32_t textId)
 {
-    write(itemData()->item_text_id, textId);
+    setField<uint32_t>(ItemField::ItemTextId, textId);
 }
-#endif
 
-uint32_t Item::getDuration() const { return itemData()->duration; }
-void Item::setDuration(uint32_t seconds) { write(itemData()->duration, seconds); }
+uint32_t Item::getDuration() const { return getField<uint32_t>(ItemField::Duration); }
+void Item::setDuration(uint32_t seconds) { setField<uint32_t>(ItemField::Duration, seconds); }
 
-int32_t Item::getSpellCharges(uint8_t index) const { return itemData()->spell_charges[index]; }
+int32_t Item::getSpellCharges(uint8_t index) const { return getField<int32_t>(ItemField::SpellCharges, index); }
 void Item::setSpellCharges(uint8_t index, int32_t count)
 {
-    if (index < WOWITEM_SPELL_CHARGES_COUNT)
-        write(itemData()->spell_charges[index], count);
+    if (index < Version::fieldCount(ItemField::SpellCharges))
+        setField<int32_t>(ItemField::SpellCharges, count, index);
 }
 
 void Item::modSpellCharges(uint8_t index, int32_t mod)
 {
-    if (index < WOWITEM_SPELL_CHARGES_COUNT)
+    if (index < Version::fieldCount(ItemField::SpellCharges))
     {
         int32_t newSpellCharges = getSpellCharges(index);
         newSpellCharges += mod;
@@ -184,45 +170,45 @@ void Item::modSpellCharges(uint8_t index, int32_t mod)
     }
 }
 
-uint32_t Item::getFlags() const { return itemData()->flags; }
-void Item::setFlags(uint32_t flags) { write(itemData()->flags, flags); }
+uint32_t Item::getFlags() const { return getField<uint32_t>(ItemField::Flags); }
+void Item::setFlags(uint32_t flags) { setField<uint32_t>(ItemField::Flags, flags); }
 void Item::addFlags(uint32_t flags) { setFlags(getFlags() | flags); }
 void Item::removeFlags(uint32_t flags) { setFlags(getFlags() & ~flags); }
 bool Item::hasFlags(uint32_t flags) const { return (getFlags() & flags) != 0; }
 
-uint32_t Item::getEnchantmentId(uint8_t index) const { return itemData()->enchantment[index].id; }
-void Item::setEnchantmentId(uint8_t index, uint32_t id) { write(itemData()->enchantment[index].id, id); }
+uint32_t Item::getEnchantmentId(uint8_t index) const { return getField<uint32_t>(ItemField::EnchantmentId, toWireEnchantmentSlot(static_cast<EnchantmentSlot>(index))); }
+void Item::setEnchantmentId(uint8_t index, uint32_t id) { setField<uint32_t>(ItemField::EnchantmentId, id, toWireEnchantmentSlot(static_cast<EnchantmentSlot>(index))); }
 
-uint32_t Item::getEnchantmentDuration(uint8_t index) const { return itemData()->enchantment[index].duration; }
-void Item::setEnchantmentDuration(uint8_t index, uint32_t duration) { write(itemData()->enchantment[index].duration, duration); }
+uint32_t Item::getEnchantmentDuration(uint8_t index) const { return getField<uint32_t>(ItemField::EnchantmentDuration, toWireEnchantmentSlot(static_cast<EnchantmentSlot>(index))); }
+void Item::setEnchantmentDuration(uint8_t index, uint32_t duration) { setField<uint32_t>(ItemField::EnchantmentDuration, duration, toWireEnchantmentSlot(static_cast<EnchantmentSlot>(index))); }
 
-uint32_t Item::getEnchantmentCharges(uint8_t index) const { return itemData()->enchantment[index].charges; }
-void Item::setEnchantmentCharges(uint8_t index, uint32_t charges) { write(itemData()->enchantment[index].charges, charges); }
+uint32_t Item::getEnchantmentCharges(uint8_t index) const { return getField<uint32_t>(ItemField::EnchantmentCharges, toWireEnchantmentSlot(static_cast<EnchantmentSlot>(index))); }
+void Item::setEnchantmentCharges(uint8_t index, uint32_t charges) { setField<uint32_t>(ItemField::EnchantmentCharges, charges, toWireEnchantmentSlot(static_cast<EnchantmentSlot>(index))); }
 
-uint32_t Item::getPropertySeed() const { return itemData()->property_seed; }
+uint32_t Item::getPropertySeed() const { return getField<uint32_t>(ItemField::PropertySeed); }
+
 void Item::setPropertySeed(uint32_t seed)
 {
-    write(itemData()->property_seed, seed);
+    setField<uint32_t>(ItemField::PropertySeed, seed);
     m_randomSuffix = seed;
 }
 
-uint32_t Item::getRandomPropertiesId() const { return itemData()->random_properties_id; }
-void Item:: setRandomPropertiesId(uint32_t id)
+uint32_t Item::getRandomPropertiesId() const { return getField<uint32_t>(ItemField::RandomPropertiesId); }
+
+void Item::setRandomPropertiesId(uint32_t id)
 {
-    write(itemData()->random_properties_id, id);
+    setField<uint32_t>(ItemField::RandomPropertiesId, id);
     m_randomProperties = id;
 }
 
-uint32_t Item::getDurability() const { return itemData()->durability; }
-void Item::setDurability(uint32_t durability) { write(itemData()->durability, durability); }
+uint32_t Item::getDurability() const { return getField<uint32_t>(ItemField::Durability); }
+void Item::setDurability(uint32_t durability) { setField<uint32_t>(ItemField::Durability, durability); }
 
-uint32_t Item::getMaxDurability() const { return itemData()->max_durability; }
-void Item::setMaxDurability(uint32_t maxDurability) { write(itemData()->max_durability, maxDurability); }
+uint32_t Item::getMaxDurability() const { return getField<uint32_t>(ItemField::MaxDurability); }
+void Item::setMaxDurability(uint32_t maxDurability) { setField<uint32_t>(ItemField::MaxDurability, maxDurability); }
 
-#if VERSION_STRING >= WotLK
-uint32_t Item::getCreatePlayedTime() const { return itemData()->create_played_time; }
-void Item::setCreatePlayedTime(uint32_t time) { write(itemData()->create_played_time, time); }
-#endif
+uint32_t Item::getCreatePlayedTime() const { return getField<uint32_t>(ItemField::CreatePlayedTime); }
+void Item::setCreatePlayedTime(uint32_t time) { setField<uint32_t>(ItemField::CreatePlayedTime, time); }
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Override Object functions
@@ -288,45 +274,34 @@ bool Item::addEnchantment(uint32_t enchantmentId, EnchantmentSlot slot, uint32_t
     m_isDirty = true;
 
     WDB::Structures::SpellItemEnchantmentEntry const* Enchantment = nullptr;
-#if VERSION_STRING >= Cata
     std::unique_ptr<WDB::Structures::SpellItemEnchantmentEntry> custom_enchant = nullptr;
-    switch (slot)
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) &&
+        (slot == TRANSMOGRIFY_ENCHANTMENT_SLOT || slot == REFORGE_ENCHANTMENT_SLOT))
     {
-
-        case TRANSMOGRIFY_ENCHANTMENT_SLOT:
-        case REFORGE_ENCHANTMENT_SLOT:
-        {
-            custom_enchant = std::make_unique<WDB::Structures::SpellItemEnchantmentEntry>();
-            custom_enchant->Id = enchantmentId;
-
-            Enchantment = custom_enchant.get();
-        } break;
-
-        default:
-        {
-#endif
-            const auto spell_item_enchant = sSpellItemEnchantmentStore.lookupEntry(enchantmentId);
-            if (spell_item_enchant == nullptr)
-                return false;
-
-            Enchantment = spell_item_enchant;
-#if VERSION_STRING >= Cata
-        } break;
+        custom_enchant = std::make_unique<WDB::Structures::SpellItemEnchantmentEntry>();
+        custom_enchant->id = enchantmentId;
+        Enchantment = custom_enchant.get();
     }
-#endif
+    else
+    {
+        const auto spellItemEnchant = sSpellItemEnchantmentStore.lookupEntry(enchantmentId);
+        if (spellItemEnchant == nullptr)
+            return false;
+
+        Enchantment = spellItemEnchant;
+    }
 
     EnchantmentInstance enchantInstance;
     enchantInstance.BonusApplied = false;
     enchantInstance.Slot = slot;
     enchantInstance.Enchantment = Enchantment;
-#if VERSION_STRING >= Cata
     enchantInstance.customEnchantmentHolder = std::move(custom_enchant);
-#endif
     enchantInstance.RemoveAtLogout = removedAtLogout;
     enchantInstance.RandomSuffix = randomSuffix;
 
     // Set enchantment to item's wowdata fields
-    _setEnchantmentDataFields(slot, Enchantment->Id, duration, 0);
+    _setEnchantmentDataFields(slot, Enchantment->id, duration, 0);
 
     m_enchantments.try_emplace(slot, std::move(enchantInstance));
 
@@ -341,12 +316,13 @@ bool Item::addEnchantment(uint32_t enchantmentId, EnchantmentSlot slot, uint32_t
     if (!m_owner->IsInWorld())
         return true;
 
-#if VERSION_STRING >= Cata
-    if (slot == TRANSMOGRIFY_ENCHANTMENT_SLOT)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && slot == TRANSMOGRIFY_ENCHANTMENT_SLOT)
         return true;
-#endif
 
-    m_owner->sendPacket(SmsgEnchantmentLog(m_owner->getGuid(), m_owner->getGuid(), getEntry(), Enchantment->Id).serialise().get());
+    SmsgEnchantmentLog managedPacket(m_owner->getGuid(), m_owner->getGuid(), getEntry(), Enchantment->id);
+    managedPacket.itemGuid = getGuid();
+    managedPacket.enchantSlot = static_cast<uint32_t>(slot);
+    m_owner->getSession()->sendManagedPacket(managedPacket);
 
     // Apply enchantment bonus only if the item is equipped
     // but send enchant time update packet for items in inventory as well
@@ -420,7 +396,7 @@ void Item::removeSocketBonusEnchant()
 {
     for (const auto& enchantment : m_enchantments)
     {
-        if (enchantment.second.Enchantment->Id == getItemProperties()->SocketBonus)
+        if (enchantment.second.Enchantment->id == getItemProperties()->SocketBonus)
         {
             removeEnchantment(enchantment.first);
             return;
@@ -433,7 +409,7 @@ void Item::removeRelatedEnchants(WDB::Structures::SpellItemEnchantmentEntry cons
     for (EnchantmentMap::iterator itr = m_enchantments.begin(); itr != m_enchantments.end();)
     {
         EnchantmentMap::iterator itr2 = itr++;
-        if (itr2->second.Enchantment->Id == newEnchant->Id || (itr2->second.Enchantment->EnchantGroups > 1 && newEnchant->EnchantGroups > 1))
+        if (itr2->second.Enchantment->id == newEnchant->id || (itr2->second.Enchantment->enchantGroups > 1 && newEnchant->enchantGroups > 1))
             removeEnchantment(itr2->first);
     }
 }
@@ -443,199 +419,169 @@ void Item::applyEnchantmentBonus(EnchantmentSlot slot, bool apply)
     if (m_owner == nullptr)
         return;
 
-    const auto enchantment = m_enchantments.find(slot);
-    if (enchantment == m_enchantments.end())
+    const auto it = m_enchantments.find(slot);
+    if (it == m_enchantments.end())
         return;
 
-    WDB::Structures::SpellItemEnchantmentEntry const* Entry = enchantment->second.Enchantment;
-    const uint32_t RandomSuffixAmount = enchantment->second.RandomSuffix;
-
-    if (enchantment->second.BonusApplied == apply)
+    auto& enchantment = it->second;
+    const auto* entry = enchantment.Enchantment;
+    if (entry == nullptr || enchantment.BonusApplied == apply)
         return;
 
-    enchantment->second.BonusApplied = apply;
+    enchantment.BonusApplied = apply;
 
     if (apply)
     {
-        if (const auto duration = getEnchantmentDuration(enchantment->second.Slot) / 1000)
-            sendEnchantTimeUpdate(enchantment->second.Slot, duration);
+        if (const auto duration = getEnchantmentDuration(enchantment.Slot) / 1000; duration != 0)
+            sendEnchantTimeUpdate(enchantment.Slot, duration);
     }
 
-    uint32_t itemSlot = m_owner->getItemInterface()->GetInventorySlotByGuid(getGuid());
+    const uint32_t itemSlot = m_owner->getItemInterface()->GetInventorySlotByGuid(getGuid());
     if (itemSlot < EQUIPMENT_SLOT_END)
     {
-#if VERSION_STRING >= WotLK
-        if (slot == PERM_ENCHANTMENT_SLOT || slot == TEMP_ENCHANTMENT_SLOT)
-#else
-        if (slot < MAX_INSPECTED_ENCHANTMENT_SLOT)
-#endif
-            m_owner->setVisibleItemEnchantment(itemSlot, slot, (apply ? static_cast<uint16_t>(Entry->Id) : 0));
+        const bool isVisibleSlot = WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK)
+                                       ? (slot == PERM_ENCHANTMENT_SLOT || slot == TEMP_ENCHANTMENT_SLOT)
+                                       : (slot < MAX_INSPECTED_ENCHANTMENT_SLOT);
+
+        if (isVisibleSlot)
+            m_owner->setVisibleItemEnchantment(itemSlot, slot, apply ? static_cast<uint16_t>(entry->id) : 0);
     }
     else if (apply)
     {
         sLogger.failure("Item::applyEnchantmentBonus : Tried to apply visual enchantment but equipment slot {} is invalid", itemSlot);
     }
 
-#if VERSION_STRING >= Cata
-    if (slot == REFORGE_ENCHANTMENT_SLOT)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && slot == REFORGE_ENCHANTMENT_SLOT)
         m_owner->applyReforgeEnchantment(this, apply);
-#endif
 
-    for (uint32_t c = 0; c < 3; c++)
+    const uint32_t randomSuffixAmount = enchantment.RandomSuffix;
+    const auto calcBonusValue = [this, randomSuffixAmount](int32_t baseValue) -> int32_t
     {
-        if (Entry->type[c])
+        if (randomSuffixAmount != 0)
+            return RANDOM_SUFFIX_MAGIC_CALCULATION(randomSuffixAmount, getPropertySeed());
+
+        return baseValue;
+    };
+
+    for (size_t c = 0; c < std::size(entry->type); ++c)
+    {
+        if (entry->type[c] == 0)
+            continue;
+
+        switch (entry->type[c])
         {
-            switch (Entry->type[c])
-            {
-                case ITEM_ENCHANTMENT_TYPE_COMBAT_SPELL:
+            case ITEM_ENCHANTMENT_TYPE_COMBAT_SPELL:
                 {
                     if (apply)
                     {
-                        if (Entry->spell[c] != 0)
+                        if (entry->spell[c] != 0)
                         {
-                            const auto procChance = Entry->min[c] == 0 ? Util::float2int32(static_cast<float>(getItemProperties()->Delay) * 0.001f / 60.0f * 100.0f) : Entry->min[c];
-                            switch (m_owner->getItemInterface()->GetInventorySlotByGuid(getGuid()))
+                            const auto procChance = entry->min[c] == 0 ? Util::float2int32(static_cast<float>(getItemProperties()->Delay) * 0.001f / 60.0f * 100.0f) : entry->min[c];
+                            switch (itemSlot)
                             {
                                 case EQUIPMENT_SLOT_MAINHAND:
-                                    m_owner->addProcTriggerSpell(Entry->spell[c], 0, m_owner->getGuid(), procChance, static_cast<SpellProcFlags>(PROC_ON_DONE_MELEE_HIT | PROC_ON_DONE_MELEE_SPELL_HIT), EXTRA_PROC_ON_MAIN_HAND_HIT_ONLY, nullptr, nullptr, nullptr, this);
+                                    m_owner->addProcTriggerSpell(entry->spell[c], 0, m_owner->getGuid(), procChance, static_cast<SpellProcFlags>(PROC_ON_DONE_MELEE_HIT | PROC_ON_DONE_MELEE_SPELL_HIT), EXTRA_PROC_ON_MAIN_HAND_HIT_ONLY, nullptr, nullptr, nullptr, this);
                                     break;
                                 case EQUIPMENT_SLOT_OFFHAND:
-                                    m_owner->addProcTriggerSpell(Entry->spell[c], 0, m_owner->getGuid(), procChance, static_cast<SpellProcFlags>(PROC_ON_DONE_MELEE_HIT | PROC_ON_DONE_MELEE_SPELL_HIT | PROC_ON_DONE_OFFHAND_ATTACK), EXTRA_PROC_ON_OFF_HAND_HIT_ONLY, nullptr, nullptr, nullptr, this);
+                                    m_owner->addProcTriggerSpell(entry->spell[c], 0, m_owner->getGuid(), procChance, static_cast<SpellProcFlags>(PROC_ON_DONE_MELEE_HIT | PROC_ON_DONE_MELEE_SPELL_HIT | PROC_ON_DONE_OFFHAND_ATTACK), EXTRA_PROC_ON_OFF_HAND_HIT_ONLY, nullptr, nullptr, nullptr, this);
                                     break;
                                 case EQUIPMENT_SLOT_RANGED:
-                                    m_owner->addProcTriggerSpell(Entry->spell[c], 0, m_owner->getGuid(), procChance, static_cast<SpellProcFlags>(PROC_ON_DONE_RANGED_HIT | PROC_ON_DONE_RANGED_SPELL_HIT), EXTRA_PROC_NULL, nullptr, nullptr, nullptr, this);
+                                    m_owner->addProcTriggerSpell(entry->spell[c], 0, m_owner->getGuid(), procChance, static_cast<SpellProcFlags>(PROC_ON_DONE_RANGED_HIT | PROC_ON_DONE_RANGED_SPELL_HIT), EXTRA_PROC_NULL, nullptr, nullptr, nullptr, this);
                                     break;
                                 default:
-                                    m_owner->addProcTriggerSpell(Entry->spell[c], 0, m_owner->getGuid(), procChance, static_cast<SpellProcFlags>(PROC_ON_DONE_MELEE_HIT | PROC_ON_DONE_MELEE_SPELL_HIT), EXTRA_PROC_NULL, nullptr, nullptr, nullptr, this);
+                                    m_owner->addProcTriggerSpell(entry->spell[c], 0, m_owner->getGuid(), procChance, static_cast<SpellProcFlags>(PROC_ON_DONE_MELEE_HIT | PROC_ON_DONE_MELEE_SPELL_HIT), EXTRA_PROC_NULL, nullptr, nullptr, nullptr, this);
                                     break;
                             }
                         }
                     }
                     else
                     {
-                        m_owner->removeProcTriggerSpell(Entry->spell[c], m_owner->getGuid(), getGuid());
+                        m_owner->removeProcTriggerSpell(entry->spell[c], m_owner->getGuid(), getGuid());
                     }
+                    break;
                 }
-                break;
 
-                case ITEM_ENCHANTMENT_TYPE_DAMAGE:
+            case ITEM_ENCHANTMENT_TYPE_DAMAGE:
                 {
-                    int32_t val = Entry->min[c];
-                    if (RandomSuffixAmount)
-                        val = RANDOM_SUFFIX_MAGIC_CALCULATION(RandomSuffixAmount, getPropertySeed());
-
-                    if (apply)
-                        m_owner->modModDamageDonePositive(SCHOOL_NORMAL, val);
-                    else
-                        m_owner->modModDamageDonePositive(SCHOOL_NORMAL, -val);
-
+                    const int32_t val = calcBonusValue(entry->min[c]);
+                    m_owner->modModDamageDonePositive(SCHOOL_NORMAL, apply ? val : -val);
                     m_owner->calculateDamage();
+                    break;
                 }
-                break;
 
-                case ITEM_ENCHANTMENT_TYPE_EQUIP_SPELL:
+            case ITEM_ENCHANTMENT_TYPE_EQUIP_SPELL:
                 {
+                    if (entry->spell[c] == 0)
+                        break;
+
                     if (apply)
                     {
+                        SpellInfo const* sp = sSpellMgr.getSpellInfo(entry->spell[c]);
+                        if (sp == nullptr)
+                            continue;
+
                         SpellCastTargets targets(m_owner->getGuid());
-
-                        if (Entry->spell[c] != 0)
-                        {
-                            SpellInfo const* sp = sSpellMgr.getSpellInfo(Entry->spell[c]);
-                            if (sp == nullptr)
-                                continue;
-
-                            Spell* spell = sSpellMgr.newSpell(m_owner, sp, true, nullptr);
-                            spell->setItemCaster(this);
-                            spell->prepare(&targets);
-                        }
+                        Spell* spell = sSpellMgr.newSpell(m_owner, sp, true, nullptr);
+                        spell->setItemCaster(this);
+                        spell->prepare(&targets);
                     }
                     else
                     {
-                        if (Entry->spell[c] != 0)
-                            m_owner->removeAuraByItemGuid(Entry->spell[c], getGuid());
+                        m_owner->removeAuraByItemGuid(entry->spell[c], getGuid());
                     }
+                    break;
                 }
-                break;
 
-                case ITEM_ENCHANTMENT_TYPE_RESISTANCE:
+            case ITEM_ENCHANTMENT_TYPE_RESISTANCE:
                 {
-                    int32_t val = Entry->min[c];
-                    if (RandomSuffixAmount)
-                        val = RANDOM_SUFFIX_MAGIC_CALCULATION(RandomSuffixAmount, getPropertySeed());
-
-                    if (apply)
-                        m_owner->m_flatResistanceModifierPos[Entry->spell[c]] += val;
-                    else
-                        m_owner->m_flatResistanceModifierPos[Entry->spell[c]] -= val;
-
-                    m_owner->calcResistance(static_cast<uint8_t>(Entry->spell[c]));
+                    const int32_t val = calcBonusValue(entry->min[c]);
+                    m_owner->m_flatResistanceModifierPos[entry->spell[c]] += apply ? val : -val;
+                    m_owner->calcResistance(static_cast<uint8_t>(entry->spell[c]));
+                    break;
                 }
-                break;
 
-                case ITEM_ENCHANTMENT_TYPE_STAT:
+            case ITEM_ENCHANTMENT_TYPE_STAT:
                 {
-                    int32_t val = Entry->min[c];
-                    if (RandomSuffixAmount)
-                        val = RANDOM_SUFFIX_MAGIC_CALCULATION(RandomSuffixAmount, getPropertySeed());
-
-                    m_owner->modifyBonuses(Entry->spell[c], val, apply);
+                    const int32_t val = calcBonusValue(entry->min[c]);
+                    m_owner->modifyBonuses(entry->spell[c], val, apply);
                     m_owner->updateStats();
+                    break;
                 }
-                break;
 
-                case ITEM_ENCHANTMENT_TYPE_TOTEM:
+            case ITEM_ENCHANTMENT_TYPE_TOTEM:
                 {
-                    if (apply)
-                    {
-                        int32_t val = Entry->min[c];
-                        if (RandomSuffixAmount)
-                            val = RANDOM_SUFFIX_MAGIC_CALCULATION(RandomSuffixAmount, getPropertySeed());
-
-                        int32_t value = static_cast<int32_t>(getItemProperties()->Delay) * val / 1000;
-                        m_owner->modModDamageDonePositive(SCHOOL_NORMAL, value);
-                    }
-                    else
-                    {
-                        int32_t val = Entry->min[c];
-                        if (RandomSuffixAmount)
-                            val = RANDOM_SUFFIX_MAGIC_CALCULATION(RandomSuffixAmount, getPropertySeed());
-
-                        int32_t value = -static_cast<int32_t>(getItemProperties()->Delay * val / 1000);
-                        m_owner->modModDamageDonePositive(SCHOOL_NORMAL, value);
-                    }
+                    const int32_t val = calcBonusValue(entry->min[c]);
+                    const int32_t value = static_cast<int32_t>(getItemProperties()->Delay) * val / 1000;
+                    m_owner->modModDamageDonePositive(SCHOOL_NORMAL, apply ? value : -value);
                     m_owner->calculateDamage();
+                    break;
                 }
+
+
+            case ITEM_ENCHANTMENT_TYPE_USE_SPELL:
+                {
+                    for (size_t i = 0; i < 3; ++i)
+                        m_onUseSpellIds[i] = apply ? entry->spell[i] : 0;
+                    break;
+                }
+
+            case ITEM_ENCHANTMENT_TYPE_PRISMATIC_SOCKET:
+                {
+                    break;
+                }
+
+            default:
+                sLogger.failure("Unknown enchantment type: {} ({})", entry->type[c], entry->id);
                 break;
-
-                case ITEM_ENCHANTMENT_TYPE_USE_SPELL:
-                {
-                    for (uint8_t i = 0; i < 3; ++i)
-                    {
-                        if (apply)
-                            m_onUseSpellIds[i] = Entry->spell[i];
-                        else
-                            m_onUseSpellIds[i] = 0;
-                    }
-                    break;
-                }
-
-                case ITEM_ENCHANTMENT_TYPE_PRISMATIC_SOCKET:
-                {
-                    break;
-                }
-
-                default:
-                    sLogger.failure("Unknown enchantment type: {} ({})", Entry->type[c], Entry->Id);
-                    break;
-                }
         }
     }
 }
 
 void Item::sendEnchantTimeUpdate(uint32_t slot, uint32_t duration)
 {
-    m_owner->sendPacket(SmsgItemEnchantmentTimeUpdate(getGuid(), slot, duration, m_owner->getGuid()).serialise().get());
+    const uint8_t wireSlot = toWireEnchantmentSlot(static_cast<EnchantmentSlot>(slot));
+    SmsgItemEnchantmentTimeUpdate managedPacket(getGuid(), wireSlot, duration, m_owner->getGuid());
+    m_owner->getSession()->sendManagedPacket(managedPacket);
 }
 
 void Item::removeFromRefundableMap()
@@ -715,7 +661,7 @@ void Item::applyRandomProperties(bool apply)
                     if (spell_item_enchant == nullptr)
                         continue;
 
-                    auto slot = hasEnchantmentReturnSlot(spell_item_enchant->Id);
+                    auto slot = hasEnchantmentReturnSlot(spell_item_enchant->id);
                     if (slot < 0)
                     {
                         EnchantmentSlot newSlot = PROP_ENCHANTMENT_SLOT_0;
@@ -820,8 +766,7 @@ bool Item::_findFreeRandomEnchantmentSlot(EnchantmentSlot* slot, RandomEnchantme
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Sockets / gems
-#if VERSION_STRING >= TBC
-uint8_t Item::getSocketSlotCount([[maybe_unused]]bool includePrismatic/* = true*/) const
+uint8_t Item::getSocketSlotCount(bool includePrismatic/* = true*/) const
 {
     // Containers have no sockets
     if (isContainer())
@@ -834,49 +779,45 @@ uint8_t Item::getSocketSlotCount([[maybe_unused]]bool includePrismatic/* = true*
             ++count;
     }
 
-#if VERSION_STRING >= WotLK
     // Prismatic socket
-    if (includePrismatic && getEnchantment(PRISMATIC_ENCHANTMENT_SLOT) != nullptr)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && includePrismatic && getEnchantment(PRISMATIC_ENCHANTMENT_SLOT) != nullptr)
         ++count;
-#endif
 
     return count;
 }
 
-#endif
 
 uint32_t Item::countGemsWithLimitId(uint32_t limitId)
 {
-#if VERSION_STRING > Classic
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        return 0;
+
     uint32_t result = 0;
     for (uint8_t count = 0; count < getSocketSlotCount(); count++)
     {
         const auto ei = getEnchantment(static_cast<EnchantmentSlot>(SOCK_ENCHANTMENT_SLOT1 + count));
 
         //huh ? Gem without entry ?
-        if (ei && ei->Enchantment->GemEntry)
+        if (ei && ei->Enchantment->gemEntry)
         {
-            ItemProperties const* ip = sMySQLStore.getItemProperties(ei->Enchantment->GemEntry);
+            ItemProperties const* ip = sMySQLStore.getItemProperties(ei->Enchantment->gemEntry);
             if (ip && ip->ItemLimitCategory == limitId)
                 result++;
         }
     }
+
     return result;
-#else
-    return 0;
-#endif
 }
 
 bool Item::isGemRelated(WDB::Structures::SpellItemEnchantmentEntry const* enchantment)
 {
-#if VERSION_STRING > Classic
-    if (getItemProperties()->SocketBonus == enchantment->Id)
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        return false;
+
+    if (getItemProperties()->SocketBonus == enchantment->id)
         return true;
 
-    return enchantment->GemEntry != 0;
-#else
-    return 0;
-#endif
+    return enchantment->gemEntry != 0;
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -888,7 +829,8 @@ void Item::setDurabilityToMax() { setDurability(getMaxDurability()); }
 
 void Item::sendDurationUpdate()
 {
-    m_owner->sendPacket(SmsgItemTimeUpdate(this->getGuid(), this->getDuration()).serialise().get());
+    SmsgItemTimeUpdate managedPacket(this->getGuid(), this->getDuration());
+    m_owner->getSession()->sendManagedPacket(managedPacket);
 }
 
 bool Item::repairItem(Player* player, bool isGuildMoney, int32_t* repairCost /*= nullptr*/)
@@ -935,7 +877,7 @@ uint32_t Item::repairItemCost()
     }
 
     uint32_t dmodifier = durability_costs->modifier[m_itemProperties->Class == ITEM_CLASS_WEAPON ? m_itemProperties->SubClass : m_itemProperties->SubClass + 21];
-    uint32_t cost = Util::long2int32((getMaxDurability() - getDurability()) * dmodifier * double(durability_quality->quality_modifier));
+    uint32_t cost = Util::long2int32((getMaxDurability() - getDurability()) * dmodifier * static_cast<double>(durability_quality->qualityModifier));
     return cost;
 }
 
@@ -945,7 +887,7 @@ uint32_t Item::repairItemCost()
 Player* Item::getOwner() const { return m_owner; }
 void Item::setOwner(Player* owner)
 {
-    write(itemData()->owner_guid.guid, owner ? owner->getGuid() : 0UL);
+    setField<uint64_t>(ItemField::OwnerGuid, owner ? owner->getGuid() : 0UL);
     m_owner = owner;
 }
 
@@ -957,11 +899,7 @@ void Item::setItemProperties(ItemProperties const* itemProperties) { m_itemPrope
 bool Item::fitsToSpellRequirements(SpellInfo const* spellInfo) const
 {
     const auto itemProperties = getItemProperties();
-#if VERSION_STRING < WotLK
-    const auto isEnchantSpell = spellInfo->hasEffect(SPELL_EFFECT_ENCHANT_ITEM) || spellInfo->hasEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY);
-#else
     const auto isEnchantSpell = spellInfo->hasEffect(SPELL_EFFECT_ENCHANT_ITEM) || spellInfo->hasEffect(SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY) || spellInfo->hasEffect(SPELL_EFFECT_ADD_SOCKET);
-#endif
 
     if (spellInfo->getEquippedItemClass() != -1)
     {
@@ -997,10 +935,12 @@ bool Item::fitsToSpellRequirements(SpellInfo const* spellInfo) const
 
 uint32_t Item::getVisibleEntry() const
 {
-#if VERSION_STRING == Cata
-    if (uint32_t transmogrification = getEnchantmentId(TRANSMOGRIFY_ENCHANTMENT_SLOT))
-        return transmogrification;
-#endif
+    if (WoW::isServerExpansion(WoW::Expansion::_Cata))
+    {
+        if (uint32_t transmogrification = getEnchantmentId(TRANSMOGRIFY_ENCHANTMENT_SLOT))
+            return transmogrification;
+    }
+
     return getEntry();
 }
 
@@ -1108,7 +1048,7 @@ bool Item::isInBag() const
 {
     if (m_owner->getItemInterface()->GetInventorySlotByGuid(getGuid()) > EQUIPMENT_SLOT_END)
         return true;
-    
+
     return false;
 }
 
@@ -1117,9 +1057,11 @@ bool Item::isEquipped() const
     return !isInBag() && m_owner->getItemInterface()->GetInventorySlotByGuid(getGuid()) < EQUIPMENT_SLOT_END;
 }
 
-#if VERSION_STRING >= WotLK
 void Item::setSoulboundTradeable(LooterSet& allowedLooters)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return;
+
     addFlags(ITEM_FLAG_BOP_TRADEABLE);
     allowedGUIDs = allowedLooters;
 
@@ -1128,6 +1070,9 @@ void Item::setSoulboundTradeable(LooterSet& allowedLooters)
 
 void Item::clearSoulboundTradeable(Player* /*currentOwner*/)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return;
+
     removeFlags(ITEM_FLAG_BOP_TRADEABLE);
     if (allowedGUIDs.empty())
         return;
@@ -1139,6 +1084,9 @@ void Item::clearSoulboundTradeable(Player* /*currentOwner*/)
 
 bool Item::checkSoulboundTradeExpire()
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return false;
+
     uint32_t* time = getOwner()->getPlayedTime();
 
     if (getCreatePlayedTime() + 2 * HOUR < time[1])
@@ -1149,7 +1097,6 @@ bool Item::checkSoulboundTradeExpire()
 
     return false;
 }
-#endif
 
 bool Item::isTradeableWith(Player* player)
 {
@@ -1166,12 +1113,14 @@ bool Item::isTradeableWith(Player* player)
     return true;
 }
 
-#if VERSION_STRING == Cata
 int32_t Item::getReforgableStat(ItemModType statType) const
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return 0;
+
     if (ItemProperties const* proto = getItemProperties())
         return proto->hasStat(statType);
-    
+
     int32_t randomPropId = getRandomPropertiesId();
     if (!randomPropId)
         return 0;
@@ -1187,7 +1136,7 @@ int32_t Item::getReforgableStat(ItemModType statType) const
                 for (uint8_t f = 0; f < MAX_ITEM_ENCHANTMENT_EFFECTS; ++f)
                     if (enchant->type[f] == ITEM_ENCHANTMENT_TYPE_STAT && ItemModType(enchant->spell[f]) == statType)
                         for (uint8_t k = 0; k < 5; ++k)
-                            if (randomSuffix->enchantments[k] == enchant->Id)
+                            if (randomSuffix->enchantments[k] == enchant->id)
                                 return int32_t((randomSuffix->prefixes[k] * getPropertySeed()) / 10000);
     }
     else
@@ -1201,13 +1150,12 @@ int32_t Item::getReforgableStat(ItemModType statType) const
                 for (uint8_t f = 0; f < MAX_ITEM_ENCHANTMENT_EFFECTS; ++f)
                     if (enchant->type[f] == ITEM_ENCHANTMENT_TYPE_STAT && ItemModType(enchant->spell[f]) == statType)
                         for (uint8_t k = 0; k < MAX_ITEM_ENCHANTMENT_EFFECTS; ++k)
-                            if (randomProp->spells[k] == enchant->Id)
+                            if (randomProp->spells[k] == enchant->id)
                                 return int32_t(enchant->min[k]);
     }
 
     return 0;
 }
-#endif
 
 uint8_t Item::getCharterTypeForEntry() const
 {
@@ -1276,9 +1224,8 @@ void Item::loadFromDB(Field* fields, Player* plr, bool light)
     else
         setPropertySeed(0);
 
-#ifdef AE_TBC
-    setTextId(fields[11].asUint32());
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        setTextId(fields[11].asUint32());
 
     setMaxDurability(m_itemProperties->MaxDurability);
     setDurability(fields[12].asUint32());
@@ -1299,8 +1246,8 @@ void Item::loadFromDB(Field* fields, Player* plr, bool light)
         {
             if (sscanf(enchant.c_str(), "%u,%u,%u", &enchant_id, &time_left, &enchslot) == 3)
             {
-                if (enchant_id)
-                    addEnchantment(enchant_id, static_cast<EnchantmentSlot>(enchslot), time_left);
+                if (enchant_id && enchslot < getMaxEnchantmentSlot())
+                    addEnchantment(enchant_id, fromWireEnchantmentSlot(static_cast<uint8_t>(enchslot)), time_left);
             }
         }
     }
@@ -1348,14 +1295,14 @@ void Item::saveToDB(int8_t containerslot, int8_t slot, bool firstsave, QueryBuff
 
     if (firstsave)
     {
-        CharacterDatabase.WaitExecute(ss.str().c_str());
+        CharacterDatabase.waitExecute(ss.str().c_str());
     }
     else
     {
         if (buf == nullptr)
-            CharacterDatabase.Execute(ss.str().c_str());
+            CharacterDatabase.execute(ss.str().c_str());
         else
-            buf->AddQueryNA(ss.str().c_str());
+            buf->addQueryNA(ss.str().c_str());
     }
 
 
@@ -1367,8 +1314,8 @@ void Item::saveToDB(int8_t containerslot, int8_t slot, bool firstsave, QueryBuff
     ss << getGuidLow() << ",";
     ss << getEntry() << ",";
     ss << m_wrappedItemId << ",";
-    ss << WoWGuid::getGuidLowPartFromUInt64(GiftCreatorGUID) << ",";
-    ss << WoWGuid::getGuidLowPartFromUInt64(CreatorGUID) << ",";
+    ss << WoWGuid::getLowGuidFromRaw(GiftCreatorGUID) << ",";
+    ss << WoWGuid::getLowGuidFromRaw(CreatorGUID) << ",";
 
     ss << getStackCount() << ",";
     ss << static_cast<int32_t>(getChargesLeft()) << ",";
@@ -1386,15 +1333,15 @@ void Item::saveToDB(int8_t containerslot, int8_t slot, bool firstsave, QueryBuff
             if (Enchantment.second.RemoveAtLogout)
                 continue;
 
-            if (getEnchantmentId(Enchantment.second.Slot) != Enchantment.second.Enchantment->Id)
+            if (getEnchantmentId(Enchantment.second.Slot) != Enchantment.second.Enchantment->id)
                 continue;
 
             const auto timeLeft = getEnchantmentDuration(Enchantment.second.Slot);
             if (Enchantment.second.Enchantment && (timeLeft > 5000 || timeLeft == 0))
             {
-                ss << Enchantment.second.Enchantment->Id << ",";
+                ss << Enchantment.second.Enchantment->id << ",";
                 ss << timeLeft << ",";
-                ss << static_cast<int>(Enchantment.second.Slot) << ";";
+                ss << static_cast<uint32_t>(toWireEnchantmentSlot(Enchantment.second.Slot)) << ";";
             }
         }
     }
@@ -1421,14 +1368,14 @@ void Item::saveToDB(int8_t containerslot, int8_t slot, bool firstsave, QueryBuff
 
     if (firstsave)
     {
-        CharacterDatabase.WaitExecute(ss.str().c_str());
+        CharacterDatabase.waitExecute(ss.str().c_str());
     }
     else
     {
         if (buf == nullptr)
-            CharacterDatabase.Execute(ss.str().c_str());
+            CharacterDatabase.execute(ss.str().c_str());
         else
-            buf->AddQueryNA(ss.str().c_str());
+            buf->addQueryNA(ss.str().c_str());
     }
 
     m_isDirty = false;
@@ -1445,7 +1392,7 @@ void Item::deleteFromDB()
         }
     }
 
-    CharacterDatabase.Execute("DELETE FROM playeritems WHERE guid = %u", getGuidLow());
+    CharacterDatabase.execute("DELETE FROM playeritems WHERE guid = %u", getGuidLow());
 }
 
 const static uint16_t arm_skills[7] =
@@ -1477,13 +1424,8 @@ const static uint16_t weap_skills[21] =
     SKILL_FIST_WEAPONS,
     0, // 13
     SKILL_DAGGERS,
-#if VERSION_STRING <= Cata
     SKILL_THROWN,
     SKILL_ASSASSINATION,
-#else
-    0,
-    0,
-#endif
     SKILL_CROSSBOWS,
     SKILL_WANDS,
     SKILL_FISHING
@@ -1499,7 +1441,13 @@ uint16_t Item::getRequiredSkill() const
     if (m_itemProperties->Class == 2)
     {
         if (m_itemProperties->SubClass < 20)  //no skill for fishing
+        {
+            // subclass 16 and 17 have no skill from 5.x on
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop) && (m_itemProperties->SubClass == 16 || m_itemProperties->SubClass == 17))
+                return 0;
+
             return weap_skills[m_itemProperties->SubClass];
+        }
     }
 
     return 0;
@@ -1519,10 +1467,7 @@ void Item::removeFromWorld()
     if (!IsInWorld())
         return;
 
-    m_WorldMap->RemoveObject(this, false);
-    m_WorldMap = nullptr;
-
-    event_Relocate();
+    unregisterFromWorld();
 }
 
 void Item::eventRemoveItem()

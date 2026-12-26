@@ -1,16 +1,22 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
 #include "ScriptMgrDefines.hpp"
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 #include "HookInterfaceDefines.hpp"
+#include "Spell/Spell.hpp"
+#include "Spell/SpellAura.hpp"
+#include "Spell/SpellScript.hpp"
 #include "Spell/SpellScriptDefines.hpp"
+
 #include <cstdint>
 #include <mutex>
+#include <span>
+#include <vector>
 
 struct DamageInfo;
 struct AuraEffectModifier;
@@ -21,7 +27,7 @@ class SpellProc;
 class Object;
 class Player;
 
-enum SpellCastResult : uint8_t;
+enum SpellCastResult : uint16_t;
 enum AuraRemoveMode : uint8_t;
 enum SpellProcFlags : uint32_t;
 enum ServerHookEvents;
@@ -41,46 +47,43 @@ public:
     ScriptMgr& operator=(ScriptMgr&&) = delete;
     ScriptMgr& operator=(ScriptMgr const&) = delete;
 
-#ifdef FT_ACHIEVEMENTS
     // Achievement criteria script hooks
     bool callScriptedAchievementCriteriaCanComplete(uint32_t criteriaId, Player* player, Object* target) const;
-#endif
 
     // Spell script hooks
     SpellCastResult callScriptedSpellCanCast(Spell* spell, uint32_t* parameter1, uint32_t* parameter2) const;
-    void callScriptedSpellAtStartCasting(Spell* spell);
-    void callScriptedSpellFilterTargets(Spell* spell, uint8_t effectIndex, std::vector<uint64_t>* effectTargets);
-    void callScriptedSpellBeforeHit(Spell* spell, uint8_t effectIndex);
-    void callScriptedSpellAfterMiss(Spell* spell, Unit* unitTarget);
+    void callScriptedSpellAtStartCasting(Spell* spell) const;
+    void callScriptedSpellFilterTargets(Spell* spell, uint8_t effectIndex, std::vector<uint64_t>* effectTargets) const;
+    void callScriptedSpellBeforeHit(Spell* spell, uint8_t effectIndex) const;
+    void callScriptedSpellAfterMiss(Spell* spell, Unit* unitTarget) const;
     SpellScriptEffectDamage callScriptedSpellDoCalculateEffect(Spell* spell, uint8_t effectIndex, int32_t* damage) const;
     SpellScriptExecuteState callScriptedSpellBeforeSpellEffect(Spell* spell, uint8_t effectIndex) const;
     SpellScriptCheckDummy callScriptedSpellOnDummyOrScriptedEffect(Spell* spell, uint8_t effectIndex) const;
-    void callScriptedSpellAfterSpellEffect(Spell* spell, uint8_t effectIndex);
+    void callScriptedSpellAfterSpellEffect(Spell* spell, uint8_t effectIndex, DamageInfo const& damageInfo) const;
 
     // Aura script hooks
-    void callScriptedAuraOnCreate(Aura* aur);
-    void callScriptedAuraOnApply(Aura* aur);
-    void callScriptedAuraOnRemove(Aura* aur, AuraRemoveMode mode);
-    void callScriptedAuraOnRefreshOrGainNewStack(Aura* aur, uint32_t newStackCount, uint32_t oldStackCount);
+    void callScriptedAuraOnCreate(Aura* aur) const;
+    void callScriptedAuraOnApply(Aura* aur) const;
+    void callScriptedAuraOnRemove(Aura* aur, AuraRemoveMode mode) const;
+    void callScriptedAuraOnRefreshOrGainNewStack(Aura* aur, uint32_t newStackCount, uint32_t oldStackCount) const;
     SpellScriptExecuteState callScriptedAuraBeforeAuraEffect(Aura* aur, AuraEffectModifier* aurEff, bool apply) const;
     SpellScriptCheckDummy callScriptedAuraOnDummyEffect(Aura* aur, AuraEffectModifier* aurEff, bool apply) const;
     SpellScriptExecuteState callScriptedAuraOnPeriodicTick(Aura* aur, AuraEffectModifier* aurEff, float* damage) const;
+    SpellScriptExecuteState callScriptedAuraOnAbsorb(Aura* aur, AuraEffectModifier* aurEff, uint32_t* absorbed, uint32_t* dmg, bool initialCheck) const;
 
     // Spell proc script hooks
-    void callScriptedSpellProcCreate(SpellProc* spellProc, Object* obj);
+    void callScriptedSpellProcCreate(SpellProc* spellProc, Object* obj) const;
     bool callScriptedSpellCanProc(SpellProc* spellProc, Unit* victim, SpellInfo const* castingSpell, DamageInfo damageInfo) const;
     bool callScriptedSpellCheckProcFlags(SpellProc* spellProc, SpellProcFlags procFlags) const;
     bool callScriptedSpellProcCanDelete(SpellProc* spellProc, uint32_t spellId, uint64_t casterGuid, uint64_t misc) const;
     SpellScriptExecuteState callScriptedSpellProcDoEffect(SpellProc* spellProc, Unit* victim, SpellInfo const* castingSpell, DamageInfo damageInfo) const;
     uint32_t callScriptedSpellCalcProcChance(SpellProc* spellProc, Unit* victim, SpellInfo const* castingSpell) const;
     bool callScriptedSpellCanProcOnTriggered(SpellProc* spellProc, Unit* victim, SpellInfo const* castingSpell, Aura* triggeredFromAura) const;
-    SpellScriptExecuteState callScriptedSpellProcCastSpell(SpellProc* spellProc, Unit* caster, Unit* victim, Spell* spellToProc);
+    SpellScriptExecuteState callScriptedSpellProcCastSpell(SpellProc* spellProc, Unit* caster, Unit* victim, Spell* spellToProc) const;
 
-#ifdef FT_ACHIEVEMENTS
     AchievementCriteriaScript* getAchievementCriteriaScript(uint32_t criteriaId) const;
     void register_achievement_criteria_script(uint32_t criteriaId, AchievementCriteriaScript* acs);
     void register_achievement_criteria_script(uint32_t* criteriaIds, AchievementCriteriaScript* acs);
-#endif
 
     SpellScript* getSpellScript(uint32_t spellId) const;
     // By default this will register spell script to spell's all different ranks and difficulties (if they exist)
@@ -93,9 +96,7 @@ public:
     CreatureAIScript* getCreatureAIScript(Creature* pCreature) const;
 
 protected:
-#ifdef FT_ACHIEVEMENTS
     AchievementCriteriaScripts _achievementCriteriaScripts;
-#endif
     SpellScripts _spellScripts;
 
 private:
@@ -133,8 +134,9 @@ public:
     void register_go_gossip(uint32_t, GossipScript*);
 
     // Mutliple Entry Registers
-    void register_creature_script(uint32_t* entries, exp_create_creature_ai callback);
-    void register_gameobject_script(uint32_t* entries, exp_create_gameobject_ai callback);
+    void registerCreatureScript(std::span<const uint32_t> entries, exp_create_creature_ai callback);
+    void registerGameobjectScript(std::span<const uint32_t> entries, exp_create_gameobject_ai callback);
+
     void register_dummy_aura(uint32_t* entries, exp_handle_dummy_aura callback);
     void register_dummy_spell(uint32_t* entries, exp_handle_dummy_spell callback);
     void register_script_effect(uint32_t* entries, exp_handle_script_effect callback);

@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as published by
@@ -38,7 +38,11 @@
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Random.hpp"
 
-uint32_t LfgDungeonTypes[MAX_DUNGEONS];
+// queue, proposal and reward logic is written for the dungeon data up to 3.x
+static bool usesLegacyDungeonData()
+{
+    return !WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata);
+}
 
 LfgMgr& LfgMgr::getInstance()
 {
@@ -60,7 +64,9 @@ void LfgMgr::initialize()
     m_NumWaitTimeHealer = 0;
     m_NumWaitTimeDps = 0;
 
-#if VERSION_STRING < Cata
+    if (!usesLegacyDungeonData())
+        return;
+
     // Initialize dungeon cache
     for (uint32_t i = 0; i < sLFGDungeonStore.getNumRows(); ++i)
     {
@@ -72,7 +78,6 @@ void LfgMgr::initialize()
             m_CachedDungeonMap[0].insert(dungeon->ID);
         }
     }
-#endif
 }
 
 void LfgMgr::finalize()
@@ -92,17 +97,17 @@ void LfgMgr::LoadRewards()
     m_RewardMap.clear();
 
     // ORDER BY is very important for GetRandomDungeonReward!
-    auto result = WorldDatabase.Query("SELECT dungeon_id, max_level, quest_id_1, money_var_1, xp_var_1, quest_id_2, money_var_2, xp_var_2 FROM lfg_dungeon_rewards ORDER BY dungeon_id, max_level ASC");
+    auto result = WorldDatabase.query("SELECT dungeon_id, max_level, quest_id_1, money_var_1, xp_var_1, quest_id_2, money_var_2, xp_var_2 FROM lfg_dungeon_rewards ORDER BY dungeon_id, max_level ASC");
     if (result == nullptr)
     {
-        sLogger.failure("Loaded 0 lfg dungeon rewards.DB table `lfg_dungeon_rewards` is empty!\n");
+        sLogger.failure("Loaded 0 LFG dungeon rewards. Table `lfg_dungeon_rewards` is empty!");
         return;
     }
 
     uint32_t count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t dungeonId = fields[0].asUint32();
         uint32_t maxLevel = fields[1].asUint8();
         uint32_t firstQuestId = fields[2].asUint32();
@@ -112,13 +117,11 @@ void LfgMgr::LoadRewards()
         uint32_t otherMoneyVar = fields[6].asUint32();
         uint32_t otherXPVar = fields[7].asUint32();
 
-#if VERSION_STRING < Cata
-        if (!sLFGDungeonStore.lookupEntry(dungeonId))
+        if (usesLegacyDungeonData() && !sLFGDungeonStore.lookupEntry(dungeonId))
         {
             sLogger.debug("Dungeon {} specified in table `lfg_dungeon_rewards` does not exist!", dungeonId);
             continue;
         }
-#endif
 
         if (!maxLevel || maxLevel > 80)
         {
@@ -138,13 +141,10 @@ void LfgMgr::LoadRewards()
             otherQuestId = 0;
         }
 
-//#if VERSION_STRING < Cata
-        //WDB::Structures::LFGDungeonEntry const* dungeon = sLFGDungeonStore.lookupEntry(dungeonId);
-//#endif
         m_RewardMap.emplace(dungeonId, std::make_unique<LfgReward>(maxLevel, firstQuestId, firstMoneyVar, firstXPVar, otherQuestId, otherMoneyVar, otherXPVar));
         ++count;
     }
-    while (result->NextRow());
+    while (result->nextRow());
 
     sLogger.info("LFGMgr : Loaded {} lfg dungeon rewards in {} ms", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -179,7 +179,7 @@ void LfgMgr::Update(uint32_t diff)
             WoWGuid wowGuid;
             wowGuid.init(guid);
 
-            if (Player* player = sObjectMgr.getPlayer(wowGuid.getGuidLowPart()))
+            if (Player* player = sObjectMgr.getPlayer(wowGuid.getCounter()))
             {
                 player->getSession()->sendLfgRoleCheckUpdate(roleCheck);
 
@@ -215,7 +215,7 @@ void LfgMgr::Update(uint32_t diff)
                 WoWGuid wowGuid;
                 wowGuid.init(itVotes->first);
 
-                if (Player* plrg = sObjectMgr.getPlayer(wowGuid.getGuidLowPart()))
+                if (Player* plrg = sObjectMgr.getPlayer(wowGuid.getCounter()))
                 {
                     if (plrg->getGuid() != pBoot->victim)
                     {
@@ -264,7 +264,7 @@ void LfgMgr::Update(uint32_t diff)
                     WoWGuid wowGuid;
                     wowGuid.init(itPlayers->first);
 
-                    if (Player* player = sObjectMgr.getPlayer(wowGuid.getGuidLowPart()))
+                    if (Player* player = sObjectMgr.getPlayer(wowGuid.getCounter()))
                     {
                         if (auto group = player->getGroup())
                         {
@@ -346,7 +346,7 @@ void LfgMgr::Update(uint32_t diff)
                 WoWGuid wowGuid;
                 wowGuid.init(itPlayer->first);
 
-                if (Player* player = sObjectMgr.getPlayer(wowGuid.getGuidLowPart()))
+                if (Player* player = sObjectMgr.getPlayer(wowGuid.getCounter()))
                 {
                     player->getSession()->sendLfgQueueStatus(dungeonId, waitTime, m_WaitTimeAvg, m_WaitTimeTank, m_WaitTimeHealer, m_WaitTimeDps, queuedTime, queue->tanks, queue->healers, queue->dps);
                 }
@@ -409,10 +409,12 @@ bool LfgMgr::RemoveFromQueue(uint64_t guid)
 void LfgMgr::InitializeLockedDungeons(Player* player)
 {
     uint64_t guid = player->getGuid();
-    uint8_t level = player->getLevel();
-    uint8_t expansion = player->getSession()->GetFlags();
+    uint8_t level = static_cast<uint8_t>(player->getLevel());
+    uint8_t expansion = static_cast<uint8_t>(player->getSession()->GetFlags());
 
-#if VERSION_STRING < Cata
+    if (!usesLegacyDungeonData())
+        return;
+
     LfgDungeonSet dungeons = GetDungeonsByRandom(0);
     LfgLockMap lock;
 
@@ -446,11 +448,6 @@ void LfgMgr::InitializeLockedDungeons(Player* player)
         }
     }
     SetLockedDungeons(guid, lock);
-#else
-    if (expansion == 0) { return; }
-    if (guid == 0) { return; }
-    if (level == 0) { return; }
-#endif
 }
 
 void LfgMgr::Join(Player* player, uint8_t roles, const LfgDungeonSet& selectedDungeons, const std::string& comment)
@@ -655,7 +652,10 @@ void LfgMgr::Join(Player* player, uint8_t roles, const LfgDungeonSet& selectedDu
                 SetState(pguid, LFG_STATE_ROLECHECK);
 
                 if (!isContinue)
+                {
                     SetSelectedDungeons(pguid, dungeons);
+                    SetPartyMembersAtJoin(pguid, static_cast<uint8_t>(group->MemberCount()));
+                }
 
                 roleCheck->roles[pguid] = 0;
             }
@@ -695,6 +695,7 @@ void LfgMgr::Join(Player* player, uint8_t roles, const LfgDungeonSet& selectedDu
             }
 
             SetSelectedDungeons(guid, dungeons);
+            SetPartyMembersAtJoin(guid, 0);
         }
 
         AddToQueue(guid, uint8_t(player->getTeam()));
@@ -872,7 +873,7 @@ bool LfgMgr::CheckCompatibility(LfgGuidList check, std::unique_ptr<LfgProposal>&
 
         if (wowGuid.isGroup())
         {
-            uint32_t lowGuid = wowGuid.getGuidLowPart();
+            uint32_t lowGuid = wowGuid.getCounter();
             if (auto grp = sObjectMgr.getGroupById(lowGuid))  //MAy Check these
             {
                 if (grp->isLFGGroup())
@@ -936,7 +937,7 @@ bool LfgMgr::CheckCompatibility(LfgGuidList check, std::unique_ptr<LfgProposal>&
         WoWGuid wowGuid;
         wowGuid.init(it->first);
 
-        if (Player* player = sObjectMgr.getPlayer(wowGuid.getGuidLowPart()))
+        if (Player* player = sObjectMgr.getPlayer(wowGuid.getCounter()))
         {
             //for (PlayerSet::const_iterator itPlayer = players.begin(); itPlayer != players.end() && player; ++itPlayer)
             //{
@@ -1028,7 +1029,7 @@ bool LfgMgr::CheckCompatibility(LfgGuidList check, std::unique_ptr<LfgProposal>&
                     WoWGuid wowGuid;
                     wowGuid.init(itPlayer->first);
 
-                    if (*itPlayers == sObjectMgr.getPlayer(wowGuid.getGuidLowPart()))
+                    if (*itPlayers == sObjectMgr.getPlayer(wowGuid.getCounter()))
                     {
                         queue->tanks = Tanks_Needed;
                         queue->healers = Healers_Needed;
@@ -1137,7 +1138,7 @@ void LfgMgr::UpdateRoleCheck(uint64_t gguid, uint64_t guid /* = 0 */, uint8_t ro
         WoWGuid wowGuid;
         wowGuid.init(it->first);
 
-        Player* plrg = sObjectMgr.getPlayer(wowGuid.getGuidLowPart());
+        Player* plrg = sObjectMgr.getPlayer(wowGuid.getCounter());
         if (!plrg)
         {
             if (roleCheck->state == LFG_ROLECHECK_FINISHED)
@@ -1355,7 +1356,7 @@ void LfgMgr::UpdateProposal(uint32_t proposalId, uint64_t guid, bool accept)
         WoWGuid wowGuid;
         wowGuid.init(itPlayers->first);
 
-        if (Player* player = sObjectMgr.getPlayer(wowGuid.getGuidLowPart()))
+        if (Player* player = sObjectMgr.getPlayer(wowGuid.getCounter()))
         {
             if (itPlayers->first == pProposal->leader)
                 players.push_front(player);
@@ -1395,7 +1396,7 @@ void LfgMgr::UpdateProposal(uint32_t proposalId, uint64_t guid, bool accept)
             else
                 wowGuid.init(uint64_t(0));
 
-            uint32_t lowgroupguid = (*it)->getGroup() ? wowGuid.getGuidLowPart() : 0;
+            uint32_t lowgroupguid = (*it)->getGroup() ? wowGuid.getCounter() : 0;
             if (player->groupLowGuid != lowgroupguid)
                 sLogger.debug("{} group mismatch: actual ({}) - queued ({})", (*it)->getGuid(), lowgroupguid, player->groupLowGuid);
 
@@ -1436,10 +1437,11 @@ void LfgMgr::UpdateProposal(uint32_t proposalId, uint64_t guid, bool accept)
                 grp->m_disbandOnNoMembers = false;
                 grp->ExpandToLFG();
 
-#if VERSION_STRING < Cata
-                WDB::Structures::LFGDungeonEntry const* dungeon = sLFGDungeonStore.lookupEntry(pProposal->dungeonId);
-                SetDungeon(grp->GetID(), dungeon->Entry());
-#endif
+                if (usesLegacyDungeonData())
+                {
+                    WDB::Structures::LFGDungeonEntry const* dungeon = sLFGDungeonStore.lookupEntry(pProposal->dungeonId);
+                    SetDungeon(grp->GetID(), dungeon->Entry());
+                }
 
                 // uint32_t low_gguid = grp->GetID();
                 uint64_t gguid = grp->GetID();
@@ -1490,18 +1492,15 @@ void LfgMgr::UpdateProposal(uint32_t proposalId, uint64_t guid, bool accept)
             SetState(pguid, LFG_STATE_DUNGEON);
         }
 
-#if VERSION_STRING < Cata
-        WDB::Structures::LFGDungeonEntry const* dungeon = sLFGDungeonStore.lookupEntry(pProposal->dungeonId);
-#endif
+        WDB::Structures::LFGDungeonEntry const* dungeon = usesLegacyDungeonData() ? sLFGDungeonStore.lookupEntry(pProposal->dungeonId) : nullptr;
         //Set Dungeon difficult incomplete :D
 
         if (grp == nullptr) // something went definitely wrong if we end up here... I'm sure it is just bad code design.
             return;
 
         uint64_t gguid = grp->GetID();
-#if VERSION_STRING < Cata
-        SetDungeon(gguid, dungeon->ID);
-#endif
+        if (dungeon != nullptr)
+            SetDungeon(gguid, dungeon->ID);
         SetState(gguid, LFG_STATE_DUNGEON);
         //Maybe Save these :D
 
@@ -1555,7 +1554,7 @@ void LfgMgr::RemoveProposal(LfgProposalMap::iterator itProposal, LfgUpdateType t
         WoWGuid wowGuid;
         wowGuid.init(it->first);
 
-        Player* player = sObjectMgr.getPlayer(wowGuid.getGuidLowPart());
+        Player* player = sObjectMgr.getPlayer(wowGuid.getCounter());
         if (!player)
             continue;
 
@@ -1723,7 +1722,7 @@ void LfgMgr::UpdateBoot(Player* player, bool accept)
             if (pguid != pBoot->victim)
             {
                 SetState(pguid, LFG_STATE_DUNGEON);
-                if (Player* plrg = sObjectMgr.getPlayer(wowGuid.getGuidLowPart()))
+                if (Player* plrg = sObjectMgr.getPlayer(wowGuid.getCounter()))
                 {
                     plrg->getSession()->sendLfgBootPlayer(pBoot);
                 }
@@ -1767,9 +1766,8 @@ void LfgMgr::TeleportPlayer(Player* player, bool out, bool fromOpcode /*= false*
         error = LFG_TELEPORTERROR_INVALID_LOCATION;
     else if (!player->isAlive())
         error = LFG_TELEPORTERROR_PLAYER_DEAD;
-    else
+    else if (usesLegacyDungeonData())
     {
-#if VERSION_STRING < Cata
         uint64_t gguid = grp->GetID();
         WDB::Structures::LFGDungeonEntry const* dungeon = sLFGDungeonStore.lookupEntry(GetDungeon(gguid));
 
@@ -1823,7 +1821,6 @@ void LfgMgr::TeleportPlayer(Player* player, bool out, bool fromOpcode /*= false*
                     error = LFG_TELEPORTERROR_INVALID_LOCATION;
             }
         }
-#endif
     }
 
     if (error != LFG_TELEPORTERROR_OK)
@@ -1834,7 +1831,9 @@ void LfgMgr::TeleportPlayer(Player* player, bool out, bool fromOpcode /*= false*
 
 void LfgMgr::RewardDungeonDoneFor(const uint32_t dungeonId, Player* player)
 {
-#if VERSION_STRING < Cata
+    if (!usesLegacyDungeonData())
+        return;
+
     auto group = player->getGroup();
     if (!group || !group->isLFGGroup())
     {
@@ -1874,11 +1873,13 @@ void LfgMgr::RewardDungeonDoneFor(const uint32_t dungeonId, Player* player)
         return;
     }
 
-#if VERSION_STRING > TBC
-    // Update achievements
-    if (dungeon->difficulty == 1) // Heroic
-        player->getAchievementMgr()->updateAchievementCriteria(player, 13029, 1); // Done LFG Dungeon with random Players
-#endif
+    player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_LFG_DUNGEON, 1);
+    if (dungeon->difficulty == 1)
+    {
+        // the players the finder added to the party of the join
+        uint8_t const partyMembers = GetPartyMembersAtJoin(guid);
+        player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_USE_LFD_TO_GROUP_WITH_PLAYERS, partyMembers != 0 ? 5 - partyMembers : 4);
+    }
 
     LfgReward const* reward = GetRandomDungeonReward(rDungeonId, static_cast<uint8_t>(player->getLevel()));
     if (!reward)
@@ -1957,9 +1958,7 @@ void LfgMgr::RewardDungeonDoneFor(const uint32_t dungeonId, Player* player)
         // if daily then append to finished dailies
         if (qReward->is_repeatable == DEFINE_QUEST_REPEATABLE_DAILY)
             player->addQuestIdToFinishedDailies(qReward->id);
-#if VERSION_STRING > TBC
         player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUEST_COUNT, 1, 0, 0);
-#endif
         if (qReward->reward_money > 0)
         {
             // Money reward
@@ -1968,14 +1967,10 @@ void LfgMgr::RewardDungeonDoneFor(const uint32_t dungeonId, Player* player)
             {
                 player->modCoinage(qReward->reward_money);
             }
-#if VERSION_STRING > TBC
             player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_QUEST_REWARD_GOLD, qReward->reward_money, 0, 0);
-#endif
         }
-#if VERSION_STRING > TBC
         player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUESTS_IN_ZONE, qReward->zone_id, 0, 0);
         player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUEST, qReward->id, 0, 0);
-#endif
     }
     else
     {
@@ -2050,9 +2045,7 @@ void LfgMgr::RewardDungeonDoneFor(const uint32_t dungeonId, Player* player)
         if (qReward->is_repeatable == DEFINE_QUEST_REPEATABLE_DAILY)
             player->addQuestIdToFinishedDailies(qReward->id);
 
-#if VERSION_STRING > TBC
         player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUEST_COUNT, 1, 0, 0);
-#endif
         if (qReward->reward_money > 0)
         {
             // Money reward
@@ -2061,35 +2054,23 @@ void LfgMgr::RewardDungeonDoneFor(const uint32_t dungeonId, Player* player)
             {
                 player->modCoinage(qReward->reward_money);
             }
-#if VERSION_STRING > TBC
             player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_QUEST_REWARD_GOLD, qReward->reward_money, 0, 0);
-#endif
         }
-#if VERSION_STRING > TBC
         player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUESTS_IN_ZONE, qReward->zone_id, 0, 0);
         player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUEST, qReward->id, 0, 0);
-#endif
     }
 
     // Give rewards
-    //Log.Debug("LfgMgr", "LfgMgr::RewardDungeonDoneFor: %u done dungeon %u, %s previously done.", player->GetGUID(), GetDungeon(gguid), index > 0 ? " " : " not");
+    // sLogger.debug("LfgMgr", "LfgMgr::RewardDungeonDoneFor: {} done dungeon {}, previously done: {}", player->GetGUID(), GetDungeon(gguid), index > 0);
     sLogger.debug("{} done dungeon {}, previously done.", player->getGuid(), GetDungeon(gguid));
     player->getSession()->sendLfgPlayerReward(dungeon->Entry(), GetDungeon(gguid, false), index, reward, qReward);
-#else
-    if (player == nullptr ||dungeonId == 0) { return; }
-#endif
 }
 
 const LfgDungeonSet& LfgMgr::GetDungeonsByRandom(uint32_t randomdungeon)
 {
-#if VERSION_STRING < Cata
-    WDB::Structures::LFGDungeonEntry const* dungeon = sLFGDungeonStore.lookupEntry(randomdungeon);
+    WDB::Structures::LFGDungeonEntry const* dungeon = usesLegacyDungeonData() ? sLFGDungeonStore.lookupEntry(randomdungeon) : nullptr;
     uint32_t groupType = dungeon ? dungeon->grouptype : 0;
     return m_CachedDungeonMap[groupType];
-#else
-    if (randomdungeon == 0) { return m_CachedDungeonMap[0]; }
-    return m_CachedDungeonMap[0];
-#endif
 }
 
 uint32_t LfgMgr::GetLFGDungeon(uint32_t id)
@@ -2119,16 +2100,14 @@ LfgReward const* LfgMgr::GetRandomDungeonReward(uint32_t dungeon, uint8_t level)
 
 LfgType LfgMgr::GetDungeonType(uint32_t dungeonId)
 {
-#if VERSION_STRING < Cata
+    if (!usesLegacyDungeonData())
+        return LFG_TYPE_NONE;
+
     WDB::Structures::LFGDungeonEntry const* dungeon = sLFGDungeonStore.lookupEntry(dungeonId);
     if (!dungeon)
         return LFG_TYPE_NONE;
 
     return LfgType(dungeon->type);
-#else
-    if (dungeonId == 0) { return LfgType(0); }
-    return LfgType(0);
-#endif
 }
 
 std::string LfgMgr::ConcatenateGuids(LfgGuidList check)
@@ -2171,6 +2150,12 @@ const std::string& LfgMgr::GetComment(uint64_t guid)
     return m_Players[guid].GetComment();
 }
 
+time_t LfgMgr::getQueueJoinTime(uint64_t guid) const
+{
+    const auto itQueue = m_QueueInfoMap.find(guid);
+    return itQueue != m_QueueInfoMap.end() ? itQueue->second->joinTime : 0;
+}
+
 bool LfgMgr::IsTeleported(uint64_t pguid)
 {
     if (std::find(m_teleport.begin(), m_teleport.end(), pguid) != m_teleport.end())
@@ -2185,6 +2170,11 @@ const LfgDungeonSet& LfgMgr::GetSelectedDungeons(uint64_t guid)
 {
     sLogger.debug("{}", guid);
     return m_Players[guid].GetSelectedDungeons();
+}
+
+uint8_t LfgMgr::GetPartyMembersAtJoin(uint64_t guid)
+{
+    return m_Players[guid].GetPartyMembersAtJoin();
 }
 
 const LfgLockMap& LfgMgr::GetLockedDungeons(uint64_t guid)
@@ -2253,6 +2243,11 @@ void LfgMgr::SetSelectedDungeons(uint64_t guid, const LfgDungeonSet& dungeons)
 {
     sLogger.debug("{}", guid);
     m_Players[guid].SetSelectedDungeons(dungeons);
+}
+
+void LfgMgr::SetPartyMembersAtJoin(uint64_t guid, uint8_t members)
+{
+    m_Players[guid].SetPartyMembersAtJoin(members);
 }
 
 void LfgMgr::SetLockedDungeons(uint64_t guid, const LfgLockMap& lock)

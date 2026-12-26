@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -27,59 +27,58 @@ namespace AscEmu::Packets
     protected:
         bool internalSerialise(WorldPacket& packet) override
         {
-#if VERSION_STRING <= WotLK
-            packet << guid;
-#else
+            if (m_protocol.expansion <= WoW::Expansion::_WotLK)
+            {
+                packet << guid;
+            }
+            else
+            {
+                if (m_protocol.expansion == WoW::Expansion::_Cata)
+                {
+                    packet.writeBit(guid[0]);
+                    packet.writeBit(guid[4]);
+                    packet.writeBit(guid[3]);
+                    packet.writeBit(guid[5]);
+                    packet.writeBit(guid[7]);
+                    packet.writeBit(guid[6]);
+                    packet.writeBit(guid[2]);
+                    packet.writeBit(guid[1]);
 
-#if VERSION_STRING == Cata
+                    packet.writeByteSeq(guid[1]);
+                    packet.writeByteSeq(guid[5]);
+                    packet.writeByteSeq(guid[3]);
+                    packet.writeByteSeq(guid[2]);
+                    packet.writeByteSeq(guid[0]);
+                    packet.writeByteSeq(guid[7]);
+                    packet.writeByteSeq(guid[4]);
+                    packet.writeByteSeq(guid[6]);
+                }
+                else if (m_protocol.expansion == WoW::Expansion::_Mop)
+                {
+                    packet.writeBit(guid[7]);
+                    packet.writeBit(guid[1]);
+                    packet.writeBit(guid[0]);
+                    packet.writeBit(guid[4]);
+                    packet.writeBit(guid[2]);
+                    packet.writeBit(guid[5]);
+                    packet.writeBit(guid[6]);
+                    packet.writeBit(guid[3]);
 
-            packet.writeBit(guid[0]);
-            packet.writeBit(guid[4]);
-            packet.writeBit(guid[3]);
-            packet.writeBit(guid[5]);
-            packet.writeBit(guid[7]);
-            packet.writeBit(guid[6]);
-            packet.writeBit(guid[2]);
-            packet.writeBit(guid[1]);
+                    packet.writeByteSeq(guid[0]);
+                    packet.writeByteSeq(guid[3]);
+                    packet.writeByteSeq(guid[7]);
+                    packet.writeByteSeq(guid[5]);
+                    packet.writeByteSeq(guid[2]);
+                    packet.writeByteSeq(guid[6]);
+                    packet.writeByteSeq(guid[4]);
+                    packet.writeByteSeq(guid[1]);
 
-            packet.WriteByteSeq(guid[1]);
-            packet.WriteByteSeq(guid[5]);
-            packet.WriteByteSeq(guid[3]);
-            packet.WriteByteSeq(guid[2]);
-            packet.WriteByteSeq(guid[0]);
-            packet.WriteByteSeq(guid[7]);
-            packet.WriteByteSeq(guid[4]);
-            packet.WriteByteSeq(guid[6]);
-
-#elif VERSION_STRING == Mop
-
-            packet.writeBit(guid[7]);
-            packet.writeBit(guid[1]);
-            packet.writeBit(guid[0]);
-            packet.writeBit(guid[4]);
-            packet.writeBit(guid[2]);
-            packet.writeBit(guid[5]);
-            packet.writeBit(guid[6]);
-            packet.writeBit(guid[3]);
-
-            packet.WriteByteSeq(guid[0]);
-            packet.WriteByteSeq(guid[3]);
-            packet.WriteByteSeq(guid[7]);
-            packet.WriteByteSeq(guid[5]);
-            packet.WriteByteSeq(guid[2]);
-            packet.WriteByteSeq(guid[6]);
-            packet.WriteByteSeq(guid[4]);
-            packet.WriteByteSeq(guid[1]);
-
-#endif
-#endif
+                }
+            }
 
             return true;
         }
 
-        bool internalDeserialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
+        bool internalDeserialise(WorldPacket& /*packet*/) override { return false; }
     };
 }

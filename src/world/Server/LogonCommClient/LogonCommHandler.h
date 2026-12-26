@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -12,8 +12,19 @@ This file is released under the MIT license. See README-MIT for more information
 #include <set>
 #include <unordered_map>
 #include <cstdint>
+#include <mutex>
+
+#include "LogonCommDefines.hpp"
+
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 class WorldSocket;
+namespace AscEmu::Threading
+{
+    class AEThreadPool;
+}
 
 struct LogonServerStructure
 {
@@ -67,8 +78,8 @@ class LogonCommHandler
     uint32_t idhigh;
     uint32_t next_request;
 
-    Mutex mapLock;
-    Mutex pendingLock;
+    std::recursive_mutex mapLock;
+    std::recursive_mutex pendingLock;
 
     bool pings;
 
@@ -92,7 +103,7 @@ public:
 
     uint8_t sql_passhash[20];
 
-    void startLogonCommHandler();
+    void startLogonCommHandler(AscEmu::Threading::AEThreadPool& threadPool);
     void loadRealmsConfiguration();
     void loadAccountPermissions();
 
@@ -109,6 +120,10 @@ public:
 
     void setRealmType(uint32_t type);
     uint32_t getRealmType();
+
+    uint32_t getRealmId();
+    std::string getRealmName(uint32_t id);
+    std::string getRealmAddress();
 
     float getRealmPopulation();
 
@@ -136,15 +151,24 @@ public:
 
     // Worldsocket stuff
     uint32_t clientConnectionId(std::string AccountName, WorldSocket* Socket);
+    void sendBuildRequest(std::string ip, WorldSocket* Socket);
     void removeUnauthedClientSocketClose(uint32_t id);
     void removeUnauthedClientSocket(uint32_t id);
 
     WorldSocket* getWorldSocketForClientRequestId(uint32_t id);
 
-    Mutex & getPendingLock() { return pendingLock; }
+    std::recursive_mutex& getPendingLock() { return pendingLock; }
 
     void testConsoleLogon(std::string & username, std::string & password, uint32_t requestnum);
     std::string accountResult;
+
+    // Battle.net sessions the logonserver announced for this realm, consumed with the realm join ticket of the client
+    void storePendingSession(PendingWorldSession session);
+    bool getPendingSession(const std::string& realmJoinTicket, PendingWorldSession& session, bool consume);
+
+private:
+    std::mutex pendingSessionLock;
+    std::unordered_map<std::string, PendingWorldSession> pendingSessions;
 };
 
 #define sLogonCommHandler LogonCommHandler::getInstance()

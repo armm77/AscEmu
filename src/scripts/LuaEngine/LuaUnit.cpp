@@ -1,10 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 
 #include "LuaUnit.hpp"
+#include "Server/ClientProtocol.hpp"
+#include "Map/Maps/BaseMap.hpp"
+#include "Map/Management/SpawnManager.hpp"
 
 #include "LUAEngine.hpp"
 #include "LuaGlobal.hpp"
@@ -39,6 +42,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/World.h"
 #include "Server/WorldSession.h"
 #include "Server/Packets/SmsgMessageChat.h"
+#include "Server/Packets/SmsgMonsterMove.h"
 #include "Server/Script/HookInterface.hpp"
 #include "Spell/Spell.hpp"
 #include "Spell/SpellAura.hpp"
@@ -48,6 +52,9 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Storage/WDB/WDBStores.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Random.hpp"
+#include "Server/PacketBroadcast.hpp"
+
+using namespace AscEmu::Packets;
 
 int LuaUnit::GetDisplay(lua_State* L, Unit* ptr)
 {
@@ -287,13 +294,10 @@ int LuaUnit::PhaseSet(lua_State* L, Unit* ptr)
         case TYPEID_UNIT:
             crt = dynamic_cast<Creature*>(ptr);
             crt->setPhase(PHASE_SET, newphase);
-            if (crt->m_spawn)
-                crt->m_spawn->phase = newphase;
             if (Save)
-            {
                 crt->SaveToDB();
-                crt->m_loadedFromDB = true;
-            }
+            else if (crt->getWorldMap())
+                crt->getWorldMap()->getSpawnManager().syncCreatureSpawn(crt);
             break;
 
         case TYPEID_PLAYER:
@@ -323,14 +327,10 @@ int LuaUnit::PhaseAdd(lua_State* L, Unit* ptr)
         case TYPEID_UNIT:
             crt = dynamic_cast<Creature*>(ptr);
             crt->setPhase(PHASE_ADD, newphase);
-            if (crt->m_spawn)
-                crt->m_spawn->phase |= newphase;
-
             if (Save)
-            {
                 crt->SaveToDB();
-                crt->m_loadedFromDB = true;
-            }
+            else if (crt->getWorldMap())
+                crt->getWorldMap()->getSpawnManager().syncCreatureSpawn(crt);
             break;
 
         case TYPEID_PLAYER:
@@ -360,14 +360,10 @@ int LuaUnit::PhaseDelete(lua_State* L, Unit* ptr)
         case TYPEID_UNIT:
             crt = dynamic_cast<Creature*>(ptr);
             crt->setPhase(PHASE_DEL, newphase);
-            if (crt->m_spawn)
-                crt->m_spawn->phase &= ~newphase;
-
             if (Save)
-            {
                 crt->SaveToDB();
-                crt->m_loadedFromDB = true;
-            }
+            else if (crt->getWorldMap())
+                crt->getWorldMap()->getSpawnManager().syncCreatureSpawn(crt);
             break;
 
         case TYPEID_PLAYER:
@@ -416,11 +412,14 @@ int LuaUnit::PlayerSendChatMessage(lua_State* L, Unit* ptr)
     if (msg == nullptr)
         return 0;
 
-    plr->getSession()->SendChatPacket(AscEmu::Packets::SmsgMessageChat(type, lang, 0, msg, plr->getGuid()).serialise().get(), 1, lang, plr->getSession());
+    AscEmu::Packets::SmsgMessageChat messagePacket(type, lang, 0, msg, plr->getGuid());
+    plr->getSession()->sendChatPacket(messagePacket, lang, plr->getSession());
+
+
     for (const auto& itr : plr->getInRangePlayersSet())
     {
-        if (itr)
-            dynamic_cast<Player*>(itr)->getSession()->SendChatPacket(AscEmu::Packets::SmsgMessageChat(type, lang, 0, msg, plr->getGuid()).serialise().get(), 1, lang, plr->getSession());
+        if (itr && dynamic_cast<Player*>(itr)->getSession())
+            dynamic_cast<Player*>(itr)->getSession()->sendChatPacket(messagePacket, lang, plr->getSession());
     }
     return 0;
 }
@@ -595,17 +594,16 @@ int LuaUnit::SpawnCreature(lua_State* L, Unit* ptr)
         lua_pushnil(L);
         return 1;
     }
-    Creature* pCreature = ptr->getWorldMap()->createCreature(entry);
+    Creature* pCreature = ptr->getWorldMap()->getSpawnManager().createCreature(entry, LocationVector(x, y, z, o));
     if (pCreature == nullptr)
     {
         lua_pushnil(L);
         return 1;
     }
-    pCreature->Load(p, x, y, z, o);
     pCreature->setFaction(faction);
-    pCreature->setVirtualItemSlotId(MELEE, equip1);
-    pCreature->setVirtualItemSlotId(OFFHAND, equip2);
-    pCreature->setVirtualItemSlotId(RANGED, equip3);
+    pCreature->setVirtualItemSlotOrDisplayId(MELEE, equip1);
+    pCreature->setVirtualItemSlotOrDisplayId(OFFHAND, equip2);
+    pCreature->setVirtualItemSlotOrDisplayId(RANGED, equip3);
     pCreature->setPhase(PHASE_SET, phase);
     pCreature->m_noRespawn = true;
     pCreature->AddToWorld(ptr->getWorldMap());
@@ -635,13 +633,17 @@ int LuaUnit::SpawnGameObject(lua_State* L, Unit* ptr)
         GameObjectProperties const* info = sMySQLStore.getGameObjectProperties(entry_id);
         if (info == nullptr)
         {
-            DLLLogDetail("Lua script tried to spawn a gameobject that doesn't exist ( %u ). Aborting.", entry_id);
+            DLLLogDetail("Lua script tried to spawn a gameobject that doesn't exist ({}). Aborting.", entry_id);
             lua_pushnil(L);
             return 1;
         }
 
-        GameObject* go = ptr->getWorldMap()->createGameObject(entry_id);
-        go->create(entry_id, ptr->getWorldMap(), ptr->GetPhase(), LocationVector(x, y, z, o), QuaternionData(), GO_STATE_CLOSED);
+        GameObject* go = ptr->getWorldMap()->getSpawnManager().createGameObject(entry_id, LocationVector(x, y, z, o));
+        if (!go)
+        {
+            lua_pushnil(L);
+            return 1;
+        }
         go->Phase(PHASE_SET, phase);
         go->setScale(scale);
         go->AddToWorld(ptr->getWorldMap());
@@ -1649,7 +1651,7 @@ int LuaUnit::TeleportUnit(lua_State* L, Unit* ptr)
 
     if (!posX || !posY || !posZ)
     {
-        DLLLogDetail("LuaEngineMgr : LUATeleporter ERROR - Wrong Coordinates given (Map, X, Y, Z) :: Map%f%s%f%s%f%s%f", mapId, " X", posX, " Y", posY, " Z", posZ);
+        DLLLogDetail("LuaEngineMgr : LUATeleporter ERROR - Wrong Coordinates given (Map, X, Y, Z) :: Map {} X {} Y {} Z {}", mapId, posX, posY, posZ);
         return 0;
     }
 
@@ -1907,7 +1909,7 @@ int LuaUnit::GetDistanceYards(lua_State* L, Unit* ptr)
         return 0;
 
     LocationVector vec = ptr->GetPosition();
-    lua_pushnumber(L, (float)vec.Distance(target->GetPosition()));
+    lua_pushnumber(L, (float)vec.distance(target->GetPosition()));
     return 1;
 }
 
@@ -1957,20 +1959,10 @@ int LuaUnit::SetPosition(lua_State* L, Unit* ptr)
     ptr->setFacing(o);
     ptr->SetOrientation(o);
 
-    WorldPacket data(SMSG_MONSTER_MOVE, 50);
-    data << ptr->GetNewGUID();
-    data << uint8_t(0);
-    data << ptr->GetPositionX();
-    data << ptr->GetPositionY();
-    data << ptr->GetPositionZ();
-    data << Util::getMSTime();
-    data << uint8_t(0x00);
-    data << uint32_t(256);
-    data << uint32_t(1);
-    data << uint32_t(1);
-    data << x << y << z;
+    SmsgMonsterMove managedPacket(ptr->GetNewGUID(), ptr->GetPositionX(), ptr->GetPositionY(), ptr->GetPositionZ(),
+        Util::getMSTime(), uint32_t(256), uint32_t(1), x, y, z);
+    PacketBroadcast::sendToSet(*ptr, managedPacket, true);
 
-    ptr->sendMessageToSet(&data, true);
     ptr->SetPosition(x, y, z, o, true);
     return 0;
 }
@@ -2027,13 +2019,13 @@ int LuaUnit::QuestAddStarter(lua_State* L, Unit* ptr)
     const uint32_t quest_giver = unit->getEntry();
 
     char my_query1[200];
-    sprintf(my_query1, "SELECT id FROM creature_quest_starter WHERE id = %d AND quest = %d AND min_build <= %u AND max_build >= %u", quest_giver, quest_id, VERSION_STRING, VERSION_STRING);
-    const auto selectResult1 = WorldDatabase.Query(my_query1);
+    sprintf(my_query1, "SELECT id FROM creature_quest_starter WHERE id = %d AND quest = %d AND min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", quest_giver, quest_id, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
+    const auto selectResult1 = WorldDatabase.query(my_query1);
     if (selectResult1 == nullptr)
     {
         char my_insert1[200];
-        sprintf(my_insert1, "INSERT INTO creature_quest_starter (id, quest) VALUES (%d,%d,%u,%u)", quest_giver, quest_id, VERSION_STRING, VERSION_STRING);
-        WorldDatabase.Execute(my_insert1);
+        sprintf(my_insert1, "INSERT INTO creature_quest_starter (id, quest, min_expansion, max_expansion, timeline_mask) VALUES (%d,%d,%u,%u,%u)", quest_giver, quest_id, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
+        WorldDatabase.execute(my_insert1);
     }
 
     sQuestMgr.LoadExtraQuestStuff();
@@ -2072,13 +2064,13 @@ int LuaUnit::QuestAddFinisher(lua_State* L, Unit* ptr)
     const uint32_t quest_giver = unit->getEntry();
 
     char my_query1[200];
-    sprintf(my_query1, "SELECT id FROM creature_quest_finisher WHERE id = %d AND quest = %d AND min_build <= %u AND max_build >= %u", quest_giver, quest_id, VERSION_STRING, VERSION_STRING);
-    const auto selectResult1 = WorldDatabase.Query(my_query1);
+    sprintf(my_query1, "SELECT id FROM creature_quest_finisher WHERE id = %d AND quest = %d AND min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", quest_giver, quest_id, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
+    const auto selectResult1 = WorldDatabase.query(my_query1);
     if (selectResult1 == nullptr)
     {
         char my_insert1[200];
-        sprintf(my_insert1, "INSERT INTO creature_quest_finisher (id, quest, min_build, max_build) VALUES (%d,%d,%u,%u)", quest_giver, quest_id, VERSION_STRING, VERSION_STRING);
-        WorldDatabase.Execute(my_insert1);
+        sprintf(my_insert1, "INSERT INTO creature_quest_finisher (id, quest, min_expansion, max_expansion, timeline_mask) VALUES (%d,%d,%u,%u,%u)", quest_giver, quest_id, WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
+        WorldDatabase.execute(my_insert1);
     }
 
     sQuestMgr.LoadExtraQuestStuff();
@@ -2986,7 +2978,7 @@ int LuaUnit::GetUnitByGUID(lua_State* L, Unit* ptr)
 {
     const uint64_t guid = CHECK_GUID(L, 1);
     if (ptr && guid)
-        PUSH_UNIT(L, ptr->getWorldMap()->getUnit(guid));
+        PUSH_UNIT(L, ptr->getWorldMapUnit(guid));
     return 1;
 }
 
@@ -3001,7 +2993,7 @@ int LuaUnit::GetAITargets(lua_State* L, Unit* ptr)
     int count = 0;
     for (const ThreatReference* ref : ptr->getThreatManager().getModifiableThreatList())
     {
-        ret = ptr->getWorldMap()->getUnit(ref->getOwner()->getGuid());
+        ret = ptr->getWorldMapUnit(ref->getOwner()->getGuid());
         count++;
         lua_pushvalue(L, count);
         PUSH_UNIT(L, ret);
@@ -3442,35 +3434,11 @@ int LuaUnit::Unpossess(lua_State* /*L*/, Unit* ptr)
 int LuaUnit::RemoveFromWorld(lua_State* /*L*/, Unit* ptr)
 {
     if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreature())
-    {
         return 0;
-    }
-    Creature* unit = dynamic_cast<Creature*>(ptr);
-    if (unit->IsInWorld())
-    {
-        if (unit->m_spawn)
-        {
-            const uint32_t cellx = uint32_t(((Map::Terrain::_maxX - unit->m_spawn->x) / Map::Cell::cellSize));
-            const uint32_t celly = uint32_t(((Map::Terrain::_maxY - unit->m_spawn->y) / Map::Cell::cellSize));
 
-            if (cellx <= Map::Cell::_sizeX && celly <= Map::Cell::_sizeY)
-            {
-                CellSpawns* sp = unit->getWorldMap()->getBaseMap()->getSpawnsList(cellx, celly);
-                if (sp != nullptr)
-                {
-                    for (CreatureSpawnList::iterator itr = sp->CreatureSpawns.begin(); itr != sp->CreatureSpawns.end(); ++itr)
-                        if ((*itr) == unit->m_spawn)
-                        {
-                            sp->CreatureSpawns.erase(itr);
-                            break;
-                        }
-                }
-                delete unit->m_spawn;
-                unit->m_spawn = nullptr;
-            }
-        }
-        unit->RemoveFromWorld(false, true);
-    }
+    // SpawnManager owns grid/spawn bookkeeping now. Do not mutate legacy
+    // BaseMap cell spawn containers or delete m_spawn directly.
+    ptr->RemoveFromWorld(false);
     return 0;
 }
 
@@ -3490,7 +3458,8 @@ int LuaUnit::SpellNonMeleeDamageLog(lua_State* L, Unit* ptr)
     const bool isTriggered = CHECK_BOOL(L, 5);
     if (pVictim && spellid && damage)
     {
-        ptr->doSpellDamage(pVictim, spellid, static_cast<float_t>(damage), effIndex, isTriggered);
+        auto floatDmg = pVictim->applySpellDamageBonusTaken(sSpellMgr.getSpellInfo(spellid), static_cast<float_t>(damage));
+        ptr->doSpellDamage(pVictim, spellid, floatDmg, effIndex, isTriggered);
     }
     return 0;
 }
@@ -3778,9 +3747,9 @@ int LuaUnit::AddSkill(lua_State* L, Unit* ptr)
         return 0;
     }
 
-    const uint32_t skill = static_cast<uint32_t>(luaL_checkinteger(L, 1));
-    const uint32_t current = static_cast<uint32_t>(luaL_checkinteger(L, 2));
-    uint32_t max = static_cast<uint32_t>(luaL_checkinteger(L, 3));
+    const uint16_t skill = static_cast<uint16_t>(luaL_checkinteger(L, 1));
+    const uint16_t current = static_cast<uint16_t>(luaL_checkinteger(L, 2));
+    uint16_t max = static_cast<uint16_t>(luaL_checkinteger(L, 3));
     Player* plr = dynamic_cast<Player*>(ptr);
     if (!max)
         max = 475;
@@ -3798,7 +3767,7 @@ int LuaUnit::RemoveSkill(lua_State* L, Unit* ptr)
         return 0;
     }
 
-    const uint32_t skill = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const uint16_t skill = static_cast<uint16_t>(luaL_checkinteger(L, 1));
     if (!skill)
         return 0;
     Player* plr = dynamic_cast<Player*>(ptr);
@@ -3825,8 +3794,8 @@ int LuaUnit::AdvanceSkill(lua_State* L, Unit* ptr)
         return 0;
     }
 
-    const uint32_t skill = static_cast<uint32_t>(luaL_checkinteger(L, 1));
-    const uint32_t count = static_cast<uint32_t>(luaL_checkinteger(L, 2));
+    const uint16_t skill = static_cast<uint16_t>(luaL_checkinteger(L, 1));
+    const uint16_t count = static_cast<uint16_t>(luaL_checkinteger(L, 2));
     Player* plr = dynamic_cast<Player*>(ptr);
     if (skill && count)
     {
@@ -4057,7 +4026,7 @@ int LuaUnit::GetSelection(lua_State* L, Unit* ptr)
     }
 
     const Player* plr = dynamic_cast<Player*>(ptr);
-    Unit* selection = plr->getWorldMap()->getUnit(plr->getTargetGuid());
+    Unit* selection = plr->getWorldMapUnit(plr->getTargetGuid());
     if (selection)
         PUSH_UNIT(L, selection);
     else
@@ -4227,7 +4196,7 @@ int LuaUnit::GetMaxSkill(lua_State* L, Unit* ptr)
         return 0;
     }
 
-    const uint32_t skill = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const uint16_t skill = static_cast<uint16_t>(luaL_checkinteger(L, 1));
     lua_pushinteger(L, dynamic_cast<Player*>(ptr)->getSkillLineMax(skill));
     return 1;
 }
@@ -4239,7 +4208,7 @@ int LuaUnit::GetCurrentSkill(lua_State* L, Unit* ptr)
         return 0;
     }
 
-    const uint32_t skill = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const uint16_t skill = static_cast<uint16_t>(luaL_checkinteger(L, 1));
     lua_pushinteger(L, dynamic_cast<Player*>(ptr)->getSkillLineCurrent(skill));
     return 1;
 }
@@ -4251,7 +4220,7 @@ int LuaUnit::HasSkill(lua_State* L, Unit* ptr)
         return 0;
     }
 
-    const uint32_t skill = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const uint16_t skill = static_cast<uint16_t>(luaL_checkinteger(L, 1));
     lua_pushboolean(L, (dynamic_cast<Player*>(ptr)->hasSkillLine(skill)) ? 1 : 0);
     return 1;
 }
@@ -4329,7 +4298,7 @@ int LuaUnit::GetAccountName(lua_State* L, Unit* ptr)
     return 1;
 }
 
-int LuaUnit::GetGmRank(lua_State* L, Unit* ptr)
+int LuaUnit::GetGmRank(lua_State* /*L*/, Unit* /*ptr*/)
 {
     // TODO: possibly needs rewrite of LuaEngine to handle unique_ptr<T> -Appled
 
@@ -4550,7 +4519,7 @@ int LuaUnit::SendLootWindow(lua_State* L, Unit* ptr)
 
     if (wowGuid.isUnit())
     {
-        Unit* pUnit = plr->getWorldMap()->getUnit(guid);
+        Unit* pUnit = plr->getWorldMapUnit(guid);
         CreatureProperties const* creature_properties = dynamic_cast<Creature*>(pUnit)->GetCreatureProperties();
         const auto lootType = pUnit->getWorldMap() ? (pUnit->getWorldMap()->getDifficulty() ? true : false) : false;
         switch (loot_type)
@@ -4572,7 +4541,7 @@ int LuaUnit::SendLootWindow(lua_State* L, Unit* ptr)
     }
     else if (wowGuid.isGameObject())
     {
-        GameObject* pGO = plr->getWorldMap()->getGameObject(wowGuid.getGuidLowPart());
+        GameObject* pGO = plr->getWorldMap()->getGameObject(wowGuid);
         if (pGO != nullptr && pGO->IsLootable())
         {
             GameObject_Lootable* lt = dynamic_cast<GameObject_Lootable*>(pGO);
@@ -4629,9 +4598,9 @@ int LuaUnit::AddLoot(lua_State* L, Unit* ptr)
     const bool perm = ((luaL_optinteger(L, 4, 0) == 1) ? true : false);
     if (perm)
     {
-        const auto result = WorldDatabase.Query("SELECT * FROM loot_creatures WHERE entryid = %u, itemid = %u", ptr->getEntry(), itemid);
+        const auto result = WorldDatabase.query("SELECT entryid FROM loot_creatures WHERE entryid = %u AND itemid = %u AND expansion = %u", ptr->getEntry(), itemid, WoW::getConfigExpansion());
         if (!result)
-            WorldDatabase.Execute("REPLACE INTO loot_creatures VALUES (%u, %u, %f, 0, 0, 0, %u, %u )", ptr->getEntry(), itemid, chance, mincount, maxcount);
+            WorldDatabase.execute("REPLACE INTO loot_creatures (entryid, expansion, difficulty, itemid, groupid, chance, groupindex, mincount, maxcount, is_currency) VALUES (%u, %u, 0, %u, 0, %f, 0, %u, %u, 0)", ptr->getEntry(), WoW::getConfigExpansion(), itemid, chance, mincount, maxcount);
     }
     sLootMgr.addLoot(&ptr->loot, itemid, ichance, mincount, maxcount, ptr->getWorldMap()->getDifficulty());
     return 0;
@@ -4703,9 +4672,9 @@ int LuaUnit::EquipWeapons(lua_State* L, Unit* ptr)
     const uint32_t equip1 = static_cast<uint32_t>(luaL_checkinteger(L, 1));
     const uint32_t equip2 = static_cast<uint32_t>(luaL_checkinteger(L, 2));
     const uint32_t equip3 = static_cast<uint32_t>(luaL_checkinteger(L, 3));
-    ptr->setVirtualItemSlotId(MELEE, equip1);
-    ptr->setVirtualItemSlotId(OFFHAND, equip2);
-    ptr->setVirtualItemSlotId(RANGED, equip3);
+    ptr->setVirtualItemSlotOrDisplayId(MELEE, equip1);
+    ptr->setVirtualItemSlotOrDisplayId(OFFHAND, equip2);
+    ptr->setVirtualItemSlotOrDisplayId(RANGED, equip3);
     return 0;
 }
 
@@ -4745,7 +4714,7 @@ int LuaUnit::AdvanceAllSkills(lua_State* L, Unit* ptr)
     }
 
     Player* plr = dynamic_cast<Player*>(ptr);
-    const uint32_t skillvalue = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const uint16_t skillvalue = static_cast<uint16_t>(luaL_checkinteger(L, 1));
     plr->advanceAllSkills(skillvalue);
     return 0;
 }
@@ -4844,20 +4813,10 @@ int LuaUnit::MovePlayerTo(lua_State* L, Unit* ptr)
     ptr->SetOrientation(o);
     const float distance = ptr->CalcDistance(ptr->GetPositionX(), ptr->GetPositionY(), ptr->GetPositionZ(), x, y, z);
     const uint32_t moveTime = uint32_t(distance / moveSpeed);
-    WorldPacket data(SMSG_MONSTER_MOVE, 50);
-    data << ptr->GetNewGUID();
-    data << uint8_t(0);
-    data << ptr->GetPositionX();
-    data << ptr->GetPositionY();
-    data << ptr->GetPositionZ();
-    data << Util::getMSTime();
-    data << uint8_t(0x00);
-    data << uint32_t(mov_flag);
-    data << moveTime;
-    data << uint32_t(1);
-    data << x << y << z;
+    SmsgMonsterMove managedPacket(ptr->GetNewGUID(), ptr->GetPositionX(), ptr->GetPositionY(), ptr->GetPositionZ(),
+        Util::getMSTime(), mov_flag, moveTime, x, y, z);
+    PacketBroadcast::sendToSet(*ptr, managedPacket, true);
 
-    ptr->sendMessageToSet(&data, true);
     ptr->SetPosition(x, y, z, o);
     return 0;
 }
@@ -5735,7 +5694,7 @@ int LuaUnit::GetPlayerMovementFlags(lua_State* L, Unit* ptr)
 
     const MovementInfo* move_info = dynamic_cast<Player*>(ptr)->getMovementInfo();
     if (move_info != nullptr)
-        lua_pushnumber(L, move_info->flags);
+        lua_pushnumber(L, toClientMovementFlags(move_info->flags, WoW::getServerExpansion()));
     else
         lua_pushnil(L);
 
@@ -5784,7 +5743,7 @@ int LuaUnit::GetSpawnId(lua_State* L, Unit* ptr)
         return 0;
     }
     Creature* cre = dynamic_cast<Creature*>(ptr);
-    lua_pushnumber(L, cre->GetSQL_id());
+    lua_pushnumber(L, cre->getSpawnId());
     return 1;
 }
 
@@ -5821,11 +5780,8 @@ int LuaUnit::GetTalentPoints(lua_State* L, Unit* ptr)
     }
 
     const uint32_t spec = static_cast<uint32_t>(luaL_checkinteger(L, 1)); //0 or 1
-#ifdef FT_DUAL_SPEC
     PlayerSpec plrSpec = dynamic_cast<Player*>(ptr)->m_specs[spec];
-#else
-    PlayerSpec plrSpec = static_cast<Player*>(ptr)->m_spec;
-#endif
+
     //uint32_t Lvl = static_cast<Player*>(ptr)->getLevel();
     const uint32_t FreePoints = plrSpec.getTalentPoints();
 
@@ -5896,49 +5852,46 @@ int LuaUnit::GetGuildMembers(lua_State* L, Unit* ptr)
     return 1;
 }
 
-int LuaUnit::AddAchievement(lua_State* L, Unit* ptr)
+int LuaUnit::AddAchievement([[maybe_unused]] lua_State* L, Unit* ptr)
 {
     if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isPlayer())
     {
         return 0;
     }
 
-#if VERSION_STRING > TBC
     const int32_t achievementID = static_cast<int32_t>(luaL_checkinteger(L, 1));
     Player* plr = dynamic_cast<Player*>(ptr);
-    if (plr->getAchievementMgr()->gmCompleteAchievement(nullptr, achievementID))
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && plr->getAchievementMgr()->gmCompleteAchievement(nullptr, achievementID))
         lua_pushboolean(L, 1);
     else
         lua_pushboolean(L, 0);
-#endif
     return 1;
 }
 
-int LuaUnit::RemoveAchievement(lua_State* L, Unit* ptr)
+int LuaUnit::RemoveAchievement([[maybe_unused]] lua_State* L, Unit* ptr)
 {
     if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isPlayer())
     {
         return 0;
     }
 
-#if VERSION_STRING > TBC
-    const int32_t achievementID = static_cast<int32_t>(luaL_checkinteger(L, 1));
-    dynamic_cast<Player*>(ptr)->getAchievementMgr()->gmResetAchievement(achievementID);
-#endif
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        const int32_t achievementID = static_cast<int32_t>(luaL_checkinteger(L, 1));
+        dynamic_cast<Player*>(ptr)->getAchievementMgr()->gmResetAchievement(achievementID);
+    }
     return 0;
 }
 
-int LuaUnit::HasAchievement(lua_State* L, Unit* ptr)
+int LuaUnit::HasAchievement([[maybe_unused]] lua_State* L, Unit* ptr)
 {
     if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isPlayer())
     {
         return 0;
     }
 
-#if VERSION_STRING > TBC
     const uint32_t achievementID = static_cast<uint32_t>(luaL_checkinteger(L, 1));
-    lua_pushboolean(L, dynamic_cast<Player*>(ptr)->getAchievementMgr()->hasCompleted(achievementID) ? 1 : 0);
-#endif
+    lua_pushboolean(L, WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && dynamic_cast<Player*>(ptr)->getAchievementMgr()->hasCompleted(achievementID) ? 1 : 0);
     return 1;
 }
 
@@ -5963,10 +5916,11 @@ int LuaUnit::ResetPetTalents(lua_State* /*L*/, Unit* ptr)
     if (pet != nullptr)
     {
         pet->WipeTalents();
-#if VERSION_STRING == WotLK || VERSION_STRING == Cata
-        pet->setPetTalentPoints(pet->getTotalTalentPoints());
-        pet->SendTalentsToOwner();
-#endif
+        if (WoW::isServerExpansionBetween(WoW::Expansion::_WotLK, WoW::Expansion::_Cata))
+        {
+            pet->setPetTalentPoints(pet->getTotalTalentPoints());
+            pet->SendTalentsToOwner();
+        }
     }
     return 0;
 }
@@ -6010,9 +5964,9 @@ int LuaUnit::HasNegativeAura(lua_State* L, Unit* ptr)
     {
         lua_pushboolean(L, 0); return 1;
     }
-    for (uint16_t x = AuraSlots::NEGATIVE_SLOT_START; x < AuraSlots::NEGATIVE_SLOT_END; ++x)
+    for (const auto& aur : ptr->getNegativeAuraRange())
     {
-        if (ptr->getAuraWithAuraSlot(x))
+        if (aur != nullptr)
             RET_BOOL(true)
     }
     RET_BOOL(false)
@@ -6025,9 +5979,9 @@ int LuaUnit::HasPositiveAura(lua_State* L, Unit* ptr)
         return 0;
     }
 
-    for (uint16_t x = AuraSlots::POSITIVE_SLOT_START; x < AuraSlots::POSITIVE_SLOT_END; ++x)
+    for (const auto& aur : ptr->getPositiveAuraRange())
     {
-        if (ptr->getAuraWithAuraSlot(x))
+        if (aur != nullptr)
             RET_BOOL(true)
     }
     RET_BOOL(false)
@@ -6247,7 +6201,7 @@ int LuaUnit::GetObjectByGuid(lua_State* L, Unit* ptr)
         return 0;
     }
     const uint64_t guid = CHECK_GUID(L, 1);
-    Object* obj = ptr->getWorldMap()->getObject(guid);
+    Object* obj = ptr->getWorldMapObject(guid);
     if (obj != nullptr && obj->isCreatureOrPlayer())
         PUSH_UNIT(L, obj);
     else if (obj != nullptr && obj->isGameObject())
@@ -6299,21 +6253,11 @@ int LuaUnit::TeleportCreature(lua_State* L, Unit* ptr)
     const float y = CHECK_FLOAT(L, 2);
     const float z = CHECK_FLOAT(L, 3);
     ptr->SetPosition(x, y, z, ptr->GetOrientation());
-    WorldPacket data(SMSG_MONSTER_MOVE, 50);
-    data << ptr->GetNewGUID();
-    data << uint8_t(0);
-    data << ptr->GetPositionX();
-    data << ptr->GetPositionY();
-    data << ptr->GetPositionZ();
-    data << Util::getMSTime();
-    data << uint8_t(0x0);
-    data << uint32_t(0x100);
-    data << uint32_t(1);
-    data << uint32_t(1);
-    data << x;
-    data << y;
-    data << z;
-    ptr->sendMessageToSet(&data, false);
+
+    SmsgMonsterMove managedPacket(ptr->GetNewGUID(), ptr->GetPositionX(), ptr->GetPositionY(), ptr->GetPositionZ(),
+        Util::getMSTime(), uint32_t(0x100), uint32_t(1), x, y, z);
+    PacketBroadcast::sendToSet(*ptr, managedPacket, false);
+
     return 0;
 }
 
@@ -6384,7 +6328,7 @@ int LuaUnit::GetAuraStackCount(lua_State* L, Unit* ptr)
     RET_NUMBER(ptr->getAuraCountForId(id));
 }
 
-int LuaUnit::AddAuraObject(lua_State* L, Unit* ptr)
+int LuaUnit::AddAuraObject(lua_State* /*L*/, Unit* ptr)
 {
     if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
     {
@@ -6419,7 +6363,7 @@ int LuaUnit::StopPlayerAttack(lua_State* /*L*/, Unit* ptr)
         return 0;
     }
 
-    ptr->smsg_AttackStop(ptr->getWorldMap()->getUnit(dynamic_cast<Player*>(ptr)->getTargetGuid()));
+    ptr->smsg_AttackStop(ptr->getWorldMapUnit(dynamic_cast<Player*>(ptr)->getTargetGuid()));
     return 0;
 }
 
@@ -6441,10 +6385,15 @@ int LuaUnit::GetQuestObjectiveCompletion(lua_State* L, Unit* ptr)
     return 1;
 }
 
+// vehicles exist from WotLK on
+static bool vehicleUnit(Unit const* ptr)
+{
+    return ptr != nullptr && ptr->IsInWorld() && ptr->isCreatureOrPlayer() && WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK);
+}
+
 int LuaUnit::IsOnVehicle(lua_State* L, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6453,14 +6402,12 @@ int LuaUnit::IsOnVehicle(lua_State* L, Unit* ptr)
         lua_pushboolean(L, 1);
     else
         lua_pushboolean(L, 0);
-#endif
     return 1;
 }
 
 int LuaUnit::SpawnAndEnterVehicle(lua_State* L, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6487,7 +6434,7 @@ int LuaUnit::SpawnAndEnterVehicle(lua_State* L, Unit* ptr)
     if (cp == nullptr)
         return 0;
 
-    const Player* p = nullptr;
+    Player* p = nullptr;
     if (ptr->isPlayer())
         p = dynamic_cast<Player*>(ptr);
 
@@ -6496,19 +6443,18 @@ int LuaUnit::SpawnAndEnterVehicle(lua_State* L, Unit* ptr)
 
     const LocationVector v(ptr->GetPosition());
 
-    Creature* c = ptr->getWorldMap()->createCreature(cp->Id);
-    c->Load(cp, v.x, v.y, v.z, v.o);
+    Creature* c = ptr->getWorldMap()->getSpawnManager().createCreature(cp->Id, v);
+    if (!c)
+        return 0;
     c->removeNpcFlags(UNIT_NPC_FLAG_SPELLCLICK);
     c->PushToWorld(ptr->getWorldMap());
     c->callEnterVehicle(ptr);
-#endif
     return 0;
 }
 
 int LuaUnit::DismissVehicle(lua_State* /*L*/, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6534,15 +6480,13 @@ int LuaUnit::DismissVehicle(lua_State* /*L*/, Unit* ptr)
     if (o->isPlayer())
         o->removeAllAurasByAuraEffect(SPELL_AURA_MOUNTED);
     else
-        o->Delete();
-#endif
+        o->destroy();
     return 0;
 }
 
 int LuaUnit::AddVehiclePassenger(lua_State* L, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6572,18 +6516,17 @@ int LuaUnit::AddVehiclePassenger(lua_State* L, Unit* ptr)
 
     Unit* u = v->getBase();
 
-    Creature* c = u->getWorldMap()->createCreature(creature_entry);
-    c->Load(cp, u->GetPositionX(), u->GetPositionY(), u->GetPositionZ(), u->GetOrientation());
+    Creature* c = u->getWorldMap()->getSpawnManager().createCreature(creature_entry, u->GetPosition());
+    if (!c)
+        return 0;
     c->PushToWorld(u->getWorldMap());
     c->callEnterVehicle(u);
-#endif
     return 0;
 }
 
 int LuaUnit::HasEmptyVehicleSeat(lua_State* L, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6603,14 +6546,12 @@ int LuaUnit::HasEmptyVehicleSeat(lua_State* L, Unit* ptr)
         lua_pushboolean(L, 1);
     else
         lua_pushboolean(L, 0);
-#endif
     return 1;
 }
 
 int LuaUnit::EnterVehicle(lua_State* L, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6623,14 +6564,12 @@ int LuaUnit::EnterVehicle(lua_State* L, Unit* ptr)
     Unit* _unit = ptr->getWorldMapUnit(guid);
     if (_unit)
         _unit->callEnterVehicle(ptr);
-#endif
     return 0;
 }
 
 int LuaUnit::ExitVehicle(lua_State* /*L*/, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6644,14 +6583,12 @@ int LuaUnit::ExitVehicle(lua_State* /*L*/, Unit* ptr)
         if (ptr->isPlayer() && ptr->getVehicle() != nullptr)
             ptr->removeAllAurasByAuraEffect(SPELL_AURA_MOUNTED);
     }
-#endif
     return 0;
 }
 
 int LuaUnit::GetVehicleBase(lua_State* L, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6662,14 +6599,12 @@ int LuaUnit::GetVehicleBase(lua_State* L, Unit* ptr)
         PUSH_UNIT(L, u);
     else
         lua_pushnil(L);
-#endif
     return 1;
 }
 
 int LuaUnit::EjectAllVehiclePassengers(lua_State* /*L*/, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6679,14 +6614,12 @@ int LuaUnit::EjectAllVehiclePassengers(lua_State* /*L*/, Unit* ptr)
         return 0;
 
     u->getVehicle()->removeAllPassengers();
-#endif
     return 0;
 }
 
 int LuaUnit::EjectVehiclePassengerFromSeat(lua_State* L, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6705,14 +6638,12 @@ int LuaUnit::EjectVehiclePassengerFromSeat(lua_State* L, Unit* ptr)
 
     if (Unit* passenger = u->getVehicle()->getPassenger(seat))
         passenger->callExitVehicle();
-#endif
     return 0;
 }
 
 int LuaUnit::MoveVehiclePassengerToSeat(lua_State* L, Unit* ptr)
 {
-#ifdef FT_VEHICLES
-    if (ptr == nullptr || !ptr->IsInWorld() || !ptr->isCreatureOrPlayer())
+    if (!vehicleUnit(ptr))
     {
         return 0;
     }
@@ -6725,13 +6656,12 @@ int LuaUnit::MoveVehiclePassengerToSeat(lua_State* L, Unit* ptr)
         return 0;
 
     Unit* passenger = CHECK_UNIT(L, 1);
-    const uint32_t seat = static_cast<uint32_t>(luaL_checkinteger(L, 2));
+    const uint8_t seat = static_cast<uint8_t>(luaL_checkinteger(L, 2));
 
     if (passenger == nullptr)
         return 0;
 
     passenger->callChangeSeat(seat);
-#endif
     return 0;
 }
 

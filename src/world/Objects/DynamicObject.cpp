@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -12,39 +12,28 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/SpellAura.hpp"
 #include "Spell/Spell.hpp"
 #include "Spell/SpellInfo.hpp"
-#include "Data/WoWDynamicObject.hpp"
 #include "Map/Maps/WorldMap.hpp"
 #include "Spell/Definitions/SpellEffects.hpp"
 #include "Objects/Units/Players/Player.hpp"
+#include "Version/ObjectLayout.hpp"
 
-DynamicObject::DynamicObject(uint32_t high, uint32_t low)
+using Version::DynamicObjectField;
+
+DynamicObject::DynamicObject(uint64_t guid)
 {
-    m_objectType |= TYPE_DYNAMICOBJECT;
-    m_objectTypeId = TYPEID_DYNAMICOBJECT;
+    m_updateFlag = UPDATEFLAG_LEGACY_GUID | (WoW::isServerExpansion(WoW::Expansion::_Cata) ? UPDATEFLAG_POSITION : UPDATEFLAG_HAS_POSITION);
+    if (WoW::isServerExpansion(WoW::Expansion::_WotLK))
+        m_updateFlag |= UPDATEFLAG_POSITION;
 
-#if VERSION_STRING == Classic
-    m_updateFlag = (UPDATEFLAG_ALL | UPDATEFLAG_HAS_POSITION);
-#endif
-#if VERSION_STRING == TBC
-    m_updateFlag = (UPDATEFLAG_LOWGUID | UPDATEFLAG_HIGHGUID | UPDATEFLAG_HAS_POSITION);
-#endif
-#if VERSION_STRING == WotLK
-    m_updateFlag = (UPDATEFLAG_LOWGUID | UPDATEFLAG_HAS_POSITION | UPDATEFLAG_POSITION);
-#endif
-#if VERSION_STRING == Cata
-    m_updateFlag = UPDATEFLAG_POSITION;
-#endif
-#if VERSION_STRING == Mop
-    m_updateFlag = UPDATEFLAG_HAS_POSITION;
-#endif
+    const uint16_t valueCount = Version::layouts().dynamicObject.valueCount();
 
-    m_valuesCount = getSizeOfStructure(WoWDynamicObject);
+    m_valuesCount = valueCount;
     m_uint32Values = _fields;
-    memset(m_uint32Values, 0, (getSizeOfStructure(WoWDynamicObject)) * sizeof(uint32_t));
-    m_updateMask.SetCount(getSizeOfStructure(WoWDynamicObject));
+    memset(m_uint32Values, 0, valueCount * sizeof(uint32_t));
+    m_updateMask.SetCount(valueCount);
 
-    setOType(TYPE_DYNAMICOBJECT | TYPE_OBJECT);
-    setGuid(low, high);
+    setObjectType(TYPEID_DYNAMICOBJECT);
+    setGuid(guid);
 
     setScale(1.0f);
 }
@@ -84,9 +73,7 @@ void DynamicObject::create(Unit* caster, Spell* spell, LocationVector lv, uint32
     setSpellId(m_spellInfo->getId());
     setRadius(radius);
 
-#if VERSION_STRING > Classic
     setCastTime(Util::getMSTime());
-#endif
 
     setDynamicX(lv.x);
     setDynamicY(lv.y);
@@ -100,180 +87,223 @@ void DynamicObject::create(Unit* caster, Spell* spell, LocationVector lv, uint32
     m_phase = caster->GetPhase();
 
     if (spell->g_caster)
-        PushToWorld(spell->g_caster->getWorldMap());
+        spell->g_caster->getWorldMap()->getObjectFactory().attachToWorld(this);
     else
-        PushToWorld(caster->getWorldMap());
+        caster->getWorldMap()->getObjectFactory().attachToWorld(this);    
 
     if (caster->m_dynamicObject != nullptr)
         caster->m_dynamicObject->remove();
 
     caster->m_dynamicObject = this;
 
-    updateTargets();
+    getWorldMap()->refreshDynamicObjectTargets(this);
 }
 
-void DynamicObject::updateTargets()
+void DynamicObject::considerTarget(Unit* target)
 {
-    if (m_aliveDuration == 0)
+    if (!target || !IsInWorld() || m_aliveDuration == 0 || !m_unitCaster || !m_spellInfo)
         return;
 
-    if (m_aliveDuration >= 100)
+    const uint64_t targetGuid = target->getGuid();
+    const bool alreadyTargeted = m_targets.find(targetGuid) != m_targets.end();
+
+    const bool validTarget =
+        target->IsInWorld() &&
+        target->getWorldMap() == getWorldMap() &&
+        target->isAlive() &&
+        m_unitCaster->isValidAttackableTarget(target, m_spellInfo) &&
+        getDistanceSq(target) <= getRadius() * getRadius();
+
+    if (!validTarget)
     {
-        float radius = getRadius() * getRadius();
-
-        for (const auto& itr : getInRangeObjectsSet())
-        {
-            Object* object = itr;
-            if (!object || !object->isCreatureOrPlayer() || !static_cast<Unit*>(object)->isAlive())
-                continue;
-
-            Unit* target = static_cast<Unit*>(object);
-
-            if (!m_unitCaster->isValidAttackableTarget(target, m_spellInfo))
-                continue;
-
-            // skip units already hit, their range will be tested later
-            if (m_targets.find(target->getGuid()) != m_targets.end())
-                continue;
-
-            if (getDistanceSq(target) <= radius)
-            {
-                auto aura = sSpellMgr.newAura(m_spellInfo, m_aliveDuration, m_unitCaster, target, true);
-                for (uint8_t i = 0; i < 3; ++i)
-                {
-                    if (m_spellInfo->getEffect(i) == SPELL_EFFECT_PERSISTENT_AREA_AURA)
-                    {
-                        aura->addAuraEffect(static_cast<AuraEffect>(m_spellInfo->getEffectApplyAuraName(i)),
-                            m_spellInfo->getEffectBasePoints(i) + 1, m_spellInfo->getEffectMiscValue(i), 1.0f, false, i);
-                    }
-                }
-
-                target->addAura(std::move(aura));
-
-                m_targets.insert(target->getGuid());
-            }
-        }
-
-        for (auto jtr = m_targets.begin(); jtr != m_targets.end();)
-        {
-            Unit* target = getWorldMap() ? getWorldMap()->getUnit(*jtr) : nullptr;
-
-            auto jtr2 = jtr;
-            ++jtr;
-
-            if (target && getDistanceSq(target) > radius)
-            {
-                target->removeAllAurasById(m_spellInfo->getId());
-                m_targets.erase(jtr2);
-            }
-        }
-
-        m_aliveDuration -= 100;
+        if (alreadyTargeted)
+            removeTarget(target);
+        return;
     }
-    else
+
+    if (alreadyTargeted)
+        return;
+
+    auto aura = sSpellMgr.newAura(m_spellInfo, m_aliveDuration, m_unitCaster, target, true);
+    for (uint8_t i = 0; i < 3; ++i)
     {
+        if (m_spellInfo->getEffect(i) == SPELL_EFFECT_PERSISTENT_AREA_AURA)
+        {
+            aura->addAuraEffect(static_cast<AuraEffect>(m_spellInfo->getEffectApplyAuraName(i)),
+                m_spellInfo->getEffectBasePoints(i) + 1, m_spellInfo->getEffectMiscValue(i), 1.0f, false, i);
+        }
+    }
+
+    // Mark aura casted in duel only if target was the duel opponent
+    const auto* affectingPlrCaster = m_unitCaster->getPlayerOwnerOrSelf();
+    if (affectingPlrCaster == nullptr)
+    {
+        // Try by unit owner
+        if (const auto* unitOwner = m_unitCaster->getUnitOwner())
+            affectingPlrCaster = unitOwner->getPlayerOwnerOrSelf();
+    }
+
+    if (affectingPlrCaster != nullptr && affectingPlrCaster->getDuelState() == DUEL_STATE_STARTED)
+    {
+        const auto* duelTarget = target->getPlayerOwnerOrSelf();
+        if (duelTarget == nullptr)
+        {
+            // Try by unit owner
+            if (const auto* targetUnitOwner = target->getUnitOwner())
+                duelTarget = targetUnitOwner->getPlayerOwnerOrSelf();
+        }
+
+        if (duelTarget != nullptr && affectingPlrCaster->getDuelPlayer() != nullptr &&
+            duelTarget->getGuid() == affectingPlrCaster->getDuelPlayer()->getGuid())
+            aura->setCastedInDuel(true);
+    }
+
+    target->addAura(std::move(aura));
+    m_targets.insert(targetGuid);
+    target->addDynamicObjectTarget(getGuid());
+}
+
+void DynamicObject::removeTarget(Unit* target)
+{
+    if (!target || !m_spellInfo)
+        return;
+
+    const uint64_t targetGuid = target->getGuid();
+    if (m_targets.erase(targetGuid) == 0)
+        return;
+
+    target->removeAllAurasById(m_spellInfo->getId());
+    target->removeDynamicObjectTarget(getGuid());
+}
+
+void DynamicObject::refreshCurrentTargets()
+{
+    if (!IsInWorld() || m_targets.empty())
+        return;
+
+    // considerTarget() can erase from m_targets, so iterate over a snapshot.
+    const std::vector<uint64_t> targets(m_targets.begin(), m_targets.end());
+    for (uint64_t targetGuid : targets)
+    {
+        if (Unit* target = getWorldMapUnit(targetGuid))
+            considerTarget(target);
+        else
+            m_targets.erase(targetGuid);
+    }
+}
+
+void DynamicObject::updateLifetime(uint32_t diff)
+{
+    if (m_aliveDuration == 0 || diff == 0)
+        return;
+
+    if (diff >= m_aliveDuration)
         m_aliveDuration = 0;
-    }
+    else
+        m_aliveDuration -= diff;
 
     if (m_aliveDuration == 0)
         remove();
-}
-
-void DynamicObject::onRemoveInRangeObject(Object* pObj)
-{
-    if (pObj->isCreatureOrPlayer())
-        m_targets.erase(pObj->getGuid());
-
-    Object::onRemoveInRangeObject(pObj);
 }
 
 void DynamicObject::remove()
 {
     if (!IsInWorld())
     {
-        delete this;
         return;
     }
 
     for (auto const targetGuid : m_targets)
     {
-        if (Unit* target = m_WorldMap->getUnit(targetGuid))
+        if (Unit* target = getWorldMapUnit(targetGuid))
+        {
             target->removeAllAurasById(m_spellInfo->getId());
+            target->removeDynamicObjectTarget(getGuid());
+        }
     }
+    m_targets.clear();
 
     sendGameobjectDespawnAnim();
 
     if (IsInWorld())
-        RemoveFromWorld(true);
+        destroy();
 
     if (m_unitCaster && m_spellInfo->getChannelInterruptFlags() != 0)
     {
         m_unitCaster->setChannelObjectGuid(0);
         m_unitCaster->setChannelSpellId(0);
     }
-
-    delete this;
 }
 
  //////////////////////////////////////////////////////////////////////////////////////////
  // WoWData
 
-uint64_t DynamicObject::getCasterGuid() const { return dynamicObjectData()->caster_guid; }
-void DynamicObject::setCasterGuid(uint64_t guid) { write(dynamicObjectData()->caster_guid, guid); }
+uint64_t DynamicObject::getCasterGuid() const { return getField<uint64_t>(DynamicObjectField::CasterGuid); }
+void DynamicObject::setCasterGuid(uint64_t guid) { setField<uint64_t>(DynamicObjectField::CasterGuid, guid); }
 
 //bytes start
-uint8_t DynamicObject::getDynamicType() const { return dynamicObjectData()->dynamicobject_bytes.s.type; }
-#if VERSION_STRING < Cata
-void DynamicObject::setDynamicType(uint8_t type) { write(dynamicObjectData()->dynamicobject_bytes.s.type, type); }
-#else
-void DynamicObject::setDynamicType(uint8_t type) { write(dynamicObjectData()->dynamicobject_bytes.s.type, static_cast<uint32_t>(type)); }
-#endif
+uint8_t DynamicObject::getDynamicType() const
+{
+    // since Cata the type sits in the top four bits of the bytes field, before that in its first byte
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return static_cast<uint8_t>(getField<uint32_t>(DynamicObjectField::DynamicobjectBytes) >> 28);
+
+    return getField<uint8_t>(DynamicObjectField::DynamicobjectBytesType);
+}
+
+void DynamicObject::setDynamicType(uint8_t type)
+{
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        const uint32_t bytes = getField<uint32_t>(DynamicObjectField::DynamicobjectBytes);
+        setField<uint32_t>(DynamicObjectField::DynamicobjectBytes, (bytes & 0x0FFFFFFF) | (static_cast<uint32_t>(type & 0x0F) << 28));
+        return;
+    }
+
+    setField<uint8_t>(DynamicObjectField::DynamicobjectBytesType, type);
+}
 //bytes end
 
-uint32_t DynamicObject::getSpellId() const { return dynamicObjectData()->spell_id; }
-void DynamicObject::setSpellId(uint32_t id) { write(dynamicObjectData()->spell_id, id); }
+uint32_t DynamicObject::getSpellId() const { return getField<uint32_t>(DynamicObjectField::SpellId); }
+void DynamicObject::setSpellId(uint32_t id) { setField<uint32_t>(DynamicObjectField::SpellId, id); }
 
-float DynamicObject::getRadius() const { return dynamicObjectData()->radius; }
-void DynamicObject::setRadius(float radius) { write(dynamicObjectData()->radius, radius); }
+float DynamicObject::getRadius() const { return getField<float>(DynamicObjectField::Radius); }
+void DynamicObject::setRadius(float radius)
+{
+    setField<float>(DynamicObjectField::Radius, radius);
+
+    if (IsInWorld() && getWorldMap())
+        getWorldMap()->refreshDynamicObjectTargets(this);
+}
 
 // Position set for classic and TBC
 float DynamicObject::getDynamicX() const { return m_position.x; }
 void DynamicObject::setDynamicX(float x)
 {
     m_position.x = x;
-#if VERSION_STRING <= TBC
-    write(dynamicObjectData()->x, x);
-#endif
+    setField<float>(DynamicObjectField::X, x);
 }
 
 float DynamicObject::getDynamicY() const { return m_position.y; }
 void DynamicObject::setDynamicY(float y)
 {
     m_position.y = y;
-#if VERSION_STRING <= TBC
-    write(dynamicObjectData()->y, y);
-#endif
+    setField<float>(DynamicObjectField::Y, y);
 }
 
 float DynamicObject::getDynamicZ() const { return m_position.z; }
 void DynamicObject::setDynamicZ(float z)
 {
     m_position.z = z;
-#if VERSION_STRING <= TBC
-    write(dynamicObjectData()->z, z);
-#endif
+    setField<float>(DynamicObjectField::Z, z);
 }
 
-float DynamicObject::getDynamicO() const { return m_position.x; }
+float DynamicObject::getDynamicO() const { return m_position.o; }
 void DynamicObject::setDynamicO(float o)
 {
     m_position.o = o;
-#if VERSION_STRING <= TBC
-    write(dynamicObjectData()->o, o);
-#endif
+    setField<float>(DynamicObjectField::O, o);
 }
 
-#if VERSION_STRING > Classic
-uint32_t DynamicObject::getCastTime() const { return dynamicObjectData()->cast_time; }
-void DynamicObject::setCastTime(uint32_t time) { write(dynamicObjectData()->cast_time, time); }
-#endif
+uint32_t DynamicObject::getCastTime() const { return getField<uint32_t>(DynamicObjectField::CastTime); }
+void DynamicObject::setCastTime(uint32_t time) { setField<uint32_t>(DynamicObjectField::CastTime, time); }

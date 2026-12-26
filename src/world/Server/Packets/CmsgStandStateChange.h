@@ -1,14 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -28,15 +26,20 @@ namespace AscEmu::Packets
         }
 
     protected:
-        bool internalSerialise(WorldPacket& packet) override
-        {
-            packet << state;
-            return true;
-        }
-
         bool internalDeserialise(WorldPacket& packet) override
         {
-            packet >> state;
+            if (m_protocol.expansion <= WoW::Expansion::_Cata || m_protocol.isTheWarWithinOrLater())
+            {
+                // one byte again from 11.x on
+                packet >> state;
+            }
+            else // 5.x to 10.x
+            {
+                uint32_t mopState;
+                packet >> mopState;
+
+                state = static_cast<uint8_t>(mopState);
+            }
             return true;
         }
     };

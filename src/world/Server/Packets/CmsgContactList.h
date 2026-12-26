@@ -1,14 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -22,21 +20,19 @@ namespace AscEmu::Packets
         }
 
         CmsgContactList(uint32_t list_flag) :
-            ManagedPacket(CMSG_CONTACT_LIST, 4),
+            ManagedPacket(CMSG_CONTACT_LIST, 0),
             list_flag(list_flag)
         {
         }
 
     protected:
-        bool internalSerialise(WorldPacket& packet) override
-        {
-            packet << list_flag;
-            return true;
-        }
-
         bool internalDeserialise(WorldPacket& packet) override
         {
             packet >> list_flag;
+
+            if (m_protocol.expansion == WoW::Expansion::_Mop)
+                packet.readSkip<uint8_t>();
+
             return true;
         }
     };

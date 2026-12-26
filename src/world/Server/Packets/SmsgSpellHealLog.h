@@ -1,13 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
@@ -43,21 +42,45 @@ namespace AscEmu::Packets
     protected:
         bool internalSerialise(WorldPacket& packet) override
         {
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                // target, caster, spell, health, over heal, absorbed, crit, crit rolls, log data, sandbox scaling
+                packet << targetGuid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << casterGuid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << int32_t(spellId);
+                packet << int32_t(healed);
+                if (m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+                    packet << int32_t(healed);          // original heal
+                packet << int32_t(overHealed);
+                packet << int32_t(absorb);
+                if (m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+                    packet << uint32_t(0);              // supporters
+                packet.writeBit(isCritical != 0);
+                packet.writeBit(false);
+                packet.writeBit(false);
+                packet.writeBit(false);
+                packet.writeBit(false);
+                packet.flushBits();
+                return true;
+            }
+
             packet << targetGuid << casterGuid << spellId << healed;
-#if VERSION_STRING > TBC
-            packet << overHealed << absorb;
-#endif
+
+            if (m_protocol.expansion > WoW::Expansion::_TBC)
+            {
+                packet << overHealed << absorb;
+            }
+
             packet << isCritical;
-#if VERSION_STRING > Classic
-            packet << unused;
-#endif
+
+            if (m_protocol.expansion > WoW::Expansion::_Vanilla)
+            {
+                packet << unused;
+            }
 
             return true;
         }
 
-        bool internalDeserialise(WorldPacket& /*packet*/) override
-        {
-            return false;
-        }
+        bool internalDeserialise(WorldPacket& /*packet*/) override { return false; }
     };
 }

@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -23,7 +23,7 @@
 
 #include "QuestDefines.hpp"
 #include "QuestProperties.hpp"
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 
 #include <memory>
 #include <vector>
@@ -34,9 +34,19 @@ class Creature;
 class GameObject;
 class Object;
 class Player;
+struct ItemProperties;
 struct QuestProperties;
 class WorldPacket;
 class GossipMenu;
+
+namespace AscEmu::Packets
+{
+    struct QuestgiverOfferRewardInput;
+    struct QuestgiverQuestDetailsInput;
+    struct QuestgiverRequestItemsInput;
+    struct QuestgiverQuestListInput;
+    struct QuestObjectiveEntry;
+}
 
 struct QuestRelation
 {
@@ -124,18 +134,20 @@ public:
         uint32_t ActiveQuestsCount(Object* quest_giver, Player* plr);
 
         //Packet Forging...
-        void BuildOfferReward(WorldPacket* data, QuestProperties const* qst, Object* qst_giver, uint32_t menutype, uint32_t language, Player* plr);
-        void BuildQuestDetails(WorldPacket* data, QuestProperties const* qst, Object* qst_giver, uint32_t menutype, uint32_t language, Player* plr);
-        void BuildRequestItems(WorldPacket* data, QuestProperties const* qst, Object* qst_giver, uint32_t status, uint32_t language);
         void BuildQuestComplete(Player*, QuestProperties const* qst);
-        void BuildQuestList(WorldPacket* data, Object* qst_giver, Player* plr, uint32_t language);
         bool OnActivateQuestGiver(Object* qst_giver, Player* plr);
+
+        AscEmu::Packets::QuestgiverOfferRewardInput buildOfferRewardInput(QuestProperties const* qst, Object* qst_giver, Player* plr, uint32_t language);
+        AscEmu::Packets::QuestgiverQuestDetailsInput buildQuestDetailsInput(QuestProperties const* qst, Object* qst_giver, Player* plr, uint32_t language);
+        AscEmu::Packets::QuestgiverRequestItemsInput buildRequestItemsInput(QuestProperties const* qst, Object* qst_giver, uint32_t status, uint32_t language);
+        AscEmu::Packets::QuestgiverQuestListInput buildQuestListInput(Object* qst_giver, Player* plr, uint32_t language);
+
+        // 6.x and later: the objectives as the client knows them, creatures, game objects and spells take the storage
+        // index of their requirement, the items follow behind them
+        std::vector<AscEmu::Packets::QuestObjectiveEntry> buildQuestObjectiveList(QuestProperties const* qst, uint32_t language);
         bool isRepeatableQuestFinished(Player* plr, QuestProperties const* qst);
 
         void SendQuestUpdateAddKill(Player* plr, uint32_t questid, uint32_t entry, uint32_t count, uint32_t tcount, uint64_t guid);
-        void BuildQuestUpdateAddItem(WorldPacket* data, uint32_t itemid, uint32_t count);
-        void BuildQuestUpdateComplete(WorldPacket* data, QuestProperties const* qst);
-        void BuildQuestPOIResponse(WorldPacket & data, uint32_t questid);
         void SendPushToPartyResponse(Player* plr, Player* pTarget, uint8_t response);
 
         bool OnGameObjectActivate(Player* plr, GameObject* go);
@@ -169,6 +181,9 @@ public:
 
         void addCreatureQuest(uint32_t _entry, const QuestProperties* _questProp, uint8_t _type);
         void addGameObjectQuest(uint32_t _entry, const QuestProperties* _questProp, uint8_t _type);
+
+        // creature and gameobject entries (gameobjects carry the 0x80000000 bit) that finish the quest
+        std::vector<uint32_t> const* getQuestFinisherEntries(uint32_t questId) const;
 
         QuestAssociationList* GetQuestAssociationListForItemId(uint32_t itemId);
         uint32_t GetGameObjectLootQuest(uint32_t GO_Entry);
@@ -217,6 +232,7 @@ public:
         //////////////////////////////////////////////////////////////////////////////////////////
         void FillQuestMenu(Creature*, Player*, GossipMenu &);
 
+        QuestPOIVector* getQuestPOIMap(uint32_t questId);
     private:
         std::unordered_map<uint32_t, std::unique_ptr<QuestRelationList> > m_npc_quests;
         std::unordered_map<uint32_t, std::unique_ptr<QuestRelationList> > m_obj_quests;
@@ -226,6 +242,11 @@ public:
         std::unordered_map<uint32_t, std::unique_ptr<QuestAssociationList> > m_quest_associations;
 
         std::unordered_map<uint32_t, uint32_t> m_ObjectLootQuestList;
+
+        std::unordered_map<uint32_t, std::vector<uint32_t>> m_questFinisherEntries;
+
+        // a unique reward item the player already carries in its maximum count neither needs a free slot nor is handed out again
+        static bool ownsUniqueRewardItem(Player* plr, ItemProperties const* proto);
 
         /*template <class T>
         void _AddQuest(uint32_t entryid, QuestProperties const* qst, uint8_t type);*/

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -9,11 +9,15 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/WorldSessionLog.hpp"
 #include "Utilities/Strings.hpp"
 
-
-#if VERSION_STRING > TBC
 //.achieve complete
 bool ChatCommandHandler::handleAchievementCompleteCommand(const char* args, WorldSession* m_session)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        redSystemMessage(m_session, "Achievements are not available in this expansion.");
+        return true;
+    }
+
     Player* selected_player = GetSelectedPlayer(m_session, true, true);
     if (selected_player == nullptr)
         return true;
@@ -24,8 +28,8 @@ bool ChatCommandHandler::handleAchievementCompleteCommand(const char* args, Worl
     if (AscEmu::Util::Strings::isEqual(args, "all"))
     {
         selected_player->getAchievementMgr()->gmCompleteAchievement(m_session, 0, true);
-        systemMessage(m_session, "All achievements have now been completed for that player.");
-        sGMLog.writefromsession(m_session, "completed all achievements for player %s", selected_player->getName().c_str());
+        systemMessage(m_session, "Completed all achievements for player {}.", selected_player->getName());
+        sGMLog.writefromsession(m_session, "Completed all achievements for player {}.", selected_player->getName());
         return true;
     }
 
@@ -35,8 +39,8 @@ bool ChatCommandHandler::handleAchievementCompleteCommand(const char* args, Worl
 
     if (selected_player->getAchievementMgr()->gmCompleteAchievement(m_session, achievement_id))
     {
-        systemMessage(m_session, "The achievement has now been completed for that player.");
-        sGMLog.writefromsession(m_session, "completed achievement %u for player %s", achievement_id, selected_player->getName().c_str());
+        systemMessage(m_session, "Completed achievement {} for player {}.", achievement_id, selected_player->getName());
+        sGMLog.writefromsession(m_session, "Completed achievement {} for player {}.", achievement_id, selected_player->getName());
     }
 
     return true;
@@ -45,6 +49,12 @@ bool ChatCommandHandler::handleAchievementCompleteCommand(const char* args, Worl
 //.achieve criteria
 bool ChatCommandHandler::handleAchievementCriteriaCommand(const char* args, WorldSession* m_session)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        redSystemMessage(m_session, "Achievements are not available in this expansion.");
+        return true;
+    }
+
     Player* selected_player = GetSelectedPlayer(m_session, true, true);
     if (selected_player == nullptr)
         return true;
@@ -58,17 +68,17 @@ bool ChatCommandHandler::handleAchievementCriteriaCommand(const char* args, Worl
         if (AscEmu::Util::Strings::isEqual(args, "all"))
         {
             selected_player->getAchievementMgr()->gmCompleteCriteria(m_session, 0, true);
-            systemMessage(m_session, "All achievement criteria have now been completed for that player.");
-            sGMLog.writefromsession(m_session, "completed all achievement criteria for player %s", selected_player->getName().c_str());
+            systemMessage(m_session, "Completed all achievement criteria for player {}.", selected_player->getName());
+            sGMLog.writefromsession(m_session, "Completed all achievement criteria for player {}.", selected_player->getName());
             return true;
         }
         return false;
     }
-    
+
     if (selected_player->getAchievementMgr()->gmCompleteCriteria(m_session, criteria_id))
     {
-        systemMessage(m_session, "The achievement criteria has now been completed for that player.");
-        sGMLog.writefromsession(m_session, "completed achievement criteria %u for player %s", criteria_id, selected_player->getName().c_str());
+        systemMessage(m_session, "Completed achievement criterion {} for player {}.", criteria_id, selected_player->getName());
+        sGMLog.writefromsession(m_session, "Completed achievement criterion {} for player {}.", criteria_id, selected_player->getName());
     }
 
     return true;
@@ -77,6 +87,12 @@ bool ChatCommandHandler::handleAchievementCriteriaCommand(const char* args, Worl
 //.achieve reset
 bool ChatCommandHandler::handleAchievementResetCommand(const char* args, WorldSession* m_session)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        redSystemMessage(m_session, "Achievements are not available in this expansion.");
+        return true;
+    }
+
     Player* selected_player = GetSelectedPlayer(m_session, true, true);
     if (selected_player == nullptr)
         return true;
@@ -130,11 +146,24 @@ bool ChatCommandHandler::handleAchievementResetCommand(const char* args, WorldSe
     }
 
     if (reset_achievement)
+    {
         selected_player->getAchievementMgr()->gmResetAchievement(achievement_id, resetAll);
+        if (resetAll)
+            systemMessage(m_session, "Reset all achievements for player {}.", selected_player->getName());
+        else
+            systemMessage(m_session, "Reset achievement {} for player {}.", achievement_id, selected_player->getName());
+    }
 
     if (reset_criteria)
+    {
+        // the id names the criteria here
         selected_player->getAchievementMgr()->gmResetCriteria(achievement_id, resetAll);
+        if (resetAll)
+            systemMessage(m_session, "Reset all achievement criteria for player {}.", selected_player->getName());
+        else
+            systemMessage(m_session, "Reset achievement criterion {} for player {}.", achievement_id, selected_player->getName());
+    }
 
+    sGMLog.writefromsession(m_session, "Reset achievement data ({}) for player {}.", args, selected_player->getName());
     return true;
 }
-#endif

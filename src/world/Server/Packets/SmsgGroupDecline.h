@@ -1,37 +1,38 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
 #include "ManagedPacket.h"
-#include "Utilities/utf8String.hpp"
+#include <string>
 
 namespace AscEmu::Packets
 {
     class SmsgGroupDecline : public ManagedPacket
     {
     public:
-        utf8_string name;
-
-        SmsgGroupDecline() : SmsgGroupDecline("")
-        {
-        }
+        std::string name;
 
         SmsgGroupDecline(std::string name) :
-            ManagedPacket(SMSG_GROUP_DECLINE, 100),
+            ManagedPacket(SMSG_GROUP_DECLINE, 0),
             name(name)
         {
         }
 
     protected:
-        size_t expectedSize() const override { return m_minimum_size; }
+        size_t expectedSize() const override { return name.size(); }
 
         bool internalSerialise(WorldPacket& packet) override
         {
-            packet << name;
-            return true;
+            if (m_protocol.expansion >= WoW::Expansion::_Vanilla)
+            {
+                packet << name;
+                return true;
+            }
+
+            return false;
         }
 
         bool internalDeserialise(WorldPacket& /*packet*/) override { return false; }

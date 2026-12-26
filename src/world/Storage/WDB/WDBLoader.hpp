@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -41,10 +41,9 @@ namespace WDB
 
         std::unique_ptr<char[]> autoProduceData(const char* _dbcFormat, uint32_t& _recordCount, std::unique_ptr<char*[]>& _indexTable);
         std::unique_ptr<char[]> autoProduceStrings(const char* _dbcFormat, char* _dataTable);
-        static int getVersionIdForAEVersion();
-        static bool hasFormat(std::string _dbcFile);
-        static std::string getFormat(std::string _dbcFile);
-        static uint32_t getFormatRecordSize(const char* _dbcFormat, int32_t* _indexPos = NULL);
+        [[nodiscard]] static bool hasFormat(std::string_view dbcFile);
+        [[nodiscard]] static std::string_view getFormat(std::string_view dbcFile);
+        static uint32_t getFormatRecordSize(const char* _dbcFormat, int32_t* _indexPos = nullptr);
 
         WDB::WDBRecord getRecord(size_t record_id) const;
         uint32_t getNumRows() const;

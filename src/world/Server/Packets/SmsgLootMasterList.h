@@ -1,14 +1,15 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
+#include "Network/WorldPacket.hpp"
+
+#include <cstdint>
+#include <vector>
 
 namespace AscEmu::Packets
 {
@@ -32,11 +33,16 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-            packet << static_cast<uint8_t>(onlineGroupMembers.size());
-            for (auto memberGuid : onlineGroupMembers)
-                packet << memberGuid;
+            if (m_protocol.expansion >= WoW::Expansion::_Vanilla)
+            {
+                packet << static_cast<uint8_t>(onlineGroupMembers.size());
+                for (auto memberGuid : onlineGroupMembers)
+                    packet << memberGuid;
 
-            return true;
+                return true;
+            }
+
+            return false;
         }
 
         bool internalDeserialise(WorldPacket& /*packet*/) override

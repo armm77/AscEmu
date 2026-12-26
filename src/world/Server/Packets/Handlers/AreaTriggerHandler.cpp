@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -19,6 +19,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Script/ScriptMgr.hpp"
 #include "Server/Packets/SmsgTransferAborted.h"
 #include "Server/Packets/SmsgRaidGroupOnly.h"
+#include "Server/Packets/SmsgCorpseNotInInstance.h"
 #include "Server/Script/HookInterface.hpp"
 #include "Server/Script/InstanceScript.hpp"
 
@@ -27,10 +28,10 @@ using namespace AscEmu::Packets;
 void WorldSession::handleAreaTriggerOpcode(WorldPacket& recvPacket)
 {
     CmsgAreatrigger srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AREATRIGGER: {} (triggerId)", srlPacket.triggerId);
+    sLogger.debugOpcode("Received CMSG_AREATRIGGER: {} (triggerId).", srlPacket.triggerId);
 
     if (!_player->IsInWorld())
         return;
@@ -66,73 +67,78 @@ void WorldSession::handleAreaTriggerOpcode(WorldPacket& recvPacket)
 
         if (denyReason != CAN_ENTER)
         {
-            char buffer[200];
-
-            const auto session = _player->getSession();
-
-            switch (denyReason)
+            if (const auto session = _player->getSession())
             {
-                case CANNOT_ENTER_NOT_IN_RAID:
+                switch (denyReason)
                 {
-                    _player->sendPacket(SmsgRaidGroupOnly(0, 2).serialise().get());
-                } break;
-                case CANNOT_ENTER_CORPSE_IN_DIFFERENT_INSTANCE:
-                {
-                    WorldPacket data(SMSG_CORPSE_NOT_IN_INSTANCE, 0);
-                    _player->sendPacket(&data);
-                } break;
-                case CANNOT_ENTER_INSTANCE_BIND_MISMATCH:
-                {
-                    _player->sendPacket(SmsgTransferAborted(areaTrigger->mapId, INSTANCE_ABORT_ERROR).serialise().get());
-                } break;
-                case CANNOT_ENTER_TOO_MANY_INSTANCES:
-                {
-                    _player->sendPacket(SmsgTransferAborted(areaTrigger->mapId, INSTANCE_ABORT_TOO_MANY).serialise().get());
-                } break;
-                case CANNOT_ENTER_MAX_PLAYERS:
-                {
-                    _player->sendPacket(SmsgTransferAborted(areaTrigger->mapId, INSTANCE_ABORT_FULL).serialise().get());
-                } break;
-                case CANNOT_ENTER_ENCOUNTER:
-                {
-                    _player->sendPacket(SmsgTransferAborted(areaTrigger->mapId, INSTANCE_ABORT_ENCOUNTER).serialise().get());
-                } break;
-                case CANNOT_ENTER_MIN_LEVEL:
-                {
-                    snprintf(buffer, 200, session->LocalizedWorldSrv(ServerString::SS_MUST_BE_LEVEL_X), areaTrigger->requiredLevel);
-                    _player->sendAreaTriggerMessage(buffer);
-                } break;
-                case CANNOT_ENTER_ATTUNE_ITEM:
-                {
-                    const auto itemProperties = sMySQLStore.getItemProperties(mapInfo->required_item);
-                    snprintf(buffer, 200, session->LocalizedWorldSrv(ServerString::SS_MUST_HAVE_ITEM), itemProperties ? itemProperties->Name.c_str() : "UNKNOWN");
-                    _player->sendAreaTriggerMessage(buffer);
-                } break;
-                case CANNOT_ENTER_ATTUNE_QA:
-                {
-                    const auto questProperties = sMySQLStore.getQuestProperties(mapInfo->required_quest_A);
-                    snprintf(buffer, 200, session->LocalizedWorldSrv(ServerString::SS_MUST_HAVE_QUEST), questProperties ? questProperties->title.c_str() : "UNKNOWN");
-                    _player->sendAreaTriggerMessage(buffer);
-                } break;
-                case CANNOT_ENTER_ATTUNE_QH:
-                {
-                    const auto questProperties = sMySQLStore.getQuestProperties(mapInfo->required_quest_H);
-                    snprintf(buffer, 200, session->LocalizedWorldSrv(ServerString::SS_MUST_HAVE_QUEST), questProperties ? questProperties->title.c_str() : "UNKNOWN");
-                    _player->sendAreaTriggerMessage(buffer);
-                } break;
-                case CANNOT_ENTER_KEY:
-                {
-                    const auto itemProperties = sMySQLStore.getItemProperties(mapInfo->heroic_key_1);
-                    snprintf(buffer, 200, session->LocalizedWorldSrv(ServerString::SS_MUST_HAVE_ITEM), itemProperties ? itemProperties->Name.c_str() : "UNKNOWN");
-                    _player->sendAreaTriggerMessage(buffer);
-                } break;
-                case CANNOT_ENTER_MIN_LEVEL_HC:
-                {
-                    snprintf(buffer, 200, session->LocalizedWorldSrv(ServerString::SS_MUST_BE_LEVEL_X), mapInfo->minlevel_heroic);
-                    _player->sendAreaTriggerMessage(buffer);
-                } break;
-                default:
-                    break;
+                    case CANNOT_ENTER_NOT_IN_RAID:
+                    {
+                        SmsgRaidGroupOnly managedPacket(0, 2);
+                        session->sendManagedPacket(managedPacket);
+                    } break;
+                    case CANNOT_ENTER_CORPSE_IN_DIFFERENT_INSTANCE:
+                    {
+                        SmsgCorpseNotInInstance managedPacket;
+                        session->sendManagedPacket(managedPacket);
+                    } break;
+                    case CANNOT_ENTER_INSTANCE_BIND_MISMATCH:
+                    {
+                        SmsgTransferAborted managedPacket(areaTrigger->mapId, INSTANCE_ABORT_ERROR);
+                        session->sendManagedPacket(managedPacket);
+                    } break;
+                    case CANNOT_ENTER_TOO_MANY_INSTANCES:
+                    {
+                        SmsgTransferAborted managedPacket(areaTrigger->mapId, INSTANCE_ABORT_TOO_MANY);
+                        session->sendManagedPacket(managedPacket);
+                    } break;
+                    case CANNOT_ENTER_MAX_PLAYERS:
+                    {
+                        SmsgTransferAborted managedPacket(areaTrigger->mapId, INSTANCE_ABORT_FULL);
+                        session->sendManagedPacket(managedPacket);
+                    } break;
+                    case CANNOT_ENTER_ENCOUNTER:
+                    {
+                        SmsgTransferAborted managedPacket(areaTrigger->mapId, INSTANCE_ABORT_ENCOUNTER);
+                        session->sendManagedPacket(managedPacket);
+                    } break;
+                    case CANNOT_ENTER_MIN_LEVEL:
+                    {
+                    const auto message = fmt::format(fmt::runtime(session->localizedWorldSrv(ServerString::SS_MUST_BE_LEVEL_X)), areaTrigger->requiredLevel);
+                        _player->sendAreaTriggerMessage(message);
+                    } break;
+                    case CANNOT_ENTER_ATTUNE_ITEM:
+                    {
+                        const auto itemProperties = sMySQLStore.getItemProperties(mapInfo->required_item);
+                        const auto message = fmt::format(fmt::runtime(session->localizedWorldSrv(ServerString::SS_MUST_HAVE_ITEM)), itemProperties ? itemProperties->Name : "UNKNOWN");
+                        _player->sendAreaTriggerMessage(message);
+                    } break;
+                    case CANNOT_ENTER_ATTUNE_QA:
+                    {
+                        const auto questProperties = sMySQLStore.getQuestProperties(mapInfo->required_quest_A);
+                        const auto message = fmt::format(fmt::runtime(session->localizedWorldSrv(ServerString::SS_MUST_HAVE_QUEST)), questProperties ? questProperties->title : "UNKNOWN");
+                        _player->sendAreaTriggerMessage(message);
+                    } break;
+                    case CANNOT_ENTER_ATTUNE_QH:
+                    {
+                        const auto questProperties = sMySQLStore.getQuestProperties(mapInfo->required_quest_H);
+
+                        const auto message = fmt::format(fmt::runtime(session->localizedWorldSrv(ServerString::SS_MUST_HAVE_QUEST)), questProperties ? questProperties->title : "UNKNOWN");
+                        _player->sendAreaTriggerMessage(message);
+                    } break;
+                    case CANNOT_ENTER_KEY:
+                    {
+                        const auto itemProperties = sMySQLStore.getItemProperties(mapInfo->heroic_key_1);
+                        const auto message = fmt::format(fmt::runtime(session->localizedWorldSrv(ServerString::SS_MUST_HAVE_ITEM)), itemProperties ? itemProperties->Name : "UNKNOWN");
+                        _player->sendAreaTriggerMessage(message);
+                    } break;
+                    case CANNOT_ENTER_MIN_LEVEL_HC:
+                    {
+                        const auto message = fmt::format(fmt::runtime(session->localizedWorldSrv(ServerString::SS_MUST_BE_LEVEL_X)), mapInfo->minlevel_heroic);
+                        _player->sendAreaTriggerMessage(message);
+                    } break;
+                    default:
+                        break;
+                }
             }
             return;
         }
@@ -153,7 +159,6 @@ void WorldSession::handleAreaTriggerOpcode(WorldPacket& recvPacket)
         } break;
         case ATTYPE_QUESTTRIGGER:
         {
-
         } break;
         case ATTYPE_INN:
         {

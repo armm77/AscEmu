@@ -1,63 +1,66 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
     class CmsgSetSelection : public ManagedPacket
     {
     public:
-        uint64_t guid;
+        WoWGuid guid;
 
         CmsgSetSelection() : CmsgSetSelection(0)
         {
         }
 
         CmsgSetSelection(uint64_t guid) :
-            ManagedPacket(CMSG_SET_SELECTION, 8),
+            ManagedPacket(CMSG_SET_SELECTION, 0),
             guid(guid)
         {
         }
 
     protected:
-        bool internalSerialise(WorldPacket& packet) override
-        {
-            return false;
-        }
-
         bool internalDeserialise(WorldPacket& packet) override
         {
-#if VERSION_STRING < Mop
-            packet >> guid;
-#else
-            WoWGuid rawGuid;
-            rawGuid[7] = packet.readBit();
-            rawGuid[6] = packet.readBit();
-            rawGuid[5] = packet.readBit();
-            rawGuid[4] = packet.readBit();
-            rawGuid[3] = packet.readBit();
-            rawGuid[2] = packet.readBit();
-            rawGuid[1] = packet.readBit();
-            rawGuid[0] = packet.readBit();
-            packet.ReadByteSeq(rawGuid[0]);
-            packet.ReadByteSeq(rawGuid[7]);
-            packet.ReadByteSeq(rawGuid[3]);
-            packet.ReadByteSeq(rawGuid[5]);
-            packet.ReadByteSeq(rawGuid[1]);
-            packet.ReadByteSeq(rawGuid[4]);
-            packet.ReadByteSeq(rawGuid[6]);
-            packet.ReadByteSeq(rawGuid[2]);
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                WoWGuid128 selection;
+                packet >> selection;
+                guid = WoWGuid::fromGuid128(selection);
+                return true;
+            }
 
-            guid = rawGuid.getRawGuid();
-#endif
+            if (m_protocol.expansion < WoW::Expansion::_Mop)
+            {
+                uint64_t rawGuid;
+                packet >> rawGuid;
+                guid.init(rawGuid);
+            }
+            else
+            {
+                guid[7] = packet.readBit();
+                guid[6] = packet.readBit();
+                guid[5] = packet.readBit();
+                guid[4] = packet.readBit();
+                guid[3] = packet.readBit();
+                guid[2] = packet.readBit();
+                guid[1] = packet.readBit();
+                guid[0] = packet.readBit();
+                packet.readByteSeq(guid[0]);
+                packet.readByteSeq(guid[7]);
+                packet.readByteSeq(guid[3]);
+                packet.readByteSeq(guid[5]);
+                packet.readByteSeq(guid[1]);
+                packet.readByteSeq(guid[4]);
+                packet.readByteSeq(guid[6]);
+                packet.readByteSeq(guid[2]);
+            }
             return true;
         }
     };

@@ -1,13 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "AEVersion.hpp"
+#include <cstdint>
 
-enum SpellEffect
+enum SpellEffect : uint16_t
 {
     SPELL_EFFECT_NULL = 0,
     SPELL_EFFECT_INSTANT_KILL,              //    1
@@ -140,7 +140,6 @@ enum SpellEffect
     SPELL_EFFECT_APPLY_FRIEND_AREA_AURA,    //    128
     SPELL_EFFECT_APPLY_ENEMY_AREA_AURA,     //    129
     // TBC begins
-#if VERSION_STRING >= TBC
     SPELL_EFFECT_UNKNOWN_130,               //    130
     SPELL_EFFECT_UNKNOWN_131,               //    131
     SPELL_EFFECT_PLAY_MUSIC,                //    132
@@ -161,13 +160,11 @@ enum SpellEffect
     SPELL_EFFECT_UNKNOWN_147,               //    147
     SPELL_EFFECT_UNKNOWN_148,               //    148
     SPELL_EFFECT_QUEST_FAIL,                //    149
-    SPELL_EFFECT_UNKNOWN_150,               //    150
+    SPELL_EFFECT_QUEST_START,               //    150
     SPELL_EFFECT_UNKNOWN_151,               //    151
     SPELL_EFFECT_UNKNOWN_152,               //    152
     SPELL_EFFECT_SUMMON_TARGET,             //    153
-#endif
     // Wotlk begins
-#if VERSION_STRING >= WotLK
     SPELL_EFFECT_SUMMON_REFER_A_FRIEND,     //    154
     SPELL_EFFECT_DUAL_WIELD_2H,             //    155
     SPELL_EFFECT_ADD_SOCKET,                //    156
@@ -179,14 +176,12 @@ enum SpellEffect
     SPELL_EFFECT_ACTIVATE_SPEC,             //    162
     SPELL_EFFECT_UNKNOWN_163,               //    163
     SPELL_EFFECT_UNKNOWN_164,               //    164
-#endif
     // Cata begins
-#if VERSION_STRING >= Cata
     SPELL_EFFECT_UNKNOWN_165,               //    165
     SPELL_EFFECT_UNKNOWN_166,               //    166
     SPELL_EFFECT_UNKNOWN_167,               //    167
     SPELL_EFFECT_UNKNOWN_168,               //    168
-    SPELL_EFFECT_UNKNOWN_169,               //    169
+    SPELL_EFFECT_DESTROY_ITEM,              //    169
     SPELL_EFFECT_UNKNOWN_170,               //    170
     SPELL_EFFECT_UNKNOWN_171,               //    171
     SPELL_EFFECT_UNKNOWN_172,               //    172
@@ -200,7 +195,6 @@ enum SpellEffect
     SPELL_EFFECT_UNKNOWN_180,               //    180
     SPELL_EFFECT_UNKNOWN_181,               //    181
     SPELL_EFFECT_UNKNOWN_182,               //    182
-#endif
     // TODO: mop
     TOTAL_SPELL_EFFECTS
 };

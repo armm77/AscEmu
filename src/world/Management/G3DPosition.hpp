@@ -1,11 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "LocationVector.h"
+#include "Utilities/LocationVector.hpp"
 #include <G3D/Vector3.h>
 
 inline G3D::Vector3 positionToVector3(LocationVector p) { return { p.x, p.y, p.z }; }

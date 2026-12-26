@@ -1,11 +1,8 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
-#include "Common.hpp"
-#include "Threading/ConditionVariable.h"
-#include "Threading/AEThreadPool.h"
 #include "Utilities/Util.hpp"
 #include "Database/DatabaseUpdater.hpp"
 #include "Logon.h"
@@ -18,14 +15,19 @@ This file is released under the MIT license. See README-MIT for more information
 #include <csignal>
 #include <Logging/Logger.hpp>
 #include "Auth/AutoPatcher.h"
-#include <Network/Network.h>
+#include "BattleNet/BNetConfig.hpp"
+#include "BattleNet/BNetSocket.hpp"
+#include "BattleNet/BNetTlsContext.hpp"
+#include "BattleNet/WebAuthSocket.hpp"
+#include <Network/Network.hpp>
 
-#include "git_version.hpp"
+#include "BuildInfo.hpp"
 #include "Console/LogonConsole.h"
 #include "LogonConf.hpp"
-#include "Database/Database.h"
+#include "Database/Database.hpp"
 #include "Utilities/Strings.hpp"
-#include "Threading/LegacyThreading.h"
+
+#include "Threading/ThreadPool.hpp"
 
 using std::chrono::milliseconds;
 
@@ -33,9 +35,7 @@ using std::chrono::milliseconds;
 std::unique_ptr<Database> sLogonSQL;
 std::atomic<bool> mrunning(true);
 
-ConfigMgr Config;
-
-static const char* REQUIRED_LOGON_DB_VERSION = "20250119-00_logon_db_version";
+static constexpr char REQUIRED_LOGON_DB_VERSION[] = "20261026-00_account_achievements";
 
 MasterLogon& MasterLogon::getInstance()
 {
@@ -48,7 +48,7 @@ void MasterLogon::Run(int /*argc*/, char** /*argv*/)
     UNIXTIME = time(nullptr);
     g_localTime = *localtime(&UNIXTIME);
 
-    sLogger.initalizeLogger("logon");
+    sLogger.initializeLogger("logon");
 
     PrintBanner();
 
@@ -70,7 +70,14 @@ void MasterLogon::Run(int /*argc*/, char** /*argv*/)
     sLogger.setMinimumMessageType(static_cast<AscEmu::Logging::MessageType>(logonConfig.logger.minimumMessageType));
 
     sLogger.info("ThreadMgr : Starting...");
-    ThreadPool.Startup();
+    m_threadPool = std::make_unique<AscEmu::Threading::AEThreadPool>(
+        "LogonServer",
+        2,   // min worker
+        8,   // soft max
+        16   // hard max
+    );
+    auto& threadPool = *m_threadPool;
+    threadPool.start();
 
     if (!StartDb())
     {
@@ -96,17 +103,47 @@ void MasterLogon::Run(int /*argc*/, char** /*argv*/)
 
     sRealmManager.initialize(300); // time in seconds
 
+    // the Battle.net login of the 6.x and later clients needs its TLS identity
+    const bool battleNetEnabled = AscEmu::Battlenet::bnetConfig.listen.enabled;
+    if (battleNetEnabled)
+    {
+        if (!AscEmu::Battlenet::BNetTlsContext::getInstance().initialize())
+        {
+            sLogger.failure("BNet: TLS initialization failed. Exiting.");
+            sLogger.finalize();
+            return;
+        }
+    }
+
     // Load conf settings..
     m_clientMinBuild = 5875;
     m_clientMaxBuild = 15595;
 
     auto logonConsole = std::make_unique<LogonConsoleThread>();
-    ThreadPool.ExecuteTask(logonConsole.get());
+    threadPool.addDedicatedThread(
+        "LogonConsole",
+        [console = logonConsole.get()](AscEmu::Threading::AEThread& thread)
+        {
+            console->run(thread);
+        }
+    );
 
     sSocketMgr.initialize();
 
+    sSocketMgr.SetThreadPool(threadPool);
+
     auto realmlistSocket = std::make_unique<ListenSocket<AuthSocket>>(logonConfig.listen.host.c_str(), logonConfig.listen.realmListPort);
     auto logonServerSocket = std::make_unique<ListenSocket<LogonCommServerSocket>>(logonConfig.listen.interServerHost.c_str(), logonConfig.listen.port);
+
+    // the Battle.net listeners: the client login (TLS) and the web login
+    auto const& bnetConfig = AscEmu::Battlenet::bnetConfig;
+    std::unique_ptr<ListenSocket<AscEmu::Battlenet::BNetSocket>> battleNetSocket;
+    std::unique_ptr<ListenSocket<AscEmu::Battlenet::WebAuthSocket>> webAuthSocket;
+    if (battleNetEnabled)
+    {
+        battleNetSocket = std::make_unique<ListenSocket<AscEmu::Battlenet::BNetSocket>>(bnetConfig.listen.host.c_str(), bnetConfig.listen.port);
+        webAuthSocket = std::make_unique<ListenSocket<AscEmu::Battlenet::WebAuthSocket>>(bnetConfig.webAuth.host.c_str(), bnetConfig.webAuth.port);
+    }
 
     sSocketMgr.SpawnWorkerThreads();
 
@@ -114,12 +151,38 @@ void MasterLogon::Run(int /*argc*/, char** /*argv*/)
     // Spawn interserver listener
     const bool isAuthsockCreated = realmlistSocket->IsOpen();
     const bool isIntersockCreated = logonServerSocket->IsOpen();
-    if (isAuthsockCreated && isIntersockCreated)
+    const bool isBattleNetCreated = !battleNetEnabled || (battleNetSocket->IsOpen() && webAuthSocket->IsOpen());
+    if (isAuthsockCreated && isIntersockCreated && isBattleNetCreated)
     {
 #ifdef WIN32
-        ThreadPool.ExecuteTask(realmlistSocket.get());
-        ThreadPool.ExecuteTask(logonServerSocket.get());
+        threadPool.addDedicatedThread(
+            "RealmListSocket",
+            [socket = realmlistSocket.get()](AscEmu::Threading::AEThread&)
+            {
+                static_cast<void>(socket->runThread());
+            }
+        );
+
+        threadPool.addDedicatedThread(
+            "LogonCommSocket",
+            [socket = logonServerSocket.get()](AscEmu::Threading::AEThread&)
+            {
+                static_cast<void>(socket->runThread());
+            }
+        );
+
+        if (battleNetEnabled)
+        {
+            threadPool.addDedicatedThread("BNetListenSocket", [socket = battleNetSocket.get()](AscEmu::Threading::AEThread&) { static_cast<void>(socket->runThread()); });
+            threadPool.addDedicatedThread("BNetWebAuthListenSocket", [socket = webAuthSocket.get()](AscEmu::Threading::AEThread&) { static_cast<void>(socket->runThread()); });
+        }
 #endif
+        if (battleNetEnabled)
+        {
+            sLogger.info("BNet: listening on {}:{}", bnetConfig.listen.host, bnetConfig.listen.port);
+            sLogger.info("BNet WebAuth: listening on {}:{}", bnetConfig.webAuth.host, bnetConfig.webAuth.port);
+        }
+
         _HookSignals();
 
         WritePidFile();
@@ -132,8 +195,16 @@ void MasterLogon::Run(int /*argc*/, char** /*argv*/)
             if (!(++loop_counter % 20))             // 20 seconds
                 CheckForDeadSockets();
 
-            if (!(loop_counter % 300))              // 5mins
-                ThreadPool.IntegrityCheck();
+            if (!(loop_counter % 300))
+            {
+                sLogger.debug(
+                    "ThreadPool: workers={}, dedicated={}, queued={}, completed={}",
+                    threadPool.workerCount(),
+                    threadPool.dedicatedThreadCount(),
+                    threadPool.queuedTaskCount(),
+                    threadPool.completedTaskCount()
+                );
+            }
 
             if (!(loop_counter % 5))
             {
@@ -145,7 +216,7 @@ void MasterLogon::Run(int /*argc*/, char** /*argv*/)
             }
 
             PatchMgr::getInstance().UpdateJobs();
-            Arcemu::Sleep(1000);
+            AscEmu::Threading::sleep(1000);
         }
 
         sLogger.info("Shutting down...");
@@ -159,21 +230,30 @@ void MasterLogon::Run(int /*argc*/, char** /*argv*/)
 
     realmlistSocket->Close();
     logonServerSocket->Close();
+    if (battleNetEnabled)
+    {
+        webAuthSocket->Close();
+        battleNetSocket->Close();
+    }
     sSocketMgr.CloseAll();
-#ifdef WIN32
+
     sSocketMgr.ShutdownThreads();
-#endif
+
     sLogonConsole.Kill();
     sAccountMgr.finalize();
     sRealmManager.finalize();
 
     // kill db
     sLogger.info("Waiting for database to close..");
-    sLogonSQL->EndThreads();
-    sLogonSQL->Shutdown();
+    sLogonSQL->endThreads();
+    sLogonSQL->shutdown();
     sLogonSQL = nullptr;
 
-    ThreadPool.Shutdown();
+    if (battleNetEnabled)
+        AscEmu::Battlenet::BNetTlsContext::getInstance().finalize();
+
+    threadPool.shutdown();
+    threadPool.join();
 
     // delete pid file
     if (remove("logonserver.pid") != 0)
@@ -186,11 +266,6 @@ void MasterLogon::Run(int /*argc*/, char** /*argv*/)
     //delete periodicReloadAccounts;
     sLogger.info("Shutdown complete.");
     sLogger.finalize();
-}
-
-void OnCrash(bool /*Terminate*/)
-{
-
 }
 
 void MasterLogon::CheckForDeadSockets()
@@ -208,14 +283,15 @@ void MasterLogon::CheckForDeadSockets()
         {
             m_authSockets.erase(it2);
             s->removedFromSet = true;
-            s->Disconnect();
+            s->disconnect();
         }
     }
 }
 
 void MasterLogon::PrintBanner()
 {
-    sLogger.file(AscEmu::Logging::Severity::FAILURE, AscEmu::Logging::MessageType::MINOR, "<< AscEmu {}/{}-{} {} :: Logon Server >>", AE_BUILD_HASH, CONFIG, AE_PLATFORM, AE_ARCHITECTURE);
+    sLogger.file(AscEmu::Logging::Severity::FAILURE, AscEmu::Logging::MessageType::MINOR, "<< AscEmu {}/{}-{} {} :: Logon Server >>",
+        BuildInfo::hash, BuildInfo::config, BuildInfo::platform, BuildInfo::architecture);
     sLogger.file(AscEmu::Logging::Severity::FAILURE, AscEmu::Logging::MessageType::MINOR, "========================================================");
 }
 
@@ -252,7 +328,6 @@ void MasterLogon::_HookSignals()
     sLogger.info("Hooking signals...");
     signal(SIGINT, _OnSignal);
     signal(SIGTERM, _OnSignal);
-    signal(SIGABRT, _OnSignal);
 #ifdef _WIN32
     signal(SIGBREAK, _OnSignal);
 #else
@@ -262,13 +337,12 @@ void MasterLogon::_HookSignals()
 
 void MasterLogon::_UnhookSignals()
 {
-    signal(SIGINT, 0);
-    signal(SIGTERM, 0);
-    signal(SIGABRT, 0);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
 #ifdef _WIN32
-    signal(SIGBREAK, 0);
+    signal(SIGBREAK, SIG_DFL);
 #else
-    signal(SIGHUP, 0);
+    signal(SIGHUP, SIG_DFL);
 #endif
 }
 
@@ -320,14 +394,14 @@ bool MasterLogon::StartDb()
                 errorMessage += "    Name\r\n";
         }
 
-        //sLogger.fatal(errorMessage); FIX fmt
+        sLogger.fatal("{}", errorMessage);
         return false;
     }
 
-    sLogonSQL = Database::CreateDatabaseInterface();
+    sLogonSQL = Database::createDatabaseInterface();
 
     // Initialize it
-    if (!sLogonSQL->Initialize(dbHostname.c_str(), (unsigned int)dbPort, dbUsername.c_str(),
+    if (!sLogonSQL->initialize(dbHostname.c_str(), (unsigned int)dbPort, dbUsername.c_str(),
         dbPassword.c_str(), dbDatabase.c_str(), logonConfig.logonDb.connections,
         16384, logonConfig.logonDb.isLegacyAuth))
     {
@@ -340,7 +414,7 @@ bool MasterLogon::StartDb()
 
 bool MasterLogon::CheckDBVersion()
 {
-    auto cqr = sLogonSQL->QueryNA("SELECT LastUpdate FROM logon_db_version ORDER BY id DESC LIMIT 1;");
+    auto cqr = sLogonSQL->queryNA("SELECT LastUpdate FROM logon_db_version ORDER BY id DESC LIMIT 1;");
     if (cqr == nullptr)
     {
         sLogger.failure("Database : logon database is missing the table `logon_db_version` OR the table doesn't contain any rows. Can't validate database version. Exiting.");
@@ -348,7 +422,7 @@ bool MasterLogon::CheckDBVersion()
         return false;
     }
 
-    Field* f = cqr->Fetch();
+    Field* f = cqr->fetch();
     const char *LogonDBVersion = f->asCString();
 
     sLogger.info("Database : Last logon database update: {}", LogonDBVersion);
@@ -394,6 +468,7 @@ bool MasterLogon::LoadLogonConfiguration()
 bool MasterLogon::SetLogonConfiguration()
 {
     logonConfig.loadConfigValues();
+    AscEmu::Battlenet::bnetConfig.load();
 
     std::vector<std::string> allowedIPs = AscEmu::Util::Strings::split(logonConfig.logonServer.allowedIps, " ");
     std::vector<std::string> allowedModIPs = AscEmu::Util::Strings::split(logonConfig.logonServer.allowedModIps, " ");

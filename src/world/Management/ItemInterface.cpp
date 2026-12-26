@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -22,6 +22,7 @@
 #include "Objects/Container.hpp"
 #include "ItemProperties.hpp"
 #include "Objects/Units/Players/Player.hpp"
+#include "Macros/ItemMacros.hpp"
 #include "Management/ItemInterface.h"
 #include "Management/Loot/LootMgr.hpp"
 #include "ObjectMgr.hpp"
@@ -36,11 +37,22 @@
 #include "Storage/WDB/WDBStores.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Random.hpp"
+#include "Version/ObjectLayout.hpp"
+
+using Version::PlayerField;
 
 using namespace AscEmu::Packets;
 
 // APGL End
 // MIT Start
+
+bool ItemInterface::isValidKeyringSlot(uint8_t slot)
+{
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return false;
+
+    return ItemSlotUtils::isKeyringSlot(slot);
+}
 
 bool ItemInterface::hasItemForTotemCategory(uint32_t totemCategory)
 {
@@ -48,9 +60,10 @@ bool ItemInterface::hasItemForTotemCategory(uint32_t totemCategory)
     if (totemCategory == 0)
         return true;
 
-#if VERSION_STRING == Classic
-    return false;
-#else
+    // Totem category is only used in TBC and later
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        return false;
+
     const auto spellTotemCategory = sTotemCategoryStore.lookupEntry(totemCategory);
     if (spellTotemCategory == nullptr)
         return false;
@@ -102,14 +115,13 @@ bool ItemInterface::hasItemForTotemCategory(uint32_t totemCategory)
             return true;
     }
 
-    for (int16_t i = INVENTORY_KEYRING_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (int16_t i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         if (checkItem(GetInventoryItem(i)))
             return true;
     }
 
     return false;
-#endif
 }
 
 bool ItemInterface::isItemInTradeWindow(Item const* item) const
@@ -190,10 +202,10 @@ void ItemInterface::updateEnchantDurations(uint32_t timePassed)
     }
 }
 
-#if VERSION_STRING >= WotLK
 void ItemInterface::updateSoulboundTradeItems()
 {
-    std::lock_guard<std::mutex> guard(m_soulboundTradeableMutex);
+    std::scoped_lock guard(m_soulboundTradeableMutex);
+
     if (m_soulboundTradeableList.empty())
         return;
 
@@ -222,16 +234,16 @@ void ItemInterface::updateSoulboundTradeItems()
 
 void ItemInterface::addTradeableItem(Item* item)
 {
-    std::lock_guard<std::mutex> guard(m_soulboundTradeableMutex);
+    std::scoped_lock guard(m_soulboundTradeableMutex);
     m_soulboundTradeableList.push_back(item);
 }
 
 void ItemInterface::removeTradeableItem(Item* item)
 {
-    std::lock_guard<std::mutex> guard(m_soulboundTradeableMutex);
+    std::scoped_lock guard(m_soulboundTradeableMutex);
     m_soulboundTradeableList.remove(item);
 }
-#endif
+
 
 void ItemInterface::buildInventoryChangeError(Item const* srcItem, Item const* dstItem, uint8_t inventoryError, uint32_t srcItemId/* = 0*/)
 {
@@ -266,32 +278,55 @@ void ItemInterface::buildInventoryChangeError(Item const* srcItem, Item const* d
             break;
     }
 
-    m_pOwner->sendPacket(SmsgInventoryChangeFailure(inventoryError, srcGuid, destGuid, extraData, sendExtraData).serialise().get());
+    if (m_pOwner->getSession())
+    {
+        SmsgInventoryChangeFailure managedPacket(inventoryError, srcGuid, destGuid, extraData, sendExtraData);
+        m_pOwner->getSession()->sendManagedPacket(managedPacket);
+    }
 }
 
 void ItemInterface::setOwnerInventoryItem(uint8_t slot, uint64_t guid)
 {
-    if (slot < INVENTORY_SLOT_BAG_END)
+    if (slot < EQUIPMENT_SLOT_END)
+    {
         m_pOwner->setInventorySlotItemGuid(slot, guid);
+    }
+    else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Dragonflight) && slot >= PROFESSION_SLOT_START && slot < PROFESSION_SLOT_END)
+    {
+        m_pOwner->setProfessionSlotItemGuid(slot - PROFESSION_SLOT_START, guid);
+    }
+    else if (slot < INVENTORY_SLOT_BAG_END)
+    {
+        m_pOwner->setInventorySlotItemGuid(EQUIPMENT_SLOT_END + (slot - INVENTORY_SLOT_BAG_START), guid); // the bags follow the equipment
+    }
     else if (slot < INVENTORY_SLOT_ITEM_END)
+    {
         m_pOwner->setPackSlotItemGuid(slot - INVENTORY_SLOT_ITEM_START, guid);
+    }
     else if (slot < BANK_SLOT_ITEM_END)
+    {
         m_pOwner->setBankSlotItemGuid(slot - BANK_SLOT_ITEM_START, guid);
+    }
     else if (slot < BANK_SLOT_BAG_END)
+    {
         m_pOwner->setBankBagSlotItemGuid(slot - BANK_SLOT_BAG_START, guid);
+    }
     else if (slot < BUYBACK_SLOT_END)
+    {
         m_pOwner->setVendorBuybackSlot(slot - BUYBACK_SLOT_START, guid);
-#if VERSION_STRING < Cata
-    else if (slot < INVENTORY_KEYRING_END)
-        m_pOwner->setKeyRingSlotItemGuid(slot - INVENTORY_KEYRING_START, guid);
-#endif
-#if VERSION_STRING == TBC
-    else if (slot < (INVENTORY_KEYRING_END + WOWPLAYER_VANITY_PET_SLOT_COUNT))
-        m_pOwner->setVanityPetSlotItemGuid(slot - INVENTORY_KEYRING_END, guid);
-#elif VERSION_STRING == WotLK
-    else if (slot < CURRENCYTOKEN_SLOT_END)
-        m_pOwner->setCurrencyTokenSlotItemGuid(slot - CURRENCYTOKEN_SLOT_START, guid);
-#endif
+    }
+    else if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && slot < ItemSlotUtils::KEYRING_END)
+    {
+        m_pOwner->setKeyRingSlotItemGuid(slot - ItemSlotUtils::KEYRING_START, guid);
+    }
+    else if (WoW::getServerExpansion() == WoW::Expansion::_TBC && slot < (ItemSlotUtils::KEYRING_END + Version::fieldCount(PlayerField::VanityPetSlot)))
+    {
+        m_pOwner->setVanityPetSlotItemGuid(slot - ItemSlotUtils::KEYRING_END, guid);
+    }
+    else if (WoW::getServerExpansion() == WoW::Expansion::_WotLK && slot < ItemSlotUtils::CURRENCY_END)
+    {
+        m_pOwner->setCurrencyTokenSlotItemGuid(slot - ItemSlotUtils::CURRENCY_START, guid);
+    }
 }
 
 void ItemInterface::update(uint32_t timePassed)
@@ -299,10 +334,9 @@ void ItemInterface::update(uint32_t timePassed)
     // Update enchantment durations
     updateEnchantDurations(timePassed);
 
-#if VERSION_STRING >= WotLK
-    // Retradeable soulbound items
-    updateSoulboundTradeItems();
-#endif
+    // Retradeable soulbound items (since WotLK)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        updateSoulboundTradeItems();
 
     // todo: add items with duration also here
 }
@@ -316,7 +350,6 @@ ItemInterface::ItemInterface(Player* pPlayer) : m_EquipmentSets(pPlayer->getGuid
     std::fill(m_pItems.begin(), m_pItems.end(), nullptr);
     std::fill(m_pBuyBack.begin(), m_pBuyBack.end(), nullptr);
     m_refundableitems.clear();
-
 }
 
 ItemInterface::~ItemInterface()
@@ -437,14 +470,14 @@ Item* ItemInterface::SafeAddItem(uint32_t ItemId, int8_t ContainerSlot, int16_t 
 
 // Creates and adds a item that can be manipulated after
 // Returns item in tuple with result if failed to add item, nullptr on success
-std::tuple<AddItemResult, std::unique_ptr<Item>> ItemInterface::SafeAddItem(std::unique_ptr<Item> pItem, int8_t ContainerSlot, int16_t slot)
+std::tuple<AddItemResult, std::unique_ptr<Item>> ItemInterface::SafeAddItem(std::unique_ptr<Item> pItem, int16_t ContainerSlot, int16_t slot)
 {
     return m_AddItem(std::move(pItem), ContainerSlot, slot);
 }
 
 // Adds items to player inventory, this includes all types of slots.
 // Returns item in tuple with result if failed to add item, nullptr on success
-std::tuple<AddItemResult, std::unique_ptr<Item>> ItemInterface::m_AddItem(std::unique_ptr<Item> itemHolder, int8_t ContainerSlot, int16_t slot)
+std::tuple<AddItemResult, std::unique_ptr<Item>> ItemInterface::m_AddItem(std::unique_ptr<Item> itemHolder, int16_t ContainerSlot, int16_t slot)
 {
     if (slot >= MAX_INVENTORY_SLOT)
     {
@@ -532,7 +565,13 @@ std::tuple<AddItemResult, std::unique_ptr<Item>> ItemInterface::m_AddItem(std::u
 
             if (m_pOwner->IsInWorld() && !item->IsInWorld())
             {
-                item->PushToWorld(m_pOwner->getWorldMap());
+                // investigate! todo aaron02 maprework
+                //item->PushToWorld(m_pOwner->getWorldMap());
+                if (m_pOwner->getWorldMap())
+                {
+                    item->registerToWorld(*m_pOwner->getWorldMap());
+                }
+
                 ByteBuffer buf(2500);
                 uint32_t count = item->buildCreateUpdateBlockForPlayer(&buf, m_pOwner);
                 m_pOwner->getUpdateMgr().pushCreationData(&buf, count);
@@ -574,7 +613,7 @@ std::tuple<AddItemResult, std::unique_ptr<Item>> ItemInterface::m_AddItem(std::u
         m_pOwner->applyItemMods(item, slot, true);
     }
 
-    if (slot >= CURRENCYTOKEN_SLOT_START && slot < CURRENCYTOKEN_SLOT_END)
+    if (slot >= ItemSlotUtils::CURRENCY_START && slot < ItemSlotUtils::CURRENCY_END)
     {
         m_pOwner->updateKnownCurrencies(item->getEntry(), true);
     }
@@ -592,9 +631,7 @@ std::tuple<AddItemResult, std::unique_ptr<Item>> ItemInterface::m_AddItem(std::u
         }
     }
 
-#if VERSION_STRING > TBC
     m_pOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_OWN_ITEM, item->getEntry(), 1, 0);
-#endif
     ////////////////////////////////////////////////////// existingduration stuff /////////////////////////////////////////////////////
     if (item->getItemProperties()->ExistingDuration != 0)
     {
@@ -616,6 +653,21 @@ std::tuple<AddItemResult, std::unique_ptr<Item>> ItemInterface::m_AddItem(std::u
             sEventMgr.AddEvent(item, &Item::sendDurationUpdate, EVENT_SEND_PACKET_TO_PLAYER_AFTER_LOGIN, 0, 1, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
     }
 
+    // item spells with the "on obtain" trigger are cast on the owner when the item lands in his bags
+    const bool inBackpack = ContainerSlot == INVENTORY_SLOT_NOT_SET && slot >= INVENTORY_SLOT_ITEM_START && slot < INVENTORY_SLOT_ITEM_END;
+    const bool inBag = ContainerSlot >= INVENTORY_SLOT_BAG_START && ContainerSlot < INVENTORY_SLOT_BAG_END;
+    if (m_pOwner->IsInWorld() && (inBackpack || inBag))
+    {
+        for (const auto& itemSpell : item->getItemProperties()->Spells)
+        {
+            if (itemSpell.Id == 0 || itemSpell.Trigger != APPLY_AURA_ON_PICKUP)
+                continue;
+
+            if (!m_pOwner->hasAurasWithId(itemSpell.Id))
+                m_pOwner->castSpell(m_pOwner, itemSpell.Id, true);
+        }
+    }
+
     return { ADD_ITEM_RESULT_OK, nullptr };
 }
 
@@ -629,8 +681,24 @@ bool ItemInterface::IsBagSlot(int16_t slot)
     return false;
 }
 
+/// Common bookkeeping when an item (or part of a stack) leaves the inventory
+void ItemInterface::onItemRemoved(Item const* item)
+{
+    // auras applied by "on obtain" item spells end with the last item of that kind
+    if (GetItemCount(item->getEntry(), true) == 0)
+    {
+        for (const auto& itemSpell : item->getItemProperties()->Spells)
+        {
+            if (itemSpell.Id != 0 && itemSpell.Trigger == APPLY_AURA_ON_PICKUP)
+                m_pOwner->removeAllAurasById(itemSpell.Id);
+        }
+    }
+
+    sQuestMgr.onPlayerItemRemove(m_pOwner, item);
+}
+
 /// Removes the item safely and returns it back for usage
-std::unique_ptr<Item> ItemInterface::SafeRemoveAndRetreiveItemFromSlot(int8_t ContainerSlot, int16_t slot, bool destroy)
+std::unique_ptr<Item> ItemInterface::SafeRemoveAndRetreiveItemFromSlot(int16_t ContainerSlot, int16_t slot, bool destroy)
 {
     if (slot >= MAX_INVENTORY_SLOT)
     {
@@ -682,7 +750,7 @@ std::unique_ptr<Item> ItemInterface::SafeRemoveAndRetreiveItemFromSlot(int8_t Co
             else if (slot < INVENTORY_SLOT_BAG_END)
                 m_pOwner->applyItemMods(pItem.get(), slot, false);
 
-            sQuestMgr.onPlayerItemRemove(GetOwner(), pItem.get());
+            onItemRemoved(pItem.get());
 
             if (destroy)
             {
@@ -729,7 +797,7 @@ std::unique_ptr<Item> ItemInterface::SafeRemoveAndRetreiveItemByGuid(uint64_t gu
         }
     }
 
-    for (i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
         Item* item = GetInventoryItem(i);
         if (item && item->getGuid() == guid)
@@ -738,7 +806,7 @@ std::unique_ptr<Item> ItemInterface::SafeRemoveAndRetreiveItemByGuid(uint64_t gu
         }
     }
 
-    for (i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         Item* item = GetInventoryItem(i);
         if (item && item->getGuid() == guid)
@@ -807,7 +875,7 @@ std::unique_ptr<Item> ItemInterface::SafeRemoveAndRetreiveItemByGuid(uint64_t gu
 
 /// Completely removes item from player
 /// \return true if item removal was succefull
-bool ItemInterface::SafeFullRemoveItemFromSlot(int8_t ContainerSlot, int16_t slot)
+bool ItemInterface::SafeFullRemoveItemFromSlot(int16_t ContainerSlot, int16_t slot)
 {
     if (slot >= MAX_INVENTORY_SLOT)
     {
@@ -863,7 +931,7 @@ bool ItemInterface::SafeFullRemoveItemFromSlot(int8_t ContainerSlot, int16_t slo
 
             pItem->deleteFromDB();
 
-            sQuestMgr.onPlayerItemRemove(GetOwner(), pItem.get());
+            onItemRemoved(pItem.get());
 
             //delete pItem;
             // We make it a garbage item, so when it's used for a spell, it gets deleted in the next Player update
@@ -905,7 +973,7 @@ bool ItemInterface::SafeFullRemoveItemByGuid(uint64_t guid)
         }
     }
 
-    for (i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
         Item* item = GetInventoryItem(i);
         if (item && item->getGuid() == guid)
@@ -914,7 +982,7 @@ bool ItemInterface::SafeFullRemoveItemByGuid(uint64_t guid)
         }
     }
 
-    for (i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         Item* item = GetInventoryItem(i);
         if (item && item->getGuid() == guid)
@@ -981,7 +1049,7 @@ bool ItemInterface::SafeFullRemoveItemByGuid(uint64_t guid)
     return false;
 }
 
-/// Gets a item from Inventory
+/// Gets an item from Inventory
 Item* ItemInterface::GetInventoryItem(int16_t slot)
 {
     if (slot < 0 || slot >= MAX_INVENTORY_SLOT)
@@ -991,7 +1059,7 @@ Item* ItemInterface::GetInventoryItem(int16_t slot)
 }
 
 /// Gets a Item from inventory or container
-Item* ItemInterface::GetInventoryItem(int8_t ContainerSlot, int16_t slot)
+Item* ItemInterface::GetInventoryItem(int16_t ContainerSlot, int16_t slot)
 {
     if (ContainerSlot <= INVENTORY_SLOT_NOT_SET)
     {
@@ -1013,7 +1081,7 @@ Item* ItemInterface::GetInventoryItem(int8_t ContainerSlot, int16_t slot)
     return nullptr;
 }
 
-Container* ItemInterface::GetContainer(int8_t containerSlot)
+Container* ItemInterface::GetContainer(int16_t containerSlot)
 {
     if (!IsBagSlot(containerSlot))
         return nullptr;
@@ -1058,11 +1126,10 @@ Item* ItemInterface::FindItemLessMax(uint32_t itemid, uint32_t cnt, bool IncBank
                     }
                 }
             }
-
         }
     }
 
-    for (i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         Item* item = GetInventoryItem(static_cast<int16_t>(i));
         if (item)
@@ -1095,7 +1162,6 @@ Item* ItemInterface::FindItemLessMax(uint32_t itemid, uint32_t cnt, bool IncBank
             Item* item = GetInventoryItem(static_cast<int16_t>(i));
             if (item && item->isContainer())
             {
-
                 for (uint32_t j = 0; j < item->getItemProperties()->ContainerSlots; ++j)
                 {
                     Item* item2 = static_cast<Container*>(item)->getItem(static_cast<int16_t>(j));
@@ -1108,7 +1174,6 @@ Item* ItemInterface::FindItemLessMax(uint32_t itemid, uint32_t cnt, bool IncBank
                         }
                     }
                 }
-
             }
         }
     }
@@ -1150,15 +1215,12 @@ uint32_t ItemInterface::GetItemCount(uint32_t itemid, bool IncBank)
                     }
                 }
             }
-
         }
     }
 
-    for (i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
-        Item* item = GetInventoryItem(static_cast<int16_t>(i));
-
-        if (item)
+        if (Item* item = GetInventoryItem(static_cast<int16_t>(i)))
         {
             if (item->getItemProperties()->ItemId == itemid && item->m_wrappedItemId == 0)
             {
@@ -1167,11 +1229,9 @@ uint32_t ItemInterface::GetItemCount(uint32_t itemid, bool IncBank)
         }
     }
 
-    for (i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
-        Item* item = GetInventoryItem(static_cast<int16_t>(i));
-
-        if (item)
+        if (Item* item = GetInventoryItem(static_cast<int16_t>(i)))
         {
             if (item->getItemProperties()->ItemId == itemid && item->m_wrappedItemId == 0)
             {
@@ -1184,8 +1244,7 @@ uint32_t ItemInterface::GetItemCount(uint32_t itemid, bool IncBank)
     {
         for (i = BANK_SLOT_ITEM_START; i < BANK_SLOT_BAG_END; ++i)
         {
-            Item* item = GetInventoryItem(static_cast<int16_t>(i));
-            if (item)
+            if (Item* item = GetInventoryItem(static_cast<int16_t>(i)))
             {
                 if (item->getItemProperties()->ItemId == itemid && item->m_wrappedItemId == 0)
                 {
@@ -1196,15 +1255,13 @@ uint32_t ItemInterface::GetItemCount(uint32_t itemid, bool IncBank)
 
         for (i = BANK_SLOT_BAG_START; i < BANK_SLOT_BAG_END; ++i)
         {
-            Item* item = GetInventoryItem(static_cast<int16_t>(i));
-            if (item)
+            if (Item* item = GetInventoryItem(static_cast<int16_t>(i)))
             {
                 if (item->isContainer())
                 {
                     for (uint32_t j = 0; j < item->getItemProperties()->ContainerSlots; ++j)
                     {
-                        Item* item2 = static_cast<Container*>(item)->getItem(static_cast<int16_t>(j));
-                        if (item2)
+                        if (Item* item2 = static_cast<Container*>(item)->getItem(static_cast<int16_t>(j)))
                         {
                             if (item2->getItemProperties()->ItemId == itemid && item->m_wrappedItemId == 0)
                             {
@@ -1219,15 +1276,14 @@ uint32_t ItemInterface::GetItemCount(uint32_t itemid, bool IncBank)
     return cnt;
 }
 
-/// Removes a ammount of items from inventory
+/// Removes an ammount of items from inventory
 uint32_t ItemInterface::RemoveItemAmt(uint32_t id, uint32_t amt)
 {
     uint32_t i;
 
     for (i = EQUIPMENT_SLOT_START; i < INVENTORY_SLOT_ITEM_END; ++i)
     {
-        Item* item = GetInventoryItem(static_cast<int16_t>(i));
-        if (item)
+        if (Item* item = GetInventoryItem(static_cast<int16_t>(i)))
         {
             if (item->getEntry() == id && item->m_wrappedItemId == 0)
             {
@@ -1242,26 +1298,21 @@ uint32_t ItemInterface::RemoveItemAmt(uint32_t id, uint32_t amt)
                 {
                     item->setStackCount(item->getStackCount() - amt);
                     item->m_isDirty = true;
-                    sQuestMgr.onPlayerItemRemove(GetOwner(), item);
+                    onItemRemoved(item);
                     return amt;
                 }
-                else if (item->getStackCount() == amt)
+
+                if (item->getStackCount() == amt)
                 {
-                    bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
-                    if (result)
+                    if (bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i)))
                     {
                         return amt;
                     }
-                    else
-                    {
-                        return 0;
-                    }
+                    return 0;
                 }
-                else
-                {
-                    amt -= item->getStackCount();
-                    SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
-                }
+
+                amt -= item->getStackCount();
+                SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
             }
         }
     }
@@ -1273,8 +1324,7 @@ uint32_t ItemInterface::RemoveItemAmt(uint32_t id, uint32_t amt)
         {
             for (uint32_t j = 0; j < item->getItemProperties()->ContainerSlots; ++j)
             {
-                Item* item2 = ((Container*)item)->getItem(static_cast<int16_t>(j));
-                if (item2)
+                if (Item* item2 = ((Container*)item)->getItem(static_cast<int16_t>(j)))
                 {
                     if (item2->getItemProperties()->ItemId == id && item->m_wrappedItemId == 0)
                     {
@@ -1282,37 +1332,31 @@ uint32_t ItemInterface::RemoveItemAmt(uint32_t id, uint32_t amt)
                         {
                             item2->setStackCount(item2->getStackCount() - amt);
                             item2->m_isDirty = true;
-                            sQuestMgr.onPlayerItemRemove(GetOwner(), item2);
+                            onItemRemoved(item2);
                             return amt;
                         }
-                        else if (item2->getStackCount() == amt)
+
+                        if (item2->getStackCount() == amt)
                         {
-                            bool result = SafeFullRemoveItemFromSlot(static_cast<int8_t>(i), static_cast<int16_t>(j));
-                            if (result)
+                            if (bool result = SafeFullRemoveItemFromSlot(static_cast<int8_t>(i), static_cast<int16_t>(j)))
                             {
                                 return amt;
                             }
-                            else
-                            {
-                                return 0;
-                            }
-                        }
-                        else
-                        {
-                            amt -= item2->getStackCount();
-                            SafeFullRemoveItemFromSlot(static_cast<int8_t>(i), static_cast<int16_t>(j));
 
+                            return 0;
                         }
+
+                        amt -= item2->getStackCount();
+                        SafeFullRemoveItemFromSlot(static_cast<int8_t>(i), static_cast<int16_t>(j));
                     }
                 }
             }
         }
     }
 
-    for (i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
-        Item* item = GetInventoryItem(static_cast<int16_t>(i));
-        if (item)
+        if (Item* item = GetInventoryItem(static_cast<int16_t>(i)))
         {
             if (item->getItemProperties()->ItemId == id && item->m_wrappedItemId == 0)
             {
@@ -1320,34 +1364,28 @@ uint32_t ItemInterface::RemoveItemAmt(uint32_t id, uint32_t amt)
                 {
                     item->setStackCount(item->getStackCount() - amt);
                     item->m_isDirty = true;
-                    sQuestMgr.onPlayerItemRemove(GetOwner(), item);
+                    onItemRemoved(item);
                     return amt;
                 }
-                else if (item->getStackCount() == amt)
+
+                if (item->getStackCount() == amt)
                 {
-                    bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
-                    if (result)
+                    if (bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i)))
                     {
                         return amt;
                     }
-                    else
-                    {
-                        return 0;
-                    }
+                    return 0;
                 }
-                else
-                {
-                    amt -= item->getStackCount();
-                    SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
-                }
+
+                amt -= item->getStackCount();
+                SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
             }
         }
     }
 
-    for (i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
-        Item* item = GetInventoryItem(static_cast<int16_t>(i));
-        if (item)
+        if (Item* item = GetInventoryItem(static_cast<int16_t>(i)))
         {
             if (item->getItemProperties()->ItemId == id && item->m_wrappedItemId == 0)
             {
@@ -1355,26 +1393,21 @@ uint32_t ItemInterface::RemoveItemAmt(uint32_t id, uint32_t amt)
                 {
                     item->setStackCount(item->getStackCount() - amt);
                     item->m_isDirty = true;
-                    sQuestMgr.onPlayerItemRemove(GetOwner(), item);
+                    onItemRemoved(item);
                     return amt;
                 }
-                else if (item->getStackCount() == amt)
+
+                if (item->getStackCount() == amt)
                 {
-                    bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
-                    if (result)
+                    if (bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i)))
                     {
                         return amt;
                     }
-                    else
-                    {
-                        return 0;
-                    }
+                    return 0;
                 }
-                else
-                {
-                    amt -= item->getStackCount();
-                    SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
-                }
+
+                amt -= item->getStackCount();
+                SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
             }
         }
     }
@@ -1392,8 +1425,7 @@ uint32_t ItemInterface::RemoveItemAmt_ProtectPointer(uint32_t id, uint32_t amt, 
 
     for (i = EQUIPMENT_SLOT_START; i < INVENTORY_SLOT_ITEM_END; ++i)
     {
-        Item* item = GetInventoryItem(static_cast<int16_t>(i));
-        if (item)
+        if (Item* item = GetInventoryItem(static_cast<int16_t>(i)))
         {
             if (item->getEntry() == id && item->m_wrappedItemId == 0)
             {
@@ -1408,32 +1440,26 @@ uint32_t ItemInterface::RemoveItemAmt_ProtectPointer(uint32_t id, uint32_t amt, 
                 {
                     item->setStackCount(item->getStackCount() - amt);
                     item->m_isDirty = true;
-                    sQuestMgr.onPlayerItemRemove(GetOwner(), item);
+                    onItemRemoved(item);
                     return amt;
                 }
-                else if (item->getStackCount() == amt)
+
+                if (item->getStackCount() == amt)
                 {
                     if (pointer != nullptr && *pointer == item)
                         *pointer = nullptr;
 
-                    bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
-                    if (result)
+                    if (bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i)))
                     {
                         return amt;
                     }
-                    else
-                    {
-                        return 0;
-                    }
+                    return 0;
                 }
-                else
-                {
-                    if (pointer != nullptr && *pointer == item)
-                        *pointer = nullptr;
+                if (pointer != nullptr && *pointer == item)
+                    *pointer = nullptr;
 
-                    amt -= item->getStackCount();
-                    SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
-                }
+                amt -= item->getStackCount();
+                SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
             }
         }
     }
@@ -1454,10 +1480,10 @@ uint32_t ItemInterface::RemoveItemAmt_ProtectPointer(uint32_t id, uint32_t amt, 
                         {
                             item2->setStackCount(item2->getStackCount() - amt);
                             item2->m_isDirty = true;
-                            sQuestMgr.onPlayerItemRemove(GetOwner(), item2);
+                            onItemRemoved(item2);
                             return amt;
                         }
-                        else if (item2->getStackCount() == amt)
+                        if (item2->getStackCount() == amt)
                         {
                             if (pointer != nullptr && *pointer == item2)
                                 *pointer = nullptr;
@@ -1467,26 +1493,20 @@ uint32_t ItemInterface::RemoveItemAmt_ProtectPointer(uint32_t id, uint32_t amt, 
                             {
                                 return amt;
                             }
-                            else
-                            {
-                                return 0;
-                            }
+                            return 0;
                         }
-                        else
-                        {
-                            if (pointer != nullptr && *pointer == item2)
-                                *pointer = nullptr;
+                        if (pointer != nullptr && *pointer == item2)
+                            *pointer = nullptr;
 
-                            amt -= item2->getStackCount();
-                            SafeFullRemoveItemFromSlot(static_cast<int8_t>(i), static_cast<int16_t>(j));
-                        }
+                        amt -= item2->getStackCount();
+                        SafeFullRemoveItemFromSlot(static_cast<int8_t>(i), static_cast<int16_t>(j));
                     }
                 }
             }
         }
     }
 
-    for (i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
         Item* item = GetInventoryItem(static_cast<int16_t>(i));
         if (item)
@@ -1497,10 +1517,10 @@ uint32_t ItemInterface::RemoveItemAmt_ProtectPointer(uint32_t id, uint32_t amt, 
                 {
                     item->setStackCount(item->getStackCount() - amt);
                     item->m_isDirty = true;
-                    sQuestMgr.onPlayerItemRemove(GetOwner(), item);
+                    onItemRemoved(item);
                     return amt;
                 }
-                else if (item->getStackCount() == amt)
+                if (item->getStackCount() == amt)
                 {
                     if (pointer != nullptr && *pointer == item)
                         *pointer = nullptr;
@@ -1510,24 +1530,18 @@ uint32_t ItemInterface::RemoveItemAmt_ProtectPointer(uint32_t id, uint32_t amt, 
                     {
                         return amt;
                     }
-                    else
-                    {
-                        return 0;
-                    }
+                    return 0;
                 }
-                else
-                {
-                    if (pointer != nullptr && *pointer == item)
-                        *pointer = nullptr;
+                if (pointer != nullptr && *pointer == item)
+                    *pointer = nullptr;
 
-                    amt -= item->getStackCount();
-                    SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
-                }
+                amt -= item->getStackCount();
+                SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
             }
         }
     }
 
-    for (i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         Item* item = GetInventoryItem(static_cast<int16_t>(i));
         if (item)
@@ -1538,10 +1552,10 @@ uint32_t ItemInterface::RemoveItemAmt_ProtectPointer(uint32_t id, uint32_t amt, 
                 {
                     item->setStackCount(item->getStackCount() - amt);
                     item->m_isDirty = true;
-                    sQuestMgr.onPlayerItemRemove(GetOwner(), item);
+                    onItemRemoved(item);
                     return amt;
                 }
-                else if (item->getStackCount() == amt)
+                if (item->getStackCount() == amt)
                 {
                     if (pointer != nullptr && *pointer == item)
                         *pointer = nullptr;
@@ -1551,19 +1565,13 @@ uint32_t ItemInterface::RemoveItemAmt_ProtectPointer(uint32_t id, uint32_t amt, 
                     {
                         return amt;
                     }
-                    else
-                    {
-                        return 0;
-                    }
+                    return 0;
                 }
-                else
-                {
-                    if (pointer != nullptr && *pointer == item)
-                        *pointer = nullptr;
+                if (pointer != nullptr && *pointer == item)
+                    *pointer = nullptr;
 
-                    amt -= item->getStackCount();
-                    SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
-                }
+                amt -= item->getStackCount();
+                SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(i));
             }
         }
     }
@@ -1593,27 +1601,21 @@ uint32_t ItemInterface::RemoveItemAmtByGuid(uint64_t guid, uint32_t amt)
                 {
                     item->setStackCount(item->getStackCount() - amt);
                     item->m_isDirty = true;
-                    sQuestMgr.onPlayerItemRemove(GetOwner(), item);
+                    onItemRemoved(item);
                     return amt;
                 }
-                else if (item->getStackCount() == amt)
+                if (item->getStackCount() == amt)
                 {
                     bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, i);
                     if (result)
                     {
                         return amt;
                     }
-                    else
-                    {
-                        return 0;
-                    }
+                    return 0;
                 }
-                else
-                {
-                    amt -= item->getStackCount();
-                    SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, i);
-                    return amt;
-                }
+                amt -= item->getStackCount();
+                SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, i);
+                return amt;
             }
         }
     }
@@ -1634,34 +1636,28 @@ uint32_t ItemInterface::RemoveItemAmtByGuid(uint64_t guid, uint32_t amt)
                         {
                             item2->setStackCount(item2->getStackCount() - amt);
                             item2->m_isDirty = true;
-                            sQuestMgr.onPlayerItemRemove(GetOwner(), item2);
+                            onItemRemoved(item2);
                             return amt;
                         }
-                        else if (item2->getStackCount() == amt)
+                        if (item2->getStackCount() == amt)
                         {
                             bool result = SafeFullRemoveItemFromSlot(static_cast<int8_t>(i), static_cast<int16_t>(j));
                             if (result)
                             {
                                 return amt;
                             }
-                            else
-                            {
-                                return 0;
-                            }
+                            return 0;
                         }
-                        else
-                        {
-                            amt -= item2->getStackCount();
-                            SafeFullRemoveItemFromSlot(static_cast<int8_t>(i), static_cast<int16_t>(j));
-                            return amt;
-                        }
+                        amt -= item2->getStackCount();
+                        SafeFullRemoveItemFromSlot(static_cast<int8_t>(i), static_cast<int16_t>(j));
+                        return amt;
                     }
                 }
             }
         }
     }
 
-    for (i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
         Item* item = GetInventoryItem(i);
         if (item)
@@ -1672,32 +1668,26 @@ uint32_t ItemInterface::RemoveItemAmtByGuid(uint64_t guid, uint32_t amt)
                 {
                     item->setStackCount(item->getStackCount() - amt);
                     item->m_isDirty = true;
-                    sQuestMgr.onPlayerItemRemove(GetOwner(), item);
+                    onItemRemoved(item);
                     return amt;
                 }
-                else if (item->getStackCount() == amt)
+                if (item->getStackCount() == amt)
                 {
                     bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, i);
                     if (result)
                     {
                         return amt;
                     }
-                    else
-                    {
-                        return 0;
-                    }
+                    return 0;
                 }
-                else
-                {
-                    amt -= item->getStackCount();
-                    SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, i);
-                    return amt;
-                }
+                amt -= item->getStackCount();
+                SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, i);
+                return amt;
             }
         }
     }
 
-    for (i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         Item* item = GetInventoryItem(i);
         if (item)
@@ -1708,27 +1698,21 @@ uint32_t ItemInterface::RemoveItemAmtByGuid(uint64_t guid, uint32_t amt)
                 {
                     item->setStackCount(item->getStackCount() - amt);
                     item->m_isDirty = true;
-                    sQuestMgr.onPlayerItemRemove(GetOwner(), item);
+                    onItemRemoved(item);
                     return amt;
                 }
-                else if (item->getStackCount() == amt)
+                if (item->getStackCount() == amt)
                 {
                     bool result = SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, i);
                     if (result)
                     {
                         return amt;
                     }
-                    else
-                    {
-                        return 0;
-                    }
+                    return 0;
                 }
-                else
-                {
-                    amt -= item->getStackCount();
-                    SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, i);
-                    return amt;
-                }
+                amt -= item->getStackCount();
+                SafeFullRemoveItemFromSlot(INVENTORY_SLOT_NOT_SET, i);
+                return amt;
             }
         }
     }
@@ -1774,7 +1758,7 @@ int16_t ItemInterface::GetInventorySlotById(uint32_t ID)
         }
     }
 
-    for (uint16_t i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (uint16_t i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
         if (m_pItems[i])
         {
@@ -1785,7 +1769,7 @@ int16_t ItemInterface::GetInventorySlotById(uint32_t ID)
         }
     }
 
-    for (uint16_t i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (uint16_t i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         if (m_pItems[i])
         {
@@ -1812,7 +1796,7 @@ int16_t ItemInterface::GetInventorySlotByGuid(uint64_t guid)
         }
     }
 
-    for (uint16_t i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (uint16_t i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
         if (m_pItems[i])
         {
@@ -1823,7 +1807,7 @@ int16_t ItemInterface::GetInventorySlotByGuid(uint64_t guid)
         }
     }
 
-    for (uint16_t i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (uint16_t i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         if (m_pItems[i])
         {
@@ -1850,7 +1834,7 @@ int16_t ItemInterface::GetBagSlotByGuid(uint64_t guid)
         }
     }
 
-    for (uint16_t i = INVENTORY_KEYRING_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (uint16_t i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         if (m_pItems[i])
         {
@@ -1895,7 +1879,7 @@ std::tuple<AddItemResult, std::unique_ptr<Item>> ItemInterface::AddItemToFreeSlo
     {
         if (item->getItemProperties()->BagFamily & ITEM_TYPE_KEYRING || item->getItemProperties()->Class == ITEM_CLASS_KEY)
         {
-            for (i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+            for (i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
             {
                 if (m_pItems[i] == nullptr)
                 {
@@ -1916,7 +1900,7 @@ std::tuple<AddItemResult, std::unique_ptr<Item>> ItemInterface::AddItemToFreeSlo
         }
         else if (item->getItemProperties()->BagFamily & ITEM_TYPE_CURRENCY)
         {
-            for (i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+            for (i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
             {
                 if (m_pItems[i])
                     itemMaxStack = (p->m_cheats.hasItemStackCheat) ? 0x7fffffff : m_pItems[i]->getItemProperties()->MaxCount;
@@ -2080,7 +2064,7 @@ uint32_t ItemInterface::CalculateFreeSlots(ItemProperties const* proto)
         {
             if (proto->BagFamily & ITEM_TYPE_KEYRING || proto->Class == ITEM_CLASS_KEY)
             {
-                for (i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+                for (i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
                 {
                     if (m_pItems[i] == nullptr)
                     {
@@ -2090,7 +2074,7 @@ uint32_t ItemInterface::CalculateFreeSlots(ItemProperties const* proto)
             }
             else if (proto->BagFamily & ITEM_TYPE_CURRENCY)
             {
-                for (i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+                for (i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
                 {
                     if (m_pItems[i] == nullptr)
                     {
@@ -2132,7 +2116,6 @@ uint32_t ItemInterface::CalculateFreeSlots(ItemProperties const* proto)
         {
             if (m_pItems[i]->isContainer() && !m_pItems[i]->getItemProperties()->BagFamily)
             {
-
                 for (uint32_t j = 0; j < m_pItems[i]->getItemProperties()->ContainerSlots; ++j)
                 {
                     Item* item2 = (static_cast<Container*>(m_pItems[i].get()))->getItem(static_cast<int16_t>(j));
@@ -2160,7 +2143,7 @@ int8_t ItemInterface::FindFreeBackPackSlot()
         }
     }
 
-    return ITEM_NO_SLOT_AVAILABLE;      //no slots available
+    return ITEM_NO_SLOT_AVAILABLE; // no slots available
 }
 
 uint8_t ItemInterface::FindFreeBackPackSlotMax()
@@ -2175,42 +2158,19 @@ uint8_t ItemInterface::FindFreeBackPackSlotMax()
     return slotfree;
 }
 
+// the equip checks know seven bank bag slots in every layout
+static bool isCheckedBankBagSlot(int8_t slot)
+{
+    return slot >= BANK_SLOT_BAG_START && slot < BANK_SLOT_BAG_START + 7;
+}
+
 /// Converts bank bags slot ids into player bank byte slots(0-5)
 uint8_t ItemInterface::GetInternalBankSlotFromPlayer(int8_t islot)
 {
-    switch (islot)
-    {
-        case BANK_SLOT_BAG_1:
-        {
-            return 1;
-        }
-        case BANK_SLOT_BAG_2:
-        {
-            return 2;
-        }
-        case BANK_SLOT_BAG_3:
-        {
-            return 3;
-        }
-        case BANK_SLOT_BAG_4:
-        {
-            return 4;
-        }
-        case BANK_SLOT_BAG_5:
-        {
-            return 5;
-        }
-        case BANK_SLOT_BAG_6:
-        {
-            return 6;
-        }
-        case BANK_SLOT_BAG_7:
-        {
-            return 7;
-        }
-        default:
-            return 8;
-    }
+    if (isCheckedBankBagSlot(islot))
+        return static_cast<uint8_t>(islot - BANK_SLOT_BAG_START + 1);
+
+    return 8;
 }
 
 /// Checks if the item can be equipped on a specific slot this will check unique-equipped gems as well
@@ -2221,46 +2181,45 @@ int8_t ItemInterface::CanEquipItemInSlot2(int8_t DstInvSlot, int8_t slot, Item* 
     if (int8_t ret = CanEquipItemInSlot(DstInvSlot, slot, proto, ignore_combat, skip_2h_check))
         return ret;
 
-#if VERSION_STRING > Classic
-    if ((slot < INVENTORY_SLOT_BAG_END && DstInvSlot == INVENTORY_SLOT_NOT_SET) || (slot >= BANK_SLOT_BAG_START && slot < BANK_SLOT_BAG_END && DstInvSlot == INVENTORY_SLOT_NOT_SET))
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
     {
-        for (uint8_t count = 0; count < item->getSocketSlotCount(); count++)
+        if ((slot < INVENTORY_SLOT_BAG_END && DstInvSlot == INVENTORY_SLOT_NOT_SET) || (slot >= BANK_SLOT_BAG_START && slot < BANK_SLOT_BAG_END && DstInvSlot == INVENTORY_SLOT_NOT_SET))
         {
-            const auto ei = item->getEnchantment(static_cast<EnchantmentSlot>(SOCK_ENCHANTMENT_SLOT1 + count));
-
-            if (ei && ei->Enchantment->GemEntry)       //huh ? Gem without entry ?
+            for (uint8_t count = 0; count < item->getSocketSlotCount(); count++)
             {
-                ItemProperties const* ip = sMySQLStore.getItemProperties(ei->Enchantment->GemEntry);
+                const auto ei = item->getEnchantment(static_cast<EnchantmentSlot>(SOCK_ENCHANTMENT_SLOT1 + count));
 
-                if (ip)             //maybe gem got removed from db due to update ?
+                if (ei && ei->Enchantment->gemEntry) //huh ? Gem without entry ?
                 {
-                    if (ip->Flags & ITEM_FLAG_UNIQUE_EQUIP && IsEquipped(ip->ItemId))
+                    if (ItemProperties const* ip = sMySQLStore.getItemProperties(ei->Enchantment->gemEntry)) // maybe gem got removed from db due to update ?
                     {
-                        return INV_ERR_CANT_CARRY_MORE_OF_THIS;
-                    }
-
-#if VERSION_STRING > TBC
-                    if (ip->ItemLimitCategory > 0)
-                    {
-                        uint32_t LimitId = ip->ItemLimitCategory;
-                        auto item_limit_category = sItemLimitCategoryStore.lookupEntry(LimitId);
-                        if (item_limit_category)
+                        if (ip->Flags & ITEM_FLAG_UNIQUE_EQUIP && IsEquipped(ip->ItemId))
                         {
-                            uint32_t gemCount = 0;
-                            if ((item_limit_category->equippedFlag & ILFLAG_EQUIP_ONLY  && slot < EQUIPMENT_SLOT_END) || (!(item_limit_category->equippedFlag & ILFLAG_EQUIP_ONLY) && slot > EQUIPMENT_SLOT_END))
-                                gemCount = item->countGemsWithLimitId(item_limit_category->Id);
+                            return INV_ERR_CANT_CARRY_MORE_OF_THIS;
+                        }
 
-                            uint32_t gCount = GetEquippedCountByItemLimit(item_limit_category->Id);
-                            if ((gCount + gemCount) > item_limit_category->maxAmount)
-                                return INV_ERR_CANT_CARRY_MORE_OF_THIS;
+                        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && ip->ItemLimitCategory > 0)
+                        {
+                            if (ip->ItemLimitCategory > 0)
+                            {
+                                uint32_t limitId = ip->ItemLimitCategory;
+                                if (auto itemLimitCategory = sItemLimitCategoryStore.lookupEntry(limitId))
+                                {
+                                    uint32_t gemCount = 0;
+                                    if ((itemLimitCategory->equippedFlag & ILFLAG_EQUIP_ONLY  && slot < EQUIPMENT_SLOT_END) || (!(itemLimitCategory->equippedFlag & ILFLAG_EQUIP_ONLY) && slot > EQUIPMENT_SLOT_END))
+                                        gemCount = item->countGemsWithLimitId(itemLimitCategory->id);
+
+                                    uint32_t gCount = GetEquippedCountByItemLimit(itemLimitCategory->id);
+                                    if ((gCount + gemCount) > itemLimitCategory->maxAmount)
+                                        return INV_ERR_CANT_CARRY_MORE_OF_THIS;
+                                }
+                            }
                         }
                     }
-#endif
                 }
             }
         }
     }
-#endif
 
     return 0;
 }
@@ -2297,7 +2256,7 @@ int8_t ItemInterface::CanEquipItemInSlot(int8_t DstInvSlot, int8_t slot, ItemPro
         if (proto->RequiredFaction)
         {
             Standing current_standing = getReputationRankFromStanding(m_pOwner->getFactionStanding(proto->RequiredFaction).value_or(0));
-            if (current_standing < (Standing)proto->RequiredFactionStanding)       // Not enough rep rankage..
+            if (current_standing < (Standing)proto->RequiredFactionStanding) // Not enough rep rankage.
                 return INV_ERR_ITEM_REPUTATION_NOT_ENOUGH;
         }
 
@@ -2307,23 +2266,20 @@ int8_t ItemInterface::CanEquipItemInSlot(int8_t DstInvSlot, int8_t slot, ItemPro
 
         if (proto->Class == 4)
         {
-            uint32_t bogus_subclass = 0;
-            uint32_t playerlevel = 0;
+            uint32_t bogusSubclass;
             // scaling heirloom items
             if (proto->ScalingStatsEntry != 0 && proto->ScalingStatsFlag != 0)
             {
-                playerlevel = m_pOwner->getLevel();
-
-                if (playerlevel < 40 && proto->SubClass >= 3)
-                    bogus_subclass = proto->SubClass - 1; // mail items become leather, plate items become mail below lvl40
-                else bogus_subclass = proto->SubClass;
+                if (uint32_t playerLevel = m_pOwner->getLevel(); playerLevel < 40 && proto->SubClass >= 3)
+                    bogusSubclass = proto->SubClass - 1; // mail items become leather, plate items become mail below lvl40
+                else
+                    bogusSubclass = proto->SubClass;
             }
             else
-                bogus_subclass = proto->SubClass;
+                bogusSubclass = proto->SubClass;
 
-            if (!(m_pOwner->getArmorProficiency() & (((uint32_t)(1)) << bogus_subclass)))
+            if (!(m_pOwner->getArmorProficiency() & (((uint32_t)(1)) << bogusSubclass)))
                 return INV_ERR_NO_REQUIRED_PROFICIENCY;
-
         }
         else if (proto->Class == 2)
         {
@@ -2344,108 +2300,125 @@ int8_t ItemInterface::CanEquipItemInSlot(int8_t DstInvSlot, int8_t slot, ItemPro
             return INV_ERR_YOU_ARE_DEAD;
     }
 
-    switch (uint8_t(slot))        //CURRENCYTOKEN_SLOT_ are over 128
+    if (ItemSlotUtils::isKeyringSlot(slot))
+    {
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            return INV_ERR_ITEM_DOESNT_GO_INTO_BAG;
+
+        if (proto->BagFamily & ITEM_TYPE_KEYRING || proto->Class == ITEM_CLASS_KEY)
+            return 0;
+
+        return INV_ERR_ITEM_DOESNT_GO_INTO_BAG;
+    }
+
+    if (ItemSlotUtils::isCurrencySlot(slot))
+    {
+        if (WoW::getServerExpansion() != WoW::Expansion::_WotLK)
+            return INV_ERR_ITEM_DOESNT_GO_INTO_BAG;
+
+        if (proto->BagFamily & ITEM_TYPE_CURRENCY)
+            return 0;
+
+        return INV_ERR_ITEM_DOESNT_GO_INTO_BAG;
+    }
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Dragonflight) &&
+        slot >= PROFESSION_SLOT_START && slot < PROFESSION_SLOT_END)
+    {
+        if (isProfessionSlotFor(proto, slot))
+            return 0;
+
+        return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+    }
+
+    switch (slot)
     {
         case EQUIPMENT_SLOT_HEAD:
-        {
-            if (type == INVTYPE_HEAD)
-                return 0;
-            else
+            {
+                if (type == INVTYPE_HEAD)
+                    return 0;
                 return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
-        }
+            }
         case EQUIPMENT_SLOT_NECK:
-        {
-            if (type == INVTYPE_NECK)
-                return 0;
-            else
+            {
+                if (type == INVTYPE_NECK)
+                    return 0;
                 return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
-        }
+            }
         case EQUIPMENT_SLOT_SHOULDERS:
-        {
-            if (type == INVTYPE_SHOULDERS)
-                return 0;
-            else
+            {
+                if (type == INVTYPE_SHOULDERS)
+                    return 0;
                 return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
-        }
+            }
         case EQUIPMENT_SLOT_BODY:
         {
             if (type == INVTYPE_BODY)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_CHEST:
         {
             if (type == INVTYPE_CHEST || type == INVTYPE_ROBE)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_WAIST:
         {
             if (type == INVTYPE_WAIST)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_LEGS:
         {
             if (type == INVTYPE_LEGS)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_FEET:
         {
             if (type == INVTYPE_FEET)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_WRISTS:
         {
             if (type == INVTYPE_WRISTS)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_HANDS:
         {
             if (type == INVTYPE_HANDS)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_FINGER1:
         case EQUIPMENT_SLOT_FINGER2:
         {
             if (type == INVTYPE_FINGER)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_TRINKET1:
         case EQUIPMENT_SLOT_TRINKET2:
         {
             if (type == INVTYPE_TRINKET)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_BACK:
         {
             if (type == INVTYPE_CLOAK)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_MAINHAND:
         {
             if (type == INVTYPE_WEAPON || type == INVTYPE_WEAPONMAINHAND ||
                 (type == INVTYPE_2HWEAPON && (!GetInventoryItem(EQUIPMENT_SLOT_OFFHAND) || skip_2h_check || m_pOwner->canDualWield2H())))
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_OFFHAND:
         {
@@ -2456,285 +2429,134 @@ int8_t ItemInterface::CanEquipItemInSlot(int8_t DstInvSlot, int8_t slot, ItemPro
 
             if (type == INVTYPE_WEAPON || type == INVTYPE_WEAPONOFFHAND)
             {
-                Item* mainweapon = GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
-                if (mainweapon)     //item exists
+                if (Item* mainWeapon = GetInventoryItem(EQUIPMENT_SLOT_MAINHAND)) // item exists
                 {
-                    if (mainweapon->getItemProperties()->InventoryType != INVTYPE_2HWEAPON)
+                    if (mainWeapon->getItemProperties()->InventoryType != INVTYPE_2HWEAPON)
                     {
                         if (m_pOwner->hasSkillLine(SKILL_DUAL_WIELD))
                             return 0;
-                        else
-                            return INV_ERR_CANT_DUAL_WIELD;
-                    }
-                    else
-                    {
-                        if (!skip_2h_check)
-                            return INV_ERR_CANT_EQUIP_WITH_TWOHANDED;
-                        else
-                            return 0;
-                    }
-                }
-                else
-                {
-                    if (m_pOwner->hasSkillLine(SKILL_DUAL_WIELD))
-                        return 0;
-                    else
                         return INV_ERR_CANT_DUAL_WIELD;
-                }
-            }
-            else if (type == INVTYPE_SHIELD || type == INVTYPE_HOLDABLE)
-            {
-                Item* mainweapon = GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
-                if (mainweapon)     //item exists
-                {
-                    if (mainweapon->getItemProperties()->InventoryType != INVTYPE_2HWEAPON)
-                    {
-                        return 0;
                     }
-                    else
-                    {
-                        if (!skip_2h_check)
-                            return INV_ERR_CANT_EQUIP_WITH_TWOHANDED;
-                        else
-                            return 0;
-                    }
-                }
-                else
-                {
+                    if (!skip_2h_check)
+                        return INV_ERR_CANT_EQUIP_WITH_TWOHANDED;
                     return 0;
                 }
+                if (m_pOwner->hasSkillLine(SKILL_DUAL_WIELD))
+                    return 0;
+                return INV_ERR_CANT_DUAL_WIELD;
             }
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            if (type == INVTYPE_SHIELD || type == INVTYPE_HOLDABLE)
+            {
+                if (Item* mainWeapon = GetInventoryItem(EQUIPMENT_SLOT_MAINHAND)) // item exists
+                {
+                    if (mainWeapon->getItemProperties()->InventoryType != INVTYPE_2HWEAPON)
+                    {
+                        return 0;
+                    }
+                    if (!skip_2h_check)
+                        return INV_ERR_CANT_EQUIP_WITH_TWOHANDED;
+                    return 0;
+                }
+                return 0;
+            }
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
         }
         case EQUIPMENT_SLOT_RANGED:
         {
             if (type == INVTYPE_RANGED || type == INVTYPE_THROWN || type == INVTYPE_RANGEDRIGHT || type == INVTYPE_RELIC)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;  // 6;
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            // 6;
         }
         case EQUIPMENT_SLOT_TABARD:
         {
             if (type == INVTYPE_TABARD)
                 return 0;
-            else
-                return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;  // 6;
-        }
-        case BANK_SLOT_BAG_1:
-        case BANK_SLOT_BAG_2:
-        case BANK_SLOT_BAG_3:
-        case BANK_SLOT_BAG_4:
-        case BANK_SLOT_BAG_5:
-        case BANK_SLOT_BAG_6:
-        case BANK_SLOT_BAG_7:
-        {
-            if (!GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot))        //check if player got that slot.
-            {
-                const uint8_t slots = m_pOwner->getBankSlots();
-                const uint8_t islot = GetInternalBankSlotFromPlayer(slot);
-                if (slots < islot)
-                {
-                    return INV_ERR_MUST_PURCHASE_THAT_BAG_SLOT;
-                }
-
-                if (type == INVTYPE_BAG)                                //in case bank slot exists, check if player can put the item there
-                {
-                    return 0;
-                }
-                else
-                {
-                    return INV_ERR_NOT_A_BAG;
-                }
-            }
-            else
-            {
-                if (GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot)->getItemProperties()->BagFamily)
-                {
-                    if ((IsBagSlot(slot) && DstInvSlot == INVENTORY_SLOT_NOT_SET))
-                    {
-                        if (proto->InventoryType == INVTYPE_BAG)
-                        {
-                            return 0;
-                        }
-                    }
-
-                    if (proto->BagFamily & GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot)->getItemProperties()->BagFamily)
-                    {
-                        return 0;
-                    }
-                    else
-                    {
-                        return INV_ERR_ITEM_DOESNT_GO_INTO_BAG;
-                    }
-                }
-                else
-                {
-                    return 0;
-                }
-            }
-        }
-        case INVENTORY_SLOT_BAG_1:
-        case INVENTORY_SLOT_BAG_2:
-        case INVENTORY_SLOT_BAG_3:
-        case INVENTORY_SLOT_BAG_4:
-        {
-            //this chunk of code will limit you to equip only 1 Ammo Bag. Later i found out that this is not blizzlike so i will remove it when it's blizzlike
-            //we are trying to equip an Ammo Bag
-            if (proto->Class == ITEM_CLASS_QUIVER)
-            {
-                //check if we already have an AB equipped
-                FindAmmoBag();
-                //we do have ammo bag but we are not swapping them then we send error
-                if (m_result.Slot != ITEM_NO_SLOT_AVAILABLE && m_result.Slot != slot)
-                {
-                    return INV_ERR_CAN_EQUIP_ONLY1_AMMOPOUCH;
-                }
-            }
-            if (GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot))
-            {
-                if (GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot)->getItemProperties()->BagFamily)
-                {
-                    if ((IsBagSlot(slot) && DstInvSlot == INVENTORY_SLOT_NOT_SET))
-                    {
-                        if (proto->InventoryType == INVTYPE_BAG)
-                        {
-                            return 0;
-                        }
-                    }
-
-                    if (proto->BagFamily & GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot)->getItemProperties()->BagFamily)
-                    {
-                        return 0;
-                    }
-                    else
-                    {
-                        return INV_ERR_ITEM_DOESNT_GO_INTO_BAG;
-                    }
-                }
-                else
-                {
-                    return 0;
-                }
-            }
-            else
-            {
-                if (type == INVTYPE_BAG)
-                {
-                    return 0;
-                }
-                else
-                {
-                    return INV_ERR_NOT_A_BAG;
-                }
-            }
-        }
-        case INVENTORY_SLOT_ITEM_1:
-        case INVENTORY_SLOT_ITEM_2:
-        case INVENTORY_SLOT_ITEM_3:
-        case INVENTORY_SLOT_ITEM_4:
-        case INVENTORY_SLOT_ITEM_5:
-        case INVENTORY_SLOT_ITEM_6:
-        case INVENTORY_SLOT_ITEM_7:
-        case INVENTORY_SLOT_ITEM_8:
-        case INVENTORY_SLOT_ITEM_9:
-        case INVENTORY_SLOT_ITEM_10:
-        case INVENTORY_SLOT_ITEM_11:
-        case INVENTORY_SLOT_ITEM_12:
-        case INVENTORY_SLOT_ITEM_13:
-        case INVENTORY_SLOT_ITEM_14:
-        case INVENTORY_SLOT_ITEM_15:
-        case INVENTORY_SLOT_ITEM_16:
-        {
-            return 0;
-        }
-        case INVENTORY_KEYRING_1:
-        case INVENTORY_KEYRING_2:
-        case INVENTORY_KEYRING_3:
-        case INVENTORY_KEYRING_4:
-        case INVENTORY_KEYRING_5:
-        case INVENTORY_KEYRING_6:
-        case INVENTORY_KEYRING_7:
-        case INVENTORY_KEYRING_8:
-        case INVENTORY_KEYRING_9:
-        case INVENTORY_KEYRING_10:
-        case INVENTORY_KEYRING_11:
-        case INVENTORY_KEYRING_12:
-        case INVENTORY_KEYRING_13:
-        case INVENTORY_KEYRING_14:
-        case INVENTORY_KEYRING_15:
-        case INVENTORY_KEYRING_16:
-        case INVENTORY_KEYRING_17:
-        case INVENTORY_KEYRING_18:
-        case INVENTORY_KEYRING_19:
-        case INVENTORY_KEYRING_20:
-        case INVENTORY_KEYRING_21:
-        case INVENTORY_KEYRING_22:
-        case INVENTORY_KEYRING_23:
-        case INVENTORY_KEYRING_24:
-        case INVENTORY_KEYRING_25:
-        case INVENTORY_KEYRING_26:
-        case INVENTORY_KEYRING_27:
-        case INVENTORY_KEYRING_28:
-        case INVENTORY_KEYRING_29:
-        case INVENTORY_KEYRING_30:
-        case INVENTORY_KEYRING_31:
-        case INVENTORY_KEYRING_32:
-        {
-            if (proto->BagFamily & ITEM_TYPE_KEYRING || proto->Class == ITEM_CLASS_KEY)
-            {
-                return 0;
-            }
-            else
-            {
-                return INV_ERR_ITEM_DOESNT_GO_INTO_BAG;
-            }
-        }
-        case CURRENCYTOKEN_SLOT_1:
-        case CURRENCYTOKEN_SLOT_2:
-        case CURRENCYTOKEN_SLOT_3:
-        case CURRENCYTOKEN_SLOT_4:
-        case CURRENCYTOKEN_SLOT_5:
-        case CURRENCYTOKEN_SLOT_6:
-        case CURRENCYTOKEN_SLOT_7:
-        case CURRENCYTOKEN_SLOT_8:
-        case CURRENCYTOKEN_SLOT_9:
-        case CURRENCYTOKEN_SLOT_10:
-        case CURRENCYTOKEN_SLOT_11:
-        case CURRENCYTOKEN_SLOT_12:
-        case CURRENCYTOKEN_SLOT_13:
-        case CURRENCYTOKEN_SLOT_14:
-        case CURRENCYTOKEN_SLOT_15:
-        case CURRENCYTOKEN_SLOT_16:
-        case CURRENCYTOKEN_SLOT_17:
-        case CURRENCYTOKEN_SLOT_18:
-        case CURRENCYTOKEN_SLOT_19:
-        case CURRENCYTOKEN_SLOT_20:
-        case CURRENCYTOKEN_SLOT_21:
-        case CURRENCYTOKEN_SLOT_22:
-        case CURRENCYTOKEN_SLOT_23:
-        case CURRENCYTOKEN_SLOT_24:
-        case CURRENCYTOKEN_SLOT_25:
-        case CURRENCYTOKEN_SLOT_26:
-        case CURRENCYTOKEN_SLOT_27:
-        case CURRENCYTOKEN_SLOT_28:
-        case CURRENCYTOKEN_SLOT_29:
-        case CURRENCYTOKEN_SLOT_30:
-        case CURRENCYTOKEN_SLOT_31:
-        case CURRENCYTOKEN_SLOT_32:
-        {
-            if (proto->BagFamily & ITEM_TYPE_CURRENCY)
-            {
-                return 0;
-            }
-            else
-            {
-                return INV_ERR_ITEM_DOESNT_GO_INTO_BAG;
-            }
+            return INV_ERR_ITEM_DOESNT_GO_TO_SLOT;
+            // 6;
         }
         default:
-            return 0;
+            break;
     }
+
+    if (isCheckedBankBagSlot(slot))
+    {
+        if (!GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot)) // check if player got that slot.
+        {
+            const uint8_t slots = m_pOwner->getBankSlots();
+            const uint8_t islot = GetInternalBankSlotFromPlayer(slot);
+            if (slots < islot)
+            {
+                return INV_ERR_MUST_PURCHASE_THAT_BAG_SLOT;
+            }
+
+            if (type == INVTYPE_BAG) // in case bank slot exists, check if player can put the item there
+            {
+                return 0;
+            }
+            return INV_ERR_NOT_A_BAG;
+        }
+        if (GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot)->getItemProperties()->BagFamily)
+        {
+            if ((IsBagSlot(slot) && DstInvSlot == INVENTORY_SLOT_NOT_SET))
+            {
+                if (proto->InventoryType == INVTYPE_BAG)
+                {
+                    return 0;
+                }
+            }
+
+            if (proto->BagFamily & GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot)->getItemProperties()->BagFamily)
+            {
+                return 0;
+            }
+            return INV_ERR_ITEM_DOESNT_GO_INTO_BAG;
+        }
+        return 0;
+    }
+
+    if (slot >= INVENTORY_SLOT_BAG_START && slot < INVENTORY_SLOT_BAG_END)
+    {
+        // this chunk of code will limit you to equip only 1 Ammo Bag. Later i found out that this is not blizzlike so i will remove it when it's blizzlike
+        // we are trying to equip an Ammo Bag
+        if (proto->Class == ITEM_CLASS_QUIVER)
+        {
+            // check if we already have an AB equipped
+            FindAmmoBag();
+            // we do have ammo bag, but we are not swapping them then we send error
+            if (m_result.Slot != ITEM_NO_SLOT_AVAILABLE && m_result.Slot != slot)
+            {
+                return INV_ERR_CAN_EQUIP_ONLY1_AMMOPOUCH;
+            }
+        }
+        if (GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot))
+        {
+            if (GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot)->getItemProperties()->BagFamily)
+            {
+                if ((IsBagSlot(slot) && DstInvSlot == INVENTORY_SLOT_NOT_SET))
+                {
+                    if (proto->InventoryType == INVTYPE_BAG)
+                    {
+                        return 0;
+                    }
+                }
+
+                if (proto->BagFamily & GetInventoryItem(INVENTORY_SLOT_NOT_SET, slot)->getItemProperties()->BagFamily)
+                {
+                    return 0;
+                }
+                return INV_ERR_ITEM_DOESNT_GO_INTO_BAG;
+            }
+            return 0;
+        }
+        if (type == INVTYPE_BAG)
+        {
+            return 0;
+        }
+        return INV_ERR_NOT_A_BAG;
+    }
+
+    return 0;
 }
 
 /// Checks if player can receive the item
@@ -2747,25 +2569,25 @@ int8_t ItemInterface::CanReceiveItem(ItemProperties const* item, uint32_t amount
 
     if (item->Unique)
     {
-        uint32_t count = GetItemCount(item->ItemId, true);
-        if (count == item->Unique || ((count + amount) > item->Unique))
+        if (uint32_t count = GetItemCount(item->ItemId, true); count == item->Unique || ((count + amount) > item->Unique))
         {
             return INV_ERR_CANT_CARRY_MORE_OF_THIS;
         }
     }
 
-#if VERSION_STRING > TBC
-    if (item->ItemLimitCategory > 0)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && item->ItemLimitCategory > 0)
     {
-        auto item_limit_category = sItemLimitCategoryStore.lookupEntry(item->ItemLimitCategory);
-        if (item_limit_category && !(item_limit_category->equippedFlag & ILFLAG_EQUIP_ONLY))
+        if (item->ItemLimitCategory > 0)
         {
-            uint32_t count = GetItemCountByLimitId(item_limit_category->Id, false);
-            if (count >= item_limit_category->maxAmount || ((count + amount) > item_limit_category->maxAmount))
-                return INV_ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED;
+            auto itemLimitCategory = sItemLimitCategoryStore.lookupEntry(item->ItemLimitCategory);
+            if (itemLimitCategory && !(itemLimitCategory->equippedFlag & ILFLAG_EQUIP_ONLY))
+            {
+                uint32_t count = GetItemCountByLimitId(itemLimitCategory->id, false);
+                if (count >= itemLimitCategory->maxAmount || ((count + amount) > itemLimitCategory->maxAmount))
+                    return INV_ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED;
+            }
         }
     }
-#endif
 
     return INV_ERR_OK;
 }
@@ -2781,6 +2603,7 @@ void ItemInterface::BuyItem(ItemProperties const* item, uint32_t total_amount, C
         else
             m_pOwner->modCoinage(-(int32_t)itemprice);
     }
+
     auto item_extended_cost = pVendor->GetItemExtendedCostByItemId(item->ItemId);
     if (item_extended_cost != nullptr)
     {
@@ -2790,21 +2613,20 @@ void ItemInterface::BuyItem(ItemProperties const* item, uint32_t total_amount, C
                 m_pOwner->getItemInterface()->RemoveItemAmt(item_extended_cost->item[i], total_amount * item_extended_cost->count[i]);
         }
 
-#if VERSION_STRING > Classic
-#if VERSION_STRING < Cata
-        if (m_pOwner->getHonorCurrency() >= (item_extended_cost->honor_points * total_amount))
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) && !WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
         {
-            m_pOwner->modHonorCurrency(-int32_t((item_extended_cost->honor_points * total_amount)));
-            m_pOwner->removeArenaPoints(item_extended_cost->honor_points * total_amount, true);
-        }
+            if (m_pOwner->getHonorCurrency() >= (item_extended_cost->honorPoints * total_amount))
+            {
+                m_pOwner->modHonorCurrency(-int32_t((item_extended_cost->honorPoints * total_amount)));
+                m_pOwner->removeArenaPoints(item_extended_cost->honorPoints * total_amount, true);
+            }
 
-        if (m_pOwner->getArenaCurrency() >= item_extended_cost->arena_points * total_amount)
-        {
-            m_pOwner->modArenaCurrency(-int32_t(item_extended_cost->arena_points * total_amount));
-            m_pOwner->removeArenaPoints(item_extended_cost->arena_points * total_amount, true);
+            if (m_pOwner->getArenaCurrency() >= item_extended_cost->arenaPoints * total_amount)
+            {
+                m_pOwner->modArenaCurrency(-int32_t(item_extended_cost->arenaPoints * total_amount));
+                m_pOwner->removeArenaPoints(item_extended_cost->arenaPoints * total_amount, true);
+            }
         }
-#endif
-#endif
     }
 }
 
@@ -2822,16 +2644,16 @@ int8_t ItemInterface::CanAffordItem(ItemProperties const* item, uint32_t amount,
             }
         }
 
-#if VERSION_STRING > Classic
-#if VERSION_STRING < Cata
-        if (m_pOwner->getHonorCurrency() < (item_extended_cost->honor_points * amount))
-            return INV_ERR_NOT_ENOUGH_HONOR_POINTS;
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) && !WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        {
+            if (m_pOwner->getHonorCurrency() < (item_extended_cost->honorPoints * amount))
+                return INV_ERR_NOT_ENOUGH_HONOR_POINTS;
 
-        if (m_pOwner->getArenaCurrency() < item_extended_cost->arena_points * amount)
-            return INV_ERR_NOT_ENOUGH_ARENA_POINTS;
-#endif
-#endif
-        if (m_pOwner->getMaxPersonalRating() < item_extended_cost->personalrating)
+            if (m_pOwner->getArenaCurrency() < item_extended_cost->arenaPoints * amount)
+                return INV_ERR_NOT_ENOUGH_ARENA_POINTS;
+        }
+
+        if (m_pOwner->getMaxPersonalRating() < item_extended_cost->personalRating)
             return INV_ERR_PERSONAL_ARENA_RATING_TOO_LOW;
     }
 
@@ -2848,7 +2670,7 @@ int8_t ItemInterface::CanAffordItem(ItemProperties const* item, uint32_t amount,
     if (item->RequiredFaction)
     {
         WDB::Structures::FactionEntry const* factdbc = sFactionStore.lookupEntry(item->RequiredFaction);
-        if (!factdbc || factdbc->RepListId < 0)
+        if (!factdbc || factdbc->reputationIndex < 0)
             return INV_ERR_OK;
 
         if (getReputationRankFromStanding(m_pOwner->getFactionStanding(item->RequiredFaction).value_or(0)) < static_cast<Standing>(item->RequiredFactionStanding))
@@ -2860,6 +2682,112 @@ int8_t ItemInterface::CanAffordItem(ItemProperties const* item, uint32_t amount,
 }
 
 // Gets the Item slot by item type
+// the skill of a profession item, by its subclass
+static uint16_t professionItemSkill(uint16_t subClass)
+{
+    static constexpr uint16_t skills[MAX_ITEM_SUBCLASS_PROFESSION] =
+    {
+        SKILL_BLACKSMITHING, SKILL_LEATHERWORKING, SKILL_ALCHEMY, SKILL_HERBALISM, SKILL_COOKING, SKILL_MINING, SKILL_TAILORING,
+        SKILL_ENGINEERING, SKILL_ENCHANTING, SKILL_FISHING, SKILL_SKINNING, SKILL_JEWELCRAFTING, SKILL_INSCRIPTION, SKILL_ARCHAEOLOGY
+    };
+    return subClass < MAX_ITEM_SUBCLASS_PROFESSION ? skills[subClass] : 0;
+}
+
+// the slots a profession item may take: the tool slot or the gear slots of its profession, none without the skill
+bool ItemInterface::getProfessionSlots(ItemProperties const* proto, int8_t& first, int8_t& second)
+{
+    first = ITEM_NO_SLOT_AVAILABLE;
+    second = ITEM_NO_SLOT_AVAILABLE;
+
+    if (proto == nullptr || proto->Class != ITEM_CLASS_PROFESSION)
+        return false;
+
+    const bool isTool = proto->InventoryType == INVTYPE_PROFESSION_TOOL;
+    if (!isTool && proto->InventoryType != INVTYPE_PROFESSION_GEAR)
+        return false;
+
+    const uint16_t skill = professionItemSkill(proto->SubClass);
+    if (skill == 0 || !m_pOwner->hasSkillLine(skill))
+        return false;
+
+    switch (proto->SubClass)
+    {
+        case ITEM_SUBCLASS_PROFESSION_COOKING:
+            first = isTool ? PROFESSION_SLOT_COOKING_TOOL : PROFESSION_SLOT_COOKING_GEAR1;
+            return true;
+        case ITEM_SUBCLASS_PROFESSION_FISHING:
+            // fishing has no gear slots on the client
+            if (!isTool)
+                return false;
+            first = PROFESSION_SLOT_FISHING_TOOL;
+            return true;
+        case ITEM_SUBCLASS_PROFESSION_BLACKSMITHING:
+        case ITEM_SUBCLASS_PROFESSION_LEATHERWORKING:
+        case ITEM_SUBCLASS_PROFESSION_ALCHEMY:
+        case ITEM_SUBCLASS_PROFESSION_HERBALISM:
+        case ITEM_SUBCLASS_PROFESSION_MINING:
+        case ITEM_SUBCLASS_PROFESSION_TAILORING:
+        case ITEM_SUBCLASS_PROFESSION_ENGINEERING:
+        case ITEM_SUBCLASS_PROFESSION_ENCHANTING:
+        case ITEM_SUBCLASS_PROFESSION_SKINNING:
+        case ITEM_SUBCLASS_PROFESSION_JEWELCRAFTING:
+        case ITEM_SUBCLASS_PROFESSION_INSCRIPTION:
+        {
+            // the primary professions take the slot block of their profession index
+            for (uint32_t index = 0; index < 2; ++index)
+            {
+                if (m_pOwner->getProfessionSkillLine(index) != skill)
+                    continue;
+
+                const int8_t base = static_cast<int8_t>(PROFESSION_SLOT_PROFESSION1_TOOL + index * PROFESSION_SLOT_MAX_COUNT);
+                if (isTool)
+                {
+                    first = base;
+                }
+                else
+                {
+                    first = base + 1;
+                    second = base + 2;
+                }
+                return true;
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+// the slot a profession item is equipped to, the second gear slot when the first is taken
+int8_t ItemInterface::getProfessionSlot(ItemProperties const* proto)
+{
+    int8_t first, second;
+    if (!getProfessionSlots(proto, first, second))
+        return ITEM_NO_SLOT_AVAILABLE;
+
+    if (second != ITEM_NO_SLOT_AVAILABLE && GetInventoryItem(first) != nullptr && GetInventoryItem(second) == nullptr)
+        return second;
+
+    return first;
+}
+
+bool ItemInterface::isProfessionSlotFor(ItemProperties const* proto, int8_t slot)
+{
+    int8_t first, second;
+    return getProfessionSlots(proto, first, second) && (slot == first || slot == second);
+}
+
+// the slot of an item by its properties, the profession items by their profession
+int8_t ItemInterface::GetItemSlotByType(ItemProperties const* proto)
+{
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Dragonflight))
+    {
+        if (proto->InventoryType == INVTYPE_PROFESSION_TOOL || proto->InventoryType == INVTYPE_PROFESSION_GEAR)
+            return getProfessionSlot(proto);
+    }
+    return GetItemSlotByType(proto->InventoryType);
+}
+
 int8_t ItemInterface::GetItemSlotByType(uint32_t type)
 {
     switch (type)
@@ -3012,7 +2940,7 @@ Item* ItemInterface::GetItemByGUID(uint64_t Guid)
     }
 
     //Keyring
-    for (i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
         if (m_pItems[i] != nullptr)
         {
@@ -3026,7 +2954,7 @@ Item* ItemInterface::GetItemByGUID(uint64_t Guid)
     }
 
     //Currency
-    for (i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         if (m_pItems[i] != nullptr)
         {
@@ -3170,10 +3098,10 @@ std::unique_ptr<Item> ItemInterface::RemoveBuyBackItem(uint8_t index)
 void ItemInterface::SwapItemSlots(int8_t srcslot, int8_t dstslot)
 {
     // srcslot and dstslot are int... NULL might not be an int depending on arch where it is compiled
-    if (srcslot >= INVENTORY_KEYRING_END || srcslot < 0)
+    if (srcslot >= ItemSlotUtils::KEYRING_END || srcslot < 0)
         return;
 
-    if (dstslot >= INVENTORY_KEYRING_END || dstslot < 0)
+    if (dstslot >= ItemSlotUtils::KEYRING_END || dstslot < 0)
         return;
 
     Item* SrcItem = GetInventoryItem(srcslot);
@@ -3236,7 +3164,6 @@ void ItemInterface::SwapItemSlots(int8_t srcslot, int8_t dstslot)
         {
             if (DstItem->getStackCount() == dstItemMaxStack)
             {
-
             }
             else
             {
@@ -3383,11 +3310,9 @@ void ItemInterface::SwapItemSlots(int8_t srcslot, int8_t dstslot)
             // handle bind on equip
             if (m_pItems[(int)dstslot]->getItemProperties()->Bonding == ITEM_BIND_ON_EQUIP)
                 m_pItems[(int)dstslot]->addFlags(ITEM_FLAG_SOULBOUND);
-
         }
         else
         {
-
             // bags aren't considered visible
             if (dstslot < EQUIPMENT_SLOT_END)
             {
@@ -3447,7 +3372,7 @@ void ItemInterface::mLoadItemsFromDatabase(QueryResult* result)
     {
         do
         {
-            Field* fields = result->Fetch();
+            Field* fields = result->fetch();
 
             containerslot = fields[13].asInt8();
             slot = fields[14].asInt8();
@@ -3480,7 +3405,7 @@ void ItemInterface::mLoadItemsFromDatabase(QueryResult* result)
                 if (addResult)
                     itemPtr->m_isDirty = false;
             }
-        } while (result->NextRow());
+        } while (result->nextRow());
     }
 }
 
@@ -3492,7 +3417,7 @@ void ItemInterface::mSaveItemsToDatabase(bool first, QueryBuffer* buf)
 
     int16_t x;
 
-    for (x = EQUIPMENT_SLOT_START; x < CURRENCYTOKEN_SLOT_END; ++x)
+    for (x = EQUIPMENT_SLOT_START; x < ItemSlotUtils::CURRENCY_END; ++x)
     {
         if (GetInventoryItem(x) != nullptr)
         {
@@ -3571,7 +3496,7 @@ int8_t ItemInterface::FindSpecialBag(Item* item)
 
 int8_t ItemInterface::FindFreeKeyringSlot()
 {
-    for (uint8_t i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (uint8_t i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
         if (m_pItems[i] == nullptr)
         {
@@ -3583,7 +3508,7 @@ int8_t ItemInterface::FindFreeKeyringSlot()
 
 int16_t ItemInterface::FindFreeCurrencySlot()
 {
-    for (uint16_t i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (uint16_t i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         if (m_pItems[i] == nullptr)
         {
@@ -3604,7 +3529,7 @@ SlotResult ItemInterface::FindFreeInventorySlot(ItemProperties const* proto)
         {
             if (proto->BagFamily & ITEM_TYPE_KEYRING || proto->Class == ITEM_CLASS_KEY)
             {
-                for (uint32_t i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+                for (uint32_t i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
                 {
                     if (m_pItems[i] == nullptr)
                     {
@@ -3617,7 +3542,7 @@ SlotResult ItemInterface::FindFreeInventorySlot(ItemProperties const* proto)
             }
             else if (proto->BagFamily & ITEM_TYPE_CURRENCY)
             {
-                for (uint32_t i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+                for (uint32_t i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
                 {
                     if (m_pItems[i] == nullptr)
                     {
@@ -3651,7 +3576,7 @@ SlotResult ItemInterface::FindFreeInventorySlot(ItemProperties const* proto)
         }
     }
 
-    //backpack
+    // backpack
     for (uint32_t i = INVENTORY_SLOT_ITEM_START; i < INVENTORY_SLOT_ITEM_END; ++i)
     {
         Item* item = GetInventoryItem(static_cast<int16_t>(i));
@@ -3719,7 +3644,7 @@ SlotResult ItemInterface::FindFreeBankSlot(ItemProperties const* proto)
         }
     }
 
-    //backpack
+    // backpack
     for (uint32_t i = BANK_SLOT_ITEM_START; i < BANK_SLOT_ITEM_END; ++i)
     {
         Item* item = GetInventoryItem(static_cast<int16_t>(i));
@@ -3732,7 +3657,7 @@ SlotResult ItemInterface::FindFreeBankSlot(ItemProperties const* proto)
         }
     }
 
-    //bags
+    // bags
     for (uint32_t i = BANK_SLOT_BAG_START; i < BANK_SLOT_BAG_END; ++i)
     {
         Item* item = GetInventoryItem(static_cast<int16_t>(i));
@@ -3780,7 +3705,7 @@ SlotResult ItemInterface::FindAmmoBag()
 void ItemInterface::ReduceItemDurability()
 {
     uint32_t f = Util::getRandomUInt(100);
-    if (f <= 10)   //10% chance to loose 1 dur from a random valid item.
+    if (f <= 10) // 10% chance to lose 1 dur from a random valid item.
     {
         int32_t slot = static_cast<int32_t>(Util::getRandomUInt(EQUIPMENT_SLOT_END));
         Item* pItem = GetInventoryItem(INVENTORY_SLOT_NOT_SET, static_cast<int16_t>(slot));
@@ -3788,13 +3713,12 @@ void ItemInterface::ReduceItemDurability()
         {
             if (pItem->getDurability() && pItem->getMaxDurability())
             {
-                pItem->setDurability(pItem->getMaxDurability() - 1);
+                pItem->setDurability(pItem->getDurability() - 1);
                 pItem->m_isDirty = true;
                 //check final durability
-                if (!pItem->getDurability())   //no dur left
+                if (!pItem->getDurability()) //no dur left
                 {
                     m_pOwner->applyItemMods(pItem, static_cast<int16_t>(slot), false, true);
-
                 }
             }
         }
@@ -3812,20 +3736,21 @@ bool ItemInterface::IsEquipped(uint32_t itemid)
             if (it->getItemProperties()->ItemId == itemid)
                 return true;
 
-#if VERSION_STRING > Classic
-            // check gems as well
-            for (uint8_t count = 0; count < it->getSocketSlotCount(); count++)
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
             {
-                const auto ei = it->getEnchantment(static_cast<EnchantmentSlot>(SOCK_ENCHANTMENT_SLOT1 + count));
-
-                if (ei && ei->Enchantment)
+                // check gems as well
+                for (uint8_t count = 0; count < it->getSocketSlotCount(); count++)
                 {
-                    ItemProperties const* ip = sMySQLStore.getItemProperties(ei->Enchantment->GemEntry);
-                    if (ip && ip->ItemId == itemid)
-                        return true;
+                    const auto ei = it->getEnchantment(static_cast<EnchantmentSlot>(SOCK_ENCHANTMENT_SLOT1 + count));
+
+                    if (ei && ei->Enchantment)
+                    {
+                        ItemProperties const* ip = sMySQLStore.getItemProperties(ei->Enchantment->gemEntry);
+                        if (ip && ip->ItemId == itemid)
+                            return true;
+                    }
                 }
             }
-#endif
         }
     }
     return false;
@@ -3856,30 +3781,32 @@ void ItemInterface::CheckAreaItems()
     }
 }
 
-uint32_t ItemInterface::GetEquippedCountByItemLimit(uint32_t LimitId)
+uint32_t ItemInterface::GetEquippedCountByItemLimit([[maybe_unused]] uint32_t LimitId)
 {
     uint32_t count = 0;
-#if VERSION_STRING > Classic
-    for (uint32_t x = EQUIPMENT_SLOT_START; x < EQUIPMENT_SLOT_END; ++x)
+
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
     {
-        Item* it = m_pItems[x].get();
-
-        if (it != nullptr)
+        for (uint32_t x = EQUIPMENT_SLOT_START; x < EQUIPMENT_SLOT_END; ++x)
         {
-            for (uint8_t socketcount = 0; socketcount < it->getSocketSlotCount(); socketcount++)
-            {
-                const auto ei = it->getEnchantment(static_cast<EnchantmentSlot>(SOCK_ENCHANTMENT_SLOT1 + count));
+            Item* it = m_pItems[x].get();
 
-                if (ei && ei->Enchantment)
+            if (it != nullptr)
+            {
+                for (uint8_t socketCount = 0; socketCount < it->getSocketSlotCount(); socketCount++)
                 {
-                    ItemProperties const* ip = sMySQLStore.getItemProperties(ei->Enchantment->GemEntry);
-                    if (ip && ip->ItemLimitCategory == LimitId)
-                        count++;
+                    const auto ei = it->getEnchantment(static_cast<EnchantmentSlot>(SOCK_ENCHANTMENT_SLOT1 + socketCount));
+
+                    if (ei && ei->Enchantment)
+                    {
+                        ItemProperties const* ip = sMySQLStore.getItemProperties(ei->Enchantment->gemEntry);
+                        if (ip && ip->ItemLimitCategory == LimitId)
+                            count++;
+                    }
                 }
             }
         }
     }
-#endif
     return count;
 }
 
@@ -3920,7 +3847,7 @@ uint32_t ItemInterface::GetItemCountByLimitId(uint32_t LimitId, bool IncBank)
         }
     }
 
-    for (uint8_t i = INVENTORY_KEYRING_START; i < INVENTORY_KEYRING_END; ++i)
+    for (uint8_t i = ItemSlotUtils::KEYRING_START; i < ItemSlotUtils::KEYRING_END; ++i)
     {
         Item* item = GetInventoryItem(static_cast<int16_t>(i));
         if (item != nullptr)
@@ -3933,7 +3860,7 @@ uint32_t ItemInterface::GetItemCountByLimitId(uint32_t LimitId, bool IncBank)
         }
     }
 
-    for (uint8_t i = CURRENCYTOKEN_SLOT_START; i < CURRENCYTOKEN_SLOT_END; ++i)
+    for (uint8_t i = ItemSlotUtils::CURRENCY_START; i < ItemSlotUtils::CURRENCY_END; ++i)
     {
         Item* item = GetInventoryItem(static_cast<int16_t>(i));
         if (item != nullptr)
@@ -3992,15 +3919,13 @@ uint32_t ItemInterface::GetItemCountByLimitId(uint32_t LimitId, bool IncBank)
 /// Look for items with limited duration and send the remaining time to the client
 void ItemInterface::HandleItemDurations()
 {
-
-    for (uint16_t i = EQUIPMENT_SLOT_START; i <= CURRENCYTOKEN_SLOT_END; ++i)
+    for (uint16_t i = EQUIPMENT_SLOT_START; i <= ItemSlotUtils::CURRENCY_END; ++i)
     {
         Item* item1 = this->GetInventoryItem(static_cast<int16_t>(i));
         Item* realitem = nullptr;
 
         if (item1 != nullptr && item1->isContainer())
         {
-
             for (uint32_t j = 0; j < item1->getItemProperties()->ContainerSlots; ++j)
             {
                 Item* item2 = dynamic_cast<Container*>(item1)->getItem(static_cast<int16_t>(j));
@@ -4008,7 +3933,6 @@ void ItemInterface::HandleItemDurations()
                 if (item2 != nullptr && item2->getItemProperties()->ExistingDuration > 0)
                     realitem = item2;
             }
-
         }
         else
         {
@@ -4024,8 +3948,8 @@ void ItemInterface::HandleItemDurations()
 /// Inserts a new entry into the RefundableMap. This should be called when purchasing the item
 void ItemInterface::AddRefundable(uint64_t GUID, uint32_t extendedcost)
 {
-    std::pair< time_t, uint32_t > RefundableEntry;
-    std::pair< uint64_t, std::pair< time_t, uint32_t > > insertpair;
+    std::pair<time_t, uint32_t> RefundableEntry;
+    std::pair<uint64_t, std::pair<time_t, uint32_t>> insertpair;
 
     Item* item = this->GetItemByGUID(GUID);
     if (item == nullptr)
@@ -4033,8 +3957,8 @@ void ItemInterface::AddRefundable(uint64_t GUID, uint32_t extendedcost)
 
     uint32_t* played = this->GetOwner()->getPlayedTime();
 
-    RefundableEntry.first = played[1];               // time of purchase in playedtime
-    RefundableEntry.second = extendedcost;          // extendedcost
+    RefundableEntry.first = played[1]; // time of purchase in playedtime
+    RefundableEntry.second = extendedcost; // extendedcost
 
     insertpair.first = GUID;
     insertpair.second = RefundableEntry;
@@ -4046,15 +3970,15 @@ void ItemInterface::AddRefundable(uint64_t GUID, uint32_t extendedcost)
 
 void ItemInterface::AddRefundable(uint64_t GUID, uint32_t extendedcost, time_t buytime)
 {
-    std::pair< time_t, uint32_t > RefundableEntry;
-    std::pair< uint64_t, std::pair< time_t, uint32_t > > insertpair;
+    std::pair<time_t, uint32_t> RefundableEntry;
+    std::pair<uint64_t, std::pair<time_t, uint32_t>> insertpair;
 
     Item* item = this->GetItemByGUID(GUID);
     if (item == nullptr)
         return;
 
-    RefundableEntry.first = buytime;               // time of purchase in playedtime
-    RefundableEntry.second = extendedcost;      // extendedcost
+    RefundableEntry.first = buytime; // time of purchase in playedtime
+    RefundableEntry.second = extendedcost; // extendedcost
 
     insertpair.first = GUID;
     insertpair.second = RefundableEntry;
@@ -4066,13 +3990,13 @@ void ItemInterface::AddRefundable(uint64_t GUID, uint32_t extendedcost, time_t b
 
 void ItemInterface::AddRefundable(Item* item, uint32_t extendedcost, time_t buytime)
 {
-    std::pair< time_t, uint32_t > RefundableEntry;
-    std::pair< uint64_t, std::pair< time_t, uint32_t > > insertpair;
+    std::pair<time_t, uint32_t> RefundableEntry;
+    std::pair<uint64_t, std::pair<time_t, uint32_t>> insertpair;
 
     if (item == nullptr)
         return;
 
-    RefundableEntry.first = buytime;      // time of purchase in playedtime
+    RefundableEntry.first = buytime; // time of purchase in playedtime
     RefundableEntry.second = extendedcost; // extendedcost
 
     insertpair.first = item->getGuid();
@@ -4093,8 +4017,8 @@ void ItemInterface::RemoveRefundable(uint64_t GUID)
 std::pair<time_t, uint32_t> ItemInterface::LookupRefundable(uint64_t GUID)
 {
     std::pair<time_t, uint32_t> RefundableEntry;
-    RefundableEntry.first = 0;          // time of purchase in playedtime
-    RefundableEntry.second = 0;         // extendedcost
+    RefundableEntry.first = 0; // time of purchase in playedtime
+    RefundableEntry.second = 0; // extendedcost
 
     RefundableMap::iterator itr = this->m_refundableitems.find(GUID);
     if (itr != this->m_refundableitems.end())
@@ -4155,7 +4079,7 @@ bool ItemInterface::AddItemById(uint32_t itemid, uint32_t count, int32_t randomp
 
         if (it->Bonding == ITEM_BIND_ON_PICKUP)
         {
-            if (it->Flags & ITEM_FLAG_ACCOUNTBOUND)   // don't "Soulbind" account-bound items
+            if (it->Flags & ITEM_FLAG_ACCOUNTBOUND) // don't "Soulbind" account-bound items
                 itemHolder->addFlags(ITEM_FLAG_ACCOUNTBOUND);
             else
                 itemHolder->addFlags(ITEM_FLAG_SOULBOUND);
@@ -4164,7 +4088,6 @@ bool ItemInterface::AddItemById(uint32_t itemid, uint32_t count, int32_t randomp
         // Let's try to autogenerate randomprop / randomsuffix
         if (randomprop == 0)
         {
-
             if ((it->RandomPropId != 0) && (it->RandomSuffixId != 0))
             {
                 sLogger.failure("Item {} ({}) has both RandomPropId and RandomSuffixId.", itemid, it->Name);
@@ -4226,17 +4149,15 @@ bool ItemInterface::AddItemById(uint32_t itemid, uint32_t count, int32_t randomp
         {
             SlotResult* lr = LastSearchResult();
 
-            chr->sendItemPushResultPacket(false, true, false, lr->ContainerSlot, lr->Slot, toadd, item->getEntry(), item->getPropertySeed(), item->getRandomPropertiesId(), item->getStackCount());
-#if VERSION_STRING > TBC
+            chr->sendItemPushResultPacket(false, true, false, lr->ContainerSlot, lr->Slot, toadd, item->getEntry(), item->getPropertySeed(), item->getRandomPropertiesId(), GetItemCount(item->getEntry()), item->getGuid());
             chr->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_LOOT_ITEM, itemid, 1, 0);
-#endif
             sQuestMgr.OnPlayerItemPickup(m_pOwner, item);
             count -= toadd;
         }
         else
         {
             freeslots = false;
-            chr->getSession()->SendNotification("No free slots were found in your inventory!");
+            chr->getSession()->sendNotification("No free slots were found in your inventory!");
         }
     }
     return freeslots;
@@ -4250,7 +4171,7 @@ bool ItemInterface::SwapItems(int8_t DstInvSlot, int8_t DstSlot, int8_t SrcInvSl
     bool adderror = false;
     int8_t error;
 
-    if (DstInvSlot == SrcSlot && SrcInvSlot == -1)   // player trying to add self container to self container slots
+    if (DstInvSlot == SrcSlot && SrcInvSlot == -1) // player trying to add self container to self container slots
     {
         buildInventoryChangeError(nullptr, nullptr, INV_ERR_ITEMS_CANT_BE_SWAPPED);
         return false;
@@ -4271,7 +4192,7 @@ bool ItemInterface::SwapItems(int8_t DstInvSlot, int8_t DstSlot, int8_t SrcInvSl
     if (DstItem)
     {
         //check if it will go to equipment slot
-        if (SrcInvSlot == INVENTORY_SLOT_NOT_SET)  //not bag
+        if (SrcInvSlot == INVENTORY_SLOT_NOT_SET) //not bag
         {
             if (DstItem->isContainer())
             {
@@ -4285,7 +4206,7 @@ bool ItemInterface::SwapItems(int8_t DstInvSlot, int8_t DstSlot, int8_t SrcInvSl
                 }
             }
 
-            if (SrcSlot < INVENTORY_KEYRING_END)
+            if (SrcSlot < ItemSlotUtils::KEYRING_END)
             {
                 if ((error = CanEquipItemInSlot2(SrcInvSlot, SrcSlot, DstItem)) != 0)
                 {
@@ -4327,7 +4248,7 @@ bool ItemInterface::SwapItems(int8_t DstInvSlot, int8_t DstSlot, int8_t SrcInvSl
             }
         }
 
-        if (DstSlot < INVENTORY_KEYRING_END)
+        if (DstSlot < ItemSlotUtils::KEYRING_END)
         {
             if ((error = CanEquipItemInSlot2(DstInvSlot, DstSlot, SrcItem)) != 0)
             {
@@ -4359,44 +4280,27 @@ bool ItemInterface::SwapItems(int8_t DstInvSlot, int8_t DstSlot, int8_t SrcInvSl
         if (SrcItem->getItemProperties()->Bonding == ITEM_BIND_ON_EQUIP)
             SrcItem->addFlags(ITEM_FLAG_SOULBOUND);
 
-#if VERSION_STRING > TBC
         m_pOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_ITEM, SrcItem->getItemProperties()->ItemId, 0, 0);
-
-        if (DstSlot < INVENTORY_SLOT_BAG_START) // check Superior/Epic achievement
-        {
-            // Achievement ID:556 description Equip an epic item in every slot with a minimum item level of 213.
-            // "213" value not found in achievement or criteria entries, have to hard-code it here? :(
-            // Achievement ID:557 description Equip a superior item in every slot with a minimum item level of 187.
-            // "187" value not found in achievement or criteria entries, have to hard-code it here? :(
-            if ((SrcItem->getItemProperties()->Quality == ITEM_QUALITY_RARE_BLUE && SrcItem->getItemProperties()->ItemLevel >= 187) ||
-                (SrcItem->getItemProperties()->Quality == ITEM_QUALITY_EPIC_PURPLE && SrcItem->getItemProperties()->ItemLevel >= 213))
-                m_pOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, DstSlot, SrcItem->getItemProperties()->Quality, 0);
-        }
-#endif
+        if (DstSlot < INVENTORY_SLOT_BAG_START)
+            m_pOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, DstSlot, SrcItem->getItemProperties()->ItemId, 0);
     }
 
     if (DstItem && SrcSlot < INVENTORY_SLOT_BAG_END && SrcInvSlot == INVENTORY_SLOT_NOT_SET)   //equip - make sure to soulbind items swapped from equip slot to bag slot
     {
         if (DstItem->getItemProperties()->Bonding == ITEM_BIND_ON_EQUIP)
             DstItem->addFlags(ITEM_FLAG_SOULBOUND);
-#if VERSION_STRING > TBC
         m_pOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_ITEM, DstItem->getItemProperties()->ItemId, 0, 0);
-        if (SrcSlot < INVENTORY_SLOT_BAG_START) // check Superior/Epic achievement
-        {
-            if ((DstItem->getItemProperties()->Quality == ITEM_QUALITY_RARE_BLUE && DstItem->getItemProperties()->ItemLevel >= 187) ||
-                (DstItem->getItemProperties()->Quality == ITEM_QUALITY_EPIC_PURPLE && DstItem->getItemProperties()->ItemLevel >= 213))
-                m_pOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, SrcSlot, DstItem->getItemProperties()->Quality, 0);
-        }
-#endif
+        if (SrcSlot < INVENTORY_SLOT_BAG_START)
+            m_pOwner->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, SrcSlot, DstItem->getItemProperties()->ItemId, 0);
     }
 
-    if (SrcInvSlot == DstInvSlot)  //in 1 bag
+    if (SrcInvSlot == DstInvSlot) //in 1 bag
     {
-        if (SrcInvSlot == INVENTORY_SLOT_NOT_SET)   //in backpack
+        if (SrcInvSlot == INVENTORY_SLOT_NOT_SET) //in backpack
         {
             SwapItemSlots(SrcSlot, DstSlot);
         }
-        else//in bag
+        else //in bag
         {
             static_cast<Container*>(GetInventoryItem(SrcInvSlot))->swapItems(SrcSlot, DstSlot);
         }
@@ -4420,21 +4324,18 @@ bool ItemInterface::SwapItems(int8_t DstInvSlot, int8_t DstSlot, int8_t SrcInvSl
                 }
                 return false;
             }
+
+            if (DstItem->getStackCount() == dstItemMaxStack)
+            {
+            }
             else
             {
-                if (DstItem->getStackCount() == dstItemMaxStack)
-                {
-
-                }
-                else
-                {
-                    int32_t delta = dstItemMaxStack - DstItem->getStackCount();
-                    DstItem->setStackCount(dstItemMaxStack);
-                    SrcItem->modStackCount(-delta);
-                    SrcItem->m_isDirty = true;
-                    DstItem->m_isDirty = true;
-                    return false;
-                }
+                int32_t delta = dstItemMaxStack - DstItem->getStackCount();
+                DstItem->setStackCount(dstItemMaxStack);
+                SrcItem->modStackCount(-delta);
+                SrcItem->m_isDirty = true;
+                DstItem->m_isDirty = true;
+                return false;
             }
         }
 
@@ -4471,8 +4372,8 @@ bool ItemInterface::SwapItems(int8_t DstInvSlot, int8_t DstSlot, int8_t SrcInvSl
 
     if (adderror)
         return false;
-    else
-        return true;
+
+    return true;
 }
 
 void ItemInterface::removeLootableItems()
@@ -4499,7 +4400,7 @@ void ItemInterface::removeLootableItems()
 
     for (uint8_t i = INVENTORY_SLOT_BAG_START; i < INVENTORY_SLOT_BAG_END; ++i)
     {
-        Container* container = dynamic_cast<Container*>(GetInventoryItem(i));
+        auto container = dynamic_cast<Container*>(GetInventoryItem(i));
         if (container == nullptr)
             continue;
 
@@ -4517,7 +4418,7 @@ void ItemInterface::removeLootableItems()
 
     for (uint8_t i = BANK_SLOT_BAG_START; i < BANK_SLOT_BAG_END; ++i)
     {
-        Container* container = dynamic_cast<Container*>(GetInventoryItem(i));
+        auto container = dynamic_cast<Container*>(GetInventoryItem(i));
         if (container == nullptr)
             continue;
 
@@ -4548,13 +4449,13 @@ void ItemIterator::Increment()
             m_currentItem = m_container->getItem(static_cast<int16_t>(m_containerSlot));
             if (m_currentItem != nullptr)
             {
-                ++m_containerSlot;      /// increment the counter so we don't get the same item again
+                ++m_containerSlot; /// increment the counter so we don't get the same item again
 
                 return;
             }
         }
 
-        m_container = nullptr;             /// unset this
+        m_container = nullptr; /// unset this
     }
 
     for (; m_slot < MAX_INVENTORY_SLOT; ++m_slot)
@@ -4563,21 +4464,20 @@ void ItemIterator::Increment()
         {
             if (m_target->m_pItems[m_slot]->isContainer())
             {
-                m_container = static_cast<Container*>(m_target->m_pItems[m_slot].get());       /// we are a container :O lets look inside the box!
+                m_container = static_cast<Container*>(m_target->m_pItems[m_slot].get()); /// we are a container :O lets look inside the box!
                 m_containerSlot = 0;
-                m_currentItem = nullptr;        /// clear the pointer up. so we can tell if we found an item or not
-                ++m_slot;                       /// increment m_slot so we don't search this container again
+                m_currentItem = nullptr; /// clear the pointer up. so we can tell if we found an item or not
+                ++m_slot; /// increment m_slot so we don't search this container again
 
-                Increment();                    /// call increment() recursively. this will search the container.
+                Increment(); /// call increment() recursively. this will search the container.
 
-                return;                         /// jump out so we're not wasting cycles and skipping items
+                return; /// jump out so we're not wasting cycles and skipping items
             }
 
+            m_currentItem = m_target->m_pItems[m_slot].get(); /// we're not a container, just a regular item. Set the pointer
+            ++m_slot; /// increment the slot counter so we don't do the same item again
 
-            m_currentItem = m_target->m_pItems[m_slot].get();   /// we're not a container, just a regular item. Set the pointer
-            ++m_slot;                                           /// increment the slot counter so we don't do the same item again
-
-            return;             /// jump out
+            return; /// jump out
         }
     }
 

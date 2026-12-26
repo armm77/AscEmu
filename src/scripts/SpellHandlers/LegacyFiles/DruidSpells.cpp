@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
@@ -68,100 +68,34 @@ bool PredatoryStrikes(uint8_t effectIndex, Aura* a, bool apply)
     return true;
 }
 
-bool Tranquility(uint8_t effectIndex, Aura* a, bool apply)
+void SetupLegacyDruidSpells(ScriptMgr* mgr)
 {
-    if (apply)
-        sEventMgr.AddEvent(a, &Aura::EventPeriodicHeal1, (uint32_t)a->getEffectDamage(effectIndex), EVENT_AURA_PERIODIC_HEAL, 2000, 0, EVENT_FLAG_DO_NOT_EXECUTE_IN_WORLD_CONTEXT);
-    else
-        sEventMgr.RemoveEvents(a, EVENT_AURA_PERIODIC_HEAL);
+    const bool isAtLeastWotlk = WoW::isServerContentAtLeast(WoW::Expansion::_WotLK);
+    const bool isWotlk = WoW::getContentExpansion(WoW::getServerExpansion()) == WoW::Expansion::_WotLK;
+    const bool isWowForever = WoW::isServerExpansion(WoW::Expansion::_WoWForever);
 
-    return true;
-}
-
-bool LifeBloom(uint8_t /*effectIndex*/, Aura* a, bool apply)
-{
-    Unit* m_target = a->getOwner();
-
-    if (apply)
-        return true;
-
-    // apply ONCE only.
-    if (a->m_ignoreunapply)
-        return true;
-
-    Unit* pCaster = a->GetUnitCaster();
-    if (pCaster == NULL)
-        pCaster = m_target;
-
-    // Remove other Lifeblooms - but do NOT handle unapply again
-    bool expired = true;
-    for (uint16_t x = AuraSlots::POSITIVE_SLOT_START; x < AuraSlots::POSITIVE_SLOT_END; ++x)
+    if (isAtLeastWotlk)
     {
-        if (auto* const aur = m_target->getAuraWithAuraSlot(x))
+        if (isWotlk)
         {
-            if (aur->getSpellId() == a->getSpellId())
-            {
-                aur->m_ignoreunapply = true;
-                if (aur->getTimeLeft())
-                    expired = false;
-                aur->removeAura();
-            }
+            uint32_t StarfallIds[] = {50286, 53196, 53197, 53198, 0}; // Ranks 1-4
+            mgr->register_dummy_spell(StarfallIds, &Starfall);
+        }
+        else
+        {
+            uint32_t StarfallIds[] = {50286, 0}; // Rank 1
+            mgr->register_dummy_spell(StarfallIds, &Starfall);
         }
     }
 
-    // you can't do this here! Breaks unix lib load.
-    /*if (expired)
+    if (isWowForever)
     {
-
-        Spell* spell = sSpellMgr.newSpell(pCaster, a->getSpellInfo(), true, NULL);
-        spell->SetUnitTarget(m_target);
-        spell->Heal(a->getEffectDamage(effectIndex));
-        delete spell;
-    }*/
-
-    return true;
-}
-
-void SetupLegacyDruidSpells(ScriptMgr* mgr)
-{
-    uint32_t StarfallIds[] =
+        uint32_t predatorystrikesids[] = {16972, 0};
+        mgr->register_dummy_aura(predatorystrikesids, &PredatoryStrikes);
+    }
+    else
     {
-        50286, // Rank 1
-        53196, // Rank 2
-        53197, // Rank 3
-        53198, // Rank 4
-        0,
-    };
-    mgr->register_dummy_spell(StarfallIds, &Starfall);
-
-    uint32_t predatorystrikesids[] =
-    {
-        16972,
-        16974,
-        16975,
-        0
-    };
-    mgr->register_dummy_aura(predatorystrikesids, &PredatoryStrikes);
-
-    uint32_t tranquilityids[] =
-    {
-        740,
-        8918,
-        9862,
-        9863,
-        26983,
-        48446,
-        48447,
-        0
-    };
-    mgr->register_dummy_aura(tranquilityids, &Tranquility);
-
-    uint32_t lifebloomids[] =
-    {
-        33763,
-        48450,
-        48451,
-        0
-    };
-    mgr->register_dummy_aura(lifebloomids, &LifeBloom);
+        uint32_t predatorystrikesids[] = {16972, 16974, 16975, 0};
+        mgr->register_dummy_aura(predatorystrikesids, &PredatoryStrikes);
+    }
 }

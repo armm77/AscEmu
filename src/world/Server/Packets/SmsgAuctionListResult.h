@@ -1,15 +1,16 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-#include <utility>
-
 #include "ManagedPacket.h"
 #include "Management/AuctionHouse.h"
+
+#include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace AscEmu::Packets
 {
@@ -41,17 +42,8 @@ namespace AscEmu::Packets
         {
             packet << listItemCount;
 
-            for (auto itemList : auctionPacketList)
-            {
-                packet << itemList.Id << itemList.itemEntry;
-
-                for (auto enchantments : itemList.itemEnchantment)
-                    packet << enchantments.Id << enchantments.duration << enchantments.charges;
-
-                packet << itemList.propertiesId << itemList. propertySeed << itemList.stackCount << itemList.chargesLeft;
-                packet << itemList.unknown << itemList.ownerGuid << itemList.startPrice << itemList.outBid << itemList.buyoutPrice;
-                packet << itemList.expireTime << itemList.highestBidderGuid << itemList.highestBid;
-            }
+            for (const auto& itemList : auctionPacketList)
+                itemList.serialise(packet, m_protocol);
 
             packet << totalCount;
             packet << unknown;

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -13,6 +13,13 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/Spell.hpp"
 #include "Spell/SpellAura.hpp"
 #include "Spell/SpellInfo.hpp"
+#include "Server/PacketBroadcast.hpp"
+#include "Server/Packets/SmsgHighestThreatUpdate.h"
+#include "Server/Packets/SmsgThreatUpdate.h"
+#include "Server/Packets/SmsgThreatClear.h"
+#include "Server/Packets/SmsgThreatRemove.h"
+
+using namespace AscEmu::Packets;
 
 void ThreatReference::addThreat(float amount)
 {
@@ -84,11 +91,9 @@ bool ThreatReference::shouldBeSuppressed() const
 
 void ThreatReference::updateTauntState(TauntState state)
 {
-#if VERSION_STRING >= TBC
     // Check for SPELL_AURA_MOD_DETAUNT
     if (state < TAUNT_STATE_TAUNT && _victim->hasAuraWithAuraEffect(SPELL_AURA_MOD_DETAUNT))
         state = TAUNT_STATE_DETAUNT;
-#endif
 
     if (state == _taunted)
         return;
@@ -158,7 +163,7 @@ void ThreatManager::initialize()
     {
         // TODO: Summoner is set in Summon::Load and we call ThreatManager initialize from Summon constructor
         // so summoner is always nullptr here. Maybe in the future it's set in constructor ;) -Appled
-        if (Unit* summoner = pUnit->getWorldMap()->getUnit(WoWGuid::getGuidLowPartFromUInt64(pUnit->getSummonedByGuid())))
+        if (Unit* summoner = pUnit->getWorldMapUnit(pUnit->getSummonedByGuid()))
             if (summoner->isPlayer())
                 return false;
     }
@@ -493,7 +498,6 @@ void ThreatManager::addThreat(Unit* target, float amount, SpellInfo const* spell
             return;
     }
 
-#ifdef FT_VEHICLES
     // while riding a vehicle, all threat goes to the vehicle, not the pilot
     if (Unit* vehicle = target->getVehicleBase())
     {
@@ -502,7 +506,6 @@ void ThreatManager::addThreat(Unit* target, float amount, SpellInfo const* spell
             return;
         amount = 0.0f;
     }
-#endif
 
     // apply threat modifiers to the amount
     if (!ignoreModifiers)
@@ -708,25 +711,14 @@ void ThreatManager::unregisterRedirectThreat(uint32_t spellId, uint64_t const& v
 
 void ThreatManager::sendClearAllThreatToClients() const
 {
-    ByteBuffer packedGuidOwner;
-    packedGuidOwner.appendPackGUID(_owner->getGuid());
-
-    WorldPacket data(SMSG_THREAT_CLEAR, 8);
-    data.append(packedGuidOwner);
-    _owner->sendMessageToSet(&data, false);
+    SmsgThreatClear threatPacket(_owner->GetNewGUID());
+    PacketBroadcast::sendToSet(*_owner, threatPacket, false);
 }
 
 void ThreatManager::sendRemoveToClients(Unit const* victim) const
 {
-    ByteBuffer packedGuidOwner;
-    ByteBuffer packedGuidVictim;
-    packedGuidOwner.appendPackGUID(_owner->getGuid());
-    packedGuidVictim.appendPackGUID(victim->getGuid());
-
-    WorldPacket data(SMSG_THREAT_REMOVE, 16);
-    data.append(packedGuidOwner);
-    data.append(packedGuidVictim);
-    _owner->sendMessageToSet(&data, false);
+    SmsgThreatRemove threatPacket(_owner->GetNewGUID(), victim->GetNewGUID());
+    PacketBroadcast::sendToSet(*_owner, threatPacket, false);
 }
 
 void ThreatManager::sendThreatListToClients(bool newHighest) const
@@ -734,30 +726,18 @@ void ThreatManager::sendThreatListToClients(bool newHighest) const
     if ((_owner == nullptr ) || (_currentVictimRef == nullptr))
         return;
 
-    ByteBuffer packedGuidOwner;
-    ByteBuffer packedGuidVictim1;
-    packedGuidOwner.appendPackGUID(_owner->getGuid());
-    packedGuidVictim1.appendPackGUID(_currentVictimRef->getVictim()->getGuid());
-
-    WorldPacket data((newHighest ? SMSG_HIGHEST_THREAT_UPDATE : SMSG_THREAT_UPDATE), (_sortedThreatList.size() + 2) * 8); // guess
-    data.append(packedGuidOwner);
     if (newHighest)
-        data.append(packedGuidVictim1);
-    size_t countPos = data.wpos();
-    data << uint32_t(0); // placeholder
-    uint32_t count = 0;
-    for (const auto& ref : _sortedThreatList)
     {
-        if (!ref->isAvailable())
-            continue;
-        ByteBuffer packedGuidVictim2;
-        packedGuidVictim2.appendPackGUID(ref->getVictim()->getGuid());
-        data.append(packedGuidVictim2);
-        data << uint32_t(ref->getThreat() * 100);
-        ++count;
+        SmsgHighestThreatUpdate threatPacket(_owner->GetNewGUID(), _currentVictimRef->getVictim()->GetNewGUID());
+        threatPacket.threadList = _sortedThreatList;
+        PacketBroadcast::sendToSet(*_owner, threatPacket, false);
     }
-    data.put<uint32_t>(countPos, count);
-    _owner->sendMessageToSet(&data, false);
+    else
+    {
+        SmsgThreatUpdate threatPacket(_owner->GetNewGUID());
+        threatPacket.threadList = _sortedThreatList;
+        PacketBroadcast::sendToSet(*_owner, threatPacket, false);
+    }
 }
 
 void ThreatManager::putThreatListRef(uint64_t const& guid, std::shared_ptr<ThreatReference> ref)

@@ -1,11 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "AEVersion.hpp"
+#include "WoWGuid.hpp"
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -34,14 +34,12 @@ typedef MovementMgr::Spline<double>                         TransportSpline;
 typedef std::vector<KeyFrame>                               KeyFrameVec;
 typedef std::unordered_map<uint32_t, TransportTemplate>     TransportTemplates;
 typedef std::set<Transporter*>                              TransporterSet;
-typedef std::unordered_map<uint32_t, Transporter*>          TransporterMap;
-typedef std::unordered_map<uint32_t, TransporterSet>        TransporterInstancedMap;
+typedef std::unordered_map<WoWGuid, Transporter*>           TransporterMap;
+typedef std::unordered_map<uint32_t /*instanceId*/, TransporterSet>        TransporterInstancedMap;
 typedef std::unordered_map<uint32_t, std::set<uint32_t>>    TransportInstanceMap;
 
 typedef std::map<uint32_t, WDB::Structures::TransportAnimationEntry const*> TransportPathContainer;
-#if VERSION_STRING >= WotLK
 typedef std::map<uint32_t, WDB::Structures::TransportRotationEntry const*> TransportPathRotationContainer;
-#endif
 
 struct PathNode
 {
@@ -65,6 +63,7 @@ public:
     inline void resize(unsigned int sz) { i_nodes.resize(sz); }
     inline void clear(void) { i_nodes.clear(); }
     inline PathNode* getNodes(void) { return &i_nodes[0]; }
+
     float getTotalLength(void)
     {
         float len = 0, xd, yd, zd;
@@ -78,8 +77,8 @@ public:
         return len;
     }
 
-    PathNode & operator[](const unsigned int idx) { return i_nodes[idx]; }
-    const PathNode & operator()(const unsigned int idx) const { return i_nodes[idx]; }
+    PathNode& operator[](const unsigned int idx) { return i_nodes[idx]; }
+    const PathNode& operator()(const unsigned int idx) const { return i_nodes[idx]; }
 
 protected:
     std::vector<PathNode> i_nodes;
@@ -135,15 +134,11 @@ struct SERVER_DECL TransportAnimation
     TransportAnimation() : TotalTime(0) { }
 
     TransportPathContainer Path;
-#if VERSION_STRING >= WotLK
     TransportPathRotationContainer Rotations;
-#endif
     uint32_t TotalTime;
 
     WDB::Structures::TransportAnimationEntry const* getAnimNode(uint32_t time) const;
-#if VERSION_STRING >= WotLK
     WDB::Structures::TransportRotationEntry const* getAnimRotation(uint32_t time) const;
-#endif
 };
 
 typedef std::map<uint32_t, TransportAnimation> TransportAnimationContainer;
@@ -165,19 +160,18 @@ public:
     // Creates a transport using given GameObject template entry
     Transporter* createTransport(uint32_t entry, WorldMap* map = nullptr);
 
-    // Spawns all continent transports, used at startup
-    void spawnContinentTransports();
-
-    // constrain arbitrary radian orientation to interval [0,2*PI)
-    static float normalizeOrientation(float o);
+    // spawns the continent transports starting on this map - called before the map thread runs
+    void spawnContinentTransports(WorldMap* map);
 
     void addTransport(Transporter* transport);
 
-    Transporter* getTransporter(uint32_t guid);
+    Transporter* getTransporter(const WoWGuid& guid) const;
+    Transporter* getTransporterByEntry(uint32_t entry) const;
+
     TransportTemplate const* getTransportTemplate(uint32_t entry) const;
     TransportAnimation const* getTransportAnimInfo(uint32_t entry) const;
 
-    std::mutex _TransportLock;
+    mutable std::mutex _TransportLock;
 
 private:
     TransportHandler() = default;
@@ -186,9 +180,7 @@ private:
     TransportHandler& operator=(TransportHandler const&) = delete;
 
     void addPathNodeToTransport(uint32_t transportEntry, uint32_t timeSeg, WDB::Structures::TransportAnimationEntry const* node);
-#if VERSION_STRING >= WotLK
     void addPathRotationToTransport(uint32_t transportEntry, uint32_t timeSeg, WDB::Structures::TransportRotationEntry const* node);
-#endif
 
     // Container storing transport animations
     TransportAnimationContainer _transportAnimations;

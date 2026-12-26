@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -24,7 +24,7 @@ struct QuestProperties
     uint32_t min_level;
     int32_t questlevel;
     uint32_t type;
-    uint32_t required_races;
+    uint64_t required_races;
     uint32_t required_class;
     uint16_t required_tradeskill;
     uint32_t required_tradeskill_value;
@@ -66,6 +66,9 @@ struct QuestProperties
     uint32_t reward_repfaction[6];
     int32_t reward_repvalue[6];
     uint32_t reward_replimit;
+
+    uint32_t reward_currency_id[4];     // Cata+
+    uint32_t reward_currency_count[4];
 
     int32_t reward_money;
     uint32_t reward_xp;

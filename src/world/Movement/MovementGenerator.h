@@ -1,13 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "CommonTypes.hpp"
-#include "FactoryHolder.h"
-#include "ObjectRegistry.h"
+#include "Platform/SymbolVisibility.hpp"
+#include "Registry/FactoryHolder.hpp"
+#include "Registry/ObjectRegistry.hpp"
 
 class Creature;
 class Unit;

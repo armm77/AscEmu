@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -16,6 +16,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Units/Players/Player.hpp"
 #include "Storage/WDB/WDBStores.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
+#include <ranges>
 
 TransportHandler& TransportHandler::getInstance()
 {
@@ -30,7 +31,7 @@ void TransportHandler::unload()
 
 void TransportHandler::loadTransportTemplates()
 {
-    sLogger.debugFlag(AscEmu::Logging::LF_MAP, "TransportHandler : Start Loading TransportTemplates...");
+    sLogger.debugMap("TransportHandler : Start Loading TransportTemplates...");
 
     uint32_t createCount = 0;
 
@@ -57,28 +58,32 @@ void TransportHandler::loadTransportTemplates()
         ++createCount;
     }
 
-    sLogger.debugFlag(AscEmu::Logging::LF_MAP, "Transporter Handler : Loaded {} transport templates", createCount);
+    sLogger.debugMap("TransportHandler : Loaded {} transport templates.", createCount);
 }
 
-void TransportHandler::spawnContinentTransports()
+void TransportHandler::spawnContinentTransports(WorldMap* map)
 {
-    if (_transportTemplates.empty())
+    if (map == nullptr || _transportTemplates.empty())
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_MAP, "TransportHandler : Start Spawning Continent Transports...");
-
+    const uint32_t mapId = map->getBaseMap()->getMapId();
     uint32_t createCount = 0;
 
-    for (auto& it : sMySQLStore._transportDataStore)
+    for (uint32_t entry : sMySQLStore._transportDataStore | std::views::keys)
     {
-        uint32_t entry = it.first;
-        if (TransportTemplate const* tInfo = getTransportTemplate(entry))
-            if (!tInfo->inInstance)
-                if (const auto trans = createTransport(entry))
-                    ++createCount;
+        TransportTemplate const* tInfo = getTransportTemplate(entry);
+        if (tInfo == nullptr || tInfo->inInstance || tInfo->keyFrames.empty())
+            continue;
+
+        // a transport belongs to the map its path starts on
+        if (tInfo->keyFrames.begin()->Node.mapid != mapId)
+            continue;
+
+        if (createTransport(entry, map) != nullptr)
+            ++createCount;
     }
 
-    sLogger.debugFlag(AscEmu::Logging::LF_MAP, "Transporter Handler : Spawned {} Continent Transports", createCount);
+    sLogger.debugMap("TransportHandler : Spawned {} Continent Transports on map {}.", createCount, mapId);
 }
 
 Transporter* TransportHandler::createTransport(uint32_t entry, WorldMap* map /*= nullptr*/)
@@ -90,15 +95,10 @@ Transporter* TransportHandler::createTransport(uint32_t entry, WorldMap* map /*=
         return nullptr;
     }
 
-    // create transport...
-    Transporter* trans = new Transporter((uint64_t)HIGHGUID_TYPE_TRANSPORTER << 32 | entry);
-
     // ...at first waypoint
-#if VERSION_STRING == Classic
     if (tInfo->keyFrames.size() == 0)
         return nullptr;
 
-#endif
     PathNode startNode = tInfo->keyFrames.begin()->Node;
     uint32_t mapId = startNode.mapid;
     float x = startNode.x;
@@ -106,61 +106,69 @@ Transporter* TransportHandler::createTransport(uint32_t entry, WorldMap* map /*=
     float z = startNode.z;
     float o = tInfo->keyFrames.begin()->InitialOrientation;
 
-    if (!trans->Create(entry, mapId, x, y, z, o, 255))
-    {
-        delete trans;
-        return nullptr;
-    }
-
-    // Storage
-    _Transports.insert(trans);
-    if (map)
-        _TransportersByInstanceIdMap[map->getInstanceId()].insert(trans);
-    else
-        _TransportersByInstanceIdMap[trans->GetInstanceID()].insert(trans);
-
-    addTransport(trans);
-
     if (const auto mapEntry = sMapStore.lookupEntry(mapId))
     {
         if (mapEntry->isInstanceableMap() != tInfo->inInstance)
         {
             sLogger.failure("Transport {} attempted creation in instance map (id: {}) but it is not an instanced transport!", entry, mapId);
-            delete trans;
             return nullptr;
         }
     }
 
-    // Instance Case
+    WorldMap* mapMgr = nullptr;
+    const auto mapInfo = sMySQLStore.getWorldMapInfo(mapId);
+    if (mapInfo == nullptr || mapId >= MAX_NUM_MAPS)
+        return nullptr;
+
     if (map)
-    {
-        trans->AddToWorld(map);
-        trans->SetInstanceID(map->getInstanceId());
-    }      
+        mapMgr = map;
     else
-        trans->AddToWorld();
+        mapMgr = sMapMgr.findWorldMap(mapId, 0);
 
-    trans->getWorldMap()->addToMapMgr(trans);
+    Transporter* trans = nullptr;
+    if (mapMgr)
+    {
+        // Create and Spawn our Transporter
+        trans = mapMgr->getObjectFactory().createAndSpawnTransporter(entry, mapId, LocationVector(x, y, z, o));
 
-    // Load Creatures
-    trans->LoadStaticPassengers();
+        if (trans)
+        {
+            // Storage
+            _Transports.insert(trans);
+            _TransportersByInstanceIdMap[mapMgr->getInstanceId()].insert(trans);
+
+            addTransport(trans);
+
+            // Load Creatures
+            trans->LoadStaticPassengers();
+        }
+    }
 
     return trans;
 }
 
 void TransportHandler::loadTransportForPlayers(Player* player)
 {
-    auto& tset = _TransportersByInstanceIdMap[player->GetInstanceID()];
+    if (!player)
+        return;
+
+    const auto it = _TransportersByInstanceIdMap.find(player->GetInstanceID());
+    if (it == _TransportersByInstanceIdMap.end() || it->second.empty())
+        return;
+
     ByteBuffer transData(500);
     uint32_t count = 0;
 
-    if (tset.size() == 0)
-        return;
+    for (Transporter* transporter : it->second)
+    {
+        if (!transporter || !transporter->IsInWorld() || transporter->GetMapId() != player->GetMapId())
+            continue;
 
-    for (auto i = tset.begin(); i != tset.end(); ++i)
-        count = (*i)->buildCreateUpdateBlockForPlayer(&transData, player);
+        count += transporter->buildCreateUpdateBlockForPlayer(&transData, player);
+    }
 
-    player->getUpdateMgr().pushCreationData(&transData, count);
+    if (count > 0 && transData.size() > 0)
+        player->getUpdateMgr().pushCreationData(&transData, count);
 }
 
 void TransportHandler::removeInstancedTransport(Transporter* transport, uint32_t instanceID)
@@ -170,36 +178,39 @@ void TransportHandler::removeInstancedTransport(Transporter* transport, uint32_t
         _TransportersByInstanceIdMap[instanceID].erase(transport);
 }
 
-bool FillTransporterPathVector(uint32_t PathID, TransportPath & Path)
+bool FillTransporterPathVector(uint32_t PathID, TransportPath& Path)
 {
-    // Store dbc values into current Path array
-    Path.resize(sTaxiPathNodeStore.getNumRows());
-
-    uint32_t i = 0;
-    for (uint32_t j = 0; j < sTaxiPathNodeStore.getNumRows(); ++j)
+    std::vector<WDB::Structures::TaxiPathNodeEntry const*> nodes;
+    for (auto const& pathNode : sTaxiPathNodeStore | std::views::values)
     {
-        auto pathnode = sTaxiPathNodeStore.lookupEntry(j);
-        if (pathnode == nullptr)
-            continue;
-
-        if (pathnode->pathId == PathID)
-        {
-            Path[i].mapid = pathnode->mapid;
-            Path[i].x = pathnode->x;
-            Path[i].y = pathnode->y;
-            Path[i].z = pathnode->z;
-            Path[i].flags = pathnode->flags;
-            Path[i].delay = pathnode->waittime;
-#if VERSION_STRING > Classic
-            Path[i].ArrivalEventID = pathnode->arivalEventID;
-            Path[i].DepartureEventID = pathnode->departureEventID;
-#endif
-            ++i;
-        }
+        if (pathNode.pathId == PathID)
+            nodes.push_back(&pathNode);
     }
 
-    Path.resize(i);
-    return (i > 0 ? true : false);
+    if (nodes.empty())
+    {
+        Path.clear();
+        return false;
+    }
+
+    std::ranges::sort(nodes, {}, &WDB::Structures::TaxiPathNodeEntry::nodeIndex);
+
+    const auto count = static_cast<uint32_t>(nodes.size());
+    Path.resize(count);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        auto const* pathnode = nodes[i];
+        Path[i].mapid = pathnode->mapId;
+        Path[i].x = pathnode->x;
+        Path[i].y = pathnode->y;
+        Path[i].z = pathnode->z;
+        Path[i].flags = pathnode->flags;
+        Path[i].delay = pathnode->waitTime;
+        Path[i].ArrivalEventID = pathnode->arrivalEventId;
+        Path[i].DepartureEventID = pathnode->departureEventId;
+    }
+
+    return true;
 }
 
 class SplineRawInitializer
@@ -260,7 +271,7 @@ void TransportHandler::generatePath(GameObjectProperties const* goInfo, Transpor
                 KeyFrame k(node_i);
                 G3D::Vector3 h;
                 orientationSpline.evaluate_derivative(i + 1, 0.0f, h);
-                k.InitialOrientation = normalizeOrientation(std::atan2(h.y, h.x) + float(M_PI));
+                k.InitialOrientation = LocationVector::normalizeOrientation(std::atan2(h.y, h.x) + AscEmu::Math::PiF);
 
                 keyFrames.push_back(k);
                 splinePath.emplace_back(G3D::Vector3(node_i.x, node_i.y, node_i.z));
@@ -341,27 +352,36 @@ void TransportHandler::generatePath(GameObjectProperties const* goInfo, Transpor
 
     // find the rest of the distances between key points
     // Every path segment has its own spline
-    uint16_t start = 0;
-    for (uint16_t i = 1; i < keyFrames.size(); ++i)
+    size_t start = 0;
+    for (size_t i = 1; i < keyFrames.size(); ++i)
     {
         if (keyFrames[i - 1].Teleport || i + 1 == keyFrames.size())
         {
             auto extra = !keyFrames[i - 1].Teleport ? 1 : 0;
+            const auto count = static_cast<int>(i - start + extra);
+
             std::shared_ptr<TransportSpline> spline = std::make_shared<TransportSpline>();
-            spline->init_spline(&splinePath[start], i - start + extra, MovementMgr::SplineBase::ModeCatmullrom);
+            spline->init_spline(&splinePath[start], count, MovementMgr::SplineBase::ModeCatmullrom);
             spline->initLengths();
+
             for (auto j = start; j < i + extra; ++j)
             {
-                keyFrames[j].Index = j - start + 1;
-                keyFrames[j].DistFromPrev = float(spline->length(j - start, j + 1 - start));
+                const auto firstIdx = static_cast<int>(j - start);
+                const auto lastIdx = static_cast<int>(j + 1 - start);
+
+                keyFrames[j].Index = static_cast<int>(j - start + 1);
+                keyFrames[j].DistFromPrev = static_cast<float>(spline->length(firstIdx, lastIdx));
+
                 if (j > 0)
+                {
                     keyFrames[j - 1].NextDistFromPrev = keyFrames[j].DistFromPrev;
+                }
                 keyFrames[j].Spline = spline;
             }
 
             if (keyFrames[i - 1].Teleport)
             {
-                keyFrames[i].Index = i - start + 1;
+                keyFrames[i].Index = static_cast<int>(i - start + 1);
                 keyFrames[i].DistFromPrev = 0.0f;
                 keyFrames[i - 1].NextDistFromPrev = 0.0f;
                 keyFrames[i].Spline = spline;
@@ -374,8 +394,8 @@ void TransportHandler::generatePath(GameObjectProperties const* goInfo, Transpor
         {
             // remember first stop frame
             if (firstStop == -1)
-                firstStop = i;
-            lastStop = i;
+                firstStop = static_cast<int32_t>(i);
+            lastStop = static_cast<int32_t>(i);
         }
     }
 
@@ -384,31 +404,42 @@ void TransportHandler::generatePath(GameObjectProperties const* goInfo, Transpor
     if (firstStop == -1 || lastStop == -1)
         firstStop = lastStop = 0;
 
+    const size_t totalFrames = keyFrames.size();
+    const size_t lastStopIdx = static_cast<size_t>(lastStop);
+    const size_t firstStopIdx = static_cast<size_t>(firstStop);
+
     // at stopping keyframes, we define distSinceStop == 0,
     // and distUntilStop is to the next stopping keyframe.
     // this is required to properly handle cases of two stopping frames in a row (yes they do exist)
     float tmpDist = 0.0f;
-    for (size_t i = 0; i < keyFrames.size(); ++i)
+    for (size_t i = 0; i < totalFrames; ++i)
     {
-        auto j = (i + lastStop) % keyFrames.size();
-        if (keyFrames[j].isStopFrame() || j == lastStop)
+        const size_t j = (i + lastStopIdx) % totalFrames;
+        if (keyFrames[j].isStopFrame() || j == lastStopIdx)
+        {
             tmpDist = 0.0f;
+        }
         else
+        {
             tmpDist += keyFrames[j].DistFromPrev;
+        }
         keyFrames[j].DistSinceStop = tmpDist;
     }
 
     tmpDist = 0.0f;
-    for (int32_t i = static_cast<int32_t>(keyFrames.size()) - 1; i >= 0; i--)
+    for (size_t i = totalFrames; i > 0; --i)
     {
-        int32_t j = (i + firstStop) % keyFrames.size();
-        tmpDist += keyFrames[(j + 1) % keyFrames.size()].DistFromPrev;
+        const size_t idx = i - 1;
+        const size_t j = (idx + firstStopIdx) % totalFrames;
+        tmpDist += keyFrames[(j + 1) % totalFrames].DistFromPrev;
         keyFrames[j].DistUntilStop = tmpDist;
-        if (keyFrames[j].isStopFrame() || j == firstStop)
+        if (keyFrames[j].isStopFrame() || j == firstStopIdx)
+        {
             tmpDist = 0.0f;
+        }
     }
 
-    for (size_t i = 0; i < keyFrames.size(); ++i)
+    for (size_t i = 0; i < totalFrames; ++i)
     {
         float total_dist = keyFrames[i].DistSinceStop + keyFrames[i].DistUntilStop;
         if (total_dist < 2 * accel_dist) // won't reach full speed
@@ -444,11 +475,13 @@ void TransportHandler::generatePath(GameObjectProperties const* goInfo, Transpor
 
     // calculate tFrom times from tTo times
     float segmentTime = 0.0f;
-    for (size_t i = 0; i < keyFrames.size(); ++i)
+    for (size_t i = 0; i < totalFrames; ++i)
     {
-        auto j = (i + lastStop) % keyFrames.size();
-        if (keyFrames[j].isStopFrame() || j == lastStop)
+        const size_t j = (i + lastStopIdx) % totalFrames;
+        if (keyFrames[j].isStopFrame() || j == lastStopIdx)
+        {
             segmentTime = keyFrames[j].TimeTo;
+        }
         keyFrames[j].TimeFrom = segmentTime - keyFrames[j].TimeTo;
     }
 
@@ -483,29 +516,28 @@ void TransportHandler::generatePath(GameObjectProperties const* goInfo, Transpor
     keyFrames.back().NextArriveTime = keyFrames.back().DepartureTime;
 
     transport->pathTime = keyFrames.back().DepartureTime;
-    sLogger.debugFlag(AscEmu::Logging::LF_MAP, "TransportHandler: total time {} at transport {} \n", transport->pathTime, transport->entry);
+    sLogger.debugMap("TransportHandler: total time {} at transport {}.", transport->pathTime, transport->entry);
 }
 
-float TransportHandler::normalizeOrientation(float o)
-{
-    if (o < 0)
-    {
-        float mod = o * -1;
-        mod = std::fmod(mod, 2.0f * static_cast<float>(M_PI));
-        mod = -mod + 2.0f * static_cast<float>(M_PI);
-        return mod;
-    }
-    return std::fmod(o, 2.0f * static_cast<float>(M_PI));
-}
-
-Transporter* TransportHandler::getTransporter(uint32_t guid)
+Transporter* TransportHandler::getTransporter(const WoWGuid& guid) const
 {
     std::lock_guard lock(_TransportLock);
 
-    Transporter* rv = nullptr;
-    auto itr = _Transporters.find(guid);
-    rv = (itr != _Transporters.end()) ? itr->second : 0;
-    return rv;
+    const auto itr = _Transporters.find(guid);
+    return itr != _Transporters.end() ? itr->second : nullptr;
+}
+
+Transporter* TransportHandler::getTransporterByEntry(uint32_t entry) const
+{
+    std::lock_guard lock(_TransportLock);
+
+    for (const auto& kv : _Transporters)
+    {
+        Transporter* t = kv.second;
+        if (t && t->getEntry() == entry)
+            return t;
+    }
+    return nullptr;
 }
 
 TransportTemplate const* TransportHandler::getTransportTemplate(uint32_t entry) const
@@ -530,7 +562,7 @@ void TransportHandler::addTransport(Transporter* transport)
 {
     std::lock_guard lock(_TransportLock);
 
-    _Transporters[transport->GetUIdFromGUID()] = transport;
+    _Transporters[transport->GetNewGUID()] = transport;
 }
 
 void TransportHandler::loadTransportAnimationAndRotation()
@@ -539,11 +571,9 @@ void TransportHandler::loadTransportAnimationAndRotation()
         if (const auto anim = sTransportAnimationStore.lookupEntry(i))
             addPathNodeToTransport(anim->TransportID, anim->TimeIndex, anim);
 
-#if VERSION_STRING >= WotLK
     for (uint32_t i = 0; i < sTransportRotationStore.getNumRows(); ++i)
         if (const auto rot = sTransportRotationStore.lookupEntry(i))
             addPathRotationToTransport(rot->GameObjectsID, rot->TimeIndex, rot);
-#endif
 }
 
 void TransportHandler::addPathNodeToTransport(uint32_t transportEntry, uint32_t timeSeg, WDB::Structures::TransportAnimationEntry const* node)
@@ -555,12 +585,10 @@ void TransportHandler::addPathNodeToTransport(uint32_t transportEntry, uint32_t 
     animNode.Path[timeSeg] = node;
 }
 
-#if VERSION_STRING >= WotLK
 void TransportHandler::addPathRotationToTransport(uint32_t transportEntry, uint32_t timeSeg, WDB::Structures::TransportRotationEntry const* node)
 {
     _transportAnimations[transportEntry].Rotations[timeSeg] = node;
 }
-#endif
 
 WDB::Structures::TransportAnimationEntry const* TransportAnimation::getAnimNode(uint32_t time) const
 {
@@ -571,7 +599,6 @@ WDB::Structures::TransportAnimationEntry const* TransportAnimation::getAnimNode(
     return nullptr;
 }
 
-#if VERSION_STRING >= WotLK
 WDB::Structures::TransportRotationEntry const* TransportAnimation::getAnimRotation(uint32_t time) const
 {
     auto itr = Rotations.lower_bound(time);
@@ -580,4 +607,3 @@ WDB::Structures::TransportRotationEntry const* TransportAnimation::getAnimRotati
 
     return nullptr;
 }
-#endif

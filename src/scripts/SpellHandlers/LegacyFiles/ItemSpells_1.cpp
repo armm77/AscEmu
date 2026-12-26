@@ -33,6 +33,7 @@
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Random.hpp"
 #include "Utilities/Util.hpp"
+#include "Utilities/MathConstants.hpp"
 
 /*
      How to add a new item spell to the dummy spell handler:
@@ -215,7 +216,7 @@ bool NetherWraithBeacon(uint8_t /*effectIndex*/, Spell* pSpell)
     float SSZ = pSpell->getPlayerCaster()->GetPositionZ();
     float SSO = pSpell->getPlayerCaster()->GetOrientation();
 
-    pSpell->getPlayerCaster()->getWorldMap()->getInterface()->spawnCreature(22408, LocationVector(SSX, SSY, SSZ, SSO), true, false, 0, 0);
+    pSpell->getPlayerCaster()->getWorldMap()->getInterface()->spawnCreature(22408, LocationVector(SSX, SSY, SSZ, SSO));
     return true;
 }
 
@@ -310,9 +311,9 @@ bool MinionsOfGurok(uint8_t /*effectIndex*/, Spell* pSpell)
     float SSZ = target->GetPositionZ();
     float SSO = target->GetOrientation();
 
-    pSpell->getPlayerCaster()->getWorldMap()->getInterface()->spawnCreature(18181, LocationVector(SSX + Util::getRandomUInt(8) - 4, SSY + Util::getRandomUInt(8) - 4, SSZ, SSO), true, false, 0, 0);
-    pSpell->getPlayerCaster()->getWorldMap()->getInterface()->spawnCreature(18181, LocationVector(SSX + Util::getRandomUInt(8) - 4, SSY + Util::getRandomUInt(8) - 4, SSZ, SSO), true, false, 0, 0);
-    pSpell->getPlayerCaster()->getWorldMap()->getInterface()->spawnCreature(18181, LocationVector(SSX + Util::getRandomUInt(8) - 4, SSY + Util::getRandomUInt(8) - 4, SSZ, SSO), true, false, 0, 0);
+    pSpell->getPlayerCaster()->getWorldMap()->getInterface()->spawnCreature(18181, LocationVector(SSX + Util::getRandomUInt(8) - 4, SSY + Util::getRandomUInt(8) - 4, SSZ, SSO));
+    pSpell->getPlayerCaster()->getWorldMap()->getInterface()->spawnCreature(18181, LocationVector(SSX + Util::getRandomUInt(8) - 4, SSY + Util::getRandomUInt(8) - 4, SSZ, SSO));
+    pSpell->getPlayerCaster()->getWorldMap()->getInterface()->spawnCreature(18181, LocationVector(SSX + Util::getRandomUInt(8) - 4, SSY + Util::getRandomUInt(8) - 4, SSZ, SSO));
 
     return true;
 }
@@ -343,7 +344,7 @@ bool WarpRiftGenerator(uint8_t /*effectIndex*/, Spell* pSpell)
     float SSZ = pSpell->getPlayerCaster()->GetPositionZ();
     float SSO = pSpell->getPlayerCaster()->GetOrientation();
 
-    pSpell->getPlayerCaster()->getWorldMap()->getInterface()->spawnCreature(16939, LocationVector(SSX, SSY, SSZ, SSO), true, false, 0, 0);
+    pSpell->getPlayerCaster()->getWorldMap()->getInterface()->spawnCreature(16939, LocationVector(SSX, SSY, SSZ, SSO));
 
     return true;
 }
@@ -726,7 +727,7 @@ bool ShrinkRay(uint8_t /*effectIndex*/, Spell* s)
 //////////////////////////////////////////////////////////////////////////////////////////
 bool ChampioningTabards(uint8_t /*effectIndex*/, Aura* a, bool apply)
 {
-    Player* p_caster = a->GetPlayerCaster();
+    Player* p_caster = a->getPlayerCaster();
 
     if (!p_caster)
         return true;
@@ -764,7 +765,7 @@ bool Spinning(uint8_t /*effectIndex*/, Spell* s)
     location.x = p_caster->GetPositionX();
     location.y = p_caster->GetPositionY();
     location.z= p_caster->GetPositionZ();
-    location.o = Util::getRandomFloat(M_PI_FLOAT * 2);
+    location.o = Util::getRandomFloat(AscEmu::Math::PiF * 2);
 
     uint32_t mapid = p_caster->GetMapId();
     uint32_t instanceid = p_caster->GetInstanceID();
@@ -857,11 +858,9 @@ bool X53Mount(uint8_t /*effectIndex*/, Aura *a, bool apply)
                 {
                     if (skill == 300)
                     {
-#if VERSION_STRING >= TBC
-                        if (p->hasSpellWithAuraNameAndBasePoints(SPELL_AURA_ENABLE_FLIGHT2, 310))
+                        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC) && p->hasSpellWithAuraNameAndBasePoints(SPELL_AURA_ENABLE_FLIGHT2, 310))
                             newspell = 76154;
                         else
-#endif
                             newspell = 75972;
                     }
                     else

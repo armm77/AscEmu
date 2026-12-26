@@ -1,13 +1,14 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+
+#include <cstdint>
+#include <vector>
 
 namespace AscEmu::Packets
 {
@@ -31,11 +32,11 @@ namespace AscEmu::Packets
         {
         }
 
-        SmsgSendKnownSpells(std::vector<uint32_t> spell_ids, std::vector<SpellCooldown> spell_cooldowns) :
+        SmsgSendKnownSpells(std::vector<uint32_t> spellIds, std::vector<SpellCooldown> spellCooldowns) :
             ManagedPacket(SMSG_SEND_KNOWN_SPELLS, 0),
             unk1(0),
-            spell_ids(move(spell_ids)),
-            spell_cooldowns(move(spell_cooldowns))
+            spell_ids(std::move(spellIds)),
+            spell_cooldowns(std::move(spellCooldowns))
         {
         }
 
@@ -45,7 +46,7 @@ namespace AscEmu::Packets
         }
 
         void addSpellCooldown(uint32_t spell_id, uint32_t item_id, uint16_t spell_category,
-            uint32_t spell_remaining_cooldown_ms, uint32_t category_remaining_cooldown_ms)
+                              uint32_t spell_remaining_cooldown_ms, uint32_t category_remaining_cooldown_ms)
         {
             SpellCooldown cd;
             cd.spell_id = spell_id;
@@ -70,56 +71,75 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-            //\Todo: MOP needs to be implemented
-#if VERSION_STRING == Mop
-            packet.writeBit(0);
-            packet.writeBits(spell_ids.size(), 22);
-            packet.flushBits();
-
-            for (uint32_t spell_id : spell_ids)
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
             {
-                packet << spell_id;
+                packet.writeBit(unk1);                  // initial login
+                packet.flushBits();
+                packet << uint32_t(spell_ids.size());
+                if (m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+                    packet << uint32_t(0);              // favorite spells
+                for (uint32_t spell_id : spell_ids)
+                    packet << spell_id;
             }
-            packet.flushBits();
-#else
-            packet << unk1;
-            packet << uint16_t(spell_ids.size());
-            for (auto spell_id : spell_ids)
+            else if (m_protocol.expansion == WoW::Expansion::_Mop)
             {
-#if VERSION_STRING <= TBC
-                packet << uint16_t(spell_id);
-#else
-                packet << spell_id;
-#endif
-                ///\todo check out when we should send 0x0 and when we should send 0xeeee this is not slot, values is always eeee or 0, seems to be cooldown
-                packet << uint16_t(0);
+                packet.writeBit(unk1);
+                packet.writeBits(static_cast<uint16_t>(spell_ids.size()), 22);
+
+                packet.flushBits();
+
+                for (uint32_t spell_id : spell_ids)
+                {
+                    packet << spell_id;
+                }
+                packet.flushBits();
             }
-
-            packet << uint16_t(spell_cooldowns.size());
-
-            for (auto &cd : spell_cooldowns)
+            else
             {
-#if VERSION_STRING <= TBC
-                packet << uint16_t(cd.spell_id);
-#else
-                packet << cd.spell_id;
-#endif
-#if VERSION_STRING <= WotLK
-                packet << uint16_t(cd.item_id);
-#else
-                packet << cd.item_id;
-#endif
+                packet << unk1;
+                packet << uint16_t(spell_ids.size());
+                for (auto spell_id : spell_ids)
+                {
+                    if (m_protocol.expansion <= WoW::Expansion::_TBC)
+                    {
+                        packet << uint16_t(spell_id);
+                    }
+                    else
+                    {
+                        packet << spell_id;
+                    }
+                    ///\todo check out when we should send 0x0 and when we should send 0xeeee this is not slot, values is always eeee or 0, seems to be cooldown
+                    packet << uint16_t(0);
+                }
 
-                packet << cd.spell_category << cd.spell_remaining_cooldown_ms << cd.category_remaining_cooldown_ms;
+                packet << uint16_t(spell_cooldowns.size());
+
+                for (auto &cd : spell_cooldowns)
+                {
+                    if (m_protocol.expansion <= WoW::Expansion::_TBC)
+                    {
+                        packet << uint16_t(cd.spell_id);
+                    }
+                    else
+                    {
+                        packet << cd.spell_id;
+                    }
+                    if (m_protocol.expansion <= WoW::Expansion::_WotLK)
+                    {
+                        packet << uint16_t(cd.item_id);
+                    }
+                    else
+                    {
+                        packet << cd.item_id;
+                    }
+
+                    packet << cd.spell_category << cd.spell_remaining_cooldown_ms << cd.category_remaining_cooldown_ms;
+                }
             }
-#endif
 
             return true;
         }
 
-        bool internalDeserialise(WorldPacket&) override
-        {
-            return false;
-        }
+        bool internalDeserialise(WorldPacket&) override { return false; }
     };
 }

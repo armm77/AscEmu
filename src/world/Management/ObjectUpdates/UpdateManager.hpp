@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -11,7 +11,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include <mutex>
 #include <vector>
 
-#include <WorldPacket.h>
+#include <Network/WorldPacket.hpp>
 
 class Player;
 
@@ -50,9 +50,9 @@ public:
 
     void clearPendingUpdates();
 
-    void pushCreationData(ByteBuffer* data, uint32_t updateCount);
+    void pushCreationData(const ByteBuffer* data, uint32_t updateCount);
     void pushOutOfRangeGuid(const WoWGuid& guid);
-    void pushUpdateData(ByteBuffer* data, uint32_t updateCount);
+    void pushUpdateData(const ByteBuffer* data, uint32_t updateCount);
     void processPendingUpdates();
 
     void queueDelayedPacket(std::unique_ptr<WorldPacket> packet);

@@ -1,11 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include <regex>
 
 #include "Storage/MySQLDataStore.hpp"
+#include "Server/ClientProtocol.hpp"
 
 #include "Chat/ChatDefines.hpp"
 #include "Logging/Log.hpp"
@@ -16,6 +17,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/GameObjectProperties.hpp"
 #include "Objects/Units/Creatures/Creature.h"
 #include "Server/DatabaseDefinition.hpp"
+#include "WoWGuid.hpp"
 #include "Server/World.h"
 #include "Spell/SpellClickInfo.hpp"
 #include "Spell/SpellInfo.hpp"
@@ -24,6 +26,11 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Storage/WDB/WDBStores.hpp"
 #include "WDB/WDBStructures.hpp"
 #include <cstdarg>
+#include <deque>
+
+#ifdef ASCEMU_USE_AE_DATABASE
+#include "Database/AE/RowView.hpp"
+#endif
 
 SERVER_DECL std::vector<MySQLAdditionalTable> MySQLAdditionalTables;
 
@@ -38,11 +45,11 @@ void MySQLDataStore::finalize()
     _professionDiscoveryStore.clear();
 }
 
-static std::vector<std::string> ascemuTables = { "achievement_reward", "ai_threattospellid", "areatriggers", "auctionhouse", "battlemasters", "creature_ai_scripts", "creature_difficulty", "creature_formations", "creature_group_spawn", "creature_initial_equip", "creature_movement_override", "creature_properties", "creature_properties_movement", "creature_quest_finisher", "creature_quest_starter", "creature_script_waypoints", "creature_spawns", "creature_timed_emotes", "creature_waypoints", "display_bounding_boxes", "event_scripts", "fishing", "gameevent_properties", "gameobject_properties", "gameobject_quest_finisher", "gameobject_quest_item_binding", "gameobject_quest_pickup_binding", "gameobject_quest_starter", "gameobject_spawns", "gameobject_spawns_extra", "gameobject_spawns_overrides", "gameobject_teleports", "gossip_menu", "gossip_menu_items", "gossip_menu_option", "graveyards", "guild_rewards", "guild_xp_for_level", "instance_encounters", "item_pages", "item_properties", "item_quest_association", "item_randomprop_groups", "item_randomsuffix_groups", "itemset_linked_itemsetbonus", "lfg_dungeon_rewards", "locales_achievement_reward", "locales_creature", "locales_gameobject", "locales_gossip_menu_option", "locales_item", "locales_item_pages", "locales_npc_gossip_texts", "locales_npc_script_text", "locales_points_of_interest", "locales_quest", "locales_worldbroadcast", "locales_worldmap_info", "locales_worldstring_table", "loot_creatures", "loot_fishing", "loot_gameobjects", "loot_items", "loot_pickpocketing", "loot_skinning", "npc_gossip_properties", "npc_gossip_texts", "npc_script_text", "npc_spellclick_spells", "pet_level_abilities", "petdefaultspells", "player_classlevelstats", "player_levelstats", "player_xp_for_level", "playercreateinfo", "playercreateinfo_bars", "playercreateinfo_items", "playercreateinfo_skills", "playercreateinfo_spell_cast", "playercreateinfo_spell_learn", "points_of_interest", "professiondiscoveries", "quest_poi", "quest_poi_points", "quest_properties", "recall", "reputation_creature_onkill", "reputation_faction_onkill", "reputation_instance_onkill", "spawn_group_id", "spell_area", "spell_coefficient_override", "spell_custom_override", "spell_disable", "spell_disable_trainers", "spell_effects_override", "spell_ranks", "spell_required", "spell_teleport_coords", "spelloverride", "spelltargetconstraints", "totemdisplayids", "trainer_properties", "trainer_properties_spellset", "transport_data", "vehicle_accessories", "vehicle_seat_addon", "vendor_restrictions", "vendors", "weather", "wordfilter_character_names", "wordfilter_chat", "world_db_version", "worldbroadcast", "worldmap_info", "worldstate_templates", "worldstring_tables", "zoneguards" };
+static std::vector<std::string> ascemuTables = {"achievement_reward", "ai_threattospellid", "areatriggers", "auctionhouse", "battlemasters", "creature_ai_scripts", "creature_difficulty", "creature_formations", "creature_group_spawn", "creature_initial_equip", "creature_movement_override", "creature_properties", "creature_properties_movement", "creature_quest_finisher", "creature_quest_starter", "creature_script_waypoints", "creature_spawns", "creature_timed_emotes", "creature_waypoints", "currency_creature_onkill", "display_bounding_boxes", "event_scripts", "fishing", "gameevent_properties", "gameobject_properties", "gameobject_quest_finisher", "gameobject_quest_item_binding", "gameobject_quest_pickup_binding", "gameobject_quest_starter", "gameobject_spawns", "gameobject_spawns_extra", "gameobject_spawns_overrides", "gameobject_teleports", "gossip_menu", "gossip_menu_items", "gossip_menu_option", "graveyards", "guild_rewards", "guild_xp_for_level", "instance_encounters", "item_pages", "item_properties", "item_quest_association", "item_randomprop_groups", "item_randomsuffix_groups", "itemset_linked_itemsetbonus", "lfg_dungeon_rewards", "locales_achievement_reward", "locales_creature", "locales_gameobject", "locales_gossip_menu_option", "locales_item", "locales_item_pages", "locales_npc_gossip_texts", "locales_npc_script_text", "locales_points_of_interest", "locales_quest", "locales_worldbroadcast", "locales_worldmap_info", "locales_worldstring_table", "loot_creatures", "loot_fishing", "loot_gameobjects", "loot_items", "loot_pickpocketing", "loot_skinning", "npc_gossip_properties", "npc_gossip_texts", "npc_script_text", "npc_spellclick_spells", "pet_level_abilities", "petdefaultspells", "player_classlevelstats", "player_levelstats", "player_xp_for_level", "playercreateinfo", "playercreateinfo_bars", "playercreateinfo_items", "playercreateinfo_skills", "playercreateinfo_spell_cast", "playercreateinfo_spell_learn", "points_of_interest", "professiondiscoveries", "quest_poi", "quest_poi_points", "quest_properties", "recall", "reputation_creature_onkill", "reputation_faction_onkill", "reputation_instance_onkill", "spawn_group_id", "spell_area", "spell_coefficient_override", "spell_custom_override", "spell_disable", "spell_disable_trainers", "spell_effects_override", "spell_ranks", "spell_required", "spell_teleport_coords", "spelloverride", "spelltargetconstraints", "totemdisplayids", "trainer_properties", "trainer_properties_spellset", "transport_data", "vehicle_accessories", "vehicle_seat_addon", "vendor_restrictions", "vendors", "weather", "wordfilter_character_names", "wordfilter_chat", "world_db_version", "worldbroadcast", "worldmap_info", "worldstate_templates", "worldstring_tables", "zoneguards"};
 
 void MySQLDataStore::loadAdditionalTableConfig()
 {
-    // add all defined ascemu tables to addition table loading
+    // add all defined AscEmu tables to addition table loading
     for (const auto& ascTables : ascemuTables)
     {
         MySQLAdditionalTable myTable;
@@ -69,11 +76,10 @@ void MySQLDataStore::loadAdditionalTableConfig()
                     {
                         if (myTable.mainTable == target_table)
                         {
-                            if (auto result = WorldDatabase.Query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = \"%s\" AND table_name = \"%s\"", WorldDatabase.GetDatabaseName().c_str(), additional_table.c_str()))
+                            if (auto result = WorldDatabase.query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = \"%s\" AND table_name = \"%s\"", WorldDatabase.getDatabaseName().c_str(), additional_table.c_str()))
                             {
-                                Field* fields = result->Fetch();
+                                Field* fields = result->fetch();
 
-                                uint32_t count = fields[0].asUint32();
                                 if (fields[0].asUint32())
                                     myTable.tableVector.push_back(additional_table);
                                 else
@@ -90,9 +96,9 @@ void MySQLDataStore::loadAdditionalTableConfig()
 
     for (auto additionalTable : MySQLAdditionalTables)
     {
-        sLogger.debugFlag(AscEmu::Logging::DebugFlags::LF_DB_TABLES, "MySQLDataLoads : Table {} has additional tables:", additionalTable.mainTable);
+        sLogger.debugDbTables("MySQLDataLoads : Table {} has additional tables:", additionalTable.mainTable);
         for (auto additionalTableList : additionalTable.tableVector)
-            sLogger.debugFlag(AscEmu::Logging::DebugFlags::LF_DB_TABLES, "MySQLDataLoads : - {} ", additionalTableList);
+            sLogger.debugDbTables("MySQLDataLoads : - {} ", additionalTableList);
     }
 }
 
@@ -151,45 +157,186 @@ std::unique_ptr<QueryResult> MySQLDataStore::getWorldDBQuery(const char* query, 
                         completeQuery += " UNION ";
                         completeQuery += changeQuery;
 
-                        sLogger.debugFlag(AscEmu::Logging::DebugFlags::LF_DB_TABLES, "MySQLDataLoads : Added additional query '{}'", changeQuery);
+                        sLogger.debugDbTables("MySQLDataLoads : Added additional query '{}'.", changeQuery);
                     }
                 }
             }
 
-            sLogger.debugFlag(AscEmu::Logging::DebugFlags::LF_DB_TABLES, "MySQLDataLoads : AdditionalTableLoading - Query: '{}'", completeQuery);
-            return WorldDatabase.Query(completeQuery.c_str());
+            sLogger.debugDbTables("MySQLDataLoads : AdditionalTableLoading - Query: '{}'.", completeQuery);
+            return WorldDatabase.query(completeQuery.c_str());
         }
     }
 
-    sLogger.debugFlag(AscEmu::Logging::DebugFlags::LF_DB_TABLES, "MySQLDataLoads : Query: '{}'", preparedQuery);
+    sLogger.debugDbTables("MySQLDataLoads : Query: '{}'.", preparedQuery);
     // no additional tables defined, just send our query
-    return WorldDatabase.Query(preparedQuery.c_str());
+    return WorldDatabase.query(preparedQuery.c_str());
+}
+
+namespace
+{
+    // owns the names of the random property and suffix entries built from the world tables
+    std::deque<std::string> _randomPropertyNames;
+
+    char* pooledRandomPropertyName(char const* name)
+    {
+        return _randomPropertyNames.emplace_back(name).data();
+    }
+
+    // owns the names of the skill lines built from the world table
+    std::deque<std::string> _skillLineNames;
+
+    char* pooledSkillLineName(char const* name)
+    {
+        return _skillLineNames.emplace_back(name).data();
+    }
+}
+
+// The skill lines of the clients from 7.x on that the 5.4.8 dbc lacks: profession lines, their expansion lines and the
+// secondary professions. A client with its own data carries them already.
+void MySQLDataStore::loadSkillLinesTable()
+{
+    if (WoW::hasOwnClientData(WoW::getServerExpansion()))
+        return;
+
+    auto startTime = Util::TimeNow();
+
+    // the row of the highest build up to the build of this server, the highest id first sizes the store
+    auto result = WorldDatabase.query("SELECT id, category, parent, name FROM skill_line base WHERE expansion = (SELECT MAX(expansion) FROM skill_line buildspecific "
+        "WHERE base.id = buildspecific.id AND (expansion BETWEEN %u AND %u OR expansion = %u)) ORDER BY id DESC", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
+    if (result == nullptr)
+    {
+        sLogger.info("MySQLDataLoads : Table `skill_line` has no rows for expansion {}!", WoW::getConfigExpansion());
+        return;
+    }
+
+    uint32_t count = 0;
+    do
+    {
+        Field* fields = result->fetch();
+        const auto id = fields[0].asUint32();
+
+        if (auto [it, inserted] = sSkillLineStore.try_emplace(id); inserted)
+        {
+            auto& entry = it->second;
+            entry.id = id;
+            entry.type = fields[1].asUint32();
+
+            const std::string_view name = fields[3].asCString();
+            for (auto& localeName : entry.name)
+                localeName = name;
+
+            ++count;
+        }
+
+        if (const auto parent = fields[2].asUint32(); parent != 0)
+            sSkillLineChildren[parent].push_back(id);
+    } while (result->nextRow());
+
+    sLogger.info("MySQLDataLoads : Loaded {} skill lines from `skill_line` table in {} ms!", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
+}
+
+// The random property and suffix definitions of the clients up to 8.x. A client whose data does not carry them any
+// more gets the stores filled from here, so the groups of item_randomprop_groups and item_randomsuffix_groups resolve.
+void MySQLDataStore::loadItemRandomPropertiesTables()
+{
+    if (sItemRandomPropertiesStore.getNumRows() == 0)
+    {
+        auto startTime = Util::TimeNow();
+
+        // the highest id comes first, the store is sized by it
+        auto result = WorldDatabase.query("SELECT entry, name, enchant1, enchant2, enchant3 FROM item_randomprop ORDER BY entry DESC");
+        if (result == nullptr)
+        {
+            sLogger.info("MySQLDataLoads : Table `item_randomprop` is empty!");
+        }
+        else
+        {
+            sItemRandomPropertiesStore.reserveManualEntries(result->fetch()[0].asUint32(), result->getRowCount());
+
+            uint32_t count = 0;
+            do
+            {
+                Field* fields = result->fetch();
+
+                auto* entry = sItemRandomPropertiesStore.addManualEntry(fields[0].asUint32());
+                if (entry == nullptr)
+                    continue;
+
+                entry->ID = fields[0].asUint32();
+
+                entry->name_suffix = pooledRandomPropertyName(fields[1].asCString());
+
+                for (uint8_t i = 0; i < MAX_ITEM_ENCHANTMENT_EFFECTS; ++i)
+                    entry->spells[i] = fields[2 + i].asUint32();
+
+                ++count;
+            } while (result->nextRow());
+
+            sLogger.info("MySQLDataLoads : Loaded {} random properties from `item_randomprop` table in {} ms!", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
+        }
+    }
+
+    if (sItemRandomSuffixStore.getNumRows() == 0)
+    {
+        auto startTime = Util::TimeNow();
+
+        auto result = WorldDatabase.query("SELECT entry, name, enchant1, enchant2, enchant3, enchant4, enchant5, allocation1, allocation2, allocation3, allocation4, allocation5 FROM item_randomsuffix ORDER BY entry DESC");
+        if (result == nullptr)
+        {
+            sLogger.info("MySQLDataLoads : Table `item_randomsuffix` is empty!");
+        }
+        else
+        {
+            sItemRandomSuffixStore.reserve(result->getRowCount());
+
+            uint32_t count = 0;
+            do
+            {
+                Field* fields = result->fetch();
+
+                WDB::Structures::ItemRandomSuffixEntry entry{};
+                entry.id = fields[0].asUint32();
+                entry.nameSuffix = std::string(fields[1].asStringView());
+
+                for (std::size_t i = 0; i < entry.enchantments.size(); ++i)
+                {
+                    entry.enchantments[i] = fields[2 + i].asUint32();
+                    entry.prefixes[i] = fields[7 + i].asUint32();
+                }
+
+                if (sItemRandomSuffixStore.try_emplace(entry.id, std::move(entry)).second)
+                    ++count;
+            } while (result->nextRow());
+
+            sLogger.info("MySQLDataLoads : Loaded {} random suffixes from `item_randomsuffix` table in {} ms!", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
+        }
+    }
 }
 
 void MySQLDataStore::loadItemPagesTable()
 {
     auto startTime = Util::TimeNow();
 
-    auto itempages_result = WorldDatabase.Query("SELECT entry, text, next_page FROM item_pages");
+    auto itempages_result = WorldDatabase.query("SELECT entry, text, next_page FROM item_pages");
     if (itempages_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `item_pages` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `item_pages` has {} columns", itempages_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `item_pages` has {} columns", itempages_result->getFieldCount());
 
-    _itemPagesStore.rehash(itempages_result->GetRowCount());
+    _itemPagesStore.rehash(itempages_result->getRowCount());
 
     uint32_t itempages_count = 0;
     do
     {
-        Field* fields = itempages_result->Fetch();
+        Field* fields = itempages_result->fetch();
 
         addItemPage(fields[0].asUint32(), fields[1].asCString(), fields[2].asUint32());
 
         ++itempages_count;
-    } while (itempages_result->NextRow());
+    } while (itempages_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} pages from `item_pages` table in {} ms!", itempages_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -227,8 +374,7 @@ void MySQLDataStore::loadItemPropertiesTable()
     uint32_t item_count = 0;
 
     auto item_result = getWorldDBQuery("SELECT * FROM item_properties base "
-        "WHERE build=(SELECT MAX(build) FROM item_properties spec WHERE base.entry = spec.entry AND build <= %u)", VERSION_STRING);
-
+        "WHERE expansion=(SELECT MAX(expansion) FROM item_properties spec WHERE base.entry = spec.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (item_result == nullptr)
     {
@@ -236,13 +382,115 @@ void MySQLDataStore::loadItemPropertiesTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `item_properties` has {} columns", item_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `item_properties` has {} columns", item_result->getFieldCount());
 
-    _itemPropertiesStore.rehash(item_result->GetRowCount());
+    _itemPropertiesStore.rehash(item_result->getRowCount());
 
     do
     {
-        Field* fields = item_result->Fetch();
+#ifdef ASCEMU_USE_AE_DATABASE
+        const AscEmu::AE::Database::RowView row(item_result->fetch(), item_result->getFieldCount());
+
+        const uint32_t entry = row.get<uint32_t>(0);
+        ItemProperties& itemProperties = _itemPropertiesStore[entry];
+
+        itemProperties.ItemId = entry;
+        itemProperties.Class = row.get<uint32_t>(2);
+        itemProperties.SubClass = row.get<uint16_t>(3);
+        itemProperties.unknown_bc = row.get<int32_t>(4);
+        itemProperties.Name = row.get<std::string>(5);
+        itemProperties.DisplayInfoID = row.get<uint32_t>(6);
+        itemProperties.Quality = row.get<uint32_t>(7);
+        itemProperties.Flags = row.get<uint32_t>(8);
+        itemProperties.Flags2 = row.get<uint32_t>(9);
+        itemProperties.BuyPrice = row.get<uint32_t>(10);
+        itemProperties.SellPrice = row.get<uint32_t>(11);
+
+        itemProperties.InventoryType = row.get<uint32_t>(12);
+        itemProperties.AllowableClass = row.get<int32_t>(13);
+        itemProperties.AllowableRace = row.get<int32_t>(14);
+        itemProperties.ItemLevel = row.get<uint32_t>(15);
+        itemProperties.RequiredLevel = row.get<uint32_t>(16);
+        itemProperties.RequiredSkill = row.get<uint16_t>(17);
+        itemProperties.RequiredSkillRank = row.get<uint32_t>(18);
+        itemProperties.RequiredSpell = row.get<uint32_t>(19);
+        itemProperties.RequiredPlayerRank1 = row.get<uint32_t>(20);
+        itemProperties.RequiredPlayerRank2 = row.get<uint32_t>(21);
+        itemProperties.RequiredFaction = row.get<uint32_t>(22);
+        itemProperties.RequiredFactionStanding = row.get<uint32_t>(23);
+        itemProperties.Unique = row.get<uint32_t>(24);
+        itemProperties.MaxCount = row.get<uint32_t>(25);
+        itemProperties.ContainerSlots = row.get<uint32_t>(26);
+
+        itemProperties.ScalingStatsEntry = row.get<uint32_t>(27);
+        itemProperties.ScalingStatsFlag = row.get<uint32_t>(28);
+
+        for (uint8_t i = 0; i < MAX_ITEM_PROTO_DAMAGES; ++i)
+        {
+            itemProperties.Damage[i].Min = row.get<float>(29 + i * 3);
+            itemProperties.Damage[i].Max = row.get<float>(30 + i * 3);
+            itemProperties.Damage[i].Type = row.get<uint32_t>(31 + i * 3);
+        }
+
+        itemProperties.Armor = row.get<uint32_t>(35);
+        itemProperties.Delay = row.get<uint32_t>(36);
+        itemProperties.AmmoType = row.get<uint32_t>(37);
+        itemProperties.Range = row.get<float>(38);
+
+        itemProperties.Bonding = row.get<uint32_t>(39);
+        itemProperties.Description = row.get<std::string>(40);
+
+        const uint32_t page_id = row.get<uint32_t>(41);
+        if (page_id != 0)
+        {
+            MySQLStructure::ItemPage const* item_page = getItemPage(page_id);
+            if (item_page == nullptr)
+            {
+                sLogger.failure("Table `item_properties` entry: {} includes invalid pageId {}! pageId is set to 0.", entry, page_id);
+                itemProperties.PageId = 0;
+            }
+            else
+            {
+                itemProperties.PageId = page_id;
+            }
+        }
+        else
+        {
+            itemProperties.PageId = page_id;
+        }
+
+        itemProperties.PageLanguage = row.get<uint32_t>(42);
+        itemProperties.PageMaterial = row.get<uint32_t>(43);
+        itemProperties.QuestId = row.get<uint32_t>(44);
+        itemProperties.LockId = row.get<uint32_t>(45);
+        itemProperties.LockMaterial = row.get<int32_t>(46);
+        itemProperties.SheathID = row.get<uint32_t>(47);
+        itemProperties.RandomPropId = row.get<uint32_t>(48);
+        itemProperties.RandomSuffixId = row.get<uint32_t>(49);
+        itemProperties.Block = row.get<uint32_t>(50);
+        itemProperties.ItemSet = row.get<int32_t>(51);
+        itemProperties.MaxDurability = row.get<uint32_t>(52);
+        itemProperties.ZoneNameID = row.get<uint32_t>(53);
+        itemProperties.MapID = row.get<uint32_t>(54);
+        itemProperties.BagFamily = row.get<uint32_t>(55);
+        itemProperties.TotemCategory = row.get<uint32_t>(56);
+
+        for (uint8_t i = 0; i < MAX_ITEM_PROTO_SOCKETS; ++i)
+        {
+            itemProperties.Sockets[i].SocketColor = static_cast<uint32_t>(row.get<uint8_t>(57 + i * 2));
+            itemProperties.Sockets[i].Unk = row.get<uint32_t>(58 + i * 2);
+        }
+
+        itemProperties.SocketBonus = row.get<uint32_t>(63);
+        itemProperties.GemProperties = row.get<uint32_t>(64);
+        itemProperties.DisenchantReqSkill = row.get<int32_t>(65);
+        itemProperties.ArmorDamageModifier = row.get<float>(66);
+        itemProperties.ExistingDuration = row.get<uint32_t>(67);
+        itemProperties.ItemLimitCategory = row.get<uint32_t>(68);
+        itemProperties.HolidayId = row.get<uint32_t>(69);
+        itemProperties.FoodType = row.get<uint32_t>(70);
+#else
+        Field* fields = item_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -342,7 +590,7 @@ void MySQLDataStore::loadItemPropertiesTable()
         itemProperties.ItemLimitCategory = fields[68].asUint32();
         itemProperties.HolidayId = fields[69].asUint32();
         itemProperties.FoodType = fields[70].asUint32();
-
+#endif
         //lowercase
         std::string lower_case_name = itemProperties.Name;
         AscEmu::Util::Strings::toLowerCase(lower_case_name);
@@ -472,9 +720,76 @@ void MySQLDataStore::loadItemPropertiesTable()
         // Check the data with itemdbc, spelldbc, factiondbc....
 
         ++item_count;
-    } while (item_result->NextRow());
+    } while (item_result->nextRow());
+
+    // a client with its own data decides class, subclass and inventory type of an item itself
+    if (WoW::hasOwnClientData(WoW::getServerExpansion()))
+    {
+        for (auto& [entry, itemProperties] : _itemPropertiesStore)
+        {
+            if (const auto clientItem = sItemStore.lookupEntry(entry))
+            {
+                itemProperties.Class = static_cast<uint32_t>(clientItem->itemClass);
+                itemProperties.SubClass = static_cast<uint16_t>(clientItem->itemSubClass);
+                itemProperties.InventoryType = static_cast<uint32_t>(clientItem->inventoryType);
+            }
+
+            if (const auto effects = sItemEffects.find(entry); effects != sItemEffects.end())
+            {
+                uint8_t index = 0;
+                for (const auto& effect : effects->second)
+                {
+                    if (index >= MAX_ITEM_PROTO_SPELLS)
+                        break;
+
+                    ItemSpell& spell = itemProperties.Spells[index++];
+                    spell.Id = effect.spellId;
+                    spell.Trigger = effect.trigger;
+                    spell.Charges = effect.charges;
+                    spell.Cooldown = effect.cooldown;
+                    spell.Category = effect.category;
+                    spell.CategoryCooldown = effect.categoryCooldown;
+                }
+                for (; index < MAX_ITEM_PROTO_SPELLS; ++index)
+                    itemProperties.Spells[index] = ItemSpell();
+            }
+        }
+    }
 
     sLogger.info("MySQLDataLoads : Loaded {} item_properties in {} ms!", item_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
+}
+
+// The clients since 6.x number the item display ids through their appearance tables, so an item keeps its row and
+// gets the display id and inventory type of the client build from item_properties_display on top.
+void MySQLDataStore::loadItemPropertiesDisplayTable()
+{
+    auto startTime = Util::TimeNow();
+
+    auto display_result = getWorldDBQuery("SELECT entry, displayid, inventorytype FROM item_properties_display base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM item_properties_display spec WHERE base.entry = spec.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
+
+    if (display_result == nullptr)
+    {
+        sLogger.info("MySQLDataLoads : Table `item_properties_display` is empty!");
+        return;
+    }
+
+    uint32_t display_count = 0;
+    do
+    {
+        Field* fields = display_result->fetch();
+
+        const auto itr = _itemPropertiesStore.find(fields[0].asUint32());
+        if (itr == _itemPropertiesStore.end())
+            continue;
+
+        itr->second.DisplayInfoID = fields[1].asUint32();
+        itr->second.InventoryType = fields[2].asUint32();
+
+        ++display_count;
+    } while (display_result->nextRow());
+
+    sLogger.info("MySQLDataLoads : Loaded {} item_properties_display in {} ms!", display_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
 
 void MySQLDataStore::loadItemPropertiesSpellsTable()
@@ -484,7 +799,7 @@ void MySQLDataStore::loadItemPropertiesSpellsTable()
     uint32_t spell_count = 0;
 
     auto item_result = getWorldDBQuery("SELECT * FROM item_properties_spells base "
-        "WHERE build=(SELECT MAX(build) FROM item_properties_spells spec WHERE base.entry = spec.entry AND build <= %u)", VERSION_STRING);
+        "WHERE expansion=(SELECT MAX(expansion) FROM item_properties_spells spec WHERE base.entry = spec.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (item_result == nullptr)
     {
@@ -492,7 +807,7 @@ void MySQLDataStore::loadItemPropertiesSpellsTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `item_properties_spells` has {} columns", item_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `item_properties_spells` has {} columns", item_result->getFieldCount());
 
     struct LoadItemSpell
     {
@@ -506,7 +821,7 @@ void MySQLDataStore::loadItemPropertiesSpellsTable()
     std::map<uint32_t, std::unordered_map<uint32_t, LoadItemSpell>> tempSpellStore;
     do
     {
-        Field* fields = item_result->Fetch();
+        Field* fields = item_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
         uint32_t spellid = fields[2].asUint32();
@@ -521,7 +836,7 @@ void MySQLDataStore::loadItemPropertiesSpellsTable()
         tempSpellStore[entry][spellid] = spellData;
 
         ++spell_count;
-    } while (item_result->NextRow());
+    } while (item_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} item_properties_spells in {} ms!", spell_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 
@@ -561,8 +876,7 @@ void MySQLDataStore::loadItemPropertiesStatsTable()
     uint32_t stat_count = 0;
 
     auto item_result = getWorldDBQuery("SELECT * FROM item_properties_stats base "
-        "WHERE build=(SELECT MAX(build) FROM item_properties_stats spec WHERE base.entry = spec.entry AND build <= %u)", VERSION_STRING);
-
+        "WHERE expansion=(SELECT MAX(expansion) FROM item_properties_stats spec WHERE base.entry = spec.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (item_result == nullptr)
     {
@@ -570,12 +884,12 @@ void MySQLDataStore::loadItemPropertiesStatsTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `item_properties_stats` has {} columns", item_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `item_properties_stats` has {} columns", item_result->getFieldCount());
 
     std::map<uint32_t, std::map<uint32_t, int32_t>> tempStatsStore;
     do
     {
-        Field* fields = item_result->Fetch();
+        Field* fields = item_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
         uint32_t type = fields[2].asUint32();
@@ -584,10 +898,9 @@ void MySQLDataStore::loadItemPropertiesStatsTable()
         tempStatsStore[entry][type] = value;
 
         ++stat_count;
-    } while (item_result->NextRow());
+    } while (item_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} item_properties_stats in {} ms!", stat_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
-
 
     startTime = Util::TimeNow();
     uint32_t assignedCount = 0;
@@ -689,7 +1002,7 @@ void MySQLDataStore::loadCreaturePropertiesTable()
         //  66         67        68          69          70          71          72          73         74         75
         "vehicleid, rooted, questitem1, questitem2, questitem3, questitem4, questitem5, questitem6, waypointid, gossipId FROM creature_properties base "
         //
-        "WHERE build=(SELECT MAX(build) FROM creature_properties buildspecific WHERE base.entry = buildspecific.entry AND build <= %u)", VERSION_STRING);
+        "WHERE expansion=(SELECT MAX(expansion) FROM creature_properties buildspecific WHERE base.entry = buildspecific.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (creature_properties_result == nullptr)
     {
@@ -697,13 +1010,22 @@ void MySQLDataStore::loadCreaturePropertiesTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table creature_properties has {} columns", creature_properties_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table creature_properties has {} columns", creature_properties_result->getFieldCount());
 
-    _creaturePropertiesStore.rehash(creature_properties_result->GetRowCount());
+    _creaturePropertiesStore.rehash(creature_properties_result->getRowCount());
+
+    const auto validateDisplayId = [](uint32_t entry, uint32_t& displayId, const char* columnName)
+    {
+        if (displayId != 0 && sObjectMgr.getCreatureDisplayInfoData(displayId) == nullptr)
+        {
+            sLogger.debugDbTables("Table creature_properties includes invalid {} {} for npc entry: {}. Set to 0!", columnName, displayId, entry);
+            displayId = 0;
+        }
+    };
 
     do
     {
-        Field* fields = creature_properties_result->Fetch();
+        Field* fields = creature_properties_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -712,46 +1034,16 @@ void MySQLDataStore::loadCreaturePropertiesTable()
         creatureProperties.Id = entry;
         creatureProperties.killcredit[0] = fields[1].asUint32();
         creatureProperties.killcredit[1] = fields[2].asUint32();
+
         creatureProperties.Male_DisplayID = fields[3].asUint32();
-        if (creatureProperties.Male_DisplayID != 0)
-        {
-            const auto* creature_display = sObjectMgr.getCreatureDisplayInfoData(creatureProperties.Male_DisplayID);
-            if (creature_display == nullptr)
-            {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table creature_properties includes invalid Male_DisplayID {} for npc entry: {}. Set to 0!", creatureProperties.Male_DisplayID, entry);
-                creatureProperties.Male_DisplayID = 0;
-            }
-        }
+        validateDisplayId(entry, creatureProperties.Male_DisplayID, "Male_DisplayID");
         creatureProperties.Female_DisplayID = fields[4].asUint32();
-        if (creatureProperties.Female_DisplayID != 0)
-        {
-            const auto* creature_display = sObjectMgr.getCreatureDisplayInfoData(creatureProperties.Female_DisplayID);
-            if (creature_display == nullptr)
-            {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table creature_properties includes invalid Female_DisplayID {} for npc entry: {}. Set to 0!", creatureProperties.Female_DisplayID, entry);
-                creatureProperties.Female_DisplayID = 0;
-            }
-        }
+        validateDisplayId(entry, creatureProperties.Female_DisplayID, "Female_DisplayID");
         creatureProperties.Male_DisplayID2 = fields[5].asUint32();
-        if (creatureProperties.Male_DisplayID2 != 0)
-        {
-            const auto* creature_display = sObjectMgr.getCreatureDisplayInfoData(creatureProperties.Male_DisplayID2);
-            if (creature_display == nullptr)
-            {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table creature_properties includes invalid Male_DisplayID2 {} for npc entry: {}. Set to 0!", creatureProperties.Male_DisplayID2, entry);
-                creatureProperties.Male_DisplayID2 = 0;
-            }
-        }
+        validateDisplayId(entry, creatureProperties.Male_DisplayID2, "Male_DisplayID2");
         creatureProperties.Female_DisplayID2 = fields[6].asUint32();
-        if (creatureProperties.Female_DisplayID2 != 0)
-        {
-            const auto* creature_display = sObjectMgr.getCreatureDisplayInfoData(creatureProperties.Female_DisplayID2);
-            if (creature_display == nullptr)
-            {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table creature_properties includes invalid Female_DisplayID2 {} for npc entry: {}. Set to 0!", creatureProperties.Female_DisplayID2, entry);
-                creatureProperties.Female_DisplayID2 = 0;
-            }
-        }
+        validateDisplayId(entry, creatureProperties.Female_DisplayID2, "Female_DisplayID2");
+        creatureProperties.Male_DisplayID = fields[3].asUint32();
 
         creatureProperties.Name = fields[7].asCString();
 
@@ -779,7 +1071,7 @@ void MySQLDataStore::loadCreaturePropertiesTable()
         }
         else
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `creature_properties` MinHealth = 0 is not a valid value! Default set to 1 for entry: {}.", entry);
+            sLogger.debugDbTables("Table `creature_properties` MinHealth = 0 is not a valid value! Default set to 1 for entry: {}.", entry);
             creatureProperties.MinHealth = 1;
         }
 
@@ -789,7 +1081,7 @@ void MySQLDataStore::loadCreaturePropertiesTable()
         }
         else
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `creature_properties` MaxHealth = 0 is not a valid value! Default set to 1 for entry: {}.", entry);
+            sLogger.debugDbTables("Table `creature_properties` MaxHealth = 0 is not a valid value! Default set to 1 for entry: {}.", entry);
             creatureProperties.MaxHealth = 1;
         }
 
@@ -803,7 +1095,7 @@ void MySQLDataStore::loadCreaturePropertiesTable()
         }
         else
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `creature_properties` attacktime = 0 is not a valid value! Default set to 2000 for entry: {}.", entry);
+            sLogger.debugDbTables("Table `creature_properties` attacktime = 0 is not a valid value! Default set to 2000 for entry: {}.", entry);
             creatureProperties.AttackTime = 2000;
         }
 
@@ -813,27 +1105,27 @@ void MySQLDataStore::loadCreaturePropertiesTable()
         }
         else
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `creature_properties` AttackType: {} is not a valid value! Default set to 0 for entry: {}.", fields[10].asUint32(), entry);
+            sLogger.debugDbTables("Table `creature_properties` AttackType: {} is not a valid value! Default set to 0 for entry: {}.", fields[10].asUint32(), entry);
             creatureProperties.attackSchool = SCHOOL_NORMAL;
         }
 
-        if (fields[28].asUint32() != 0)
+        if (fields[28].asFloat() > 0.0f)
         {
             creatureProperties.MinDamage = fields[28].asFloat();
         }
         else
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `creature_properties` mindamage = 0 is not a valid value! Default set to 5 for entry: {}.", entry);
+            sLogger.debugDbTables("Table `creature_properties` mindamage = 0 is not a valid value! Default set to 5 for entry: {}.", entry);
             creatureProperties.MinDamage = 5;
         }
 
-        if (fields[29].asUint32() != 0 || fields[29].asFloat() > creatureProperties.MinDamage)
+        if (fields[29].asFloat() >= creatureProperties.MinDamage)
         {
             creatureProperties.MaxDamage = fields[29].asFloat();
         }
         else
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `creature_properties` maxdamage = 0 or is lower than mindamage! Default set to mindamage + 5 for entry: {}.", entry);
+            sLogger.debugDbTables("Table `creature_properties` maxdamage = 0 or is lower than mindamage! Default set to mindamage + 5 for entry: {}.", entry);
             creatureProperties.MaxDamage = creatureProperties.MinDamage + 5;
         }
 
@@ -868,7 +1160,7 @@ void MySQLDataStore::loadCreaturePropertiesTable()
                 if (sp == nullptr)
                 {
                     uint8_t spell_number = i;
-                    sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "spell {} in table creature_properties column spell{} for creature entry: {} is not a valid spell!", creatureProperties.AISpells[i], spell_number + 1, entry);
+                    sLogger.debugDbTables("spell {} in table creature_properties column spell{} for creature entry: {} is not a valid spell!", creatureProperties.AISpells[i], spell_number + 1, entry);
                     continue;
                 }
                 else
@@ -896,10 +1188,10 @@ void MySQLDataStore::loadCreaturePropertiesTable()
                 if (creature_spell_data == nullptr)
                     continue;
 
-                if (creature_spell_data->Spells[i] == 0)
+                if (creature_spell_data->spells[i] == 0)
                     continue;
 
-                SpellInfo const* sp = sSpellMgr.getSpellInfo(creature_spell_data->Spells[i]);
+                SpellInfo const* sp = sSpellMgr.getSpellInfo(creature_spell_data->spells[i]);
                 if (sp == nullptr)
                     continue;
 
@@ -970,7 +1262,7 @@ void MySQLDataStore::loadCreaturePropertiesTable()
         }*/
 
         ++creature_properties_count;
-    } while (creature_properties_result->NextRow());
+    } while (creature_properties_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} creature proto data in {} ms!", creature_properties_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -981,7 +1273,8 @@ void MySQLDataStore::loadCreaturePropertiesMovementTable()
     uint32_t creature_properties_movement_count = 0;
 
     //                                                                      0          1           2             3                 4               5                  6
-    auto creature_properties_movement_result = WorldDatabase.Query("SELECT CreatureId, Ground, Swim, Flight, Rooted, Chase, Random, InteractionPauseTimer FROM creature_properties_movement");
+    auto creature_properties_movement_result = getWorldDBQuery("SELECT CreatureId, Ground, Swim, Flight, Rooted, Chase, Random, InteractionPauseTimer FROM creature_properties_movement base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM creature_properties_movement buildspecific WHERE base.CreatureId = buildspecific.CreatureId AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (creature_properties_movement_result == nullptr)
     {
@@ -989,15 +1282,15 @@ void MySQLDataStore::loadCreaturePropertiesMovementTable()
         return;
     }
 
-    uint32_t row_count = 0;   
+    uint32_t row_count = 0;
     row_count = static_cast<uint32_t>(_creaturePropertiesMovementStore.size());
 
-    sLogger.info("MySQLDataLoads : Table creature_properties_movement has {} columns", creature_properties_movement_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table creature_properties_movement has {} columns", creature_properties_movement_result->getFieldCount());
 
-    _creaturePropertiesMovementStore.rehash(row_count + creature_properties_movement_result->GetRowCount());
+    _creaturePropertiesMovementStore.rehash(row_count + creature_properties_movement_result->getRowCount());
     do
     {
-        Field* fields = creature_properties_movement_result->Fetch();
+        Field* fields = creature_properties_movement_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -1013,7 +1306,7 @@ void MySQLDataStore::loadCreaturePropertiesMovementTable()
         creaturePropertiesMovement.Movement.Random = static_cast<CreatureRandomMovementType>(fields[6].asUint8());
 
         ++creature_properties_movement_count;
-        } while (creature_properties_movement_result->NextRow());
+        } while (creature_properties_movement_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} creature movement data in {} ms!", creature_properties_movement_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1047,11 +1340,13 @@ void MySQLDataStore::loadGameObjectPropertiesTable()
         "parameter_3, parameter_4, parameter_5, parameter_6, parameter_7, parameter_8, parameter_9, parameter_10, parameter_11, "
         //     19            20            21            22           23            24            25            26
         "parameter_12, parameter_13, parameter_14, parameter_15, parameter_16, parameter_17, parameter_18, parameter_19, "
-        //     27            28            29            30        31        32          33          34         35
-        "parameter_20, parameter_21, parameter_22, parameter_23, size, QuestItem1, QuestItem2, QuestItem3, QuestItem4, "
-        //     36          37
+        //     27            28            29            30           31            32           33             34            35
+        "parameter_20, parameter_21, parameter_22, parameter_23, parameter_24, parameter_25, parameter_26, parameter_27, parameter_28, "
+        //     36            37            38            39       40       41           42         43          44
+        "parameter_29, parameter_30, parameter_31, parameter_32, size, QuestItem1, QuestItem2, QuestItem3, QuestItem4, "
+        //     45         46
         "QuestItem5, QuestItem6 FROM gameobject_properties base "
-        "WHERE build=(SELECT MAX(build) FROM gameobject_properties buildspecific WHERE base.entry = buildspecific.entry AND build <= %u)", VERSION_STRING);
+        "WHERE expansion=(SELECT MAX(expansion) FROM gameobject_properties buildspecific WHERE base.entry = buildspecific.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (gameobject_properties_result == nullptr)
     {
@@ -1059,13 +1354,13 @@ void MySQLDataStore::loadGameObjectPropertiesTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `gameobject_properties` has {} columns", gameobject_properties_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `gameobject_properties` has {} columns", gameobject_properties_result->getFieldCount());
 
-    _gameobjectPropertiesStore.rehash(gameobject_properties_result->GetRowCount());
+    _gameobjectPropertiesStore.rehash(gameobject_properties_result->getRowCount());
 
     do
     {
-        Field* fields = gameobject_properties_result->Fetch();
+        Field* fields = gameobject_properties_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -1073,6 +1368,8 @@ void MySQLDataStore::loadGameObjectPropertiesTable()
 
         gameobjecProperties.entry = entry;
         gameobjecProperties.type = fields[1].asUint32();
+        if (gameobjecProperties.type == GAMEOBJECT_TYPE_TRANSPORT)
+            WoWGuid::addTransportEntry(entry);                  // 6.0 and later clients: elevators travel as transport guids
         gameobjecProperties.display_id = fields[2].asUint32();
         gameobjecProperties.name = fields[3].asCString();
         gameobjecProperties.category_name = fields[4].asCString();
@@ -1103,12 +1400,21 @@ void MySQLDataStore::loadGameObjectPropertiesTable()
         gameobjecProperties.raw.parameter_21 = fields[28].asUint32();
         gameobjecProperties.raw.parameter_22 = fields[29].asUint32();
         gameobjecProperties.raw.parameter_23 = fields[30].asUint32();
+        gameobjecProperties.raw.parameter_24 = fields[31].asUint32();
+        gameobjecProperties.raw.parameter_25 = fields[32].asUint32();
+        gameobjecProperties.raw.parameter_26 = fields[33].asUint32();
+        gameobjecProperties.raw.parameter_27 = fields[34].asUint32();
+        gameobjecProperties.raw.parameter_28 = fields[35].asUint32();
+        gameobjecProperties.raw.parameter_29 = fields[36].asUint32();
+        gameobjecProperties.raw.parameter_30 = fields[37].asUint32();
+        gameobjecProperties.raw.parameter_31 = fields[38].asUint32();
+        gameobjecProperties.raw.parameter_32 = fields[39].asUint32();
 
-        gameobjecProperties.size = fields[31].asFloat();
+        gameobjecProperties.size = fields[40].asFloat();
 
         for (uint8_t i = 0; i < 6; ++i)
         {
-            uint32_t quest_item_entry = fields[32 + i].asUint32();
+            uint32_t quest_item_entry = fields[41 + i].asUint32();
             if (quest_item_entry != 0)
             {
                 auto quest_item_proto = getItemProperties(quest_item_entry);
@@ -1126,7 +1432,7 @@ void MySQLDataStore::loadGameObjectPropertiesTable()
 
 
         ++gameobject_properties_count;
-    } while (gameobject_properties_result->NextRow());
+    } while (gameobject_properties_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} gameobject data in {} ms!", gameobject_properties_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1146,7 +1452,7 @@ void MySQLDataStore::loadGameObjectSpawnsExtraTable()
 {
     auto startTime = Util::TimeNow();
 
-    auto result = getWorldDBQuery("SELECT id, parent_rotation0, parent_rotation1, parent_rotation2, parent_rotation3 FROM gameobject_spawns_extra WHERE min_build <= %u AND max_build >= %u", VERSION_STRING, VERSION_STRING);
+    auto result = getWorldDBQuery("SELECT id, parent_rotation0, parent_rotation1, parent_rotation2, parent_rotation3 FROM gameobject_spawns_extra WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (!result)
     {
         sLogger.info("Loaded 0 gameobjectSpawnsExtra definitions. DB table `gameobject_spawns_extra` is empty.");
@@ -1156,7 +1462,7 @@ void MySQLDataStore::loadGameObjectSpawnsExtraTable()
     uint32_t count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         uint32_t spawnId = fields[0].asUint32();
 
@@ -1170,7 +1476,7 @@ void MySQLDataStore::loadGameObjectSpawnsExtraTable()
         }
 
         ++count;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("Loaded {} gameobject overrides in {} ms", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1188,7 +1494,7 @@ void MySQLDataStore::loadGameObjectSpawnsOverrideTable()
 {
     auto startTime = Util::TimeNow();
 
-    auto result = getWorldDBQuery("SELECT id, scale, faction, flags FROM gameobject_spawns_overrides WHERE min_build <= %u AND max_build >= %u", VERSION_STRING, VERSION_STRING);
+    auto result = getWorldDBQuery("SELECT id, scale, faction, flags FROM gameobject_spawns_overrides WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (!result)
     {
         sLogger.info("Loaded 0 gameobject overrides. DB table `gameobject_spawn_overrides` is empty.");
@@ -1198,7 +1504,7 @@ void MySQLDataStore::loadGameObjectSpawnsOverrideTable()
     uint32_t count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         uint32_t spawnId = fields[0].asUint32();
 
@@ -1211,7 +1517,7 @@ void MySQLDataStore::loadGameObjectSpawnsOverrideTable()
             sLogger.failure("GameObject (SpawnId: {}) has invalid faction ({}) defined in `gameobject_spawns_overrides`.", spawnId, gameObjectOverride.faction);
 
         ++count;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("Loaded {} gameobject overrides in {} ms", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1223,10 +1529,100 @@ MySQLStructure::GameObjectSpawnOverrides const* MySQLDataStore::getGameObjectOve
 }
 
 //quests
+void MySQLDataStore::loadCurrencyCreatureOnKillTable()
+{
+    _currencyCreatureOnKillStore.clear();
+
+    // currencies exist since Cata
+    if (!WoW::isDataLoadRequired(WoW::Expansion::_Cata))
+        return;
+
+    auto result = getWorldDBQuery("SELECT creature_id, currency_id, currency_count FROM currency_creature_onkill");
+    if (result == nullptr)
+        return;
+
+    uint32_t row_count = 0;
+
+    do
+    {
+        Field* fields = result->fetch();
+
+        const uint32_t creatureId = fields[0].asUint32();
+        if (getCreatureProperties(creatureId) == nullptr)
+        {
+            sLogger.debugDbTables("Table currency_creature_onkill references unknown creature_properties {}. Skipping row.", creatureId);
+            continue;
+        }
+
+        MySQLStructure::CurrencyCreatureOnKill currency;
+        currency.currency_id = fields[1].asUint32();
+        currency.currency_count = fields[2].asUint32();
+
+        if (sCurrencyTypesStore.lookupEntry(currency.currency_id) == nullptr)
+        {
+            sLogger.debugDbTables("Table currency_creature_onkill creature {} uses unknown currency {}. Skipping row.", creatureId, currency.currency_id);
+            continue;
+        }
+
+        if (currency.currency_count == 0)
+            continue;
+
+        _currencyCreatureOnKillStore[creatureId].push_back(currency);
+        ++row_count;
+    } while (result->nextRow());
+
+    sLogger.info("MySQLDataLoads : Loaded {} rows from `currency_creature_onkill` table.", row_count);
+}
+
+std::vector<MySQLStructure::CurrencyCreatureOnKill> const* MySQLDataStore::getCurrencyCreatureOnKill(uint32_t creatureId) const
+{
+    const auto itr = _currencyCreatureOnKillStore.find(creatureId);
+    return itr != _currencyCreatureOnKillStore.end() ? &itr->second : nullptr;
+}
+
+void MySQLDataStore::loadQuestPropertiesCurrenciesTable()
+{
+    _questPropertiesCurrenciesStore.clear();
+
+    // currencies exist since Cata
+    if (!WoW::isDataLoadRequired(WoW::Expansion::_Cata))
+        return;
+
+    auto result = getWorldDBQuery("SELECT entry, RewardCurrencyId1, RewardCurrencyId2, RewardCurrencyId3, RewardCurrencyId4, "
+        "RewardCurrencyCount1, RewardCurrencyCount2, RewardCurrencyCount3, RewardCurrencyCount4 FROM quest_properties_currencies base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM quest_properties_currencies buildspecific WHERE base.entry = buildspecific.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
+
+    if (result == nullptr)
+        return;
+
+    uint32_t row_count = 0;
+
+    do
+    {
+        Field* fields = result->fetch();
+
+        const uint32_t entry = fields[0].asUint32();
+
+        MySQLStructure::QuestPropertiesCurrencyReward reward;
+        for (uint8_t i = 0; i < 4; ++i)
+        {
+            reward.reward_currency_id[i] = fields[1 + i].asUint32();
+            reward.reward_currency_count[i] = fields[5 + i].asUint32();
+        }
+
+        _questPropertiesCurrenciesStore[entry] = reward;
+        ++row_count;
+    } while (result->nextRow());
+
+    sLogger.info("MySQLDataLoads : Loaded {} quest_properties_currencies data.", row_count);
+}
+
 void MySQLDataStore::loadQuestPropertiesTable()
 {
     auto startTime = Util::TimeNow();
     uint32_t quest_count = 0;
+
+    loadQuestPropertiesCurrenciesTable();
 
 
               //                                  0       1     2      3       4          5        6          7              8                 9
@@ -1267,7 +1663,7 @@ void MySQLDataStore::loadQuestPropertiesTable()
         "completionemote4, completionemotedelay1, completionemotedelay2, completionemotedelay3, completionemotedelay4, completeemote, "
         //      145                   146              147
         "incompleteemote, iscompletedbyspelleffect, RewXPId FROM quest_properties base "
-        "WHERE build=(SELECT MAX(build) FROM quest_properties buildspecific WHERE base.entry = buildspecific.entry AND build <= %u)", VERSION_STRING);
+        "WHERE expansion=(SELECT MAX(expansion) FROM quest_properties buildspecific WHERE base.entry = buildspecific.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (quest_result == nullptr)
     {
@@ -1277,13 +1673,13 @@ void MySQLDataStore::loadQuestPropertiesTable()
 
     uint32_t row_count = 0;
 
-    sLogger.info("MySQLDataLoads : Table `quest_properties` has {} columns", quest_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `quest_properties` has {} columns", quest_result->getFieldCount());
 
-    _questPropertiesStore.rehash(row_count + quest_result->GetRowCount());
+    _questPropertiesStore.rehash(row_count + quest_result->getRowCount());
 
     do
     {
-        Field* fields = quest_result->Fetch();
+        Field* fields = quest_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -1339,7 +1735,7 @@ void MySQLDataStore::loadQuestPropertiesTable()
                 {
                     if (!getCreatureProperties(questInfo.required_mob_or_go[i]))
                     {
-                        sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Quest {} has `ReqCreatureOrGOId{}` = {} but creature with entry {} does not exist in creature_properties table!",
+                        sLogger.debugDbTables("Quest {} has `ReqCreatureOrGOId{}` = {} but creature with entry {} does not exist in creature_properties table!",
                             entry, i, questInfo.required_mob_or_go[i], questInfo.required_mob_or_go[i]);
                     }
                 }
@@ -1347,7 +1743,7 @@ void MySQLDataStore::loadQuestPropertiesTable()
                 {
                     if (!getGameObjectProperties(-questInfo.required_mob_or_go[i]))
                     {
-                        sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Quest {} has `ReqCreatureOrGOId{}` = {} but gameobject {} does not exist in gameobject_properties table!",
+                        sLogger.debugDbTables("Quest {} has `ReqCreatureOrGOId{}` = {} but gameobject {} does not exist in gameobject_properties table!",
                             entry, i, questInfo.required_mob_or_go[i], -questInfo.required_mob_or_go[i]);
                     }
                 }
@@ -1447,8 +1843,19 @@ void MySQLDataStore::loadQuestPropertiesTable()
         questInfo.iscompletedbyspelleffect = fields[146].asUint32();
         questInfo.RewXPId = fields[147].asUint32();
 
+        // the currency store stays empty when currencies are not loaded for the configured expansion
+        const auto currencyRewardItr = _questPropertiesCurrenciesStore.find(entry);
+        if (currencyRewardItr != _questPropertiesCurrenciesStore.end())
+        {
+            for (uint8_t i = 0; i < 4; ++i)
+            {
+                questInfo.reward_currency_id[i] = currencyRewardItr->second.reward_currency_id[i];
+                questInfo.reward_currency_count[i] = currencyRewardItr->second.reward_currency_count[i];
+            }
+        }
+
         ++quest_count;
-    } while (quest_result->NextRow());
+    } while (quest_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} quest_properties data in {} ms!", quest_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1469,7 +1876,7 @@ void MySQLDataStore::loadGameObjectQuestItemBindingTable()
     auto startTime = Util::TimeNow();
 
     //                                                                0      1     2        3
-    auto gameobject_quest_item_result = WorldDatabase.Query("SELECT entry, quest, item, item_count FROM gameobject_quest_item_binding");
+    auto gameobject_quest_item_result = WorldDatabase.query("SELECT entry, quest, item, item_count FROM gameobject_quest_item_binding");
 
     uint32_t gameobject_quest_item_count = 0;
 
@@ -1477,13 +1884,13 @@ void MySQLDataStore::loadGameObjectQuestItemBindingTable()
     {
         do
         {
-            Field* fields = gameobject_quest_item_result->Fetch();
+            Field* fields = gameobject_quest_item_result->fetch();
             uint32_t entry = fields[0].asUint32();
 
             GameObjectProperties const* gameobject_properties = sMySQLStore.getGameObjectProperties(entry);
             if (gameobject_properties == nullptr)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `gameobject_quest_item_binding` includes data for invalid gameobject_properties entry: {}. Skipped!", entry);
+                sLogger.debugDbTables("Table `gameobject_quest_item_binding` includes data for invalid gameobject_properties entry: {}. Skipped!", entry);
                 continue;
             }
 
@@ -1491,7 +1898,7 @@ void MySQLDataStore::loadGameObjectQuestItemBindingTable()
             QuestProperties const* quest = sMySQLStore.getQuestProperties(quest_entry);
             if (quest == nullptr)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `gameobject_quest_item_binding` includes data for invalid quest_properties : {}. Skipped!", quest_entry);
+                sLogger.debugDbTables("Table `gameobject_quest_item_binding` includes data for invalid quest_properties : {}. Skipped!", quest_entry);
                 continue;
             }
             else
@@ -1500,7 +1907,7 @@ void MySQLDataStore::loadGameObjectQuestItemBindingTable()
             }
 
             ++gameobject_quest_item_count;
-        } while (gameobject_quest_item_result->NextRow());
+        } while (gameobject_quest_item_result->nextRow());
     }
 
     sLogger.info("MySQLDataLoads : Loaded {} data from `gameobject_quest_item_binding` table in {} ms!", gameobject_quest_item_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
@@ -1511,7 +1918,7 @@ void MySQLDataStore::loadGameObjectQuestPickupBindingTable()
     auto startTime = Util::TimeNow();
 
     //                                                                  0      1           2
-    auto gameobject_quest_pickup_result = WorldDatabase.Query("SELECT entry, quest, required_count FROM gameobject_quest_pickup_binding");
+    auto gameobject_quest_pickup_result = WorldDatabase.query("SELECT entry, quest, required_count FROM gameobject_quest_pickup_binding");
 
     uint32_t gameobject_quest_pickup_count = 0;
 
@@ -1519,13 +1926,13 @@ void MySQLDataStore::loadGameObjectQuestPickupBindingTable()
     {
         do
         {
-            Field* fields = gameobject_quest_pickup_result->Fetch();
+            Field* fields = gameobject_quest_pickup_result->fetch();
             uint32_t entry = fields[0].asUint32();
 
             GameObjectProperties const* gameobject_properties = sMySQLStore.getGameObjectProperties(entry);
             if (gameobject_properties == nullptr)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `gameobject_quest_pickup_binding` includes data for invalid gameobject_properties entry: {}. Skipped!", entry);
+                sLogger.debugDbTables("Table `gameobject_quest_pickup_binding` includes data for invalid gameobject_properties entry: {}. Skipped!", entry);
                 continue;
             }
 
@@ -1533,7 +1940,7 @@ void MySQLDataStore::loadGameObjectQuestPickupBindingTable()
             QuestProperties const* quest = sMySQLStore.getQuestProperties(quest_entry);
             if (quest == nullptr)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `gameobject_quest_pickup_binding` includes data for invalid quest_properties : {}. Skipped!", quest_entry);
+                sLogger.debugDbTables("Table `gameobject_quest_pickup_binding` includes data for invalid quest_properties : {}. Skipped!", quest_entry);
                 continue;
             }
             else
@@ -1544,7 +1951,7 @@ void MySQLDataStore::loadGameObjectQuestPickupBindingTable()
 
 
             ++gameobject_quest_pickup_count;
-        } while (gameobject_quest_pickup_result->NextRow());
+        } while (gameobject_quest_pickup_result->nextRow());
     }
 
     sLogger.info("MySQLDataLoads : Loaded {} data from `gameobject_quest_pickup_binding` table in {} ms!", gameobject_quest_pickup_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
@@ -1555,7 +1962,8 @@ void MySQLDataStore::loadCreatureDifficultyTable()
     auto startTime = Util::TimeNow();
 
     //                                                             0          1            2             3
-    auto creature_difficulty_result = WorldDatabase.Query("SELECT entry, difficulty_1, difficulty_2, difficulty_3 FROM creature_difficulty");
+    auto creature_difficulty_result = getWorldDBQuery("SELECT entry, difficulty_1, difficulty_2, difficulty_3 FROM creature_difficulty base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM creature_difficulty buildspecific WHERE base.entry = buildspecific.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (creature_difficulty_result == nullptr)
     {
@@ -1563,14 +1971,14 @@ void MySQLDataStore::loadCreatureDifficultyTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `creature_difficulty` has {} columns", creature_difficulty_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `creature_difficulty` has {} columns", creature_difficulty_result->getFieldCount());
 
-    _creatureDifficultyStore.rehash(creature_difficulty_result->GetRowCount());
+    _creatureDifficultyStore.rehash(creature_difficulty_result->getRowCount());
 
     uint32_t creature_difficulty_count = 0;
     do
     {
-        Field* fields = creature_difficulty_result->Fetch();
+        Field* fields = creature_difficulty_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -1584,7 +1992,7 @@ void MySQLDataStore::loadCreatureDifficultyTable()
 
 
         ++creature_difficulty_count;
-    } while (creature_difficulty_result->NextRow());
+    } while (creature_difficulty_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} creature difficulties info from `creature_difficulty` table in {} ms!", creature_difficulty_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1625,8 +2033,8 @@ void MySQLDataStore::loadDisplayBoundingBoxesTable()
     auto startTime = Util::TimeNow();
 
     //                                                                       0       1    2     3      4      5      6         7
-    //auto display_bounding_boxes_result = WorldDatabase.Query("SELECT displayid, lowx, lowy, lowz, highx, highy, highz, boundradius FROM display_bounding_boxes");
-    auto display_bounding_boxes_result = WorldDatabase.Query("SELECT displayid, highz FROM display_bounding_boxes");
+    //auto display_bounding_boxes_result = WorldDatabase.query("SELECT displayid, lowx, lowy, lowz, highx, highy, highz, boundradius FROM display_bounding_boxes");
+    auto display_bounding_boxes_result = WorldDatabase.query("SELECT displayid, highz FROM display_bounding_boxes");
 
     if (display_bounding_boxes_result == nullptr)
     {
@@ -1634,14 +2042,14 @@ void MySQLDataStore::loadDisplayBoundingBoxesTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `display_bounding_boxes` has {} columns", display_bounding_boxes_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `display_bounding_boxes` has {} columns", display_bounding_boxes_result->getFieldCount());
 
-    _displayBoundingBoxesStore.rehash(display_bounding_boxes_result->GetRowCount());
+    _displayBoundingBoxesStore.rehash(display_bounding_boxes_result->getRowCount());
 
     uint32_t display_bounding_boxes_count = 0;
     do
     {
-        Field* fields = display_bounding_boxes_result->Fetch();
+        Field* fields = display_bounding_boxes_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -1662,7 +2070,7 @@ void MySQLDataStore::loadDisplayBoundingBoxesTable()
 
 
         ++display_bounding_boxes_count;
-    } while (display_bounding_boxes_result->NextRow());
+    } while (display_bounding_boxes_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} display bounding info from `display_bounding_boxes` table in {} ms!", display_bounding_boxes_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1681,7 +2089,7 @@ void MySQLDataStore::loadVendorRestrictionsTable()
     auto startTime = Util::TimeNow();
 
     //                                                              0       1          2            3              4
-    auto vendor_restricitons_result = WorldDatabase.Query("SELECT entry, racemask, classmask, reqrepfaction, reqrepfactionvalue, "
+    auto vendor_restricitons_result = WorldDatabase.query("SELECT entry, racemask, classmask, reqrepfaction, reqrepfactionvalue, "
     //                                                                    5                 6           7
                                                                   "canbuyattextid, cannotbuyattextid, flags FROM vendor_restrictions");
 
@@ -1691,14 +2099,14 @@ void MySQLDataStore::loadVendorRestrictionsTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `vendor_restrictions` has {} columns", vendor_restricitons_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `vendor_restrictions` has {} columns", vendor_restricitons_result->getFieldCount());
 
-    _vendorRestrictionsStore.rehash(vendor_restricitons_result->GetRowCount());
+    _vendorRestrictionsStore.rehash(vendor_restricitons_result->getRowCount());
 
     uint32_t vendor_restricitons_count = 0;
     do
     {
-        Field* fields = vendor_restricitons_result->Fetch();
+        Field* fields = vendor_restricitons_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -1714,7 +2122,7 @@ void MySQLDataStore::loadVendorRestrictionsTable()
         vendorRestriction.flags = fields[7].asUint32();
 
         ++vendor_restricitons_count;
-    } while (vendor_restricitons_result->NextRow());
+    } while (vendor_restricitons_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} restrictions from `vendor_restrictions` table in {} ms!", vendor_restricitons_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1733,7 +2141,7 @@ void MySQLDataStore::loadNpcTextTable()
     auto startTime = Util::TimeNow();
 
     //                                                          0
-    auto npc_gossip_text_result = WorldDatabase.Query("SELECT entry, "
+    auto npc_gossip_text_result = getWorldDBQuery("SELECT entry, "
     //                                                     1       2        3       4          5           6            7           8            9           10
                                                         "prob0, text0_0, text0_1, lang0, EmoteDelay0_0, Emote0_0, EmoteDelay0_1, Emote0_1, EmoteDelay0_2, Emote0_2, "
     //                                                     11      12       13      14         15          16           17          18           19          20
@@ -1749,7 +2157,8 @@ void MySQLDataStore::loadNpcTextTable()
     //                                                     61      62       63      64         65          66           67          68           69          70
                                                         "prob6, text6_0, text6_1, lang6, EmoteDelay6_0, Emote6_0, EmoteDelay6_1, Emote6_1, EmoteDelay6_2, Emote6_2, "
     //                                                     71      72       73      74         75          76           77          78           79          80
-                                                        "prob7, text7_0, text7_1, lang7, EmoteDelay7_0, Emote7_0, EmoteDelay7_1, Emote7_1, EmoteDelay7_2, Emote7_2 FROM npc_gossip_texts");
+                                                        "prob7, text7_0, text7_1, lang7, EmoteDelay7_0, Emote7_0, EmoteDelay7_1, Emote7_1, EmoteDelay7_2, Emote7_2 FROM npc_gossip_texts base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM npc_gossip_texts buildspecific WHERE base.entry = buildspecific.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (npc_gossip_text_result == nullptr)
     {
@@ -1757,14 +2166,14 @@ void MySQLDataStore::loadNpcTextTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `npc_gossip_texts` has {} columns", npc_gossip_text_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `npc_gossip_texts` has {} columns", npc_gossip_text_result->getFieldCount());
 
-    _npcGossipTextStore.rehash(npc_gossip_text_result->GetRowCount());
+    _npcGossipTextStore.rehash(npc_gossip_text_result->getRowCount());
 
     uint32_t npc_text_count = 0;
     do
     {
-        Field* fields = npc_gossip_text_result->Fetch();
+        Field* fields = npc_gossip_text_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -1773,25 +2182,30 @@ void MySQLDataStore::loadNpcTextTable()
         npcText.entry = entry;
         for (uint8_t i = 0; i < 8; ++i)
         {
-            npcText.textHolder[i].probability = fields[1].asFloat();
+            // Each of the 8 pages is its own 10-column group (prob{i}, text{i}_0, text{i}_1,
+            // lang{i}, then 3x EmoteDelay/Emote pairs) starting right after `entry` - this offset
+            // was missing, so every page silently re-read page 0's columns instead of its own.
+            const uint32_t base = 1 + i * 10;
+
+            npcText.textHolder[i].probability = fields[base].asFloat();
 
             for (uint8_t j = 0; j < 2; ++j)
             {
-                npcText.textHolder[i].texts[j] = fields[2 + j].asCString();
+                npcText.textHolder[i].texts[j] = fields[base + 1 + j].asCString();
             }
 
-            npcText.textHolder[i].language = fields[4].asUint32();
+            npcText.textHolder[i].language = fields[base + 3].asUint32();
 
             for (uint8_t k = 0; k < GOSSIP_EMOTE_COUNT; ++k)
             {
-                npcText.textHolder[i].gossipEmotes[k].delay = fields[5 + k * 2].asUint32();
-                npcText.textHolder[i].gossipEmotes[k].emote = fields[6 + k * 2].asUint32();
+                npcText.textHolder[i].gossipEmotes[k].delay = fields[base + 4 + k * 2].asUint32();
+                npcText.textHolder[i].gossipEmotes[k].emote = fields[base + 5 + k * 2].asUint32();
             }
         }
 
 
         ++npc_text_count;
-    } while (npc_gossip_text_result->NextRow());
+    } while (npc_gossip_text_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `npc_gossip_texts` table in {} ms!", npc_text_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1812,7 +2226,7 @@ void MySQLDataStore::loadNpcScriptTextTable()
     auto startTime = Util::TimeNow();
 
     //                                                          0      1           2       3     4       5          6         7       8        9         10
-    auto npc_script_text_result = WorldDatabase.Query("SELECT entry, text, creature_entry, id, type, language, probability, emote, duration, sound, broadcast_id FROM npc_script_text");
+    auto npc_script_text_result = WorldDatabase.query("SELECT entry, text, creature_entry, id, type, language, probability, emote, duration, sound, broadcast_id FROM npc_script_text");
 
     if (npc_script_text_result == nullptr)
     {
@@ -1820,14 +2234,14 @@ void MySQLDataStore::loadNpcScriptTextTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `npc_script_text` has {} columns", npc_script_text_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `npc_script_text` has {} columns", npc_script_text_result->getFieldCount());
 
-    _npcScriptTextStore.rehash(npc_script_text_result->GetRowCount());
+    _npcScriptTextStore.rehash(npc_script_text_result->getRowCount());
 
     uint32_t npc_script_text_count = 0;
     do
     {
-        Field* fields = npc_script_text_result->Fetch();
+        Field* fields = npc_script_text_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -1849,7 +2263,7 @@ void MySQLDataStore::loadNpcScriptTextTable()
         _npcScriptTextStoreById[npcScriptText.creature_entry].push_back(npcScriptText);
 
         ++npc_script_text_count;
-    } while (npc_script_text_result->NextRow());
+    } while (npc_script_text_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `npc_script_text` table in {} ms!", npc_script_text_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1887,7 +2301,7 @@ void MySQLDataStore::loadGossipMenuOptionTable()
     auto startTime = Util::TimeNow();
 
     //                                                              0         1
-    auto gossip_menu_optiont_result = WorldDatabase.Query("SELECT entry, option_text FROM gossip_menu_option");
+    auto gossip_menu_optiont_result = WorldDatabase.query("SELECT entry, option_text FROM gossip_menu_option");
 
     if (gossip_menu_optiont_result == nullptr)
     {
@@ -1895,14 +2309,14 @@ void MySQLDataStore::loadGossipMenuOptionTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `gossip_menu_option` has {} columns", gossip_menu_optiont_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `gossip_menu_option` has {} columns", gossip_menu_optiont_result->getFieldCount());
 
-    _gossipMenuOptionStore.rehash(gossip_menu_optiont_result->GetRowCount());
+    _gossipMenuOptionStore.rehash(gossip_menu_optiont_result->getRowCount());
 
     uint32_t gossip_menu_optiont_count = 0;
     do
     {
-        Field* fields = gossip_menu_optiont_result->Fetch();
+        Field* fields = gossip_menu_optiont_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -1912,7 +2326,7 @@ void MySQLDataStore::loadGossipMenuOptionTable()
         gossipMenuOptionText.text = fields[1].asCString();
 
         ++gossip_menu_optiont_count;
-    } while (gossip_menu_optiont_result->NextRow());
+    } while (gossip_menu_optiont_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `gossip_menu_option` table in {} ms!", gossip_menu_optiont_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1931,21 +2345,22 @@ void MySQLDataStore::loadGraveyardsTable()
     auto startTime = Util::TimeNow();
 
     //                                                   0         1         2           3            4         5          6           7       8
-    auto graveyards_result = WorldDatabase.Query("SELECT id, position_x, position_y, position_z, orientation, zoneid, adjacentzoneid, mapid, faction FROM graveyards");
+    auto graveyards_result = WorldDatabase.query("SELECT base.id, position_x, position_y, position_z, orientation, zoneid, adjacentzoneid, mapid, faction FROM graveyards base "
+        "JOIN (SELECT id, MAX(expansion) expansion FROM graveyards WHERE (expansion BETWEEN %u AND %u OR expansion = %u) GROUP BY id) latest ON latest.id = base.id AND latest.expansion = base.expansion", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
     if (graveyards_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `graveyards` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `graveyards` has {} columns", graveyards_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `graveyards` has {} columns", graveyards_result->getFieldCount());
 
-    _graveyardsStore.rehash(graveyards_result->GetRowCount());
+    _graveyardsStore.rehash(graveyards_result->getRowCount());
 
     uint32_t graveyards_count = 0;
     do
     {
-        Field* fields = graveyards_result->Fetch();
+        Field* fields = graveyards_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -1962,7 +2377,7 @@ void MySQLDataStore::loadGraveyardsTable()
         graveyardTeleport.factionId = fields[8].asUint32();
 
         ++graveyards_count;
-    } while (graveyards_result->NextRow());
+    } while (graveyards_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `graveyards` table in {} ms!", graveyards_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -1981,21 +2396,21 @@ void MySQLDataStore::loadTeleportCoordsTable()
     auto startTime = Util::TimeNow();
 
     //                                                        0     1         2           3           4
-    auto teleport_coords_result = WorldDatabase.Query("SELECT id, mapId, position_x, position_y, position_z FROM spell_teleport_coords");
+    auto teleport_coords_result = WorldDatabase.query("SELECT id, mapId, position_x, position_y, position_z FROM spell_teleport_coords");
     if (teleport_coords_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `spell_teleport_coords` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `spell_teleport_coords` has {} columns", teleport_coords_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `spell_teleport_coords` has {} columns", teleport_coords_result->getFieldCount());
 
-    _teleportCoordsStore.rehash(teleport_coords_result->GetRowCount());
+    _teleportCoordsStore.rehash(teleport_coords_result->getRowCount());
 
     uint32_t teleport_coords_count = 0;
     do
     {
-        Field* fields = teleport_coords_result->Fetch();
+        Field* fields = teleport_coords_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -2008,7 +2423,7 @@ void MySQLDataStore::loadTeleportCoordsTable()
         teleportCoords.z = fields[4].asFloat();
 
         ++teleport_coords_count;
-    } while (teleport_coords_result->NextRow());
+    } while (teleport_coords_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `spell_teleport_coords` table in {} ms!", teleport_coords_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2027,21 +2442,21 @@ void MySQLDataStore::loadFishingTable()
     auto startTime = Util::TimeNow();
 
     //                                                  0      1         2
-    auto fishing_result = WorldDatabase.Query("SELECT zone, MinSkill, MaxSkill FROM fishing");
+    auto fishing_result = WorldDatabase.query("SELECT zone, MinSkill, MaxSkill FROM fishing");
     if (fishing_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `fishing` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `fishing` has {} columns", fishing_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `fishing` has {} columns", fishing_result->getFieldCount());
 
-    _fishingZonesStore.rehash(fishing_result->GetRowCount());
+    _fishingZonesStore.rehash(fishing_result->getRowCount());
 
     uint32_t fishing_count = 0;
     do
     {
-        Field* fields = fishing_result->Fetch();
+        Field* fields = fishing_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -2052,7 +2467,7 @@ void MySQLDataStore::loadFishingTable()
         fishingZone.maxSkill = fields[2].asUint32();
 
         ++fishing_count;
-    } while (fishing_result->NextRow());
+    } while (fishing_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `fishing` table in {} ms!", fishing_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2071,26 +2486,26 @@ void MySQLDataStore::loadWorldMapInfoTable()
     auto startTime = Util::TimeNow();
 
     //                                                       0        1       2       3           4             5          6        7      8          9
-    auto worldmap_info_result = WorldDatabase.Query("SELECT entry, screenid, type, maxplayers, minlevel, minlevel_heroic, repopx, repopy, repopz, repopentry, "
+    auto worldmap_info_result = WorldDatabase.query("SELECT entry, screenid, type, maxplayers, minlevel, minlevel_heroic, repopx, repopy, repopz, repopentry, "
     //                                                           10       11      12         13           14                15              16
                                                             "area_name, flags, cooldown, lvl_mod_a, required_quest_A, required_quest_H, required_item, "
     //                                                              17              18              19                20
                                                             "heroic_keyid_1, heroic_keyid_2, viewingDistance, required_checkpoint FROM worldmap_info base "
-                                                            "WHERE build=(SELECT MAX(build) FROM worldmap_info buildspecific WHERE base.entry = buildspecific.entry AND build <= %u)", VERSION_STRING);
+                                                            "WHERE expansion=(SELECT MAX(expansion) FROM worldmap_info buildspecific WHERE base.entry = buildspecific.entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
     if (worldmap_info_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `worldmap_info` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `worldmap_info` has {} columns", worldmap_info_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `worldmap_info` has {} columns", worldmap_info_result->getFieldCount());
 
-    _worldMapInfoStore.rehash(worldmap_info_result->GetRowCount());
+    _worldMapInfoStore.rehash(worldmap_info_result->getRowCount());
 
     uint32_t world_map_info_count = 0;
     do
     {
-        Field* fields = worldmap_info_result->Fetch();
+        Field* fields = worldmap_info_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -2119,7 +2534,7 @@ void MySQLDataStore::loadWorldMapInfoTable()
         mapInfo.checkpoint_id = fields[20].asUint32();
 
         ++world_map_info_count;
-    } while (worldmap_info_result->NextRow());
+    } while (worldmap_info_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `worldmap_info` table in {} ms!", world_map_info_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2138,21 +2553,21 @@ void MySQLDataStore::loadZoneGuardsTable()
     auto startTime = Util::TimeNow();
 
     //                                                     0         1              2
-    auto zone_guards_result = WorldDatabase.Query("SELECT zone, horde_entry, alliance_entry FROM zoneguards");
+    auto zone_guards_result = WorldDatabase.query("SELECT zone, horde_entry, alliance_entry FROM zoneguards");
     if (zone_guards_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `zoneguards` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `zoneguards` has {} columns", zone_guards_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `zoneguards` has {} columns", zone_guards_result->getFieldCount());
 
-    _zoneGuardsStore.rehash(zone_guards_result->GetRowCount());
+    _zoneGuardsStore.rehash(zone_guards_result->getRowCount());
 
     uint32_t zone_guards_count = 0;
     do
     {
-        Field* fields = zone_guards_result->Fetch();
+        Field* fields = zone_guards_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -2163,7 +2578,7 @@ void MySQLDataStore::loadZoneGuardsTable()
         zoneGuard.allianceEntry = fields[2].asUint32();
 
         ++zone_guards_count;
-    } while (zone_guards_result->NextRow());
+    } while (zone_guards_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `zoneguards` table in {} ms!", zone_guards_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2182,21 +2597,21 @@ void MySQLDataStore::loadBattleMastersTable()
     auto startTime = Util::TimeNow();
 
     //                                                            0                1
-    auto battlemasters_result = WorldDatabase.Query("SELECT creature_entry, battleground_id FROM battlemasters");
+    auto battlemasters_result = WorldDatabase.query("SELECT creature_entry, battleground_id FROM battlemasters");
     if (battlemasters_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `battlemasters` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `battlemasters` has {} columns", battlemasters_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `battlemasters` has {} columns", battlemasters_result->getFieldCount());
 
-    _battleMastersStore.rehash(battlemasters_result->GetRowCount());
+    _battleMastersStore.rehash(battlemasters_result->getRowCount());
 
     uint32_t battlemasters_count = 0;
     do
     {
-        Field* fields = battlemasters_result->Fetch();
+        Field* fields = battlemasters_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -2206,7 +2621,7 @@ void MySQLDataStore::loadBattleMastersTable()
         bgMaster.battlegroundId = fields[1].asUint32();
 
         ++battlemasters_count;
-    } while (battlemasters_result->NextRow());
+    } while (battlemasters_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `battlemasters` table in {} ms!", battlemasters_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2227,8 +2642,8 @@ void MySQLDataStore::loadTotemDisplayIdsTable()
     auto startTime = Util::TimeNow();
 
     //                                                          0     1        2
-    auto totemdisplayids_result = WorldDatabase.Query("SELECT race, totem, displayid FROM totemdisplayids base "
-        "WHERE build=(SELECT MAX(build) FROM totemdisplayids spec WHERE base.race = spec.race AND base.totem = spec.totem AND build <= %u)", VERSION_STRING);
+    auto totemdisplayids_result = WorldDatabase.query("SELECT race, totem, displayid FROM totemdisplayids base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM totemdisplayids spec WHERE base.race = spec.race AND base.totem = spec.totem AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (totemdisplayids_result == nullptr)
     {
@@ -2236,12 +2651,11 @@ void MySQLDataStore::loadTotemDisplayIdsTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `totemdisplayids` has {} columns", totemdisplayids_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `totemdisplayids` has {} columns", totemdisplayids_result->getFieldCount());
 
-    uint32_t totemdisplayids_count = 0;
     do
     {
-        Field* fields = totemdisplayids_result->Fetch();
+        Field* fields = totemdisplayids_result->fetch();
 
         MySQLStructure::TotemDisplayIds totemDisplayId;
 
@@ -2250,9 +2664,7 @@ void MySQLDataStore::loadTotemDisplayIdsTable()
         totemDisplayId.race_specific_id = fields[2].asUint32();
 
         _totemDisplayIdsStore.push_back(totemDisplayId);
-
-        ++totemdisplayids_count;
-    } while (totemdisplayids_result->NextRow());
+    } while (totemdisplayids_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `totemdisplayids` table in {} ms!", static_cast<uint32_t>(_totemDisplayIdsStore.size()), static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2273,25 +2685,25 @@ void MySQLDataStore::loadSpellClickSpellsTable()
     _spellClickInfoStore.clear();
 
     //                                                0          1         2            3
-    auto spellclickspells_result = WorldDatabase.Query("SELECT npc_entry, spell_id, cast_flags, user_type FROM npc_spellclick_spells");
+    auto spellclickspells_result = WorldDatabase.query("SELECT npc_entry, spell_id, cast_flags, user_type FROM npc_spellclick_spells");
     if (spellclickspells_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `spellclickspells` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `spellclickspells` has {} columns", spellclickspells_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `spellclickspells` has {} columns", spellclickspells_result->getFieldCount());
 
     uint32_t spellclickspells_count = 0;
     do
     {
-        Field* fields = spellclickspells_result->Fetch();
+        Field* fields = spellclickspells_result->fetch();
 
         uint32_t npc_entry = fields[0].asUint32();
         CreatureProperties const* cInfo = sMySQLStore.getCreatureProperties(npc_entry);
         if (!cInfo)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table npc_spellclick_spells references unknown creature_properties {}. Skipping entry.", npc_entry);
+            sLogger.debugDbTables("Table npc_spellclick_spells references unknown creature_properties {}. Skipping entry.", npc_entry);
             continue;
         }
 
@@ -2299,14 +2711,14 @@ void MySQLDataStore::loadSpellClickSpellsTable()
         SpellInfo const* spellinfo = sSpellMgr.getSpellInfo(spellid);
         if (!spellinfo)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table npc_spellclick_spells creature: {} references unknown spellid {}. Skipping entry.", npc_entry, spellid);
+            sLogger.debugDbTables("Table npc_spellclick_spells creature: {} references unknown spellid {}. Skipping entry.", npc_entry, spellid);
             continue;
         }
 
         uint8_t userType = fields[3].asUint8();
         if (userType >= SPELL_CLICK_USER_MAX)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table npc_spellclick_spells creature: {} references unknown user type {}. Skipping entry.", npc_entry, uint32_t(userType));
+            sLogger.debugDbTables("Table npc_spellclick_spells creature: {} references unknown user type {}. Skipping entry.", npc_entry, uint32_t(userType));
             continue;
         }
         uint8_t castFlags = fields[2].asUint8();
@@ -2316,7 +2728,7 @@ void MySQLDataStore::loadSpellClickSpellsTable()
         info.castFlags = castFlags;
         info.userType = SpellClickUserTypes(userType);
         _spellClickInfoStore.insert(SpellClickInfoContainer::value_type(npc_entry, info));
-    } while (spellclickspells_result->NextRow());
+    } while (spellclickspells_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `spellclickspells` table in {} ms!", spellclickspells_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2338,21 +2750,21 @@ void MySQLDataStore::loadWorldStringsTable()
     auto startTime = Util::TimeNow();
 
     //                                                             0     1
-    auto worldstring_tables_result = WorldDatabase.Query("SELECT entry, text FROM worldstring_tables");
+    auto worldstring_tables_result = WorldDatabase.query("SELECT entry, text FROM worldstring_tables");
     if (worldstring_tables_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `worldstring_tables` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `worldstring_tables` has {} columns", worldstring_tables_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `worldstring_tables` has {} columns", worldstring_tables_result->getFieldCount());
 
-    _worldStringsStore.rehash(worldstring_tables_result->GetRowCount());
+    _worldStringsStore.rehash(worldstring_tables_result->getRowCount());
 
     uint32_t worldstring_tables_count = 0;
     do
     {
-        Field* fields = worldstring_tables_result->Fetch();
+        Field* fields = worldstring_tables_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -2362,7 +2774,7 @@ void MySQLDataStore::loadWorldStringsTable()
         worldString.text = fields[1].asCString();
 
         ++worldstring_tables_count;
-    } while (worldstring_tables_result->NextRow());
+    } while (worldstring_tables_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `worldstring_tables` table in {} ms!", worldstring_tables_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2381,21 +2793,21 @@ void MySQLDataStore::loadPointsOfInterestTable()
     auto startTime = Util::TimeNow();
 
     //                                                              0   1  2    3     4     5        6
-    auto points_of_interest_result = WorldDatabase.Query("SELECT entry, x, y, icon, flags, data, icon_name FROM points_of_interest");
+    auto points_of_interest_result = WorldDatabase.query("SELECT entry, x, y, icon, flags, data, icon_name FROM points_of_interest");
     if (points_of_interest_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `points_of_interest` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `points_of_interest` has {} columns", points_of_interest_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `points_of_interest` has {} columns", points_of_interest_result->getFieldCount());
 
-    _pointsOfInterestStore.rehash(points_of_interest_result->GetRowCount());
+    _pointsOfInterestStore.rehash(points_of_interest_result->getRowCount());
 
     uint32_t points_of_interest_count = 0;
     do
     {
-        Field* fields = points_of_interest_result->Fetch();
+        Field* fields = points_of_interest_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -2410,7 +2822,7 @@ void MySQLDataStore::loadPointsOfInterestTable()
         pointOfInterest.iconName = fields[6].asCString();
 
         ++points_of_interest_count;
-    } while (points_of_interest_result->NextRow());
+    } while (points_of_interest_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `points_of_interest` table in {} ms!", points_of_interest_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2429,21 +2841,21 @@ void MySQLDataStore::loadItemSetLinkedSetBonusTable()
     auto startTime = Util::TimeNow();
 
     //                                                           0            1
-    auto linked_set_bonus_result = WorldDatabase.Query("SELECT itemset, itemset_bonus FROM itemset_linked_itemsetbonus");
+    auto linked_set_bonus_result = WorldDatabase.query("SELECT itemset, itemset_bonus FROM itemset_linked_itemsetbonus");
     if (linked_set_bonus_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `itemset_linked_itemsetbonus` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `itemset_linked_itemsetbonus` has {} columns", linked_set_bonus_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `itemset_linked_itemsetbonus` has {} columns", linked_set_bonus_result->getFieldCount());
 
-    _definedItemSetBonusStore.rehash(linked_set_bonus_result->GetRowCount());
+    _definedItemSetBonusStore.rehash(linked_set_bonus_result->getRowCount());
 
     uint32_t linked_set_bonus_count = 0;
     do
     {
-        Field* fields = linked_set_bonus_result->Fetch();
+        Field* fields = linked_set_bonus_result->fetch();
 
         int32_t entry = fields[0].asInt32();
 
@@ -2453,8 +2865,7 @@ void MySQLDataStore::loadItemSetLinkedSetBonusTable()
         itemSetLinkedItemSetBonus.itemset_bonus  = fields[1].asUint32();
 
         ++linked_set_bonus_count;
-
-    } while (linked_set_bonus_result->NextRow());
+    } while (linked_set_bonus_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `itemset_linked_itemsetbonus` table in {} ms!", linked_set_bonus_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2477,19 +2888,20 @@ void MySQLDataStore::loadCreatureInitialEquipmentTable()
     auto startTime = Util::TimeNow();
 
     //                                                                0              1           2          3
-    auto initial_equipment_result = WorldDatabase.Query("SELECT creature_entry, itemslot_1, itemslot_2, itemslot_3 FROM creature_initial_equip;");
+    auto initial_equipment_result = getWorldDBQuery("SELECT creature_entry, itemslot_1, itemslot_2, itemslot_3 FROM creature_initial_equip base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM creature_initial_equip buildspecific WHERE base.creature_entry = buildspecific.creature_entry AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
     if (initial_equipment_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `creature_initial_equip` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `creature_initial_equip` has {} columns", initial_equipment_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `creature_initial_equip` has {} columns", initial_equipment_result->getFieldCount());
 
     uint32_t initial_equipment_count = 0;
     do
     {
-        Field* fields = initial_equipment_result->Fetch();
+        Field* fields = initial_equipment_result->fetch();
         uint32_t entry = fields[0].asUint32();
         CreatureProperties const* creature_properties = sMySQLStore.getCreatureProperties(entry);
         if (creature_properties == nullptr)
@@ -2502,23 +2914,22 @@ void MySQLDataStore::loadCreatureInitialEquipmentTable()
         if (sMySQLStore.getItemProperties(itemId) || sItemStore.lookupEntry(itemId))
             const_cast<CreatureProperties*>(creature_properties)->itemslot_1 = itemId;
         else
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "MySQLDataLoads : Table `creature_initial_equip` has unknown itemslot_1 {} for creature {}", itemId, entry);
+            sLogger.debugDbTables("MySQLDataLoads : Table `creature_initial_equip` has unknown itemslot_1 {} for creature {}.", itemId, entry);
 
         itemId = fields[2].asUint32();
         if (sMySQLStore.getItemProperties(itemId) || sItemStore.lookupEntry(itemId))
             const_cast<CreatureProperties*>(creature_properties)->itemslot_2 = itemId;
         else
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "MySQLDataLoads : Table `creature_initial_equip` has unknown itemslot_2 {} for creature {}", itemId, entry);
+            sLogger.debugDbTables("MySQLDataLoads : Table `creature_initial_equip` has unknown itemslot_2 {} for creature {}.", itemId, entry);
 
         itemId = fields[3].asUint32();
         if (sMySQLStore.getItemProperties(itemId) || sItemStore.lookupEntry(itemId))
             const_cast<CreatureProperties*>(creature_properties)->itemslot_3 = itemId;
         else
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "MySQLDataLoads : Table `creature_initial_equip` has unknown itemslot_3 {} for creature {}", itemId, entry);
+            sLogger.debugDbTables("MySQLDataLoads : Table `creature_initial_equip` has unknown itemslot_3 {} for creature {}.", itemId, entry);
 
         ++initial_equipment_count;
-
-    } while (initial_equipment_result->NextRow());
+    } while (initial_equipment_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `creature_initial_equip` table in {} ms!", initial_equipment_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2528,24 +2939,37 @@ void MySQLDataStore::loadPlayerCreateInfoTable()
     auto startTime = Util::TimeNow();
 
     //                                                             1     2      3      4          5          6         7           8
-    auto player_create_info_result = WorldDatabase.Query("SELECT race, class, mapID, zoneID, positionX, positionY, positionZ, orientation FROM playercreateinfo pi "
+    auto player_create_info_result = WorldDatabase.query("SELECT race, class, mapID, zoneID, positionX, positionY, positionZ, orientation FROM playercreateinfo pi "
 
-        "WHERE build=(SELECT MAX(build) FROM playercreateinfo buildspecific WHERE pi.race = buildspecific.race AND pi.class = buildspecific.class AND build <= %u)", VERSION_STRING);
+        "WHERE expansion=(SELECT MAX(expansion) FROM playercreateinfo buildspecific WHERE pi.race = buildspecific.race AND pi.class = buildspecific.class AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
     if (player_create_info_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `playercreateinfo` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `playercreateinfo` has {} columns", player_create_info_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `playercreateinfo` has {} columns", player_create_info_result->getFieldCount());
 
     uint32_t player_create_info_count = 0;
     do
     {
-        Field* fields = player_create_info_result->Fetch();
+        Field* fields = player_create_info_result->fetch();
 
         uint8_t _race = fields[0].asUint8();
         uint8_t _class = fields[1].asUint8();
+
+        // Validate race and class values to ensure they are within valid ranges
+        if (_race >= DBC_NUM_RACES || _class >= MAX_PLAYER_CLASSES)
+        {
+            continue;
+        }
+
+        if (!sChrRacesStore.lookupEntry(_race) || !sChrClassesStore.lookupEntry(_class))
+        {
+            sLogger.debugDbTables("Table `playercreateinfo` race {} class {} is unknown to this version. Skipped.", _race, _class);
+            continue;
+        }
+
         _playerCreateInfoStoreNew[_race][_class] = std::make_unique<PlayerCreateInfo>();
         auto* playerCreateInfo = _playerCreateInfoStoreNew[_race][_class].get();
 
@@ -2557,8 +2981,7 @@ void MySQLDataStore::loadPlayerCreateInfoTable()
         playerCreateInfo->orientation = fields[7].asFloat();
 
         player_create_info_count++;
-
-    } while (player_create_info_result->NextRow());
+    } while (player_create_info_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `playercreateinfo` table in {} ms!", player_create_info_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2566,9 +2989,9 @@ void MySQLDataStore::loadPlayerCreateInfoTable()
 
 void MySQLDataStore::loadPlayerCreateInfoBars()
 {
-
     //                                                                 0     1      2        3      4     5
-    auto player_create_info_bars_result = WorldDatabase.Query("SELECT race, class, button, action, type, misc FROM playercreateinfo_bars WHERE build = %u", VERSION_STRING);
+    auto player_create_info_bars_result = WorldDatabase.query("SELECT race, class, button, action, type, misc FROM playercreateinfo_bars base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM playercreateinfo_bars buildspecific WHERE base.race = buildspecific.race AND base.class = buildspecific.class AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (player_create_info_bars_result == nullptr)
     {
@@ -2576,13 +2999,14 @@ void MySQLDataStore::loadPlayerCreateInfoBars()
         return;
     }
 
-    uint32_t player_create_info_bars_count = 0;
     do
     {
-        Field* fields = player_create_info_bars_result->Fetch();
+        Field* fields = player_create_info_bars_result->fetch();
 
         uint8_t _race = fields[0].asUint8();
         uint8_t _class = fields[1].asUint8();
+        if (_race >= DBC_NUM_RACES || _class >= MAX_PLAYER_CLASSES)
+            continue;
 
         if (auto& playerCreateInfo = _playerCreateInfoStoreNew[_race][_class])
         {
@@ -2593,11 +3017,8 @@ void MySQLDataStore::loadPlayerCreateInfoBars()
             bar.misc = fields[5].asUint8();
 
             playerCreateInfo->actionbars.push_back(bar);
-
-            ++player_create_info_bars_count;
         }
-
-    } while (player_create_info_bars_result->NextRow());
+    } while (player_create_info_bars_result->nextRow());
 }
 
 void MySQLDataStore::loadPlayerCreateInfoItems()
@@ -2605,7 +3026,7 @@ void MySQLDataStore::loadPlayerCreateInfoItems()
     auto startTime = Util::TimeNow();
 
     //                                                                   0     1       2       3       4
-    auto player_create_info_items_result = WorldDatabase.Query("SELECT race, class, protoid, slotid, amount FROM playercreateinfo_items WHERE build = %u", VERSION_STRING);
+    auto player_create_info_items_result = WorldDatabase.query("SELECT race, class, protoid, slotid, amount FROM playercreateinfo_items WHERE expansion = %u", WoW::getConfigExpansion());
 
     if (player_create_info_items_result == nullptr)
     {
@@ -2613,23 +3034,24 @@ void MySQLDataStore::loadPlayerCreateInfoItems()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `playercreateinfo_items` has {} columns", player_create_info_items_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `playercreateinfo_items` has {} columns", player_create_info_items_result->getFieldCount());
 
     uint32_t player_create_info_items_count = 0;
     do
     {
-        Field* fields = player_create_info_items_result->Fetch();
+        Field* fields = player_create_info_items_result->fetch();
 
         uint8_t _race = fields[0].asUint8();
         uint8_t _class = fields[1].asUint8();
         uint32_t item_id = fields[2].asUint32();
+        if (_race >= DBC_NUM_RACES || _class >= MAX_PLAYER_CLASSES)
+            continue;
 
-#if VERSION_STRING < Cata
-        auto player_item = sMySQLStore.getItemProperties(item_id);
-#else
-        WDB::Structures::ItemEntry const* player_item = sItemStore.lookupEntry(item_id);
-#endif
-        if (player_item == nullptr)
+        // items are validated against Item.dbc since Cata, against item_properties before
+        const bool isValidItem = WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata)
+                                     ? sItemStore.lookupEntry(item_id) != nullptr
+                                     : sMySQLStore.getItemProperties(item_id) != nullptr;
+        if (!isValidItem)
         {
             sLogger.failure("Table `old_playercreateinfo_items` includes invalid item {}", item_id);
             continue;
@@ -2646,8 +3068,7 @@ void MySQLDataStore::loadPlayerCreateInfoItems()
 
             ++player_create_info_items_count;
         }
-
-    } while (player_create_info_items_result->NextRow());
+    } while (player_create_info_items_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `playercreateinfo_items` table in {} ms!", player_create_info_items_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2657,20 +3078,27 @@ void MySQLDataStore::loadPlayerCreateInfoSkills()
     auto startTime = Util::TimeNow();
 
     //                                                                      0         1         2       3
-    auto player_create_info_skills_result = WorldDatabase.Query("SELECT raceMask, classMask, skillid, level FROM playercreateinfo_skills WHERE min_build <= %u AND max_build >= %u", getAEVersion(), getAEVersion());
+    auto player_create_info_skills_result = WorldDatabase.query("SELECT raceMask, classMask, skillid, level FROM playercreateinfo_skills WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
 
     if (player_create_info_skills_result == nullptr)
     {
+        // without rows for this build a client with its own data names the skills
+        if (WoW::hasOwnClientData(WoW::getServerExpansion()))
+        {
+            loadPlayerCreateInfoSkillsFromClientData();
+            return;
+        }
+
         sLogger.info("MySQLDataLoads : Table `playercreateinfo_skills` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `playercreateinfo_skills` has {} columns", player_create_info_skills_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `playercreateinfo_skills` has {} columns", player_create_info_skills_result->getFieldCount());
 
     uint32_t player_create_info_skills_count = 0;
     do
     {
-        Field* fields = player_create_info_skills_result->Fetch();
+        Field* fields = player_create_info_skills_result->fetch();
 
         uint32_t raceMask = fields[0].asUint32();
         uint32_t classMask = fields[1].asUint32();
@@ -2689,7 +3117,7 @@ void MySQLDataStore::loadPlayerCreateInfoSkills()
 
         for (uint32_t raceIndex = RACE_HUMAN; raceIndex < DBC_NUM_RACES; ++raceIndex)
         {
-            if (raceMask == 0 || ((1 << (raceIndex - 1)) & raceMask))
+            if (raceMask == 0 || (Unit::getRaceMaskForRace(raceIndex) & raceMask))
             {
                 for (uint32_t classIndex = WARRIOR; classIndex < MAX_PLAYER_CLASSES; ++classIndex)
                 {
@@ -2704,10 +3132,52 @@ void MySQLDataStore::loadPlayerCreateInfoSkills()
                 }
             }
         }
-
-    } while (player_create_info_skills_result->NextRow());
+    } while (player_create_info_skills_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `playercreateinfo_skills` table in {} ms!", player_create_info_skills_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
+}
+
+void MySQLDataStore::loadPlayerCreateInfoSkillsFromClientData()
+{
+    auto startTime = Util::TimeNow();
+
+    // availability of a skill a character starts with
+    constexpr int32_t availableFromStart = 1;
+    constexpr uint32_t everyClass = 0xFFFFFFFF;
+
+    uint32_t count = 0;
+    for (const auto& skill : sRaceClassSkills)
+    {
+        if (skill.availability != availableFromStart || skill.minLevel > 1)
+            continue;
+
+        if (sSkillLineStore.lookupEntry(skill.skillId) == nullptr)
+            continue;
+
+        CreateInfo_SkillStruct startSkill{};
+        startSkill.skillid = static_cast<uint16_t>(skill.skillId);
+        startSkill.currentval = 1;
+
+        for (uint32_t raceIndex = RACE_HUMAN; raceIndex < DBC_NUM_RACES; ++raceIndex)
+        {
+            if (skill.raceMask != 0 && !(skill.raceMask & Unit::getRaceMaskForRace(raceIndex)))
+                continue;
+
+            for (uint32_t classIndex = WARRIOR; classIndex < MAX_PLAYER_CLASSES; ++classIndex)
+            {
+                if (skill.classMask != everyClass && !(skill.classMask & (1u << (classIndex - 1))))
+                    continue;
+
+                if (auto& playerCreateInfo = _playerCreateInfoStoreNew[raceIndex][classIndex])
+                {
+                    playerCreateInfo->skills.push_back(startSkill);
+                    ++count;
+                }
+            }
+        }
+    }
+
+    sLogger.info("MySQLDataLoads : Loaded {} start skills from the client data in {} ms!", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
 
 void MySQLDataStore::loadPlayerCreateInfoSpellLearn()
@@ -2715,7 +3185,7 @@ void MySQLDataStore::loadPlayerCreateInfoSpellLearn()
     auto startTime = Util::TimeNow();
 
     //                                                                     0         1         2
-    auto player_create_info_spells_result = WorldDatabase.Query("SELECT raceMask, classMask, spellid FROM playercreateinfo_spell_learn WHERE min_build <= %u AND max_build >= %u", getAEVersion(), getAEVersion());
+    auto player_create_info_spells_result = WorldDatabase.query("SELECT raceMask, classMask, spellid FROM playercreateinfo_spell_learn WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
 
     if (player_create_info_spells_result == nullptr)
     {
@@ -2723,12 +3193,12 @@ void MySQLDataStore::loadPlayerCreateInfoSpellLearn()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `playercreateinfo_spell_learn` has {} columns", player_create_info_spells_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `playercreateinfo_spell_learn` has {} columns", player_create_info_spells_result->getFieldCount());
 
     uint32_t player_create_info_spells_count = 0;
     do
     {
-        Field* fields = player_create_info_spells_result->Fetch();
+        Field* fields = player_create_info_spells_result->fetch();
 
         uint32_t raceMask = fields[0].asUint32();
         uint32_t classMask = fields[1].asUint32();
@@ -2743,7 +3213,7 @@ void MySQLDataStore::loadPlayerCreateInfoSpellLearn()
 
         for (uint32_t raceIndex = RACE_HUMAN; raceIndex < DBC_NUM_RACES; ++raceIndex)
         {
-            if (raceMask == 0 || ((1 << (raceIndex - 1)) & raceMask))
+            if (raceMask == 0 || (Unit::getRaceMaskForRace(raceIndex) & raceMask))
             {
                 for (uint32_t classIndex = WARRIOR; classIndex < MAX_PLAYER_CLASSES; ++classIndex)
                 {
@@ -2758,8 +3228,7 @@ void MySQLDataStore::loadPlayerCreateInfoSpellLearn()
                 }
             }
         }
-
-    } while (player_create_info_spells_result->NextRow());
+    } while (player_create_info_spells_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `playercreateinfo_spell_learn` table in {} ms!", player_create_info_spells_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2769,7 +3238,8 @@ void MySQLDataStore::loadPlayerCreateInfoSpellCast()
     auto startTime = Util::TimeNow();
 
     //                                                                      0         1         2
-    auto player_create_info_spells_result = WorldDatabase.Query("SELECT raceMask, classMask, spellid FROM playercreateinfo_spell_cast WHERE build = %u", VERSION_STRING);
+    auto player_create_info_spells_result = WorldDatabase.query("SELECT raceMask, classMask, spellid FROM playercreateinfo_spell_cast "
+        "WHERE expansion=(SELECT MAX(expansion) FROM playercreateinfo_spell_cast WHERE (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (player_create_info_spells_result == nullptr)
     {
@@ -2777,12 +3247,12 @@ void MySQLDataStore::loadPlayerCreateInfoSpellCast()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `playercreateinfo_spell_cast` has {} columns", player_create_info_spells_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `playercreateinfo_spell_cast` has {} columns", player_create_info_spells_result->getFieldCount());
 
     uint32_t player_create_info_spells_count = 0;
     do
     {
-        Field* fields = player_create_info_spells_result->Fetch();
+        Field* fields = player_create_info_spells_result->fetch();
 
         uint32_t raceMask = fields[0].asUint32();
         uint32_t classMask = fields[1].asUint32();
@@ -2797,7 +3267,7 @@ void MySQLDataStore::loadPlayerCreateInfoSpellCast()
 
         for (uint32_t raceIndex = RACE_HUMAN; raceIndex < DBC_NUM_RACES; ++raceIndex)
         {
-            if (raceMask == 0 || ((1 << (raceIndex - 1)) & raceMask))
+            if (raceMask == 0 || (Unit::getRaceMaskForRace(raceIndex) & raceMask))
             {
                 for (uint32_t classIndex = WARRIOR; classIndex < MAX_PLAYER_CLASSES; ++classIndex)
                 {
@@ -2812,8 +3282,7 @@ void MySQLDataStore::loadPlayerCreateInfoSpellCast()
                 }
             }
         }
-
-    } while (player_create_info_spells_result->NextRow());
+    } while (player_create_info_spells_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `playercreateinfo_spell_cast` table in {} ms!", player_create_info_spells_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -2823,7 +3292,10 @@ void MySQLDataStore::loadPlayerCreateInfoLevelstats()
     auto startTime = Util::TimeNow();
 
     //                                                           0     1      2          3           4            5             6             7
-    auto player_levelstats_result = WorldDatabase.Query("SELECT race, class, level, BaseStrength, BaseAgility, BaseStamina, BaseIntellect, BaseSpirit FROM player_levelstats WHERE build = %u", VERSION_STRING);
+    // the highest build per race, class and level comes from one grouped pass, a correlated subquery would scan the table per row
+    auto player_levelstats_result = WorldDatabase.query("SELECT base.race, base.class, base.level, BaseStrength, BaseAgility, BaseStamina, BaseIntellect, BaseSpirit FROM player_levelstats base "
+        "JOIN (SELECT race, class, level, MAX(expansion) expansion FROM player_levelstats WHERE (expansion BETWEEN %u AND %u OR expansion = %u) GROUP BY race, class, level) latest "
+        "ON latest.race = base.race AND latest.class = base.class AND latest.level = base.level AND latest.expansion = base.expansion", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (player_levelstats_result == nullptr)
     {
@@ -2831,17 +3303,18 @@ void MySQLDataStore::loadPlayerCreateInfoLevelstats()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `player_levelstats` has {} columns", player_levelstats_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `player_levelstats` has {} columns", player_levelstats_result->getFieldCount());
 
     uint32_t player_levelstats_count = 0;
     do
     {
-        Field* fields = player_levelstats_result->Fetch();
+        Field* fields = player_levelstats_result->fetch();
 
         uint32_t _race = fields[0].asUint32();
         uint32_t _class = fields[1].asUint32();
         uint32_t level = fields[2].asUint32();
-
+        if (_race >= DBC_NUM_RACES || _class >= MAX_PLAYER_CLASSES)
+            continue;
 
         if (auto& playerCreateInfo = _playerCreateInfoStoreNew[_race][_class])
         {
@@ -2856,8 +3329,7 @@ void MySQLDataStore::loadPlayerCreateInfoLevelstats()
 
             ++player_levelstats_count;
         }
-
-    } while (player_levelstats_result->NextRow());
+    } while (player_levelstats_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `player_levelstats` table in {} ms!", player_levelstats_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 
@@ -2880,7 +3352,7 @@ void MySQLDataStore::loadPlayerCreateInfoLevelstats()
             {
                 if (info->level_stats[level].strength == 0)
                 {
-                    sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Race {} Class {} Level {} does not have stats data. Using stats data of level {}.", _race, _class, level + 1, level);
+                    sLogger.debugDbTables("Race {} Class {} Level {} does not have stats data. Using stats data of level {}.", _race, _class, level + 1, level);
                     info->level_stats[level] = info->level_stats[level - 1U];
                 }
             }
@@ -2894,20 +3366,23 @@ void MySQLDataStore::loadPlayerCreateInfoClassLevelstats()
 
     // Zyres: load highest gamebuild version from table, otherwise we will have dead new characters
     //                                                                 0      1        2          3
-    auto player_classlevelstats_result = WorldDatabase.Query("SELECT class, level, BaseHealth, BaseMana FROM player_classlevelstats base "
-        "WHERE build=(SELECT MAX(build) FROM player_classlevelstats buildspecific WHERE base.class = buildspecific.class AND base.level = buildspecific.level AND build <= %u)", VERSION_STRING);
+    auto player_classlevelstats_result = WorldDatabase.query("SELECT base.class, base.level, BaseHealth, BaseMana FROM player_classlevelstats base "
+        "JOIN (SELECT class, level, MAX(expansion) expansion FROM player_classlevelstats WHERE (expansion BETWEEN %u AND %u OR expansion = %u) GROUP BY class, level) latest "
+        "ON latest.class = base.class AND latest.level = base.level AND latest.expansion = base.expansion", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (player_classlevelstats_result)
     {
-        sLogger.info("MySQLDataLoads : Table `player_classlevelstats` has {} columns", player_classlevelstats_result->GetFieldCount());
+        sLogger.info("MySQLDataLoads : Table `player_classlevelstats` has {} columns", player_classlevelstats_result->getFieldCount());
 
         uint32_t player_classlevelstats_count = 0;
         do
         {
-            Field* fields = player_classlevelstats_result->Fetch();
+            Field* fields = player_classlevelstats_result->fetch();
 
             uint32_t _class = fields[0].asUint32();
             uint32_t level = fields[1].asUint32();
+            if (_class >= MAX_PLAYER_CLASSES)
+                continue;
 
             CreateInfo_ClassLevelStats lvl{};
             lvl.health = fields[2].asUint32();
@@ -2916,8 +3391,7 @@ void MySQLDataStore::loadPlayerCreateInfoClassLevelstats()
             _playerClassLevelStatsStore[_class].insert(std::make_pair(level, lvl));
 
             ++player_classlevelstats_count;
-
-        } while (player_classlevelstats_result->NextRow());
+        } while (player_classlevelstats_result->nextRow());
 
         sLogger.info("MySQLDataLoads : Loaded {} rows from `player_classlevelstats` table in {} ms!", player_classlevelstats_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
     }
@@ -2926,41 +3400,45 @@ void MySQLDataStore::loadPlayerCreateInfoClassLevelstats()
         sLogger.info("MySQLDataLoads : Table `player_classlevelstats` is empty!");
     }
 
-#if VERSION_STRING > WotLK
-    //Zyres: load missing and required data from dbc!
-    int32_t player_classlevelstats_count = 0;
-
-    for (uint8_t player_class = 1; player_class < MAX_PLAYER_CLASSES - 1; ++player_class)
+    // the class base values come from the game tables since Cata
+    if (WoW::isDataLoadRequired(WoW::Expansion::_Cata))
     {
-        for (uint8_t level = 1; level < DBC_STAT_LEVEL_CAP; ++level)
+        //Zyres: load missing and required data from dbc!
+        int32_t player_classlevelstats_count = 0;
+
+        for (uint8_t player_class = 1; player_class < MAX_PLAYER_CLASSES; ++player_class)
         {
-            // check if we already loaded data for level/class from db
-            if (getPlayerClassLevelStats(level, player_class))
-                continue;
-
-            WDB::Structures::GtOCTBaseHPByClassEntry const* hp = sGtOCTBaseHPByClassStore.lookupEntry((player_class - 1) * DBC_STAT_LEVEL_CAP + level - 1);
-            WDB::Structures::GtOCTBaseMPByClassEntry const* mp = sGtOCTBaseMPByClassStore.lookupEntry((player_class - 1) * DBC_STAT_LEVEL_CAP + level - 1);
-
-            if (hp && mp)
+            for (uint8_t level = 1; level < DBC_STAT_LEVEL_CAP; ++level)
             {
-                CreateInfo_ClassLevelStats lvl;
-                lvl.health = static_cast<uint32_t>(hp->ratio);
-                lvl.mana = static_cast<uint32_t>(mp->ratio);
+                // check if we already loaded data for level/class from db
+                if (getPlayerClassLevelStats(level, player_class))
+                    continue;
 
-                _playerClassLevelStatsStore[player_class].insert(std::make_pair(level, lvl));
-                ++player_classlevelstats_count;
+                WDB::Structures::GtOCTBaseHPByClassEntry const* hp = sGtOCTBaseHPByClassStore.lookupEntry((player_class - 1) * DBC_STAT_LEVEL_CAP + level - 1);
+                WDB::Structures::GtOCTBaseMPByClassEntry const* mp = sGtOCTBaseMPByClassStore.lookupEntry((player_class - 1) * DBC_STAT_LEVEL_CAP + level - 1);
+
+                if (hp != nullptr && mp != nullptr)
+                {
+                    CreateInfo_ClassLevelStats lvl;
+                    lvl.health = static_cast<uint32_t>(hp->ratio);
+                    lvl.mana = static_cast<uint32_t>(mp->ratio);
+
+                    _playerClassLevelStatsStore[player_class].insert(std::make_pair(level, lvl));
+                    ++player_classlevelstats_count;
+                }
             }
         }
+
+        sLogger.info("MySQLDataLoads : Loaded {} missing classlevelstats from dbc!", player_classlevelstats_count);
     }
-
-    sLogger.info("MySQLDataLoads : Loaded {} missing classlevelstats from dbc!", player_classlevelstats_count);
-
-#endif
 }
 
 
 PlayerCreateInfo const* MySQLDataStore::getPlayerCreateInfo(uint8_t player_race, uint8_t player_class)
 {
+    if (player_race >= DBC_NUM_RACES || player_class >= MAX_PLAYER_CLASSES)
+        return nullptr;
+
     return _playerCreateInfoStoreNew[player_race][player_class].get();
 }
 
@@ -2980,6 +3458,9 @@ CreateInfo_Levelstats const* MySQLDataStore::getPlayerLevelstats(uint32_t level,
 
 CreateInfo_ClassLevelStats const* MySQLDataStore::getPlayerClassLevelStats(uint32_t level, uint8_t player_class)
 {
+    if (player_class >= MAX_PLAYER_CLASSES)
+        return nullptr;
+
     CreateInfo_ClassLevelStatsVector::const_iterator itr = _playerClassLevelStatsStore[player_class].find(level);
     if (itr != _playerClassLevelStatsStore[player_class].end())
         return &(itr->second);
@@ -2998,8 +3479,8 @@ void MySQLDataStore::loadPlayerXpToLevelTable()
     for (uint32_t level = 0; level < worldConfig.player.playerLevelCap; ++level)
         _playerXPperLevelStore[level] = 0;
 
-    auto player_xp_to_level_result = WorldDatabase.Query("SELECT player_lvl, next_lvl_req_xp FROM player_xp_for_level base "
-        "WHERE build=(SELECT MAX(build) FROM player_xp_for_level spec WHERE base.player_lvl = spec.player_lvl AND build <= %u)", VERSION_STRING);
+    auto player_xp_to_level_result = WorldDatabase.query("SELECT player_lvl, next_lvl_req_xp FROM player_xp_for_level base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM player_xp_for_level spec WHERE base.player_lvl = spec.player_lvl AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
 
     if (player_xp_to_level_result == nullptr)
     {
@@ -3007,26 +3488,25 @@ void MySQLDataStore::loadPlayerXpToLevelTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `player_xp_for_level` has {} columns", player_xp_to_level_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `player_xp_for_level` has {} columns", player_xp_to_level_result->getFieldCount());
 
     uint32_t player_xp_to_level_count = 0;
     do
     {
-        Field* fields = player_xp_to_level_result->Fetch();
+        Field* fields = player_xp_to_level_result->fetch();
         uint32_t current_level = fields[0].asUint8();
         uint32_t current_xp = fields[1].asUint32();
 
         if (current_level >= worldConfig.player.playerLevelCap)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `player_xp_for_level` includes invalid xp definitions for level {} which is higher than the defined levelcap in your config file! <skipped>", current_level);
+            sLogger.debugDbTables("Table `player_xp_for_level` includes invalid xp definitions for level {} which is higher than the defined levelcap in your config file! <skipped>", current_level);
             continue;
         }
 
         _playerXPperLevelStore[current_level] = current_xp;
 
         ++player_xp_to_level_count;
-
-    } while (player_xp_to_level_result->NextRow());
+    } while (player_xp_to_level_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `player_xp_for_level` table in {} ms!", player_xp_to_level_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 
@@ -3046,7 +3526,7 @@ uint32_t MySQLDataStore::getPlayerXPForLevel(uint32_t level)
 
 void MySQLDataStore::loadSpellOverrideTable()
 {
-    auto spelloverride_result = WorldDatabase.Query("SELECT DISTINCT overrideId FROM spelloverride");
+    auto spelloverride_result = WorldDatabase.query("SELECT DISTINCT overrideId FROM spelloverride");
     if (spelloverride_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `spelloverride` is empty!");
@@ -3055,35 +3535,33 @@ void MySQLDataStore::loadSpellOverrideTable()
 
     do
     {
-        Field* fields = spelloverride_result->Fetch();
+        Field* fields = spelloverride_result->fetch();
         uint32_t distinct_override_id = fields[0].asUint32();
 
-        auto spellid_for_overrideid_result = WorldDatabase.Query("SELECT spellId FROM spelloverride WHERE overrideId = %u", distinct_override_id);
+        auto spellid_for_overrideid_result = WorldDatabase.query("SELECT spellId FROM spelloverride WHERE overrideId = %u", distinct_override_id);
         auto list = std::make_unique<std::list<SpellInfo const*>>();
         if (spellid_for_overrideid_result != nullptr)
         {
             do
             {
-                Field* fieldsIn = spellid_for_overrideid_result->Fetch();
+                Field* fieldsIn = spellid_for_overrideid_result->fetch();
                 uint32_t spellid = fieldsIn[0].asUint32();
                 SpellInfo const* spell = sSpellMgr.getSpellInfo(spellid);
                 if (spell == nullptr)
                 {
-                    sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `spelloverride` includes invalid spellId {} for overrideId {}! <skipped>", spellid, distinct_override_id);
+                    sLogger.debugDbTables("Table `spelloverride` includes invalid spellId {} for overrideId {}! <skipped>", spellid, distinct_override_id);
                     continue;
                 }
 
                 list->push_back(spell);
-
-            } while (spellid_for_overrideid_result->NextRow());
+            } while (spellid_for_overrideid_result->nextRow());
         }
 
         if (!list->empty())
         {
             _spellOverrideIdStore.emplace(distinct_override_id, std::move(list));
         }
-
-    } while (spelloverride_result->NextRow());
+    } while (spelloverride_result->nextRow());
 
     sLogger.info("MySQLDataLoads : {} spell overrides loaded.", static_cast<uint32_t>(_spellOverrideIdStore.size()));
 }
@@ -3092,24 +3570,25 @@ void MySQLDataStore::loadNpcGossipTextIdTable()
 {
     auto startTime = Util::TimeNow();
     //                                                    0         1
-    auto npc_gossip_properties_result = WorldDatabase.Query("SELECT creatureid, textid FROM npc_gossip_properties");
+    auto npc_gossip_properties_result = getWorldDBQuery("SELECT creatureid, textid FROM npc_gossip_properties base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM npc_gossip_properties buildspecific WHERE base.creatureid = buildspecific.creatureid AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
     if (npc_gossip_properties_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `npc_gossip_properties` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `npc_gossip_properties` has {} columns", npc_gossip_properties_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `npc_gossip_properties` has {} columns", npc_gossip_properties_result->getFieldCount());
 
     uint32_t npc_gossip_properties_count = 0;
     do
     {
-        Field* fields = npc_gossip_properties_result->Fetch();
+        Field* fields = npc_gossip_properties_result->fetch();
         uint32_t entry = fields[0].asUint32();
         auto creature_properties = sMySQLStore.getCreatureProperties(entry);
         if (creature_properties == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `npc_gossip_properties` includes invalid creatureid {}! <skipped>", entry);
+            sLogger.debugDbTables("Table `npc_gossip_properties` includes invalid creatureid {}! <skipped>", entry);
             continue;
         }
 
@@ -3118,8 +3597,7 @@ void MySQLDataStore::loadNpcGossipTextIdTable()
         _npcGossipTextIdStore[entry] = text;
 
         ++npc_gossip_properties_count;
-
-    } while (npc_gossip_properties_result->NextRow());
+    } while (npc_gossip_properties_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `npc_gossip_properties` table in {} ms!", npc_gossip_properties_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3133,21 +3611,21 @@ void MySQLDataStore::loadPetLevelAbilitiesTable()
 {
     auto startTime = Util::TimeNow();
     //                                                              0       1      2        3        4        5         6         7
-    auto pet_level_abilities_result = WorldDatabase.Query("SELECT level, health, armor, strength, agility, stamina, intellect, spirit FROM pet_level_abilities");
+    auto pet_level_abilities_result = WorldDatabase.query("SELECT level, health, armor, strength, agility, stamina, intellect, spirit FROM pet_level_abilities");
     if (pet_level_abilities_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `pet_level_abilities` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `pet_level_abilities` has {} columns", pet_level_abilities_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `pet_level_abilities` has {} columns", pet_level_abilities_result->getFieldCount());
 
-    _petLevelAbilitiesStore.rehash(pet_level_abilities_result->GetRowCount());
+    _petLevelAbilitiesStore.rehash(pet_level_abilities_result->getRowCount());
 
     uint32_t pet_level_abilities_count = 0;
     do
     {
-        Field* fields = pet_level_abilities_result->Fetch();
+        Field* fields = pet_level_abilities_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -3163,8 +3641,7 @@ void MySQLDataStore::loadPetLevelAbilitiesTable()
         petAbilities.spirit = fields[7].asUint32();
 
         ++pet_level_abilities_count;
-
-    } while (pet_level_abilities_result->NextRow());
+    } while (pet_level_abilities_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `pet_level_abilities` table in {} ms!", pet_level_abilities_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 
@@ -3192,14 +3669,14 @@ void MySQLDataStore::loadBroadcastTable()
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `worldbroadcast` has {} columns", broadcast_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `worldbroadcast` has {} columns", broadcast_result->getFieldCount());
 
-    _worldBroadcastStore.rehash(broadcast_result->GetRowCount());
+    _worldBroadcastStore.rehash(broadcast_result->getRowCount());
 
     uint32_t broadcast_count = 0;
     do
     {
-        Field* fields = broadcast_result->Fetch();
+        Field* fields = broadcast_result->fetch();
 
         uint32_t entry = fields[0].asUint32();
 
@@ -3215,8 +3692,7 @@ void MySQLDataStore::loadBroadcastTable()
         broadcast.text = fields[3].asCString();
 
         ++broadcast_count;
-
-    } while (broadcast_result->NextRow());
+    } while (broadcast_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `worldbroadcast` table in {} ms!", broadcast_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3234,21 +3710,21 @@ void MySQLDataStore::loadAreaTriggerTable()
 {
     auto startTime = Util::TimeNow();
     //                                                       0      1    2     3       4       5           6          7             8               9                  10
-    auto area_trigger_result = WorldDatabase.Query("SELECT entry, type, map, screen, name, position_x, position_y, position_z, orientation, required_honor_rank, required_level FROM areatriggers");
+    auto area_trigger_result = WorldDatabase.query("SELECT entry, type, map, screen, name, position_x, position_y, position_z, orientation, required_honor_rank, required_level FROM areatriggers");
     if (area_trigger_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `areatriggers` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `areatriggers` has {} columns", area_trigger_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `areatriggers` has {} columns", area_trigger_result->getFieldCount());
 
-    _areaTriggerStore.rehash(area_trigger_result->GetRowCount());
+    _areaTriggerStore.rehash(area_trigger_result->getRowCount());
 
     uint32_t areaTrigger_count = 0;
     do
     {
-        Field* fields = area_trigger_result->Fetch();
+        Field* fields = area_trigger_result->fetch();
 
         MySQLStructure::AreaTrigger areaTrigger;
         areaTrigger.id = fields[0].asUint32();
@@ -3266,27 +3742,26 @@ void MySQLDataStore::loadAreaTriggerTable()
         WDB::Structures::AreaTriggerEntry const* area_trigger_entry = sAreaTriggerStore.lookupEntry(areaTrigger.id);
         if (!area_trigger_entry)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "AreaTrigger : Area trigger (ID:{}) does not exist in `AreaTrigger.dbc`.", areaTrigger.id);
+            sLogger.debugDbTables("AreaTrigger : Area trigger (ID:{}) does not exist in `AreaTrigger.dbc`.", areaTrigger.id);
             continue;
         }
 
         WDB::Structures::MapEntry const* map_entry = sMapStore.lookupEntry(areaTrigger.mapId);
         if (!map_entry)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "AreaTrigger : Area trigger (ID:{}) target map (ID: {}) does not exist in `Map.dbc`.", areaTrigger.id, areaTrigger.mapId);
+            sLogger.debugDbTables("AreaTrigger : Area trigger (ID:{}) target map (ID: {}) does not exist in `Map.dbc`.", areaTrigger.id, areaTrigger.mapId);
             continue;
         }
 
         if (areaTrigger.x == 0 && areaTrigger.y == 0 && areaTrigger.z == 0 && (areaTrigger.type == ATTYPE_INSTANCE || areaTrigger.type == ATTYPE_TELEPORT))    // check target coordinates only for teleport triggers
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "AreaTrigger : Area trigger (ID:{}) target coordinates not provided.", areaTrigger.id);
+            sLogger.debugDbTables("AreaTrigger : Area trigger (ID:{}) target coordinates not provided.", areaTrigger.id);
             continue;
         }
 
         _areaTriggerStore[areaTrigger.id] = areaTrigger;
         ++areaTrigger_count;
-
-    } while (area_trigger_result->NextRow());
+    } while (area_trigger_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `areatriggers` table in {} ms!", areaTrigger_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3314,16 +3789,34 @@ MySQLStructure::AreaTrigger const* MySQLDataStore::getMapEntranceTrigger(uint32_
     return nullptr;
 }
 
-#if VERSION_STRING > Classic
 MySQLStructure::AreaTrigger const* MySQLDataStore::getMapGoBackTrigger(uint32_t mapId)
 {
     bool useParentDbValue = false;
     uint32_t parentId = 0;
-    WDB::Structures::MapEntry const* mapEntry = sMapStore.lookupEntry(mapId);
-    if (!mapEntry || mapEntry->parent_map < 0)
-        return nullptr;
+    uint32_t entrance_map = 0;
+    bool isInstanceMap = false;
 
-    if (mapEntry->isInstanceMap())
+    if (WoW::isServerExpansion(WoW::Expansion::_Vanilla))
+    {
+        // 1.x: the map data has no parent map, the map info names it
+        auto const* mapInfo = sMySQLStore.getWorldMapInfo(mapId);
+        if (!mapInfo)
+            return nullptr;
+
+        entrance_map = mapInfo->repopmapid;
+        isInstanceMap = mapInfo->isInstanceMap();
+    }
+    else
+    {
+        WDB::Structures::MapEntry const* mapEntry = sMapStore.lookupEntry(mapId);
+        if (!mapEntry || mapEntry->parentMap < 0)
+            return nullptr;
+
+        entrance_map = static_cast<uint32_t>(mapEntry->parentMap);
+        isInstanceMap = mapEntry->isInstanceMap();
+    }
+
+    if (isInstanceMap)
     {
         auto const* iTemplate = sMySQLStore.getWorldMapInfo(mapId);
 
@@ -3334,71 +3827,37 @@ MySQLStructure::AreaTrigger const* MySQLDataStore::getMapGoBackTrigger(uint32_t 
         useParentDbValue = true;
     }
 
-    uint32_t entrance_map = static_cast<uint32_t>(mapEntry->parent_map);
     for (AreaTriggerContainer::const_iterator itr = _areaTriggerStore.begin(); itr != _areaTriggerStore.end(); ++itr)
     {
         if ((!useParentDbValue && itr->second.mapId == entrance_map) || (useParentDbValue && itr->second.mapId == parentId))
         {
             WDB::Structures::AreaTriggerEntry const* atEntry = sAreaTriggerStore.lookupEntry(itr->first);
-            if (atEntry && atEntry->mapid == mapId)
+            if (atEntry && atEntry->mapId == mapId)
                 return &itr->second;
         }
     }
     return nullptr;
 }
-#else
-MySQLStructure::AreaTrigger const* MySQLDataStore::getMapGoBackTrigger(uint32_t mapId)
-{
-    bool useParentDbValue = false;
-    uint32_t parentId = 0;
-    auto const* mapEntry = sMySQLStore.getWorldMapInfo(mapId);
-    if (!mapEntry || mapEntry->repopmapid < 0)
-        return nullptr;
-
-    if (mapEntry->isInstanceMap())
-    {
-        auto const* iTemplate = sMySQLStore.getWorldMapInfo(mapId);
-
-        if (!iTemplate)
-            return nullptr;
-
-        parentId = iTemplate->repopmapid;
-        useParentDbValue = true;
-    }
-
-    uint32_t entrance_map = static_cast<uint32_t>(mapEntry->repopmapid);
-    for (AreaTriggerContainer::const_iterator itr = _areaTriggerStore.begin(); itr != _areaTriggerStore.end(); ++itr)
-    {
-        if ((!useParentDbValue && itr->second.mapId == entrance_map) || (useParentDbValue && itr->second.mapId == parentId))
-        {
-            WDB::Structures::AreaTriggerEntry const* atEntry = sAreaTriggerStore.lookupEntry(itr->first);
-            if (atEntry && atEntry->mapid == mapId)
-                return &itr->second;
-        }
-    }
-    return nullptr;
-}
-#endif
 
 void MySQLDataStore::loadWordFilterCharacterNames()
 {
     auto startTime = Util::TimeNow();
 
-    auto filter_character_names_result = WorldDatabase.Query("SELECT * FROM wordfilter_character_names");
+    auto filter_character_names_result = WorldDatabase.query("SELECT * FROM wordfilter_character_names");
     if (filter_character_names_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `wordfilter_character_names` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `wordfilter_character_names` has {} columns", filter_character_names_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `wordfilter_character_names` has {} columns", filter_character_names_result->getFieldCount());
 
     _wordFilterCharacterNamesStore.clear();
 
     uint32_t filter_character_names_count = 0;
     do
     {
-        Field* fields = filter_character_names_result->Fetch();
+        Field* fields = filter_character_names_result->fetch();
 
         MySQLStructure::WordFilterCharacterNames wfCharacterNames;
         wfCharacterNames.name = fields[0].asCString();
@@ -3411,8 +3870,7 @@ void MySQLDataStore::loadWordFilterCharacterNames()
         _wordFilterCharacterNamesStore.push_back(wfCharacterNames);
 
         ++filter_character_names_count;
-
-    } while (filter_character_names_result->NextRow());
+    } while (filter_character_names_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `wordfilter_character_names` table in {} ms!", filter_character_names_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3436,21 +3894,21 @@ void MySQLDataStore::loadWordFilterChat()
 {
     auto startTime = Util::TimeNow();
 
-    auto filter_chat_result = WorldDatabase.Query("SELECT * FROM wordfilter_chat");
+    auto filter_chat_result = WorldDatabase.query("SELECT * FROM wordfilter_chat");
     if (filter_chat_result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `wordfilter_chat` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `wordfilter_chat` has {} columns", filter_chat_result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `wordfilter_chat` has {} columns", filter_chat_result->getFieldCount());
 
     _wordFilterChatStore.clear();
 
     uint32_t filter_chat_count = 0;
     do
     {
-        Field* fields = filter_chat_result->Fetch();
+        Field* fields = filter_chat_result->fetch();
 
         MySQLStructure::WordFilterChat wfChat;
         wfChat.word = fields[0].asCString();
@@ -3467,8 +3925,7 @@ void MySQLDataStore::loadWordFilterChat()
         _wordFilterChatStore.push_back(wfChat);
 
         ++filter_chat_count;
-
-    } while (filter_chat_result->NextRow());
+    } while (filter_chat_result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `wordfilter_chat` table in {} ms!", filter_chat_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3480,21 +3937,19 @@ void MySQLDataStore::loadLocalesAchievementReward()
 {
     auto startTime = Util::TimeNow();
     //                                          0       1          2           3       4
-    auto result = WorldDatabase.Query("SELECT entry, gender, language_code, subject, text FROM locales_achievement_reward");
+    auto result = WorldDatabase.query("SELECT entry, gender, language_code, subject, text FROM locales_achievement_reward");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_achievement_reward` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_achievement_reward` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_achievement_reward` has {} columns", result->getFieldCount());
 
     uint32_t load_count = 0;
-    uint32_t i = 0;
     do
     {
-        ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesAchievementReward localAchievementReward;
 
@@ -3508,8 +3963,7 @@ void MySQLDataStore::loadLocalesAchievementReward()
         _localesAchievementRewardStore.push_back(localAchievementReward);
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_achievement_reward` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3533,24 +3987,24 @@ void MySQLDataStore::loadLocalesCreature()
 {
     auto startTime = Util::TimeNow();
     //                                        0         1          2      3
-    auto result = WorldDatabase.Query("SELECT id, language_code, name, subname FROM locales_creature base "
-        "WHERE build=(SELECT MAX(build) FROM locales_creature buildspecific WHERE base.id = buildspecific.id AND build <= %u)", VERSION_STRING);
+    auto result = WorldDatabase.query("SELECT id, language_code, name, subname FROM locales_creature base "
+        "WHERE expansion=(SELECT MAX(expansion) FROM locales_creature buildspecific WHERE base.id = buildspecific.id AND (expansion BETWEEN %u AND %u OR expansion = %u))", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_creature` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_creature` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_creature` has {} columns", result->getFieldCount());
 
-    _localesCreatureStore.rehash(result->GetRowCount());
+    _localesCreatureStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesCreature& localCreature = _localesCreatureStore[i];
 
@@ -3561,8 +4015,7 @@ void MySQLDataStore::loadLocalesCreature()
         localCreature.subName = strdup(fields[3].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_creature` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3586,23 +4039,23 @@ void MySQLDataStore::loadLocalesGameobject()
 {
     auto startTime = Util::TimeNow();
     //                                          0         1          2
-    auto result = WorldDatabase.Query("SELECT entry, language_code, name FROM locales_gameobject");
+    auto result = WorldDatabase.query("SELECT entry, language_code, name FROM locales_gameobject");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_gameobject` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_gameobject` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_gameobject` has {} columns", result->getFieldCount());
 
-    _localesGameobjectStore.rehash(result->GetRowCount());
+    _localesGameobjectStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesGameobject& localGameobject = _localesGameobjectStore[i];
 
@@ -3612,8 +4065,7 @@ void MySQLDataStore::loadLocalesGameobject()
         localGameobject.name = strdup(fields[2].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_gameobject` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3637,23 +4089,21 @@ void MySQLDataStore::loadLocalesGossipMenuOption()
 {
     auto startTime = Util::TimeNow();
     //                                          0         1             2
-    auto result = WorldDatabase.Query("SELECT entry, language_code, option_text FROM locales_gossip_menu_option");
+    auto result = WorldDatabase.query("SELECT entry, language_code, option_text FROM locales_gossip_menu_option");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_gossip_menu_option` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_gossip_menu_option` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_gossip_menu_option` has {} columns", result->getFieldCount());
 
-    _localesGossipMenuOptionStore.rehash(result->GetRowCount());
+    _localesGossipMenuOptionStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
-    uint32_t i = 0;
     do
     {
-        ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesGossipMenuOption& localGossipMenuOption = _localesGossipMenuOptionStore[1];
 
@@ -3663,8 +4113,7 @@ void MySQLDataStore::loadLocalesGossipMenuOption()
         localGossipMenuOption.name = strdup(fields[2].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_gossip_menu_option` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3688,23 +4137,23 @@ void MySQLDataStore::loadLocalesItem()
 {
     auto startTime = Util::TimeNow();
     //                                          0         1          2         3
-    auto result = WorldDatabase.Query("SELECT entry, language_code, name, description FROM locales_item");
+    auto result = WorldDatabase.query("SELECT entry, language_code, name, description FROM locales_item");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_item` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_item` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_item` has {} columns", result->getFieldCount());
 
-    _localesItemStore.rehash(result->GetRowCount());
+    _localesItemStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesItem& localItem = _localesItemStore[i];
 
@@ -3715,8 +4164,7 @@ void MySQLDataStore::loadLocalesItem()
         localItem.description = strdup(fields[3].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_item` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3738,7 +4186,8 @@ MySQLStructure::LocalesItem const* MySQLDataStore::getLocalizedItem(uint32_t ent
 
 char* MySQLDataStore::getLocalizedItemName(uint32_t entry, uint32_t sessionLocale)
 {
-    return getLocalizedItem(entry, sessionLocale)->name;
+    auto localizedItem = getLocalizedItem(entry, sessionLocale);
+    return localizedItem != nullptr ? localizedItem->name : nullptr;
 }
 
 MySQLStructure::RecallStruct const* MySQLDataStore::getRecallByName(std::string const& name) const
@@ -3761,23 +4210,23 @@ void MySQLDataStore::loadLocalesItemPages()
 {
     auto startTime = Util::TimeNow();
     //                                          0         1           2
-    auto result = WorldDatabase.Query("SELECT entry, language_code, text FROM locales_item_pages");
+    auto result = WorldDatabase.query("SELECT entry, language_code, text FROM locales_item_pages");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_item_pages` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_item_pages` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_item_pages` has {} columns", result->getFieldCount());
 
-    _localesItemPagesStore.rehash(result->GetRowCount());
+    _localesItemPagesStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesItemPages& localesItemPages = _localesItemPagesStore[i];
 
@@ -3787,8 +4236,7 @@ void MySQLDataStore::loadLocalesItemPages()
         localesItemPages.text = strdup(fields[2].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_item_pages` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3812,23 +4260,23 @@ void MySQLDataStore::loadLocalesNpcScriptText()
 {
     auto startTime = Util::TimeNow();
     //                                          0         1          2
-    auto result = WorldDatabase.Query("SELECT entry, language_code, text FROM locales_npc_script_text");
+    auto result = WorldDatabase.query("SELECT entry, language_code, text FROM locales_npc_script_text");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_npc_script_text` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_npc_script_text` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_npc_script_text` has {} columns", result->getFieldCount());
 
-    _localesNpcScriptTextStore.rehash(result->GetRowCount());
+    _localesNpcScriptTextStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesNpcScriptText& localNpcScriptText = _localesNpcScriptTextStore[i];
 
@@ -3838,8 +4286,7 @@ void MySQLDataStore::loadLocalesNpcScriptText()
         localNpcScriptText.text = strdup(fields[2].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_npc_script_text` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3863,23 +4310,23 @@ void MySQLDataStore::loadLocalesNpcText()
 {
     auto startTime = Util::TimeNow();
     //                                          0         1           2       3       4       5       6       7       8       9       10      11     12      13      14      15      16      17
-    auto result = WorldDatabase.Query("SELECT entry, language_code, text0, text0_1, text1, text1_1, text2, text2_1, text3, text3_1, text4, text4_1, text5, text5_1, text6, text6_1, text7, text7_1 FROM locales_npc_gossip_texts");
+    auto result = WorldDatabase.query("SELECT entry, language_code, text0, text0_1, text1, text1_1, text2, text2_1, text3, text3_1, text4, text4_1, text5, text5_1, text6, text6_1, text7, text7_1 FROM locales_npc_gossip_texts");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_npc_gossip_texts` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_npc_gossip_texts` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_npc_gossip_texts` has {} columns", result->getFieldCount());
 
-    _localesNpcGossipTextStore.rehash(result->GetRowCount());
+    _localesNpcGossipTextStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesNpcGossipText& localNpcGossipText = _localesNpcGossipTextStore[i];
 
@@ -3894,8 +4341,7 @@ void MySQLDataStore::loadLocalesNpcText()
         }
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_npc_gossip_texts` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3919,23 +4365,23 @@ void MySQLDataStore::loadLocalesPointsOfInterest()
 {
     auto startTime = Util::TimeNow();
     //                                          0         1             2
-    auto result = WorldDatabase.Query("SELECT entry, language_code, icon_name FROM locales_points_of_interest");
+    auto result = WorldDatabase.query("SELECT entry, language_code, icon_name FROM locales_points_of_interest");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_points_of_interest` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_points_of_interest` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_points_of_interest` has {} columns", result->getFieldCount());
 
-    _localesPointsOfInterestStore.rehash(result->GetRowCount());
+    _localesPointsOfInterestStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesPointsOfInterest& localPointsOfInterest = _localesPointsOfInterestStore[i];
 
@@ -3945,8 +4391,7 @@ void MySQLDataStore::loadLocalesPointsOfInterest()
         localPointsOfInterest.iconName = strdup(fields[2].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_points_of_interest` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -3970,23 +4415,23 @@ void MySQLDataStore::loadLocalesQuest()
 {
     auto startTime = Util::TimeNow();
     //                                          0         1           2       3         4            5                 6           7           8                9              10             11
-    auto result = WorldDatabase.Query("SELECT entry, language_code, Title, Details, Objectives, CompletionText, IncompleteText, EndText, ObjectiveText1, ObjectiveText2, ObjectiveText3, ObjectiveText4 FROM locales_quest");
+    auto result = WorldDatabase.query("SELECT entry, language_code, Title, Details, Objectives, CompletionText, IncompleteText, EndText, ObjectiveText1, ObjectiveText2, ObjectiveText3, ObjectiveText4 FROM locales_quest");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_quest` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_quest` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_quest` has {} columns", result->getFieldCount());
 
-    _localesQuestStore.rehash(result->GetRowCount());
+    _localesQuestStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesQuest& localQuest = _localesQuestStore[i];
 
@@ -4005,8 +4450,7 @@ void MySQLDataStore::loadLocalesQuest()
         localQuest.objectiveText[3] = strdup(fields[11].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_quest` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4030,23 +4474,23 @@ void MySQLDataStore::loadLocalesWorldbroadcast()
 {
     auto startTime = Util::TimeNow();
     //                                          0         1          2
-    auto result = WorldDatabase.Query("SELECT entry, language_code, text FROM locales_worldbroadcast");
+    auto result = WorldDatabase.query("SELECT entry, language_code, text FROM locales_worldbroadcast");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_worldbroadcast` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_worldbroadcast` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_worldbroadcast` has {} columns", result->getFieldCount());
 
-    _localesWorldbroadcastStore.rehash(result->GetRowCount());
+    _localesWorldbroadcastStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesWorldbroadcast& localWorldbroadcast = _localesWorldbroadcastStore[i];
 
@@ -4056,8 +4500,7 @@ void MySQLDataStore::loadLocalesWorldbroadcast()
         localWorldbroadcast.text = strdup(fields[2].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_worldbroadcast` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4081,23 +4524,23 @@ void MySQLDataStore::loadLocalesWorldmapInfo()
 {
     auto startTime = Util::TimeNow();
     //                                         0           1         2
-    auto result = WorldDatabase.Query("SELECT entry, language_code, text FROM locales_worldmap_info");
+    auto result = WorldDatabase.query("SELECT entry, language_code, text FROM locales_worldmap_info");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_worldmap_info` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_worldmap_info` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_worldmap_info` has {} columns", result->getFieldCount());
 
-    _localesWorldmapInfoStore.rehash(result->GetRowCount());
+    _localesWorldmapInfoStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesWorldmapInfo& localWorldmapInfo = _localesWorldmapInfoStore[i];
 
@@ -4107,8 +4550,7 @@ void MySQLDataStore::loadLocalesWorldmapInfo()
         localWorldmapInfo.text = strdup(fields[2].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_worldmap_info` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4132,23 +4574,23 @@ void MySQLDataStore::loadLocalesWorldStringTable()
 {
     auto startTime = Util::TimeNow();
     //                                         0           1         2
-    auto result = WorldDatabase.Query("SELECT entry, language_code, text FROM locales_worldstring_table");
+    auto result = WorldDatabase.query("SELECT entry, language_code, text FROM locales_worldstring_table");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `locales_worldstring_table` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `locales_worldstring_table` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `locales_worldstring_table` has {} columns", result->getFieldCount());
 
-    _localesWorldStringTableStore.rehash(result->GetRowCount());
+    _localesWorldStringTableStore.rehash(result->getRowCount());
 
     uint32_t load_count = 0;
     uint32_t i = 0;
     do
     {
         ++i;
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         MySQLStructure::LocalesWorldStringTable& localWorldStringTable = _localesWorldStringTableStore[i];
 
@@ -4158,8 +4600,7 @@ void MySQLDataStore::loadLocalesWorldStringTable()
         localWorldStringTable.text = strdup(fields[2].asCString());
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `locales_worldstring_table` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4214,19 +4655,19 @@ std::string MySQLDataStore::getLocaleGossipTitleOrElse(uint32_t entry, uint32_t 
 //{
 //    auto startTime = Util::TimeNow();
 //    //                                          0      1
-//    auto result = WorldDatabase.Query("SELECT entry, spell FROM petdefaultspells");
+//    auto result = WorldDatabase.query("SELECT entry, spell FROM petdefaultspells");
 //    if (result == nullptr)
 //    {
 //        sLogger.info("MySQLDataLoads : Table `petdefaultspells` is empty!");
 //        return;
 //    }
 //
-//    sLogger.info("MySQLDataLoads : Table `petdefaultspells` has {} columns", result->GetFieldCount());
+//    sLogger.info("MySQLDataLoads : Table `petdefaultspells` has {} columns", result->getFieldCount());
 //
 //    uint32_t load_count = 0;
 //    do
 //    {
-//        Field* fields = result->Fetch();
+//        Field* fields = result->fetch();
 //        uint32_t entry = fields[0].GetUInt32();
 //        uint32_t spell = fields[1].GetUInt32();
 //        const auto spellInfo = sSpellMgr.getSpellInfo(spell);
@@ -4245,7 +4686,7 @@ std::string MySQLDataStore::getLocaleGossipTitleOrElse(uint32_t entry, uint32_t 
 //                _defaultPetSpellsStore[entry] = spellInfoSet;
 //            }
 //        }
-//    } while (result->NextRow());
+//    } while (result->nextRow());
 //
 //    sLogger.info("MySQLDataLoads : Loaded {} rows from `petdefaultspells` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 //}
@@ -4266,19 +4707,19 @@ void MySQLDataStore::loadProfessionDiscoveriesTable()
 {
     auto startTime = Util::TimeNow();
     //                                           0           1              2          3
-    auto result = WorldDatabase.Query("SELECT SpellId, SpellToDiscover, SkillValue, Chance FROM professiondiscoveries");
+    auto result = WorldDatabase.query("SELECT SpellId, SpellToDiscover, SkillValue, Chance FROM professiondiscoveries");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `professiondiscoveries` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `professiondiscoveries` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `professiondiscoveries` has {} columns", result->getFieldCount());
 
     uint32_t load_count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         auto* professionDiscovery = _professionDiscoveryStore.emplace(std::make_unique<MySQLStructure::ProfessionDiscovery>()).first->get();
         professionDiscovery->SpellId = fields[0].asUint32();
         professionDiscovery->SpellToDiscover = fields[1].asUint32();
@@ -4286,8 +4727,7 @@ void MySQLDataStore::loadProfessionDiscoveriesTable()
         professionDiscovery->Chance = fields[3].asFloat();
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `professiondiscoveries` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4296,19 +4736,19 @@ void MySQLDataStore::loadTransportDataTable()
 {
     auto startTime = Util::TimeNow();
     //                                          0      1
-    auto result = WorldDatabase.Query("SELECT entry, name FROM transport_data WHERE min_build <= %u AND max_build >= %u", getAEVersion(), getAEVersion());
+    auto result = WorldDatabase.query("SELECT entry, name FROM transport_data WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `transport_data` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `transport_data` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `transport_data` has {} columns", result->getFieldCount());
 
     uint32_t load_count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t entry = fields[0].asUint32();
 
         GameObjectProperties const* gameobject_info = sMySQLStore.getGameObjectProperties(entry);
@@ -4329,8 +4769,7 @@ void MySQLDataStore::loadTransportDataTable()
         transportData.name = fields[1].asCString();
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `transport_data` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4339,7 +4778,7 @@ void MySQLDataStore::loadTransportEntrys()
 {
     auto startTime = Util::TimeNow();
     //                                                  
-    auto result = WorldDatabase.Query("SELECT entry FROM gameobject_properties WHERE type = 15 AND  build <= %u ORDER BY entry ASC", getAEVersion());
+    auto result = WorldDatabase.query("SELECT entry FROM gameobject_properties WHERE type = 15 AND  (expansion BETWEEN %u AND %u OR expansion = %u) ORDER BY entry ASC", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Loaded 0 transport templates. DB table `gameobject_properties` has no transports!");
@@ -4349,15 +4788,14 @@ void MySQLDataStore::loadTransportEntrys()
     uint32_t load_count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t entry = fields[0].asUint32();
 
         MySQLStructure::TransportEntrys& transportEntrys = _transportEntryStore[entry];
         transportEntrys.entry = entry;
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `transport_entrys` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4365,8 +4803,8 @@ void MySQLDataStore::loadTransportEntrys()
 void MySQLDataStore::loadTransportMaps()
 {
     auto startTime = Util::TimeNow();
-    //                                                  
-    auto result = WorldDatabase.Query("SELECT parameter_6 FROM gameobject_properties WHERE type = 15 AND  build <= %u ORDER BY entry ASC", getAEVersion());
+    // parameter_6 0 is a transport without passengers (Transporter::LoadStaticPassengers), map 0 stays a continent
+    auto result = WorldDatabase.query("SELECT parameter_6 FROM gameobject_properties WHERE type = 15 AND parameter_6 != 0 AND (expansion BETWEEN %u AND %u OR expansion = %u) ORDER BY entry ASC", WoW::getConfigFirstExpansion(), WoW::getConfigLastInheritedExpansion(), WoW::getConfigExpansion());
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Loaded 0 transport maps. DB table `gameobject_properties` has no transports!");
@@ -4376,14 +4814,13 @@ void MySQLDataStore::loadTransportMaps()
     uint32_t load_count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t mapId = fields[0].asUint32();
 
         _transportMapStore.push_back(mapId);
 
         ++load_count;
-
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} maps from `transport_maps` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4393,19 +4830,19 @@ void MySQLDataStore::loadGossipMenuItemsTable()
     auto startTime = Util::TimeNow();
 
     //                                             0          1
-    auto result = WorldDatabase.Query("SELECT gossip_menu, text_id FROM gossip_menu ORDER BY gossip_menu");
+    auto result = WorldDatabase.query("SELECT gossip_menu, text_id FROM gossip_menu ORDER BY gossip_menu");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `gossip_menu` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `gossip_menu` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `gossip_menu` has {} columns", result->getFieldCount());
 
     uint32_t load_count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t entry = fields[0].asUint32();
 
         MySQLStructure::GossipMenuInit& gMenuItem = _gossipMenuInitStore[entry];
@@ -4413,26 +4850,26 @@ void MySQLDataStore::loadGossipMenuItemsTable()
         gMenuItem.textId = fields[1].asUint32();
 
         ++load_count;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `gossip_menu` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 
     _gossipMenuItemsStores.clear();
 
     //                                             0       1            2        3            4                5               6               7                 8                9                10                11                 12
-    auto resultItems = WorldDatabase.Query("SELECT id, item_order, menu_option, icon, on_choose_action, on_choose_data, on_choose_data2, on_choose_data3, on_choose_data4, next_gossip_menu, next_gossip_text, requirement_type, requirement_data FROM gossip_menu_items ORDER BY id, item_order");
+    auto resultItems = WorldDatabase.query("SELECT id, item_order, menu_option, icon, on_choose_action, on_choose_data, on_choose_data2, on_choose_data3, on_choose_data4, next_gossip_menu, next_gossip_text, requirement_type, requirement_data FROM gossip_menu_items ORDER BY id, item_order");
     if (resultItems == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `gossip_menu_items` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `gossip_menu_items` has {} columns", resultItems->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `gossip_menu_items` has {} columns", resultItems->getFieldCount());
 
     load_count = 0;
     do
     {
-        Field* fields = resultItems->Fetch();
+        Field* fields = resultItems->fetch();
 
         MySQLStructure::GossipMenuItems gMenuItem;
 
@@ -4452,7 +4889,7 @@ void MySQLDataStore::loadGossipMenuItemsTable()
 
         _gossipMenuItemsStores.emplace(GossipMenuItemsContainer::value_type(gMenuItem.gossipMenu, gMenuItem));
         ++load_count;
-    } while (resultItems->NextRow());
+    } while (resultItems->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `gossip_menu_items` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4462,10 +4899,10 @@ void MySQLDataStore::loadCreatureSpawns()
     auto startTime = Util::TimeNow();
     uint32_t count = 0;
 
-    auto creature_spawn_result = getWorldDBQuery("SELECT * FROM creature_spawns WHERE min_build <= %u AND max_build >= %u AND event_entry = 0", getAEVersion(), getAEVersion());
+    auto creature_spawn_result = getWorldDBQuery("SELECT * FROM creature_spawns WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 AND event_entry = 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (creature_spawn_result)
     {
-        uint32_t creature_spawn_fields = creature_spawn_result->GetFieldCount();
+        uint32_t creature_spawn_fields = creature_spawn_result->getFieldCount();
         if (creature_spawn_fields != CREATURE_SPAWNS_FIELDCOUNT + 1) // + 1 for additional table loading 'origin'
         {
             sLogger.failure("Table `creature_spawns` has {} columns, but needs {} columns! Skipped!", creature_spawn_fields, CREATURE_SPAWNS_FIELDCOUNT);
@@ -4475,7 +4912,7 @@ void MySQLDataStore::loadCreatureSpawns()
         {
             do
             {
-                Field* fields = creature_spawn_result->Fetch();
+                Field* fields = creature_spawn_result->fetch();
                 MySQLStructure::CreatureSpawn* cspawn = new MySQLStructure::CreatureSpawn;
                 cspawn->id = fields[0].asUint32();
 
@@ -4483,25 +4920,28 @@ void MySQLDataStore::loadCreatureSpawns()
                 auto creature_properties = sMySQLStore.getCreatureProperties(creature_entry);
                 if (creature_properties == nullptr)
                 {
-                    sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Creature spawn ID: {} has invalid entry: {} which is not in creature_properties table! Skipped loading.", cspawn->id, creature_entry);
+                    sLogger.debugDbTables("Creature spawn ID: {} has invalid entry: {} which is not in creature_properties table! Skipped loading.", cspawn->id, creature_entry);
                     delete cspawn;
                     continue;
                 }
 
                 cspawn->entry = creature_entry;
                 cspawn->mapId = fields[4].asUint32();
-                cspawn->x = fields[5].asFloat();
-                cspawn->y = fields[6].asFloat();
-                cspawn->z = fields[7].asFloat();
-                cspawn->o = fields[8].asFloat();
+                cspawn->spawnPoint = LocationVector(fields[5].asFloat(), fields[6].asFloat(), fields[7].asFloat(), fields[8].asFloat());
                 cspawn->movetype = fields[9].asUint8();
+                if (cspawn->movetype >= MAX_DB_MOTION_TYPE)
+                {
+                    sLogger.warning("Creature spawn {} (entry {}) has invalid movement type {}. Falling back to idle.", cspawn->id, cspawn->entry, cspawn->movetype);
+                    cspawn->movetype = IDLE_MOTION_TYPE;
+                }
+
                 cspawn->displayid = fields[10].asUint32();
                 if (cspawn->displayid != 0 && !creature_properties->isTriggerNpc)
                 {
                     const auto* creature_display = sObjectMgr.getCreatureDisplayInfoData(cspawn->displayid);
                     if (!creature_display)
                     {
-                        sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table creature_spawns includes invalid displayid {} for npc entry: {}, spawn_id: {}. Set to a random modelid!", cspawn->displayid, cspawn->entry, cspawn->id);
+                        sLogger.debugDbTables("Table creature_spawns includes invalid displayid {} for npc entry: {}, spawn_id: {}. Set to a random modelid!", cspawn->displayid, cspawn->entry, cspawn->id);
                         cspawn->displayid = creature_properties->getRandomModelId();
                     }
                 }
@@ -4511,6 +4951,8 @@ void MySQLDataStore::loadCreatureSpawns()
                 }
 
                 cspawn->factionid = fields[11].asUint32();
+                if (cspawn->factionid == 0)
+                    cspawn->factionid = creature_properties->Faction; // no spawn faction: the one of the creature
                 cspawn->flags = fields[12].asUint32();
                 cspawn->pvp_flagged = fields[13].asUint8();
                 cspawn->bytes0 = fields[14].asUint32();
@@ -4537,7 +4979,7 @@ void MySQLDataStore::loadCreatureSpawns()
                 cspawn->wander_distance = fields[30].asUint32();
                 cspawn->waypoint_id = fields[31].asUint32();
 
-                cspawn->origine = fields[32].asCString();
+                cspawn->origine = fields[33].asCString();
 
                 //\todo add flag to declare a spawn as static. E.g. gameobject_spawns
                 /*if (!stricmp((*tableiterator).c_str(), "creature_staticspawns"))
@@ -4548,8 +4990,7 @@ void MySQLDataStore::loadCreatureSpawns()
 
                 _creatureSpawnsStore[cspawn->mapId].push_back(cspawn);
                 ++count;
-
-            } while (creature_spawn_result->NextRow());
+            } while (creature_spawn_result->nextRow());
         }
     }
 
@@ -4561,10 +5002,10 @@ void MySQLDataStore::loadGameobjectSpawns()
     auto startTime = Util::TimeNow();
     uint32_t count = 0;
 
-    auto gobject_spawn_result = getWorldDBQuery("SELECT * FROM gameobject_spawns WHERE min_build <= %u AND max_build >= %u AND event_entry = 0", VERSION_STRING, VERSION_STRING);
+    auto gobject_spawn_result = getWorldDBQuery("SELECT * FROM gameobject_spawns WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 AND event_entry = 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (gobject_spawn_result)
     {
-        uint32_t gobject_spawn_fields = gobject_spawn_result->GetFieldCount();
+        uint32_t gobject_spawn_fields = gobject_spawn_result->getFieldCount();
         if (gobject_spawn_fields != GO_SPAWNS_FIELDCOUNT + 1) // + 1 for additional table loading 'origin'
         {
             sLogger.failure("Table `gameobject_spawns` has {} columns, but needs {} columns! Skipped!", gobject_spawn_fields, GO_SPAWNS_FIELDCOUNT);
@@ -4574,14 +5015,14 @@ void MySQLDataStore::loadGameobjectSpawns()
         {
             do
             {
-                Field* fields = gobject_spawn_result->Fetch();
+                Field* fields = gobject_spawn_result->fetch();
                 uint32_t spawnId = fields[0].asUint32();
                 uint32_t gameobject_entry = fields[3].asUint32();
-                
+
                 auto gameobject_info = sMySQLStore.getGameObjectProperties(gameobject_entry);
                 if (gameobject_info == nullptr)
                 {
-                    sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Gameobject spawn ID: {} has invalid entry: {} which is not in gameobject_properties table! Skipped loading.", spawnId, gameobject_entry);
+                    sLogger.debugDbTables("Gameobject spawn ID: {} has invalid entry: {} which is not in gameobject_properties table! Skipped loading.", spawnId, gameobject_entry);
                     continue;
                 }
 
@@ -4596,16 +5037,16 @@ void MySQLDataStore::loadGameobjectSpawns()
                 go_spawn->rotation.z = fields[12].asFloat();
                 go_spawn->rotation.w = fields[13].asFloat();
                 go_spawn->spawntimesecs = fields[14].asUint32();
-                go_spawn->state = GameObject_State(fields[15].asUint32());
+                go_spawn->state = GameObjectState(fields[15].asUint32());
                 //event_entry = 16
-                go_spawn->origine = fields[17].asCString();
+                go_spawn->origine = fields[18].asCString();
 
                 if (go_spawn->phase == 0)
                     go_spawn->phase = 0xFFFFFFFF;
 
                 _gameobjectSpawnsStore[go_spawn->map].push_back(go_spawn);
                 ++count;
-            } while (gobject_spawn_result->NextRow());
+            } while (gobject_spawn_result->nextRow());
         }
     }
 
@@ -4619,12 +5060,12 @@ void MySQLDataStore::loadRecallTable()
 
     _recallStore.clear();
 
-    auto recall_result = getWorldDBQuery("SELECT id, name, MapId, positionX, positionY, positionZ, Orientation FROM recall WHERE min_build <= %u AND max_build >= %u", VERSION_STRING, VERSION_STRING);
+    auto recall_result = getWorldDBQuery("SELECT id, name, MapId, positionX, positionY, positionZ, Orientation FROM recall WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (recall_result)
     {
         do
         {
-            Field* fields = recall_result->Fetch();
+            Field* fields = recall_result->fetch();
             const auto& teleCoords = _recallStore.emplace_back(std::make_unique<MySQLStructure::RecallStruct>());
 
             teleCoords->name = fields[1].asCString();
@@ -4635,7 +5076,7 @@ void MySQLDataStore::loadRecallTable()
             teleCoords->location.o = fields[6].asFloat();
 
             ++count;
-        } while (recall_result->NextRow());
+        } while (recall_result->nextRow());
     }
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `recall` table in {} ms!", count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
@@ -4647,19 +5088,19 @@ void MySQLDataStore::loadCreatureAIScriptsTable()
 
     _creatureAIScriptStore.clear();
 
-    auto result = WorldDatabase.Query("SELECT * FROM creature_ai_scripts WHERE min_build <= %u AND max_build >= %u ORDER BY entry, event", VERSION_STRING, VERSION_STRING);
+    auto result = WorldDatabase.query("SELECT * FROM creature_ai_scripts WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0 ORDER BY entry, event", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `creature_ai_scripts` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `creature_ai_scripts` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `creature_ai_scripts` has {} columns", result->getFieldCount());
 
     uint32_t load_count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
 
         uint32_t creature_entry = fields[2].asUint32();
         uint32_t spellId = fields[9].asUint32();
@@ -4667,19 +5108,19 @@ void MySQLDataStore::loadCreatureAIScriptsTable()
 
         if (getCreatureProperties(creature_entry) == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `creature_ai_scripts` includes invalid creature entry {} <skipped>", creature_entry);
+            sLogger.debugDbTables("Table `creature_ai_scripts` includes invalid creature entry {} <skipped>", creature_entry);
             continue;
         }
 
         if (spellId != 0 && sSpellMgr.getSpellInfo(spellId) == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `creature_ai_scripts` includes invalid spellId for creature entry {} <skipped>", spellId, creature_entry);
+            sLogger.debugDbTables("Table `creature_ai_scripts` includes invalid spellId for creature entry {} <skipped>", spellId, creature_entry);
             continue;
         }
 
         if (textId != 0 && sMySQLStore.getNpcScriptText(textId) == nullptr)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Table `creature_ai_scripts` includes invalid textId for creature entry {} <skipped>", textId, creature_entry);
+            sLogger.debugDbTables("Table `creature_ai_scripts` includes invalid textId for creature entry {} <skipped>", textId, creature_entry);
             continue;
         }
 
@@ -4703,7 +5144,7 @@ void MySQLDataStore::loadCreatureAIScriptsTable()
         ai_script->misc1 = fields[18].asUint32();
 
         ++load_count;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `creature_ai_scripts` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4729,19 +5170,19 @@ void MySQLDataStore::loadSpawnGroupIds()
 
     _spawnGroupDataStore.clear();
 
-    auto result = WorldDatabase.Query("SELECT * FROM spawn_group_id ORDER BY groupId");
+    auto result = WorldDatabase.query("SELECT * FROM spawn_group_id ORDER BY groupId");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `spawn_group_id` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `spawn_group_id` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `spawn_group_id` has {} columns", result->getFieldCount());
 
     uint32_t load_count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t groupId = fields[0].asUint8();
 
         SpawnGroupTemplateData& spawnGroup = _spawnGroupDataStore[groupId];
@@ -4765,7 +5206,7 @@ void MySQLDataStore::loadSpawnGroupIds()
         spawnGroup.bossId = fields[4].asUint32();
 
         ++load_count;
-    } while (result->NextRow());
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `spawn_group_id` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4776,19 +5217,19 @@ void MySQLDataStore::loadCreatureGroupSpawns()
 
     _spawnGroupMapStore.clear();
 
-    auto result = WorldDatabase.Query("SELECT * FROM creature_group_spawn ORDER BY groupId");
+    auto result = WorldDatabase.query("SELECT * FROM creature_group_spawn ORDER BY groupId");
     if (result == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `creature_group_spawn` is empty!");
         return;
     }
 
-    sLogger.info("MySQLDataLoads : Table `creature_group_spawn` has {} columns", result->GetFieldCount());
+    sLogger.info("MySQLDataLoads : Table `creature_group_spawn` has {} columns", result->getFieldCount());
 
     uint32_t load_count = 0;
     do
     {
-        Field* fields = result->Fetch();
+        Field* fields = result->fetch();
         uint32_t groupId = fields[0].asUint8();
         uint32_t spawnId = fields[1].asUint32();
         bool data = false;
@@ -4814,11 +5255,11 @@ void MySQLDataStore::loadCreatureGroupSpawns()
 
                     else if (groupTemplate.mapId != creatureSpawn->mapId && !(groupTemplate.groupFlags & SPAWNGROUP_FLAG_SYSTEM))
                     {
-                        sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Spawn group {} has map ID {}, but spawn ({}) has map id {} - spawn NOT added to group!", groupId, groupTemplate.mapId, spawnId, creatureSpawn->mapId);
+                        sLogger.debugDbTables("Spawn group {} has map ID {}, but spawn ({}) has map id {} - spawn NOT added to group!", groupId, groupTemplate.mapId, spawnId, creatureSpawn->mapId);
                         continue;
                     }
 
-                    groupTemplate.spawns.insert(std::make_pair(spawnId, nullptr));
+                    groupTemplate.spawns.insert(spawnId);
                     _spawnGroupMapStore.emplace(spawnId, &groupTemplate);
 
                     ++load_count;
@@ -4828,10 +5269,10 @@ void MySQLDataStore::loadCreatureGroupSpawns()
 
         if (!data)
         {
-            sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Spawn data with ID ({}) not found, but is listed as a member of spawn group {}!", spawnId, groupId);
+            sLogger.debugDbTables("Spawn data with ID ({}) not found, but is listed as a member of spawn group {}!", spawnId, groupId);
             continue;
-        } 
-    } while (result->NextRow());
+        }
+    } while (result->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded {} rows from `creature_group_spawn` table in {} ms!", load_count, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
@@ -4858,14 +5299,14 @@ SpawnGroupTemplateData* MySQLDataStore::getSpawnGroupDataBySpawn(uint32_t spawnI
     return nullptr;
 }
 
-std::vector<Creature*> const MySQLDataStore::getSpawnGroupDataByBoss(uint32_t bossId)
+std::vector<uint32_t> const MySQLDataStore::getSpawnGroupDataByBoss(uint32_t bossId)
 {
-    std::vector<Creature*> data;
+    std::vector<uint32_t> data;
 
-    for (auto spawnData : _spawnGroupMapStore)
+    for (auto const& spawnData : _spawnGroupMapStore)
     {
         if (spawnData.second->bossId == bossId)
-            data.push_back(spawnData.second->spawns[spawnData.first]);
+            data.push_back(spawnData.first);
     }
 
     return data;
@@ -4877,14 +5318,14 @@ void MySQLDataStore::loadCreatureSplineChains()
 
     _splineChainsStore.clear();
 
-    auto resultMeta = WorldDatabase.Query("SELECT entry, chainId, splineId, expectedDuration, msUntilNext, velocity FROM script_spline_chain_meta ORDER BY entry asc, chainId asc, splineId asc");
+    auto resultMeta = WorldDatabase.query("SELECT entry, chainId, splineId, expectedDuration, msUntilNext, velocity FROM script_spline_chain_meta ORDER BY entry asc, chainId asc, splineId asc");
     if (resultMeta == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `script_spline_chain_meta` is empty!");
         return;
     }
 
-    auto resultWp = WorldDatabase.Query("SELECT entry, chainId, splineId, wpId, x, y, z FROM script_spline_chain_waypoints ORDER BY entry asc, chainId asc, splineId asc, wpId asc");
+    auto resultWp = WorldDatabase.query("SELECT entry, chainId, splineId, wpId, x, y, z FROM script_spline_chain_waypoints ORDER BY entry asc, chainId asc, splineId asc, wpId asc");
     if (resultMeta == nullptr)
     {
         sLogger.info("MySQLDataLoads : Table `script_spline_chain_waypoints` is empty!");
@@ -4896,7 +5337,7 @@ void MySQLDataStore::loadCreatureSplineChains()
     uint32_t wpCount = 0;
     do
     {
-        Field* fieldsMeta = resultMeta->Fetch();
+        Field* fieldsMeta = resultMeta->fetch();
         uint32_t entry = fieldsMeta[0].asUint32();
         uint16_t chainId = fieldsMeta[1].asUint16();
         uint8_t splineId = fieldsMeta[2].asUint8();
@@ -4916,16 +5357,16 @@ void MySQLDataStore::loadCreatureSplineChains()
         if (splineId == 0)
             ++chainCount;
         ++splineCount;
-    } while (resultMeta->NextRow());
+    } while (resultMeta->nextRow());
 
     do
     {
-        Field* fieldsWP = resultWp->Fetch();
+        Field* fieldsWP = resultWp->fetch();
         uint32_t entry = fieldsWP[0].asUint32();
         uint16_t chainId = fieldsWP[1].asUint16();
         uint8_t splineId = fieldsWP[2].asUint8(), wpId = fieldsWP[3].asUint8();
         float posX = fieldsWP[4].asFloat(), posY = fieldsWP[5].asFloat(), posZ = fieldsWP[6].asFloat();
-        auto it = _splineChainsStore.find({ entry,chainId });
+        auto it = _splineChainsStore.find({entry, chainId});
         if (it == _splineChainsStore.end())
         {
             sLogger.warning("Creature #{} has waypoint data for spline chain {}. No such chain exists - entry skipped.", entry, chainId);
@@ -4945,14 +5386,14 @@ void MySQLDataStore::loadCreatureSplineChains()
         }
         spline.Points.emplace_back(posX, posY, posZ);
         ++wpCount;
-    } while (resultWp->NextRow());
+    } while (resultWp->nextRow());
 
     sLogger.info("MySQLDataLoads : Loaded spline chain data for {} chains, consisting of {} splines with {} waypoints in {} ms!", chainCount, splineCount, wpCount, static_cast<uint32_t>(Util::GetTimeDifferenceToNow(startTime)));
 }
 
 std::vector<SplineChainLink> const* MySQLDataStore::getSplineChain(uint32_t entry, uint16_t chainId) const
 {
-    auto it = _splineChainsStore.find({ entry, chainId });
+    auto it = _splineChainsStore.find({entry, chainId});
     if (it == _splineChainsStore.end())
         return nullptr;
 

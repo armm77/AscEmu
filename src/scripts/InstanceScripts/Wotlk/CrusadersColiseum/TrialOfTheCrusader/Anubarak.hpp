@@ -1,12 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
 #include "Server/Script/CreatureAIScript.hpp"
-#include "CommonTime.hpp"
+#include "Utilities/CommonTime.hpp"
 
 namespace anubarak
 {
@@ -147,8 +147,8 @@ protected:
     void summonFrostSphere(CreatureAIFunc pThis);
     void summonScarabs(CreatureAIFunc pThis);
 
-    std::vector<uint64_t> burrowGuids;
-    std::vector<uint64_t> sphereGuids;
+    std::vector<WoWGuid> burrowGuids;
+    std::vector<WoWGuid> sphereGuids;
 
     bool introDone;
     bool reachedPhase3;

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -13,10 +13,15 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/WorldSession.h"
 #include "Storage/MySQLDataStore.hpp"
 
-#ifdef FT_VEHICLES
 //.vehicle ejectpassenger
 bool ChatCommandHandler::HandleVehicleEjectPassengerCommand(const char* args, WorldSession* session)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        redSystemMessage(session, "Vehicles are not available in this expansion.");
+        return true;
+    }
+
     if (!args)
     {
         redSystemMessage(session, "You need to specify a seat number.");
@@ -32,7 +37,7 @@ bool ChatCommandHandler::HandleVehicleEjectPassengerCommand(const char* args, Wo
         return false;
     }
 
-    Unit* u = p->getWorldMap()->getUnit(p->getTargetGuid());
+    Unit* u = p->getWorldMapUnit(p->getTargetGuid());
     if (u == nullptr)
     {
         redSystemMessage(session, "You need to select a vehicle.");
@@ -50,13 +55,19 @@ bool ChatCommandHandler::HandleVehicleEjectPassengerCommand(const char* args, Wo
 //.vehicle ejectallpassengers
 bool ChatCommandHandler::HandleVehicleEjectAllPassengersCommand(const char* /*args*/, WorldSession* session)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        redSystemMessage(session, "Vehicles are not available in this expansion.");
+        return true;
+    }
+
     Player* p = session->GetPlayer();
     if (p->getTargetGuid() == 0)
     {
         redSystemMessage(session, "You need to select a vehicle.");
         return false;
     }
-    Unit* u = p->getWorldMap()->getUnit(p->getTargetGuid());
+    Unit* u = p->getWorldMapUnit(p->getTargetGuid());
     if (u == nullptr)
     {
         redSystemMessage(session, "You need to select a vehicle.");
@@ -74,13 +85,19 @@ bool ChatCommandHandler::HandleVehicleEjectAllPassengersCommand(const char* /*ar
 //.vehicle installaccessories
 bool ChatCommandHandler::HandleVehicleInstallAccessoriesCommand(const char* /*args*/, WorldSession* session)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        redSystemMessage(session, "Vehicles are not available in this expansion.");
+        return true;
+    }
+
     Player* p = session->GetPlayer();
     if (p->getTargetGuid() == 0)
     {
         redSystemMessage(session, "You need to select a vehicle.");
         return false;
     }
-    Unit* u = p->getWorldMap()->getUnit(p->getTargetGuid());
+    Unit* u = p->getWorldMapUnit(p->getTargetGuid());
     if (u == nullptr)
     {
         redSystemMessage(session, "You need to select a vehicle.");
@@ -98,6 +115,12 @@ bool ChatCommandHandler::HandleVehicleInstallAccessoriesCommand(const char* /*ar
 //.vehicle addpassenger
 bool ChatCommandHandler::HandleVehicleAddPassengerCommand(const char* args, WorldSession* session)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        redSystemMessage(session, "Vehicles are not available in this expansion.");
+        return true;
+    }
+
     std::stringstream ss(args);
     uint32_t creature_entry;
     ss >> creature_entry;
@@ -111,7 +134,7 @@ bool ChatCommandHandler::HandleVehicleAddPassengerCommand(const char* args, Worl
         redSystemMessage(session, "You need to select a vehicle.");
         return false;
     }
-    Unit* u = session->GetPlayer()->getWorldMap()->getUnit(session->GetPlayer()->getTargetGuid());
+    Unit* u = session->GetPlayer()->getWorldMapUnit(session->GetPlayer()->getTargetGuid());
     if (u == nullptr)
     {
         redSystemMessage(session, "You need to select a vehicle.");
@@ -134,10 +157,11 @@ bool ChatCommandHandler::HandleVehicleAddPassengerCommand(const char* args, Worl
         redSystemMessage(session, "Creature {} doesn't exist in the database", creature_entry);
         return false;
     }
-    Creature* c = u->getWorldMap()->createCreature(creature_entry);
-    c->Load(cp, u->GetPositionX(), u->GetPositionY(), u->GetPositionZ(), u->GetOrientation());
-    c->PushToWorld(u->getWorldMap());
-    c->callEnterVehicle(u);
+
+    if (Creature* c = u->getWorldMap()->getSpawnManager().spawnCreature(creature_entry, u->GetPosition()))
+    {
+        c->callEnterVehicle(u);
+    }
+
     return true;
 }
-#endif

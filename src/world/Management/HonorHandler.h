@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -17,9 +17,10 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+
 #pragma once
 
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 
 #include <cstdint>
 
@@ -31,5 +32,7 @@ public:
     static int32_t CalculateHonorPointsForKill(uint32_t playerLevel, uint32_t victimLevel);
     static void RecalculateHonorFields(Player* pPlayer);
     static void AddHonorPointsToPlayer(Player* pPlayer, uint32_t uAmount);
+    // experience for battleground objectives, the amount is given in honorable kill equivalents of the objective
+    static void AddBattlegroundObjectiveXp(Player* pPlayer, uint32_t honorableKillEquivalents);
     static void OnPlayerKilled(Player* pPlayer, Player* pVictim);
 };

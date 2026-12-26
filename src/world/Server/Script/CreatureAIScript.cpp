@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -21,17 +21,21 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Units/Creatures/Summons/SummonHandler.hpp"
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/Opcodes.hpp"
+#include "Server/PacketBroadcast.hpp"
+#include "Server/Packets/SmsgMonsterMove.h"
 #include "Spell/Spell.hpp"
 #include "Spell/SpellAura.hpp"
 #include "Spell/SpellInfo.hpp"
 #include "Utilities/Random.hpp"
 #include "Utilities/TimeTracker.hpp"
 
+using namespace AscEmu::Packets;
+
 CreatureAIScript::CreatureAIScript(Creature* creature) :
-mScriptPhase(0), summons(creature), mCreatureTimerCount(0), mAIUpdateFrequency(defaultUpdateFrequency), isIdleEmoteEnabled(false), idleEmoteTimerId(0),
-idleEmoteTimeMin(0), idleEmoteTimeMax(0), _creature(creature), linkedCreatureAI(nullptr),
-mCreatureAIScheduler(std::make_shared<CreatureAIFunctionScheduler>(this)),
-m_oldAIUpdate(std::make_unique<Util::SmallTimeTracker>(1000))
+    mScriptPhase(0), summons(creature), mCreatureTimerCount(0), mCreatureAIScheduler(std::make_shared<CreatureAIFunctionScheduler>(this)), mAIUpdateFrequency(defaultUpdateFrequency), m_oldAIUpdate(std::make_unique<Util::SmallTimeTracker>(1000)),
+    isIdleEmoteEnabled(false), idleEmoteTimerId(0), idleEmoteTimeMin(0), idleEmoteTimeMax(0),
+    _creature(creature),
+    linkedCreatureAI(nullptr)
 {
     mCreatureTimerIds.clear();
     mCreatureTimer.clear();
@@ -53,7 +57,7 @@ CreatureAIScript::~CreatureAIScript()
 // Event default management
 void CreatureAIScript::_internalOnDied(Unit* killer)
 {
-    sLogger.debug("CreatureAIScript::_internalOnDied() called");
+    sLogger.debugCreatureAi("CreatureAIScript::_internalOnDied() called");
 
     enableOnIdleEmote(false);
 
@@ -73,9 +77,8 @@ void CreatureAIScript::_internalOnDied(Unit* killer)
     // Finish Encounter
     if (getInstanceScript() != nullptr)
     {
-#if VERSION_STRING >= WotLK
-        getInstanceScript()->updateEncountersStateForCreature(getCreature()->getEntry(), getCreature()->getWorldMap()->getDifficulty());
-#endif
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+            getInstanceScript()->updateEncountersStateForCreature(getCreature()->getEntry(), getCreature()->getWorldMap()->getDifficulty());
     }
 
     resetScriptPhase();
@@ -83,14 +86,14 @@ void CreatureAIScript::_internalOnDied(Unit* killer)
 
 void CreatureAIScript::_internalOnTargetDied(Unit* target)
 {
-    sLogger.debug("CreatureAIScript::_internalOnTargetDied() called");
+    sLogger.debugCreatureAi("CreatureAIScript::_internalOnTargetDied() called");
 
     sendRandomDBChatMessage(mEmotesOnTargetDied, target);
 }
 
 void CreatureAIScript::_internalOnCombatStart(Unit* target)
 {
-    sLogger.debug("CreatureAIScript::_internalOnEnterCombat() called");
+    sLogger.debugCreatureAi("CreatureAIScript::_internalOnEnterCombat() called");
 
     enableOnIdleEmote(false);
 
@@ -106,7 +109,7 @@ void CreatureAIScript::_internalOnCombatStart(Unit* target)
 
 void CreatureAIScript::_internalOnCombatStop()
 {
-    sLogger.debug("CreatureAIScript::_internalOnCombatStop() called");
+    sLogger.debugCreatureAi("CreatureAIScript::_internalOnCombatStop() called");
 
     _cancelAllTimers();
     _removeAllAuras();
@@ -164,7 +167,7 @@ void CreatureAIScript::_internalAIUpdate(unsigned long time_passed)
 
 void CreatureAIScript::_internalOnScriptPhaseChange()
 {
-    sLogger.debug("CreatureAIScript::_internalOnScriptPhaseChange() called");
+    sLogger.debugCreatureAi("CreatureAIScript::_internalOnScriptPhaseChange() called");
     if (getCreature()->GetScript())
         getCreature()->GetScript()->OnScriptPhaseChange(getScriptPhase());
 }
@@ -270,21 +273,23 @@ Creature* CreatureAIScript::spawnCreature(uint32_t entry, float posX, float posY
     if (_creature->getWorldMap()->getInterface() == nullptr)
         return nullptr;
 
-    Creature* creature = _creature->getWorldMap()->getInterface()->spawnCreature(entry, LocationVector(posX, posY, posZ, posO), true, true, 0, 0, phase);
+    auto& spawnManager = _creature->getWorldMap()->getSpawnManager();
+    Creature* creature = spawnManager.createCreature(entry, LocationVector(posX, posY, posZ, posO));
     if (creature == nullptr)
         return nullptr;
 
+    creature->setPhase(PHASE_SET, phase);
     if (factionId != 0)
         creature->setFaction(factionId);
     else
         creature->setFaction(creatureProperties->Faction);
 
-    return creature;
+    return spawnManager.pushToWorld(creature) ? creature : nullptr;
 }
 
-void CreatureAIScript::despawn(uint32_t delay /*= 2000*/, uint32_t respawnTime /*= 0*/)
+void CreatureAIScript::despawn(uint32_t delayMs /*= 2000*/, uint32_t respawnDelayMs /*= 0*/)
 {
-    _creature->Despawn(delay, respawnTime);
+    _creature->Despawn(delayMs, respawnDelayMs);
 }
 
 bool CreatureAIScript::isAlive()
@@ -423,21 +428,9 @@ void CreatureAIScript::MoveTeleport(float posX, float posY, float posZ, float po
 {
     getCreature()->SetPosition(posX, posY, posZ, posO, false);
 
-    WorldPacket data(SMSG_MONSTER_MOVE, 50);
-    data << getCreature()->GetNewGUID();
-    data << uint8_t(0);
-    data << getCreature()->GetPositionX();
-    data << getCreature()->GetPositionY();
-    data << getCreature()->GetPositionZ();
-    data << Util::getMSTime();
-    data << uint8_t(0x0);
-    data << uint32_t(0x100);
-    data << uint32_t(1);
-    data << uint32_t(1);
-    data << posX;
-    data << posY;
-    data << posZ;
-    getCreature()->sendMessageToSet(&data, false);
+    SmsgMonsterMove managedPacket(getCreature()->GetNewGUID(), getCreature()->GetPositionX(), getCreature()->GetPositionY(), getCreature()->GetPositionZ(),
+        Util::getMSTime(), uint32_t(0x100), uint32_t(1), posX, posY, posZ);
+    PacketBroadcast::sendToSet(*getCreature(), managedPacket, false);
 }
 
 // Replace this with splines
@@ -445,21 +438,9 @@ void CreatureAIScript::MoveTeleport(LocationVector loc)
 {
     getCreature()->SetPosition(loc, false);
 
-    WorldPacket data(SMSG_MONSTER_MOVE, 50);
-    data << getCreature()->GetNewGUID();
-    data << uint8_t(0);
-    data << getCreature()->GetPositionX();
-    data << getCreature()->GetPositionY();
-    data << getCreature()->GetPositionZ();
-    data << Util::getMSTime();
-    data << uint8_t(0x0);
-    data << uint32_t(0x100);
-    data << uint32_t(1);
-    data << uint32_t(1);
-    data << loc.x;
-    data << loc.y;
-    data << loc.z;
-    getCreature()->sendMessageToSet(&data, false);
+    SmsgMonsterMove managedPacket(getCreature()->GetNewGUID(), getCreature()->GetPositionX(), getCreature()->GetPositionY(), getCreature()->GetPositionZ(),
+        Util::getMSTime(), uint32_t(0x100), uint32_t(1), loc.x, loc.y, loc.z);
+    PacketBroadcast::sendToSet(*getCreature(), managedPacket, false);
 }
 
 void CreatureAIScript::moveToUnit(Unit* unit)
@@ -501,7 +482,6 @@ bool CreatureAIScript::hasUnitFlags(uint32_t flags)
     return _creature->hasUnitFlags(flags);
 }
 
-#if VERSION_STRING > Classic
 void CreatureAIScript::setUnitFlags2(uint32_t flags)
 {
     _creature->setUnitFlags2(flags);
@@ -521,7 +501,7 @@ bool CreatureAIScript::hasUnitFlags2(uint32_t flags)
 {
     return _creature->hasUnitFlags2(flags);;
 }
-#endif
+
 //////////////////////////////////////////////////////////////////////////////////////////
 // wp movement
 void CreatureAIScript::loadCustomWaypoins(uint32_t pathid)
@@ -590,14 +570,12 @@ void CreatureAIScript::setWaypointToMove(uint32_t pathId, uint32_t pWaypointId)
 
     switch (waypoint.moveType)
     {
-#if VERSION_STRING >= WotLK
     case WAYPOINT_MOVE_TYPE_LAND:
         init.SetAnimation(ANIMATION_FLAG_GROUND);
         break;
     case WAYPOINT_MOVE_TYPE_TAKEOFF:
         init.SetAnimation(ANIMATION_FLAG_HOVER);
         break;
-#endif
     case WAYPOINT_MOVE_TYPE_RUN:
         init.SetWalk(false);
         break;
@@ -814,10 +792,8 @@ void CreatureAIScript::setZoneWideCombat(Creature* creature)
             for (const auto& summon : plr->getSummonInterface()->getSummons())
                 creature->getAIInterface()->onHostileAction(summon);
 
-#ifdef FT_VEHICLES
             if (Unit* vehicle = plr->getVehicleBase())
                 creature->getAIInterface()->onHostileAction(vehicle);
-#endif
         }
     }
 }
@@ -949,7 +925,7 @@ bool CreatureAIScript::_isTimerFinished(uint32_t timerId)
 
 void CreatureAIScript::_cancelAllTimers()
 {
-    if (InstanceScript* inScript = getInstanceScript())
+    if (getInstanceScript() != nullptr)
     {
         for (auto& timer : mCreatureTimerIds)
             _removeTimer(timer);
@@ -961,12 +937,12 @@ void CreatureAIScript::_cancelAllTimers()
         mCreatureTimer.clear();
     }
 
-    sLogger.debug("CreatureAIScript::_cancelAllTimers() - all cleared!");
+    sLogger.debugCreatureAi("CreatureAIScript::_cancelAllTimers() - all cleared!");
 }
 
 uint32_t CreatureAIScript::_getTimerCount()
 {
-    if (InstanceScript* inScript = getInstanceScript())
+    if (getInstanceScript() != nullptr)
         return static_cast<uint32_t>(mCreatureTimerIds.size());
 
     return static_cast<uint32_t>(mCreatureTimer.size());
@@ -988,7 +964,7 @@ void CreatureAIScript::updateAITimers(unsigned long time_passed)
 
 void CreatureAIScript::displayCreatureTimerList(Player* player)
 {
-    player->broadcastMessage("=== Timers for creature %s ===", getCreature()->GetCreatureProperties()->Name.c_str());
+    player->broadcastMessage("=== Timers for creature {} ===", getCreature()->GetCreatureProperties()->Name);
 
     if (mCreatureTimerIds.empty() && mCreatureTimer.empty())
     {
@@ -996,15 +972,15 @@ void CreatureAIScript::displayCreatureTimerList(Player* player)
     }
     else
     {
-        if (InstanceScript* inScript = getInstanceScript())
+        if (getInstanceScript() != nullptr)
         {
             for (const auto& intTimer : mCreatureTimerIds)
-                player->broadcastMessage("  TimerId (%u)  %u ms left", intTimer, _getTimeForTimer(intTimer));
+                player->broadcastMessage("  TimerId ({})  {} ms left", intTimer, _getTimeForTimer(intTimer));
         }
         else
         {
             for (const auto& intTimer : mCreatureTimer)
-                player->broadcastMessage("  TimerId (%u)  %u ms left", intTimer.first, intTimer.second);
+                player->broadcastMessage("  TimerId ({})  {} ms left", intTimer.first, intTimer.second);
         }
     }
 }
@@ -1088,18 +1064,14 @@ void CreatureAIScript::_setWieldWeapon(bool setWieldWeapon)
 
 void CreatureAIScript::_setDisplayWeapon(bool setMainHand, bool setOffHand)
 {
-#if VERSION_STRING < WotLK
-    _setDisplayWeaponIds(setMainHand ? _creature->getVirtualItemEntry(MELEE) : 0, setOffHand ? _creature->getVirtualItemEntry(OFFHAND) : 0);
-#else
-    _setDisplayWeaponIds(setMainHand ? _creature->getVirtualItemSlotId(MELEE) : 0, setOffHand ? _creature->getVirtualItemSlotId(OFFHAND) : 0);
-#endif
+    _setDisplayWeaponIds(setMainHand ? _creature->getVirtualItemSlotOrDisplayId(MELEE) : 0, setOffHand ? _creature->getVirtualItemSlotOrDisplayId(OFFHAND) : 0);
 }
 
 void CreatureAIScript::_setDisplayWeaponIds(uint32_t itemId1, uint32_t itemId2, uint32_t itemId3)
 {
-    _creature->setVirtualItemSlotId(MELEE, itemId1);
-    _creature->setVirtualItemSlotId(OFFHAND, itemId2);
-    _creature->setVirtualItemSlotId(RANGED, itemId3);
+    _creature->setVirtualItemSlotOrDisplayId(MELEE, itemId1);
+    _creature->setVirtualItemSlotOrDisplayId(OFFHAND, itemId2);
+    _creature->setVirtualItemSlotOrDisplayId(RANGED, itemId3);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -1392,7 +1364,7 @@ void CreatureAIScript::_unsetTargetToChannel()
 
 Unit* CreatureAIScript::_getTargetToChannel()
 {
-    return _creature->getWorldMap()->getUnit(_creature->getChannelObjectGuid());
+    return _creature->getWorldMapUnit(_creature->getChannelObjectGuid());
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -1412,12 +1384,11 @@ GameObject* CreatureAIScript::getNearestGameObject(float posX, float posY, float
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
-// chat message
-
+// Chat message
 void CreatureAIScript::sendChatMessage(uint8_t type, uint32_t soundId, std::string text)
 {
     if (text.empty() == false)
-        _creature->sendChatMessage(type, LANG_UNIVERSAL, text.c_str());
+        _creature->sendChatMessage(type, LANG_UNIVERSAL, text);
 
     if (soundId > 0)
         _creature->PlaySoundToSet(soundId);
@@ -1478,7 +1449,7 @@ void CreatureAIScript::addEmoteForEvent(uint32_t eventType, uint32_t scriptTextI
 
 void CreatureAIScript::addEmoteForEventByIndex(uint32_t eventType, uint32_t scriptTextId)
 {
-    auto text = sMySQLStore.getNpcScriptTextById(_creature->getEntry(), scriptTextId);
+    auto text = sMySQLStore.getNpcScriptTextById(_creature->getEntry(), static_cast<uint8_t>(scriptTextId));
 
     if (text)
         addEmoteForEvent(eventType, text->id);
@@ -1489,7 +1460,7 @@ void CreatureAIScript::addEmoteForEventByIndex(uint32_t eventType, uint32_t scri
 void CreatureAIScript::sendAnnouncement(std::string stringAnnounce)
 {
     if (!stringAnnounce.empty())
-        _creature->sendChatMessage(CHAT_MSG_RAID_BOSS_EMOTE, LANG_UNIVERSAL, stringAnnounce.c_str());
+        _creature->sendChatMessage(CHAT_MSG_RAID_BOSS_EMOTE, LANG_UNIVERSAL, stringAnnounce);
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -1499,7 +1470,7 @@ void CreatureAIScript::enableOnIdleEmote(bool enable, uint32_t durationInMs /*= 
 {
     if (enable && mEmotesOnIdle.empty())
     {
-        sLogger.debug("CreatureAIScript::enableOnIdleEmote : no IdleEvents available!");
+        sLogger.debugCreatureAi("CreatureAIScript::enableOnIdleEmote : no IdleEvents available!");
         return;
     }
 
@@ -1554,6 +1525,9 @@ InstanceScript* CreatureAIScript::getInstanceScript()
 bool CreatureAIScript::isHeroic()
 {
     WorldMap* mapMgr = _creature->getWorldMap();
+    if (mapMgr != nullptr && InstanceDifficulty::usesDifficultyIds())
+        return InstanceDifficulty::isHeroicSpawnMode(mapMgr->getSpawnMode());
+
     if (mapMgr == nullptr || mapMgr->getDifficulty() != InstanceDifficulty::DUNGEON_HEROIC)
         return false;
 
@@ -1564,7 +1538,7 @@ unsigned CreatureAIScript::getRaidModeValue(const unsigned& normal10, const unsi
 {
     if (_creature->getWorldMap()->getInstance())
     {
-        switch (_creature->getWorldMap()->getDifficulty())
+        switch (InstanceDifficulty::legacyRaidMode(_creature->getWorldMap()->getSpawnMode()))
         {
             case InstanceDifficulty::RAID_10MAN_NORMAL:
                 return normal10;

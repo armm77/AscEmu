@@ -1,18 +1,22 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "AEVersion.hpp"
 #include "Macros/ItemMacros.hpp"
 #include "Macros/PlayerMacros.hpp"
 #include "Management/Skill.hpp"
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
+#include "Server/ClientProtocol.hpp"
+#include "Storage/CharacterCustomizations.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <ctime>
+#include <vector>
 #include <string>
 #include <map>
 #include <unordered_map>
@@ -21,6 +25,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include <unordered_set>
 #include <list>
 #include <memory>
+#include <vector>
 
 #include "Utilities/utf8String.hpp"
 
@@ -42,7 +47,8 @@ enum PlayerTeam : uint8_t
 {
     TEAM_ALLIANCE = 0,
     TEAM_HORDE    = 1,
-    MAX_PLAYER_TEAMS
+    MAX_PLAYER_TEAMS,
+    TEAM_NEUTRAL  = 255
 };
 
 enum Team : uint32_t
@@ -78,6 +84,8 @@ enum Classes
     WARLOCK = 9,
     MONK = 10,
     DRUID = 11,
+    DEMONHUNTER = 12,
+    EVOKER = 13,
     MAX_PLAYER_CLASSES
 };
 
@@ -97,7 +105,30 @@ enum Races
     RACE_WORGEN = 22,
     RACE_PANDAREN_NEUTRAL = 24,
     RACE_PANDAREN_ALLIANCE = 25,
-    RACE_PANDAREN_HORDE = 26
+    RACE_PANDAREN_HORDE = 26,
+    // Allied Races (Legion / BfA)
+    RACE_NIGHTBORNE = 27,
+    RACE_HIGHMOUNTAIN_TAUREN = 28,
+    RACE_VOID_ELF = 29,
+    RACE_LIGHTFORGED_DRAENEI = 30,
+    RACE_ZANDALARI_TROLL = 31,
+    RACE_KUL_TIRAN = 32,
+    RACE_DARK_IRON_DWARF = 34,
+    RACE_VULPERA = 35,
+    RACE_MAGHAR_ORC = 36,
+    RACE_MECHAGNOME = 37,
+    // Dragonflight
+    RACE_DRACTHYR_ALLIANCE = 52,
+    RACE_DRACTHYR_HORDE = 70,
+    // The War Within
+    RACE_EARTHEN_ALLIANCE = 84,
+    RACE_EARTHEN_HORDE = 85,
+    // Midnight
+    RACE_HARANIR_ALLIANCE = 86,
+    RACE_HARANIR_HORDE = 91,
+    // WoW Forever
+    RACE_SKYBORNE_ALLIANCE = 95, // High Order Skyborne
+    RACE_SKYBORNE_HORDE = 96 // Windshaper Skyborne
 };
 
 enum TransferStatus : uint8_t
@@ -304,6 +335,12 @@ static inline constexpr Standing getReputationRankFromStanding(int32_t value)
     return Standing::HATED;
 }
 
+// 9.x and later: flags only the own client receives
+enum PlayerLocalFlags : uint32_t
+{
+    PLAYER_LOCAL_FLAG_ACCOUNT_SECURED = 0x00001000 // the account counts as secured, unlocks four backpack slots
+};
+
 enum PlayerFlags : uint32_t
 {
     PLAYER_FLAG_NONE                    = 0x00000000,
@@ -314,65 +351,53 @@ enum PlayerFlags : uint32_t
     PLAYER_FLAG_DEATH_WORLD_ENABLE      = 0x00000010, // Adds death glow to the world
     PLAYER_FLAG_RESTING                 = 0x00000020, // Applies rested state on your character portrait
     PLAYER_FLAG_ADMIN                   = 0x00000040, // Unknown effect in 3.3.5a
-#if VERSION_STRING < WotLK
-    PLAYER_FLAG_FREE_FOR_ALL_PVP        = 0x00000080, // Applies FFA-pvp tag
-#else
-    PLAYER_FLAG_UNK8                    = 0x00000080,
-#endif
+
+    PLAYER_FLAG_FREE_FOR_ALL_PVP        = 0x00000080, // Classic - TBC: Applies FFA-pvp tag
+    PLAYER_FLAG_UNK8                    = 0x00000080, // Wotlk+
+
     PLAYER_FLAG_PVP_GUARD_ATTACKABLE    = 0x00000100, // Player will be attacked by neutral guards
     PLAYER_FLAG_PVP_TOGGLE              = 0x00000200, // Toggles PvP combat on/off
     PLAYER_FLAG_NOHELM                  = 0x00000400, // Hides helm
     PLAYER_FLAG_NOCLOAK                 = 0x00000800, // Hides cloak
     PLAYER_FLAG_PLAYED_3_HOURS          = 0x00001000, // Obsolete: "You have more than 3 hours of online time. You will receive 1/2 money and XP during this period."
     PLAYER_FLAG_PLAYED_5_HOURS          = 0x00002000, // Obsolete: "You have more than 5 hours of online time. You will not be able to gain loot, XP, or complete quests."
-#if VERSION_STRING > Classic
-    PLAYER_FLAG_UNK15                   = 0x00004000,
-#if VERSION_STRING == TBC
-    PLAYER_FLAG_UNK16                   = 0x00008000,
-#else
-    PLAYER_FLAG_DEVELOPER               = 0x00008000, // <Dev> tag ingame
-#endif
-#if VERSION_STRING == TBC
-    PLAYER_FLAG_SANCTUARY               = 0x00010000, // Makes player unattackable, added in sanctuary areas
-#else
-    PLAYER_FLAG_UNK17                   = 0x00010000,
-#endif
-    PLAYER_FLAG_TAXI_TIME_TEST          = 0x00020000, // Toggles 'Taxi Time Test' and FPS counter, unused
-#if VERSION_STRING == TBC
-    PLAYER_FLAG_UNK19                   = 0x00040000,
-#else
-    PLAYER_FLAG_PVP_TIMER               = 0x00040000, // PvP timer after toggling manually PvP combat state off
-#endif
-    PLAYER_FLAG_UNK20                   = 0x00080000,
-    PLAYER_FLAG_UNK21                   = 0x00100000,
-    PLAYER_FLAG_UNK22                   = 0x00200000,
-    PLAYER_FLAG_UNK23                   = 0x00400000,
-#if VERSION_STRING > TBC
-    PLAYER_FLAG_PREVENT_SPELL_CAST      = 0x00800000, // Prevents spell casting but excludes auto attack, used by Bladestorm for example
-#if VERSION_STRING < Mop
-    PLAYER_FLAG_PREVENT_MELEE_SPELLS    = 0x01000000, // Prevents melee spell casting and includes auto attack, unused?
-#else
-    PLAYER_FLAG_BATTLE_PET              = 0x01000000, // Related to Battle Pets
-#endif
-    PLAYER_FLAG_NO_XP                   = 0x02000000, // (TODO: implement this and remove variable from player class) Disables XP gain and hides XP bar
-    PLAYER_FLAG_UNK27                   = 0x04000000,
-#if VERSION_STRING > WotLK
-    PLAYER_FLAG_DECLINE_GUILD_INVITES   = 0x08000000, // Automatically declines guild invites
-    PLAYER_FLAG_GUILD_LVL_ENABLED       = 0x10000000, // ??
-    PLAYER_FLAG_VOID_STORAGE_UNLOCKED   = 0x20000000, // Player has bought Void Storage
-    PLAYER_FLAG_UNK31                   = 0x40000000,
-    PLAYER_FLAG_UNK32                   = 0x80000000
-#endif
-#endif
-#endif
+    PLAYER_FLAG_UNK15                   = 0x00004000, // TBC+
+
+    PLAYER_FLAG_UNK16                   = 0x00008000, // TBC only
+    PLAYER_FLAG_DEVELOPER               = 0x00008000, // Wotlk+: <Dev> tag ingame
+
+    PLAYER_FLAG_SANCTUARY               = 0x00010000, // TBC only: Makes player unattackable, added in sanctuary areas
+    PLAYER_FLAG_UNK17                   = 0x00010000, // Wotlk+
+
+    PLAYER_FLAG_TAXI_TIME_TEST          = 0x00020000, // TBC+: Toggles 'Taxi Time Test' and FPS counter, unused
+
+    PLAYER_FLAG_UNK19                   = 0x00040000, // TBC only
+    PLAYER_FLAG_PVP_TIMER               = 0x00040000, // Wotlk+: PvP timer after toggling manually PvP combat state off
+
+    PLAYER_FLAG_UNK20                   = 0x00080000, // TBC+
+    PLAYER_FLAG_UNK21                   = 0x00100000, // TBC+
+    PLAYER_FLAG_UNK22                   = 0x00200000, // TBC+
+    PLAYER_FLAG_UNK23                   = 0x00400000, // TBC+
+    PLAYER_FLAG_PREVENT_SPELL_CAST      = 0x00800000, // Wotlk+: Prevents spell casting but excludes auto attack, used by Bladestorm for example
+
+    PLAYER_FLAG_PREVENT_MELEE_SPELLS    = 0x01000000, // Wotlk - Cata: Prevents melee spell casting and includes auto attack, unused?
+    PLAYER_FLAG_BATTLE_PET              = 0x01000000, // Mop+: Related to Battle Pets
+
+    PLAYER_FLAG_NO_XP                   = 0x02000000, // Wotlk+: (TODO: implement this and remove variable from player class) Disables XP gain and hides XP bar
+    PLAYER_FLAG_UNK27                   = 0x04000000, // Wotlk+
+    PLAYER_FLAG_DECLINE_GUILD_INVITES   = 0x08000000, // Cata+: Automatically declines guild invites
+    PLAYER_FLAG_GUILD_LVL_ENABLED       = 0x10000000, // Cata+: ??
+    PLAYER_FLAG_VOID_STORAGE_UNLOCKED   = 0x20000000, // Cata+: Player has bought Void Storage
+    PLAYER_FLAG_UNK31                   = 0x40000000, // Cata+
+    PLAYER_FLAG_UNK32                   = 0x80000000  // Cata+
 };
 
 enum CustomizeFlags
 {
-    CHAR_CUSTOMIZE_FLAG_NONE        = 0x00000000,   // Implemented          * Allows normal login no customization needed
-    CHAR_CUSTOMIZE_FLAG_CUSTOMIZE   = 0x00000001,   // Implemented          * Allows name, gender, and looks to be customized
-    CHAR_CUSTOMIZE_FLAG_FACTION     = 0x00010000,   //\todo Implement       * Allows name, gender, race, faction, and looks to be customized
-    CHAR_CUSTOMIZE_FLAG_RACE        = 0x00100000    //\todo Implement       * Allows name, gender, race, and looks to be customized
+    CHAR_CUSTOMIZE_FLAG_NONE        = 0x00000000, // Implemented          * Allows normal login no customization needed
+    CHAR_CUSTOMIZE_FLAG_CUSTOMIZE   = 0x00000001, // Implemented          * Allows name, gender, and looks to be customized
+    CHAR_CUSTOMIZE_FLAG_FACTION     = 0x00010000, //\todo Implement       * Allows name, gender, race, faction, and looks to be customized
+    CHAR_CUSTOMIZE_FLAG_RACE        = 0x00100000 //\todo Implement       * Allows name, gender, race, and looks to be customized
 };
 
 enum LoginFlags
@@ -503,7 +528,6 @@ enum PlayerFieldBytes_MiscFlags : uint8_t
     PLAYER_MISC_FLAG_ALL               = 0xFF
 };
 
-#if VERSION_STRING < Mop
 // byte value
 // classic - tbc (PLAYER_FIELD_BYTES2, 1)
 // wotlk - cata (PLAYER_FIELD_BYTES2, 3)
@@ -519,82 +543,6 @@ enum PlayerFieldBytes2_AuraVision : uint8_t
     AURA_VISION_INVISIBILITY           = 0x40,
     AURA_VISION_UNK8                   = 0x80,
     AURA_VISION_ALL                    = 0xFF
-};
-#endif
-
-/**
-    TalentTree table
-
-    mage - arcane - 81
-    mage - fire - 41
-    mage - frost - 61
-
-    rogue - assassination - 182
-    rogue - combat - 181
-    rogue - subelty - 183
-
-    warlock - affliction - 302
-    warlock - demonology - 303
-    warlock - destruction - 301
-
-    warrior - arms - 161
-    warrior - fury - 163
-    warrior - protection - 164
-
-    shaman - elemental - 261
-    shaman - enchantment - 263
-    shaman - restoration - 262
-
-    paladin - holy - 382
-    paladin - protection - 383
-    paladin - retribution - 381
-
-    death knight - blood - 398
-    death knight - frost - 399
-    death knight - unholy - 400
-
-    priest - discipline - 201
-    priest - holy - 202
-    priest - shadow - 203
-
-    hunter - beast - 361
-    hunter - marksmanship - 363
-    hunter - survival - 362
-
-    druid - balance - 283
-    druid - feral combat - 281
-    druid - restoration - 282
-*/
-
-static const uint32_t TalentTreesPerClass[MAX_PLAYER_CLASSES][3] =
-{
-#if VERSION_STRING < Cata
-    { 0, 0, 0 },        // NONE
-    { 161, 163, 164 },  // WARRIOR
-    { 382, 383, 381 },  // PALADIN
-    { 361, 363, 362 },  // HUNTER
-    { 182, 181, 183 },  // ROGUE
-    { 201, 202, 203 },  // PRIEST
-    { 398, 399, 400 },  // DEATH KNIGHT
-    { 261, 263, 262 },  // SHAMAN
-    { 81, 41, 61 },     // MAGE
-    { 302, 303, 301 },  // WARLOCK
-    { 0, 0, 0 },        // NONE
-    { 283, 281, 282 },  // DRUID
-#else
-    { 0, 0, 0 },        // NONE
-    { 746, 815, 845 },  // WARRIOR      - arms - fury - protection -
-    { 831, 839, 855 },  // PALADIN      - holy - protection - retribution -
-    { 811, 807, 809 },  // HUNTER       - beast - marksmanship - survival -
-    { 182, 181, 183 },  // ROGUE        - assassination - combat - subelty -
-    { 760, 813, 795 },  // PRIEST       - discipline - holy - shadow -
-    { 398, 399, 400 },  // DEATH KNIGHT - blood - frost - unholy -
-    { 261, 263, 262 },  // SHAMAN       - elemental - enchantment - restoration -
-    { 799, 851, 823 },  // MAGE         - arcane - fire - frost -
-    { 871, 867, 865 },  // WARLOCK      - affliction - demonology - destruction -
-    { 0, 0, 0 },        // NONE
-    { 752, 750, 748 },  // DRUID        - balance - feral/combat - restoration -
-#endif
 };
 
 enum RestState
@@ -618,71 +566,68 @@ enum UnderwaterState
     UNDERWATERSTATE_SLIME           = 64
 };
 
-#if VERSION_STRING >= Cata
-enum TradeStatus
+enum TradeStatus : uint32_t
 {
-    TRADE_STATUS_INITIATED              = 0,
-    TRADE_STATUS_UNK1                   = 1,
-    TRADE_STATUS_LOOT_ITEM              = 2,
-    TRADE_STATUS_YOU_LOGOUT             = 3,
-    TRADE_STATUS_IGNORES_YOU            = 4,
-    TRADE_STATUS_TARGET_DEAD            = 5,
-    TRADE_STATUS_ACCEPTED               = 6,
-    TRADE_STATUS_TARGET_LOGOUT          = 7,
-    TRADE_STATUS_UNK8                   = 8,
-    TRADE_STATUS_COMPLETE               = 9,
-    TRADE_STATUS_TRIAL_ACCOUNT          = 10,
-    TRADE_STATUS_UNK11                  = 11,
-    TRADE_STATUS_PROPOSED               = 12,
-    TRADE_STATUS_YOU_DEAD               = 13,
-    TRADE_STATUS_UNK14                  = 14,
-    TRADE_STATUS_UNK15                  = 15,
-    TRADE_STATUS_TOO_FAR_AWAY           = 16,
-    TRADE_STATUS_PLAYER_NOT_FOUND       = 17,
-    TRADE_STATUS_ALREADY_TRADING        = 18,
-    TRADE_STATUS_CURRENCY_NOT_TRADEABLE = 19,
-    TRADE_STATUS_WRONG_FACTION          = 20,
-    TRADE_STATUS_PLAYER_BUSY            = 21,
-    TRADE_STATUS_UNACCEPTED             = 22,
-    TRADE_STATUS_CANCELLED              = 23,
-    TRADE_STATUS_CURRENCY               = 24,
-    TRADE_STATUS_STATE_CHANGED          = 25,
-    TRADE_STATUS_ONLY_CONJURED          = 26,
-    TRADE_STATUS_YOU_STUNNED            = 27,
-    TRADE_STATUS_UNK28                  = 28,
-    TRADE_STATUS_TARGET_STUNNED         = 29,
-    TRADE_STATUS_UNK30                  = 30,
-    TRADE_STATUS_FAILED                 = 31
+    TRADE_STATUS_PLAYER_BUSY = 0x00,
+    TRADE_STATUS_PROPOSED = 0x01,
+    TRADE_STATUS_INITIATED = 0x02,
+    TRADE_STATUS_CANCELLED = 0x03,
+    TRADE_STATUS_ACCEPTED = 0x04,
+    TRADE_STATUS_ALREADY_TRADING = 0x05,
+    TRADE_STATUS_PLAYER_NOT_FOUND = 0x06,
+    TRADE_STATUS_STATE_CHANGED = 0x07,
+    TRADE_STATUS_COMPLETE = 0x08,
+    TRADE_STATUS_UNACCEPTED = 0x09,
+    TRADE_STATUS_TOO_FAR_AWAY = 0x0A,
+    TRADE_STATUS_WRONG_FACTION = 0x0B,
+    TRADE_STATUS_FAILED = 0x0C,
+    TRADE_STATUS_UNK13 = 0x0D,
+    TRADE_STATUS_IGNORES_YOU = 0x0E,
+    TRADE_STATUS_YOU_STUNNED = 0x0F,
+    TRADE_STATUS_TARGET_STUNNED = 0x10,
+    TRADE_STATUS_YOU_DEAD = 0x11,
+    TRADE_STATUS_TARGET_DEAD = 0x12,
+    TRADE_STATUS_YOU_LOGOUT = 0x13,
+    TRADE_STATUS_TARGET_LOGOUT = 0x14,
+    TRADE_STATUS_TRIAL_ACCOUNT = 0x15,
+    TRADE_STATUS_ONLY_CONJURED = 0x16,
+    TRADE_STATUS_LOOT_ITEM = 0x17,
+    TRADE_STATUS_CURRENCY_NOT_TRADEABLE = 0x18,
+    TRADE_STATUS_CURRENCY = 0x19
 };
-#else
-enum TradeStatus
+
+inline uint8_t getCataTradeStatusWireValue(uint32_t status)
 {
-    TRADE_STATUS_PLAYER_BUSY        = 0x00,
-    TRADE_STATUS_PROPOSED           = 0x01,
-    TRADE_STATUS_INITIATED          = 0x02,
-    TRADE_STATUS_CANCELLED          = 0x03, // Trade cancelled
-    TRADE_STATUS_ACCEPTED           = 0x04,
-    TRADE_STATUS_ALREADY_TRADING    = 0x05,
-    TRADE_STATUS_PLAYER_NOT_FOUND   = 0x06, // You have no target
-    TRADE_STATUS_STATE_CHANGED      = 0x07,
-    TRADE_STATUS_COMPLETE           = 0x08, // Trade complete
-    TRADE_STATUS_UNACCEPTED         = 0x09,
-    TRADE_STATUS_TOO_FAR_AWAY       = 0x0A, // Trade target is too far away
-    TRADE_STATUS_WRONG_FACTION      = 0x0B, // Target is unfriendly
-    TRADE_STATUS_FAILED             = 0x0C,
-    TRADE_STATUS_UNK13              = 0x0D,
-    TRADE_STATUS_IGNORES_YOU        = 0x0E,
-    TRADE_STATUS_YOU_STUNNED        = 0x0F, // You are stunned
-    TRADE_STATUS_TARGET_STUNNED     = 0x10, // Target is stunned
-    TRADE_STATUS_YOU_DEAD           = 0x11, // You can't do that when you're dead
-    TRADE_STATUS_TARGET_DEAD        = 0x12, // You can't trade with dead players
-    TRADE_STATUS_YOU_LOGOUT         = 0x13, // You are logging out
-    TRADE_STATUS_TARGET_LOGOUT      = 0x14, // That player is logging out
-    TRADE_STATUS_TRIAL_ACCOUNT      = 0x15, // Trial accounts cannot perform that action
-    TRADE_STATUS_ONLY_CONJURED      = 0x16, // You may only trade conjured items to players from other realms
-    TRADE_STATUS_LOOT_ITEM          = 0x17  // You may only trade bound items to players that were originally eligible to loot the item
-};
-#endif
+    switch (status)
+    {
+        case TRADE_STATUS_INITIATED:              return 0;
+        case TRADE_STATUS_LOOT_ITEM:              return 2;
+        case TRADE_STATUS_YOU_LOGOUT:             return 3;
+        case TRADE_STATUS_IGNORES_YOU:            return 4;
+        case TRADE_STATUS_TARGET_DEAD:            return 5;
+        case TRADE_STATUS_ACCEPTED:               return 6;
+        case TRADE_STATUS_TARGET_LOGOUT:          return 7;
+        case TRADE_STATUS_COMPLETE:               return 9;
+        case TRADE_STATUS_TRIAL_ACCOUNT:          return 10;
+        case TRADE_STATUS_PROPOSED:               return 12;
+        case TRADE_STATUS_YOU_DEAD:               return 13;
+        case TRADE_STATUS_TOO_FAR_AWAY:           return 16;
+        case TRADE_STATUS_PLAYER_NOT_FOUND:       return 17;
+        case TRADE_STATUS_ALREADY_TRADING:        return 18;
+        case TRADE_STATUS_CURRENCY_NOT_TRADEABLE: return 19;
+        case TRADE_STATUS_WRONG_FACTION:          return 20;
+        case TRADE_STATUS_PLAYER_BUSY:            return 21;
+        case TRADE_STATUS_UNACCEPTED:             return 22;
+        case TRADE_STATUS_CANCELLED:              return 23;
+        case TRADE_STATUS_CURRENCY:               return 24;
+        case TRADE_STATUS_STATE_CHANGED:          return 25;
+        case TRADE_STATUS_ONLY_CONJURED:          return 26;
+        case TRADE_STATUS_YOU_STUNNED:            return 27;
+        case TRADE_STATUS_TARGET_STUNNED:         return 29;
+        case TRADE_STATUS_FAILED:                 return 31;
+        default:                                  return 31;
+    }
+}
 
 enum TradeSlots
 {
@@ -716,7 +661,7 @@ const time_t forcedResurrectInterval = 360000;  // 1000*60*6=6 minutes
 enum PlayerCombatRating : uint8_t
 {
     CR_WEAPON_SKILL                     = 0,
-    CR_DEFENSE_SKILL                    = 1,    // Removed in 4.0.1
+    CR_DEFENSE_SKILL                    = 1, // Removed in 4.0.1
     CR_DODGE                            = 2,
     CR_PARRY                            = 3,
     CR_BLOCK                            = 4,
@@ -726,41 +671,40 @@ enum PlayerCombatRating : uint8_t
     CR_CRIT_MELEE                       = 8,
     CR_CRIT_RANGED                      = 9,
     CR_CRIT_SPELL                       = 10,
-    CR_HIT_TAKEN_MELEE                  = 11,   // Deprecated since Cataclysm
-    CR_HIT_TAKEN_RANGED                 = 12,   // Deprecated since Cataclysm
-    CR_HIT_TAKEN_SPELL                  = 13,   // Deprecated since Cataclysm
-#if VERSION_STRING < Cata
-    CR_CRIT_TAKEN_MELEE                 = 14,
-    CR_CRIT_TAKEN_RANGED                = 15,
-#else
-    CR_RESILIENCE_CRIT_TAKEN            = 14,
-    CR_RESILIENCE_PLAYER_DAMAGE_TAKEN   = 15,
-#endif
-    CR_CRIT_TAKEN_SPELL                 = 16,   // Deprecated since Cataclysm
+    CR_HIT_TAKEN_MELEE                  = 11, // Deprecated since Cataclysm
+    CR_HIT_TAKEN_RANGED                 = 12, // Deprecated since Cataclysm
+    CR_HIT_TAKEN_SPELL                  = 13, // Deprecated since Cataclysm
+    CR_CRIT_TAKEN_MELEE                 = 14, // Pre-Cata
+    CR_RESILIENCE_CRIT_TAKEN            = 14, // Cata+
+    CR_CRIT_TAKEN_RANGED                = 15, // Pre-Cata
+    CR_RESILIENCE_PLAYER_DAMAGE_TAKEN   = 15, // Cata+
+    CR_CRIT_TAKEN_SPELL                 = 16, // Deprecated since Cataclysm
     CR_HASTE_MELEE                      = 17,
     CR_HASTE_RANGED                     = 18,
     CR_HASTE_SPELL                      = 19,
     CR_WEAPON_SKILL_MAINHAND            = 20,
     CR_WEAPON_SKILL_OFFHAND             = 21,
-    CR_WEAPON_SKILL_RANGED              = 22,   // Not used
+    CR_WEAPON_SKILL_RANGED              = 22, // Not used
     CR_EXPERTISE                        = 23,
-#if VERSION_STRING >= WotLK
-    CR_ARMOR_PENETRATION                = 24,
-#endif
-#if VERSION_STRING >= Cata
-    CR_MASTERY                          = 25,
-#endif
-#if VERSION_STRING >= Mop
-    CR_PVP_POWER                        = 26,
-#endif
-
-#if VERSION_STRING == Classic
-    // TODO: sort out fields properly for classic
-    MAX_PCR                             = 20
-#else
+    CR_ARMOR_PENETRATION                = 24, // WotLK+
+    CR_MASTERY                          = 25, // Cata+
+    CR_PVP_POWER                        = 26, // MoP+
     MAX_PCR
-#endif
 };
+
+inline uint8_t getMaxPlayerCombatRatings()
+{
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        return 27;
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        return 26;
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        return 25;
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+        return 24;
+
+    return 20; // Classic: dummy value
+}
 
 enum MirrorTimerTypes
 {
@@ -789,6 +733,9 @@ struct PlayerItem
     uint32_t displayId;
     uint8_t inventoryType;
     uint32_t enchantmentId;
+    uint32_t itemId;            // 7.x and later
+    uint8_t subclass;           // 7.x and later
+    uint8_t sheatheCategory;    // 12.x and later
 };
 
 struct CharEnum_Pet
@@ -807,7 +754,9 @@ struct CharEnumData
     uint8_t gender;
     uint32_t bytes;
     uint32_t bytes2;
+    std::vector<CharacterCustomizations::ChrCustomizationChoice> customizations;    // 9.x+: the stored choices, empty for a look converted from the bytes
     std::string name;
+    std::string surname;
     float x;
     float y;
     float z;
@@ -827,129 +776,11 @@ struct CharEnumData
     PlayerItem player_items[DBC_PLAYER_ITEMS];
 };
 
-// table taken from https://wow.gamepedia.com/Class
-static const uint32_t ClassRaceCombinations[91][3] =
-{
-    //WARRIOR
-    {1, 1, 4044},
-    {1, 2, 4044},
-    {1, 3, 4044},
-    {1, 4, 4044},
-    {1, 5, 4044},
-    {1, 6, 4044},
-    {1, 7, 4044},
-    {1, 8, 4044},
-    {1, 9, 13164},
-    {1, 10, 13164},
-    {1, 11, 6080},
-    {1, 22, 13164},
-    //PALADIN
-    {2, 1, 4044},
-    {2, 3, 4044},
-    {2, 6, 13164},
-    {2, 10, 6080},
-    {2, 11, 6080},
-    //HUNTER
-    {3, 1, 13164},
-    {3, 2, 4044},
-    {3, 3, 4044},
-    {3, 4, 4044},
-    {3, 5, 13164},
-    {3, 6, 4044},
-    {3, 8, 4044},
-    {3, 9, 13164},
-    {3, 10, 6080},
-    {3, 11, 6080},
-    {3, 22, 13164},
-    //ROGUE
-    {4, 1, 4044},
-    {4, 2, 4044},
-    {4, 3, 4044},
-    {4, 4, 4044},
-    {4, 5, 4044},
-    {4, 7, 4044},
-    {4, 8, 4044},
-    {4, 9, 13164},
-    {4, 10, 6080},
-    {4, 22, 13164},
-    //PRIEST
-    {5, 1, 4044},
-    {5, 3, 4044},
-    {5, 4, 4044},
-    {5, 5, 4044},
-    {5, 6, 13164},
-    {5, 7, 13164},
-    {5, 8, 4044},
-    {5, 9, 13164},
-    {5, 10, 6080},
-    {5, 11, 6080},
-    {5, 22, 13164},
-    //DEATHKNIGHT
-    {6, 1, 9056},
-    {6, 2, 9056},
-    {6, 3, 9056},
-    {6, 4, 9056},
-    {6, 5, 9056},
-    {6, 6, 9056},
-    {6, 7, 9056},
-    {6, 8, 9056},
-    {6, 9, 13164},
-    {6, 10, 9056},
-    {6, 11, 9056},
-    {6, 22, 13164},
-    //SHAMAN
-    {7, 2, 4044},
-    {7, 3, 13164},
-    {7, 6, 4044},
-    {7, 8, 4044},
-    {7, 9, 13164},
-    {7, 11, 6080},
-    //MAGE
-    {8, 1, 4044},
-    {8, 2, 13164},
-    {8, 3, 13164},
-    {8, 4, 13164},
-    {8, 5, 4044},
-    {8, 7, 4044},
-    {8, 8, 4044},
-    {8, 9, 13164},
-    {8, 10, 6080},
-    {8, 11, 6080},
-    {8, 22, 13164},
-    //WARLOCK
-    {9, 1, 4044},
-    {9, 2, 4044},
-    {9, 3, 13164},
-    {9, 5, 4044},
-    {9, 7, 4044},
-    {9, 8, 13164},
-    {9, 9, 13164},
-    {9, 10, 6080},
-    {9, 22, 13164},
-    //DRUID
-    {11, 4, 4044},
-    {11, 6, 4044},
-    {11, 8, 13164},
-    {11, 22, 13164},
-};
 
+// Build the database rows are filtered with: the build of this server
 inline uint32_t getAEVersion()
 {
-    return static_cast<uint32_t>(BUILD_VERSION);
-}
-
-inline bool isClassRaceCombinationPossible(uint8_t _class, uint8_t _race)
-{
-    for (uint8_t i = 0; i < 91; ++i)
-    {
-        if (ClassRaceCombinations[i][0] == _class && ClassRaceCombinations[i][1] == _race)
-        {
-            if (ClassRaceCombinations[i][2] < getAEVersion())
-                return true;
-        }
-    }
-
-    return false;
+    return WoW::getDBDataBuildExpansion(WoW::getServerExpansion());
 }
 
 static inline uint8_t getSideByRace(uint8_t race)
@@ -962,7 +793,13 @@ static inline uint8_t getSideByRace(uint8_t race)
         case RACE_GNOME:
         case RACE_DRAENEI:
         case RACE_WORGEN:
+        case RACE_PANDAREN_ALLIANCE:
+        case RACE_SKYBORNE_ALLIANCE:
             return TEAM_ALLIANCE;
+        case RACE_PANDAREN_NEUTRAL:
+            return TEAM_NEUTRAL;
+        case RACE_PANDAREN_HORDE:
+        case RACE_SKYBORNE_HORDE:
         default:
             return TEAM_HORDE;
     }
@@ -983,7 +820,7 @@ enum FactionFlags
 struct ActionButton
 {
     uint32_t Action = 0;
-    uint8_t Type = 0;
+    uint32_t Type = 0;
     uint8_t Misc = 0;
 };
 #pragma pack(pop)
@@ -1019,6 +856,7 @@ struct CreateInfo_Levelstats
     uint32_t intellect;
     uint32_t spirit;
 };
+
 typedef std::unordered_map<uint32_t, CreateInfo_Levelstats> CreateInfo_LevelstatsVector;
 
 struct CreateInfo_ClassLevelStats
@@ -1026,6 +864,7 @@ struct CreateInfo_ClassLevelStats
     uint32_t health;
     uint32_t mana;
 };
+
 typedef std::unordered_map<uint32_t, CreateInfo_ClassLevelStats> CreateInfo_ClassLevelStatsVector;
 
 struct PlayerCreateInfo
@@ -1049,6 +888,7 @@ struct PlayerCreateInfo
 struct CharCreate
 {
     utf8_string name;
+    std::string surname;
     uint8_t _race;
     uint8_t _class;
     uint8_t gender;
@@ -1072,6 +912,7 @@ public:
     uint32_t guid = 0;
     uint32_t acct = 0;
     std::string name;
+    std::string surname;
     uint8_t race = 0;
     uint8_t gender = 0;
     uint8_t cl = 0;
@@ -1104,16 +945,16 @@ struct FactionReputation
     uint8_t flag;
     int32_t baseStanding;
 
-    inline constexpr int32_t calcStanding() const { return standing - baseStanding; }
-    inline constexpr bool isPositive() const { return standing >= 0; }
-    inline constexpr bool canToggleAtWar() const { return !(flag & FACTION_FLAG_DISABLE_ATWAR); }
-    inline constexpr bool isAtWar() const { return flag & FACTION_FLAG_AT_WAR; }
-    inline constexpr bool isForcedInvisible() const { return flag & FACTION_FLAG_FORCED_INVISIBLE; }
-    inline constexpr bool isVisible() const { return flag & FACTION_FLAG_VISIBLE; }
-    inline constexpr bool isHidden() const { return flag & FACTION_FLAG_HIDDEN; }
-    inline constexpr bool isInactive() const { return flag & FACTION_FLAG_INACTIVE; }
+    constexpr int32_t calcStanding() const { return standing - baseStanding; }
+    constexpr bool isPositive() const { return standing >= 0; }
+    constexpr bool canToggleAtWar() const { return !(flag & FACTION_FLAG_DISABLE_ATWAR); }
+    constexpr bool isAtWar() const { return flag & FACTION_FLAG_AT_WAR; }
+    constexpr bool isForcedInvisible() const { return flag & FACTION_FLAG_FORCED_INVISIBLE; }
+    constexpr bool isVisible() const { return flag & FACTION_FLAG_VISIBLE; }
+    constexpr bool isHidden() const { return flag & FACTION_FLAG_HIDDEN; }
+    constexpr bool isInactive() const { return flag & FACTION_FLAG_INACTIVE; }
 
-    inline constexpr bool setAtWar(bool set)
+    constexpr bool setAtWar(bool set)
     {
         if (set && !isAtWar())
             flag |= FACTION_FLAG_AT_WAR;
@@ -1124,7 +965,7 @@ struct FactionReputation
         return true;
     }
 
-    inline constexpr bool setVisible(bool set)
+    constexpr bool setVisible(bool set)
     {
         if (isForcedInvisible() || isHidden())
             return false;
@@ -1137,7 +978,7 @@ struct FactionReputation
         return true;
     }
 
-    inline constexpr bool setInactive(bool set)
+    constexpr bool setInactive(bool set)
     {
         if (set && !isInactive())
             flag |= FACTION_FLAG_INACTIVE;
@@ -1150,11 +991,50 @@ struct FactionReputation
 };
 
 // TODO: use posssibly more describe naming
-#if VERSION_STRING >= Mop
+// room for the faction slots of every client
 static inline constexpr uint16_t PLAYER_REPUTATION_COUNT = 256;
-#else
-static inline constexpr uint8_t PLAYER_REPUTATION_COUNT = 128;
-#endif
+
+// faction slots of the running server version, 128 before 5.x
+[[nodiscard]] inline uint16_t getPlayerReputationCount() noexcept
+{
+    return WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop) ? PLAYER_REPUTATION_COUNT : uint16_t(128);
+}
+
+enum CurrencyTypeFlags : uint32_t
+{
+    CURRENCY_FLAG_USES_PRECISION = 0x008, // stored/sent at x100 scale
+    CURRENCY_FLAG_TRACK_QUANTITY = 0x080
+};
+
+static inline constexpr uint32_t CURRENCY_PRECISION = 100;
+
+enum CurrencyIds : uint32_t
+{
+    CURRENCY_TYPE_CONQUEST_POINTS = 390,
+    CURRENCY_TYPE_HONOR_POINTS = 392,
+    CURRENCY_TYPE_JUSTICE_POINTS = 395,
+    CURRENCY_TYPE_VALOR_POINTS = 396
+};
+
+// Justice Points over the total cap convert to money at 47s50c per point.
+static inline constexpr uint32_t JUSTICE_POINTS_CONVERSION_MONEY = 4750;
+
+// the currencies of a character, filled from 4.x on
+struct PlayerCurrency
+{
+    enum class State : uint8_t
+    {
+        Unchanged = 0,
+        Changed = 1,
+        New = 2
+    };
+
+    State state = State::New;
+    uint32_t quantity = 0;
+    uint32_t weeklyQuantity = 0;
+    uint32_t trackedQuantity = 0;
+    uint8_t flags = 0;
+};
 
 struct PetCache
 {
@@ -1179,6 +1059,7 @@ struct PetCache
     uint32_t current_happiness = 0;
     bool renamable = false;
 };
+
 typedef std::map<uint8_t, std::unique_ptr<PetCache>> PetCacheMap;
 
 struct WeaponModifier
@@ -1199,12 +1080,8 @@ struct classScriptOverride
 
 struct PlayerSkillFieldPosition
 {
-#if VERSION_STRING < Cata
+    // position in the skill fields, the accessors map it to the field layout of the active version
     uint16_t index = 0;
-#else
-    uint16_t field = 0;
-    uint8_t offset = 0;
-#endif
 };
 
 struct PlayerSkill
@@ -1233,6 +1110,26 @@ struct PlayerCooldown
     uint32_t SpellId;
 };
 
+inline constexpr size_t MAX_GLYPHS_COUNT = 9;
+
+[[nodiscard]] constexpr uint8_t getGlyphsCount(WoW::Expansion expansion) noexcept
+{
+    // 7.x and later have no glyph slots anymore (a glyph list per specialization); keeps the 6.x slot count until glyphs are ported
+
+    switch (expansion)
+    {
+        case WoW::Expansion::_Cata:
+            return 9;
+        default:
+            return 6;
+    }
+}
+
+[[nodiscard]] inline uint8_t getGlyphsCount() noexcept
+{
+    return getGlyphsCount(WoW::getServerExpansion());
+}
+
 class PlayerSpec
 {
 public:
@@ -1258,7 +1155,7 @@ public:
         if (itr != mTalents.cend())
             itr->second = rankId;
         else
-            mTalents.insert({ talentId, rankId });
+            mTalents.insert({talentId, rankId});
     }
 
     bool hasTalent(uint32_t talentid, uint8_t rankid) const
@@ -1270,10 +1167,9 @@ public:
         return false;
     }
 
-#ifdef FT_GLYPHS
     uint16_t getGlyph(uint16_t slot) const
     {
-        if (slot >= GLYPHS_COUNT)
+        if (slot >= getGlyphsCount())
             return 0;
 
         return mGlyphs[slot];
@@ -1281,27 +1177,31 @@ public:
 
     void setGlyph(uint16_t glyphId, uint16_t slot)
     {
-        if (slot >= GLYPHS_COUNT)
+        if (slot >= getGlyphsCount())
             return;
 
         mGlyphs[slot] = glyphId;
     }
 
-    std::array<uint16_t, GLYPHS_COUNT> const& getGlyphs() const { return mGlyphs; }
-#endif
+    std::array<uint16_t, MAX_GLYPHS_COUNT> const& getGlyphs() const { return mGlyphs; }
 
     std::map<uint32_t, uint8_t> const& getTalents() const { return mTalents; }
     ActionButton& getActionButton(uint8_t slot) { return mActions[slot]; }
     ActionButton const& getActionButton(uint8_t slot) const { return mActions[slot]; }
 
+    // Since Mop - chosen specialization (ChrSpecialization.dbc id), 0 = none chosen yet
+    uint32_t getSpecializationId() const { return mSpecializationId; }
+    void setSpecializationId(uint32_t specializationId) { mSpecializationId = specializationId; }
+
 private:
     uint32_t mTalentPoints = 0;
     std::map<uint32_t, uint8_t> mTalents;
 
-#ifdef FT_GLYPHS
-    std::array<uint16_t, GLYPHS_COUNT> mGlyphs = { 0 };
-#endif
-    std::array<ActionButton, PLAYER_ACTION_BUTTON_COUNT> mActions = { ActionButton() };
+    std::array<uint16_t, MAX_GLYPHS_COUNT> mGlyphs = {};
+
+    std::array<ActionButton, PLAYER_ACTION_BUTTON_COUNT> mActions = {ActionButton()};
+
+    uint32_t mSpecializationId = 0;
 };
 
 typedef std::unordered_set<uint32_t>                            SpellSet;
@@ -1310,6 +1210,7 @@ typedef std::map<uint32_t, std::shared_ptr<ScriptOverrideList>> SpellOverrideMap
 typedef std::map<uint32_t, std::unique_ptr<FactionReputation>>  ReputationMap;
 typedef std::map<uint16_t, PlayerSkill>                         SkillMap;
 typedef std::map<uint32_t, PlayerCooldown>                      PlayerCooldownMap;
+typedef std::map<uint32_t, PlayerCurrency>                      CurrencyMap;
 
 struct PlayerCheat
 {
@@ -1326,30 +1227,23 @@ struct PlayerCheat
 
 enum GlyphSlotMask
 {
-#if VERSION_STRING < Cata
+    // 3.x: one slot per bit
     GS_MASK_1 = 0x001,
     GS_MASK_2 = 0x002,
     GS_MASK_3 = 0x008,
     GS_MASK_4 = 0x004,
     GS_MASK_5 = 0x010,
-    GS_MASK_6 = 0x020
-#else
-    GS_MASK_1 = 0x001,
-    GS_MASK_2 = 0x002,
-    GS_MASK_3 = 0x040,
+    GS_MASK_6 = 0x020,
 
-    GS_MASK_4 = 0x004,
-    GS_MASK_5 = 0x008,
-    GS_MASK_6 = 0x080,
+    // 4.x: three slots per level step
+    GS_MASK_CATA_LEVEL_25 = 0x001 | 0x002 | 0x040,
+    GS_MASK_CATA_LEVEL_50 = 0x004 | 0x008 | 0x080,
+    GS_MASK_CATA_LEVEL_75 = 0x010 | 0x020 | 0x100,
 
-    GS_MASK_7 = 0x010,
-    GS_MASK_8 = 0x020,
-    GS_MASK_9 = 0x100,
-
-    GS_MASK_LEVEL_25 = GS_MASK_1 | GS_MASK_2 | GS_MASK_3,
-    GS_MASK_LEVEL_50 = GS_MASK_4 | GS_MASK_5 | GS_MASK_6,
-    GS_MASK_LEVEL_75 = GS_MASK_7 | GS_MASK_8 | GS_MASK_9
-#endif
+    // 5.x+: two slots per level step
+    GS_MASK_MOP_LEVEL_25 = 0x001 | 0x002,
+    GS_MASK_MOP_LEVEL_50 = 0x004 | 0x008,
+    GS_MASK_MOP_LEVEL_75 = 0x010 | 0x020
 };
 
 struct BGScore
@@ -1360,5 +1254,25 @@ struct BGScore
     uint32_t BonusHonor = 0;
     uint32_t DamageDone = 0;
     uint32_t HealingDone = 0;
-    uint32_t MiscData[5] = { 0 };
+    uint32_t MiscData[5] = {};
 };
+
+[[nodiscard]] constexpr uint16_t getMaxPlayerSkill(WoW::Expansion expansion) noexcept
+{
+    switch (expansion)
+    {
+        case WoW::Expansion::_Vanilla: return 300;
+        case WoW::Expansion::_TBC:     return 375;
+        case WoW::Expansion::_WotLK:   return 450;
+        case WoW::Expansion::_Cata:    return 525;
+        case WoW::Expansion::_Mop:     return 600;
+        case WoW::Expansion::_WoD:     return 700;
+        case WoW::Expansion::_Legion:  return 800;
+        default:                       return 800; // Fallback / Limit before tier-split
+    }
+}
+
+[[nodiscard]] inline uint16_t getMaxPlayerSkill() noexcept
+{
+    return getMaxPlayerSkill(WoW::getServerExpansion());
+}

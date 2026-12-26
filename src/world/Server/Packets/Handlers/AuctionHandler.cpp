@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -27,27 +27,27 @@ using namespace AscEmu::Packets;
 void WorldSession::handleAuctionListOwnerItems(WorldPacket& recvPacket)
 {
     CmsgAuctionListOwnerItems srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUCTION_LIST_OWNER_ITEMS {} (guidLow)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_AUCTION_LIST_OWNER_ITEMS {} (guidLow).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr || creature->auctionHouse == nullptr)
         return;
 
-    creature->auctionHouse->sendOwnerListPacket(_player, nullptr);
+    creature->auctionHouse->sendOwnerListPacket(_player);
 }
 
 void WorldSession::handleAuctionListItems(WorldPacket& recvPacket)
 {
     CmsgAuctionListItems srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUCTION_LIST_ITEMS {} (guidLow)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_AUCTION_LIST_ITEMS {} (guidLow).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr || creature->auctionHouse == nullptr)
         return;
 
@@ -57,12 +57,12 @@ void WorldSession::handleAuctionListItems(WorldPacket& recvPacket)
 void WorldSession::handleCancelAuction(WorldPacket& recvPacket)
 {
     CmsgAuctionRemoveItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUCTION_REMOVE_ITEM {} (auctionId)", srlPacket.auctionId);
+    sLogger.debugOpcode("Received CMSG_AUCTION_REMOVE_ITEM {} (auctionId).", srlPacket.auctionId);
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr || creature->auctionHouse == nullptr)
         return;
 
@@ -72,64 +72,74 @@ void WorldSession::handleCancelAuction(WorldPacket& recvPacket)
 
     creature->auctionHouse->queueDeletion(auction, AUCTION_REMOVE_CANCELLED);
 
-    SendPacket(SmsgAuctionCommandResult(srlPacket.auctionId, AUCTION_ACTION_CANCEL, AUCTION_ERROR_NONE).serialise().get());
+    SmsgAuctionCommandResult managedPacket(srlPacket.auctionId, AUCTION_ACTION_CANCEL, AUCTION_ERROR_NONE);
+    sendManagedPacket(managedPacket);
 
-    creature->auctionHouse->sendOwnerListPacket(_player, nullptr);
+    creature->auctionHouse->sendOwnerListPacket(_player);
 }
 
 void WorldSession::handleAuctionListBidderItems(WorldPacket& recvPacket)
 {
     CmsgAuctionListIBidderItemse srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUCTION_LIST_BIDDER_ITEMS {} (lowguid)", srlPacket.guid.getGuidLowPart());
+    sLogger.debugOpcode("Received CMSG_AUCTION_LIST_BIDDER_ITEMS {} (lowguid).", srlPacket.guid.getCounter());
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr || creature->auctionHouse == nullptr)
         return;
 
-    creature->auctionHouse->sendBidListPacket(_player, &recvPacket);
+    creature->auctionHouse->sendBidListPacket(_player);
 }
 
-void WorldSession::handleAuctionListPendingSales(WorldPacket& recvPacket)
+void WorldSession::handleAuctionListPendingSales([[maybe_unused]] WorldPacket& recvPacket)
 {
-#if VERSION_STRING > TBC
-    CmsgAuctionListIPendingSales srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUCTION_LIST_PRENDING_SALES {} (lowguid)", srlPacket.guid.getGuidLowPart());
+    CmsgAuctionListIPendingSales srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    sLogger.debugOpcode("Received CMSG_AUCTION_LIST_PRENDING_SALES {} (lowguid).", srlPacket.guid.getCounter());
 
     //\todo SMSG_AUCTION_LIST_PENDING_SALES needs to be researched!
-#endif
 }
 
 void WorldSession::handleAuctionSellItem(WorldPacket& recvPacket)
 {
     CmsgAuctionSellItem srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUCTION_SELL_ITEM");
+    sLogger.debugOpcode("Received CMSG_AUCTION_SELL_ITEM.");
 
     if (!srlPacket.bidMoney || !srlPacket.expireTime)
         return;
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.auctioneerGuid.getGuidLowPart());
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        constexpr uint64_t maxPreCataMoney = std::numeric_limits<int32_t>::max();
+        if (srlPacket.bidMoney > maxPreCataMoney || srlPacket.buyoutPrice > maxPreCataMoney)
+            return;
+    }
+
+    const auto creature = _player->getWorldMapCreature(srlPacket.auctioneerGuid.getRawGuid());
     if (creature == nullptr || creature->auctionHouse == nullptr)
         return;
 
     const auto auctionHouse = creature->auctionHouse;
 
-    switch (srlPacket.expireTime * MINUTE)
+    const bool isTbcOrNewer = WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC);
+    const uint32_t minAuctionTime = getMinAuctionTime(isTbcOrNewer);
+    const uint32_t auctionDuration = srlPacket.expireTime * MINUTE;
+
+    if (auctionDuration != minAuctionTime &&
+        auctionDuration != 2 * minAuctionTime &&
+        auctionDuration != 4 * minAuctionTime)
     {
-        case 1 * MIN_AUCTION_TIME:
-        case 2 * MIN_AUCTION_TIME:
-        case 4 * MIN_AUCTION_TIME:
-            break;
-        default:
-            return;
+        return;
     }
 
     Item* items[MAX_AUCTION_ITEMS];
@@ -145,6 +155,12 @@ void WorldSession::handleAuctionSellItem(WorldPacket& recvPacket)
             return;
         }
 
+        if (item->getStackCount() < srlPacket.count[i])
+        {
+            _player->sendAuctionCommandResult(nullptr, AUCTION_ACTION_CREATE, AUCTION_ERROR_INTERNAL);
+            return;
+        }
+
         items[i] = item;
         finalCount += srlPacket.count[i];
     }
@@ -157,38 +173,30 @@ void WorldSession::handleAuctionSellItem(WorldPacket& recvPacket)
 
     for (uint32_t i = 0; i < srlPacket.itemsCount; ++i)
     {
-        if (items[i] == nullptr || items[i]->getStackCount() < finalCount)
-        {
-            _player->sendAuctionCommandResult(nullptr, AUCTION_ACTION_CREATE, AUCTION_ERROR_INTERNAL);
-            return;
-        }
-    }
-
-    for (uint32_t i = 0; i < srlPacket.itemsCount; ++i)
-    {
         if (items[i] == nullptr)
         {
             _player->sendAuctionCommandResult(nullptr, AUCTION_ACTION_CREATE, AUCTION_ERROR_INTERNAL);
             return;
         }
 
-        const uint32_t item_worth = items[i]->getItemProperties()->SellPrice * items[i]->getStackCount();
-        const uint32_t item_deposit = static_cast<uint32_t>(item_worth * auctionHouse->depositPercent) * static_cast<uint32_t>(srlPacket.expireTime / 240.0f);
+        const uint64_t itemWorth = static_cast<uint64_t>(items[i]->getItemProperties()->SellPrice) * items[i]->getStackCount();
+        const uint32_t durationMultiplier = srlPacket.expireTime / (isTbcOrNewer ? 240u : 120u);
+        const uint32_t itemDeposit = static_cast<uint32_t>(static_cast<double>(itemWorth) * auctionHouse->depositPercent * durationMultiplier);
 
-        if (!_player->hasEnoughCoinage(item_deposit))
+        if (!_player->hasEnoughCoinage(itemDeposit))
         {
             _player->sendAuctionCommandResult(nullptr, AUCTION_ACTION_CREATE, AUCTION_ERROR_MONEY);
             return;
         }
 
-        _player->modCoinage(-int32_t(item_deposit));
+        _player->modCoinage(-static_cast<int64_t>(itemDeposit));
 
         auto item = _player->getItemInterface()->SafeRemoveAndRetreiveItemByGuid(srlPacket.itemGuids[i], false);
         if (!item)
         {
             _player->sendAuctionCommandResult(nullptr, AUCTION_ACTION_CREATE, AUCTION_ERROR_ITEM);
             return;
-        };
+        }
 
         if (item->IsInWorld())
             item->removeFromWorld();
@@ -208,7 +216,7 @@ void WorldSession::handleAuctionSellItem(WorldPacket& recvPacket)
         auction->auctionItem = std::move(item);
         auction->isRemoved = false;
         auction->removedType = AUCTION_REMOVE_EXPIRED;
-        auction->depositAmount = item_deposit;
+        auction->depositAmount = itemDeposit;
 
         auction->saveToDB(auctionHouse->getId());
         auctionHouse->addAuction(std::move(auction));
@@ -216,18 +224,24 @@ void WorldSession::handleAuctionSellItem(WorldPacket& recvPacket)
         _player->sendAuctionCommandResult(nullptr, AUCTION_ACTION_CREATE, AUCTION_ERROR_NONE);
     }
 
-    auctionHouse->sendOwnerListPacket(_player, &recvPacket);
+    auctionHouse->sendOwnerListPacket(_player);
 }
 
 void WorldSession::handleAuctionPlaceBid(WorldPacket& recvPacket)
 {
     CmsgAuctionPlaceBid srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_AUCTION_PLACE_BID: {} (auctionId), {} (price)", srlPacket.auctionId, srlPacket.price);
+    sLogger.debugOpcode("Received CMSG_AUCTION_PLACE_BID: {} (auctionId), {} (price).", srlPacket.auctionId, srlPacket.price);
 
-    const auto creature = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+    if (!srlPacket.price)
+        return;
+
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata) && srlPacket.price > std::numeric_limits<int32_t>::max())
+        return;
+
+    const auto creature = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
     if (creature == nullptr || creature->auctionHouse == nullptr)
         return;
 
@@ -235,37 +249,43 @@ void WorldSession::handleAuctionPlaceBid(WorldPacket& recvPacket)
     const auto auction = auctionHouse->getAuction(srlPacket.auctionId);
     if (auction == nullptr || !auction->ownerGuid)
     {
-        SendPacket(SmsgAuctionCommandResult(0, AUCTION_ACTION_BID, AUCTION_ERROR_INTERNAL, 0).serialise().get());
+        _player->sendAuctionCommandResult(nullptr, AUCTION_ACTION_BID, AUCTION_ERROR_INTERNAL, 0);
         return;
     }
 
     if (auction->ownerGuid == _player->getGuid())
     {
-        SendPacket(SmsgAuctionCommandResult(0, AUCTION_ACTION_BID, AUCTION_ERROR_BID_OWN_AUCTION, 0).serialise().get());
+        _player->sendAuctionCommandResult(nullptr, AUCTION_ACTION_BID, AUCTION_ERROR_BID_OWN_AUCTION, 0);
         return;
     }
 
-    if (auction->highestBid > srlPacket.price && srlPacket.price != auction->buyoutPrice)
+    const uint64_t minRequiredBid = auction->highestBid ? (auction->highestBid + auction->getAuctionOutBid()) : auction->startPrice;
+    if (srlPacket.price < minRequiredBid && srlPacket.price != auction->buyoutPrice)
     {
-        SendPacket(SmsgAuctionCommandResult(0, AUCTION_ACTION_BID, AUCTION_ERROR_INTERNAL, 0).serialise().get());
+        _player->sendAuctionCommandResult(auction, AUCTION_ACTION_BID, AUCTION_ERROR_INTERNAL, 0);
         return;
     }
+
+    if (auction->buyoutPrice > 0 && srlPacket.price > auction->buyoutPrice)
+        srlPacket.price = auction->buyoutPrice;
 
     if (!_player->hasEnoughCoinage(srlPacket.price))
     {
-        SendPacket(SmsgAuctionCommandResult(0, AUCTION_ACTION_BID, AUCTION_ERROR_MONEY, 0).serialise().get());
+        _player->sendAuctionCommandResult(nullptr, AUCTION_ACTION_BID, AUCTION_ERROR_MONEY, 0);
         return;
     }
 
-    _player->modCoinage(-static_cast<int32_t>(srlPacket.price));
-    if (auction->highestBidderGuid.getGuidLow() != 0)
+    _player->modCoinage(-static_cast<int64_t>(srlPacket.price));
+
+
+    if (auction->highestBidderGuid.getLowGuid() != 0)
     {
         char subject[100];
         snprintf(subject, 100, "%u:0:0", static_cast<int>(auction->auctionItem->getEntry()));
-        sMailSystem.SendAutomatedMessage(MAIL_TYPE_AUCTION, auctionHouse->getId(), auction->highestBidderGuid, subject, "", auction->highestBid, 0, 0, MAIL_STATIONERY_AUCTION);
+        sMailSystem.SendAutomatedMessage(MAIL_TYPE_AUCTION, auctionHouse->getId(), auction->highestBidderGuid, subject, "", static_cast<uint32_t>(auction->highestBid), 0, 0, MAIL_STATIONERY_AUCTION);
 
         if (auction->highestBidderGuid != _player->getGuid())
-            auctionHouse->sendAuctionOutBidNotificationPacket(auction, _player->getGuid(), srlPacket.price);
+            auctionHouse->sendAuctionOutBidNotificationPacket(auction, _player->getGuid(), static_cast<uint32_t>(srlPacket.price));
     }
 
     if (auction->buyoutPrice == srlPacket.price)
@@ -275,7 +295,7 @@ void WorldSession::handleAuctionPlaceBid(WorldPacket& recvPacket)
 
         auctionHouse->queueDeletion(auction, AUCTION_REMOVE_WON);
 
-        SendPacket(SmsgAuctionCommandResult(auction->Id, AUCTION_ACTION_BID, AUCTION_ERROR_NONE, 0).serialise().get());
+        _player->sendAuctionCommandResult(auction, AUCTION_ACTION_BID, AUCTION_ERROR_NONE, 0);
         auctionHouse->sendAuctionBuyOutNotificationPacket(auction);
     }
     else
@@ -284,6 +304,6 @@ void WorldSession::handleAuctionPlaceBid(WorldPacket& recvPacket)
         auction->highestBid = srlPacket.price;
         auction->updateInDB();
 
-        SendPacket(SmsgAuctionCommandResult(auction->Id, AUCTION_ACTION_BID, AUCTION_ERROR_NONE, 0).serialise().get());
+        _player->sendAuctionCommandResult(auction, AUCTION_ACTION_BID, AUCTION_ERROR_NONE, 0);
     }
 }

@@ -1,19 +1,18 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include "Server/CharacterErrors.h"
+#include <cstdint>
 
 namespace AscEmu::Packets
 {
     class SmsgCharFactionChange : public ManagedPacket
     {
-#if VERSION_STRING > TBC
     public:
         uint8_t result;
         uint64_t guid;
@@ -44,20 +43,23 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
+            if (m_protocol.expansion <= WoW::Expansion::_TBC)
+                return false;
+
+            const uint8_t clientResult = toClientCharacterErrorCode(result, m_protocol);
             if (result)
             {
-                packet << result << guid << charCreate.name << charCreate.gender << charCreate.skin
+                packet << clientResult << guid << charCreate.name << charCreate.gender << charCreate.skin
                     << charCreate.face << charCreate.hairStyle << charCreate.hairColor << charCreate.facialHair
                     << charCreate._race;
             }
             else
             {
-                packet << result;
+                packet << clientResult;
             }
             return true;
         }
 
         bool internalDeserialise(WorldPacket& /*packet*/) override { return false; }
-#endif
     };
 }

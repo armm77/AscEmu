@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -17,32 +17,36 @@ This file is released under the MIT license. See README-MIT for more information
 bool ChatCommandHandler::HandleGMActiveCommand(const char* args, WorldSession* m_session)
 {
     auto player = m_session->GetPlayer();
-    bool toggle_no_notice = std::string(args) == "no_notice" ? true : false;
+    bool toggleNoNotice = std::string(args) == "no_notice" ? true : false;
+
     if (player->isGMFlagSet())
     {
-        if (!toggle_no_notice)
+        if (!toggleNoNotice)
         {
             systemMessage(m_session, "GM Flag removed.");
             blueSystemMessage(m_session, "<GM> Will no longer show in chat messages or above your name until you use this command again.");
         }
+
         player->removePlayerFlags(PLAYER_FLAG_GM);
         player->setFaction(player->getInitialFactionId());
         player->updatePvPArea();
-        player->updateVisibility();
+
+        if (player->IsInWorld())
+            player->getWorldMap()->refreshVisibilityForObject(player);
     }
     else
     {
-#if VERSION_STRING >= WotLK
-        if (player->hasPlayerFlags(PLAYER_FLAG_DEVELOPER))
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK) && player->hasPlayerFlags(PLAYER_FLAG_DEVELOPER))
             HandleGMDevTagCommand("no_notice", m_session);
-#endif
 
         systemMessage(m_session, "GM Flag set.");
         blueSystemMessage(m_session, "<GM> will now appear above your name and in chat messages until you use this command again.");
         player->addPlayerFlags(PLAYER_FLAG_GM);
         player->setFaction(35);
         player->removePvpFlag();
-        player->updateVisibility();
+
+        if (player->IsInWorld())
+            player->getWorldMap()->refreshVisibilityForObject(player);
     }
     return true;
 }
@@ -86,8 +90,7 @@ bool ChatCommandHandler::HandleGMAnnounceCommand(const char* args, WorldSession*
     teamAnnounce << "|h[" << m_session->GetPlayer()->getName().c_str() << "]|h:" << MSG_COLOR_YELLOW << " " << args;
 
     sWorld.sendMessageToOnlineGms(teamAnnounce.str());
-
-    sGMLog.writefromsession(m_session, "used .gm annouince command: [%s]", args);
+    sGMLog.writefromsession(m_session, "Sent GM announce: [{}].", args);
 
     return true;
 }
@@ -117,12 +120,16 @@ bool ChatCommandHandler::HandleGMBlockWhispersCommand(const char* args, WorldSes
 }
 
 //.gm devtag
-bool ChatCommandHandler::HandleGMDevTagCommand(const char* args, WorldSession* m_session)
+bool ChatCommandHandler::HandleGMDevTagCommand([[maybe_unused]] const char* args, [[maybe_unused]] WorldSession* m_session)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        redSystemMessage(m_session, "The developer tag is not available in this expansion.");
+        return true;
+    }
+
     auto player = m_session->GetPlayer();
     bool toggle_no_notice = std::string(args) == "no_notice" ? true : false;
-
-#if VERSION_STRING >= WotLK
     if (player->hasPlayerFlags(PLAYER_FLAG_DEVELOPER))
     {
         if (!toggle_no_notice)
@@ -141,7 +148,6 @@ bool ChatCommandHandler::HandleGMDevTagCommand(const char* args, WorldSession* m
         blueSystemMessage(m_session, "<DEV> will now appear above your name and in chat messages until you use this command again.");
         player->addPlayerFlags(PLAYER_FLAG_DEVELOPER);
     }
-#endif
 
     return true;
 }
@@ -210,12 +216,12 @@ bool ChatCommandHandler::HandleGMLogCommentCommand(const char* args, WorldSessio
 {
     if (!args)
     {
-        redSystemMessage(m_session, "No logcomment set.");
-        redSystemMessage(m_session, "Use .gm logcomment <your comment message>");
+        redSystemMessage(m_session, "No log comment set.");
+        redSystemMessage(m_session, "Use .gm logcomment <message>");
         return true;
     }
 
-    blueSystemMessage(m_session, "Added Logcomment: {}", args);
-    sGMLog.writefromsession(m_session, "Comment: %s", args);
+    blueSystemMessage(m_session, "Set GM log comment: {}.", args);
+    sGMLog.writefromsession(m_session, "Set GM log comment: {}.", args);
     return true;
 }

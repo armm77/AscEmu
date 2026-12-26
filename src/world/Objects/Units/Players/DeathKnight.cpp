@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -26,9 +26,8 @@
 
 void DeathKnight::SendRuneUpdate(uint8_t slot)
 {
-#if VERSION_STRING > TBC
-    getSession()->SendPacket(AscEmu::Packets::SmsgConvertRune(slot, m_runes[slot].type).serialise().get());
-#endif
+    AscEmu::Packets::SmsgConvertRune managedPacket(slot, m_runes[slot].type);
+    getSession()->sendManagedPacket(managedPacket);
 }
 
 uint8_t DeathKnight::GetBaseRuneType(uint8_t slot)

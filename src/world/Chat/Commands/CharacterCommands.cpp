@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -25,8 +25,14 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/Definitions/Spec.hpp"
 #include "Spell/Definitions/SpellEffects.hpp"
 #include "Storage/MySQLDataStore.hpp"
+#include "Storage/WDB/WDBStores.hpp"
 #include "Utilities/Narrow.hpp"
 #include "Utilities/Strings.hpp"
+#include "Version/ObjectLayout.hpp"
+
+#include <charconv>
+
+using Version::PlayerField;
 
 //.character clearcooldowns
 bool ChatCommandHandler::HandleCharClearCooldownsCommand(const char* /*args*/, WorldSession* m_session)
@@ -37,11 +43,11 @@ bool ChatCommandHandler::HandleCharClearCooldownsCommand(const char* /*args*/, W
 
     if (player_target != m_session->GetPlayer())
     {
-        sGMLog.writefromsession(m_session, "Cleared all cooldowns for player %s", player_target->getName().c_str());
+        sGMLog.writefromsession(m_session, "Cleared all spell cooldowns for player {}.", player_target->getName());
     }
 
     player_target->resetAllCooldowns();
-    blueSystemMessage(m_session, "Cleared all spell cooldowns.");
+    blueSystemMessage(m_session, "Cleared all spell cooldowns for player {}.", player_target->getName());
 
     return true;
 }
@@ -74,7 +80,7 @@ bool ChatCommandHandler::HandleCharLevelUpCommand(const char* args, WorldSession
     if (player_target == nullptr)
         return true;
 
-    sGMLog.writefromsession(m_session, "used level up command on %s, with %u levels", player_target->getName().c_str(), levels);
+    sGMLog.writefromsession(m_session, "Leveled up player {} by {} levels.", player_target->getName(), levels);
 
     levels += player_target->getLevel();
 
@@ -84,7 +90,7 @@ bool ChatCommandHandler::HandleCharLevelUpCommand(const char* args, WorldSession
     auto level_info = sObjectMgr.getLevelInfo(player_target->getRace(), player_target->getClass(), levels);
     if (level_info == nullptr)
     {
-        redSystemMessage(m_session, "No LevelInfo for Leve: {}, Race: {}, Class: {}", levels, player_target->getRace(), player_target->getClass());
+        redSystemMessage(m_session, "No LevelInfo found for level: {}, race: {}, class: {}.", levels, player_target->getRace(), player_target->getClass());
         return true;
     }
 
@@ -92,13 +98,13 @@ bool ChatCommandHandler::HandleCharLevelUpCommand(const char* args, WorldSession
 
     if (player_target != m_session->GetPlayer())
     {
-        blueSystemMessage(m_session, "{} leveled up to level: {}", player_target->getName().c_str(), levels);
-        blueSystemMessage(player_target->getSession(), "{} leveled you up to {}.", m_session->GetPlayer()->getName().c_str(), levels);
-        sGMLog.writefromsession(m_session, "leveled player %s to level %u", player_target->getName().c_str(), levels);
+        blueSystemMessage(m_session, "{} leveled player {} to level {}.", m_session->GetPlayer()->getName(), player_target->getName(), levels);
+        blueSystemMessage(player_target->getSession(), "{} leveled you to level {}.", m_session->GetPlayer()->getName(), levels);
+        sGMLog.writefromsession(m_session, "Leveled player {} to level {}.", player_target->getName(), levels);
     }
     else
     {
-        blueSystemMessage(m_session, "You leveled yourself to {}", levels);
+        blueSystemMessage(m_session, "You leveled yourself to {}.", levels);
     }
 
     player_target->sendFriendStatus(true);
@@ -164,16 +170,17 @@ bool ChatCommandHandler::HandleCharUnlearnCommand(const char* args, WorldSession
         }
     }
 
-    sGMLog.writefromsession(m_session, "removed spell %u from %s", spell_id, player_target->getName().c_str());
+    sGMLog.writefromsession(m_session, "Removed spell {} from {}.", spell_id, player_target->getName());
     if (player_target->hasSpell(spell_id))
     {
+        player_target->removeSpell(spell_id, false);
+
         greenSystemMessage(player_target->getSession(), "Removed spell {}.", spell_id);
         greenSystemMessage(m_session, "Removed spell {} from {}.", spell_id, player_target->getName());
-        player_target->removeSpell(spell_id, false);
     }
     else
     {
-        redSystemMessage(m_session, "That player does not have spell {} learnt.", spell_id);
+        redSystemMessage(m_session, "Player {} has not learned spell {}.", player_target->getName(), spell_id);
     }
     return true;
 }
@@ -216,13 +223,13 @@ bool ChatCommandHandler::HandleCharLearnSkillCommand(const char* args, WorldSess
 
     if (player_target == m_session->GetPlayer())
     {
-        blueSystemMessage(m_session, "Adding skill line {}", skill);
+        blueSystemMessage(m_session, "Adding skill line {}.", skill);
     }
     else
     {
         systemMessage(player_target->getSession(), "{} taught you skill line {}.", m_session->GetPlayer()->getName(), skill);
-        blueSystemMessage(m_session, "Skill line {} added to player: {}", skill, player_target->getName());
-        sGMLog.writefromsession(m_session, "used add skill of %u %u %u on %s", skill, min, max, player_target->getName().c_str());
+        blueSystemMessage(m_session, "Added skill line {} to player {}.", skill, player_target->getName());
+        sGMLog.writefromsession(m_session, "Added skill line {} (min: {}, max: {}) to player {}.", skill, min, max, player_target->getName());
     }
 
     return true;
@@ -248,8 +255,8 @@ bool ChatCommandHandler::HandleCharAdvanceSkillCommand(const char* args, WorldSe
     if (player_target == nullptr)
         return true;
 
-    blueSystemMessage(m_session, "Modifying skill line {}. Advancing {} times.", skill, amount);
-    sGMLog.writefromsession(m_session, "used modify skill of %u %u on %s", skill, amount, player_target->getName().c_str());
+    blueSystemMessage(m_session, "Advanced skill line {} by {}.", skill, amount);
+    sGMLog.writefromsession(m_session, "Advanced skill line {} by {} for player {}.", skill, amount, player_target->getName());
 
     if (!player_target->hasSkillLine(skill))
     {
@@ -288,13 +295,13 @@ bool ChatCommandHandler::HandleCharRemoveSkillCommand(const char* args, WorldSes
     {
         player_target->removeSkillLine(skill);
 
-        blueSystemMessage(m_session, "Removing skill line {}", skill);
-        sGMLog.writefromsession(m_session, "used remove skill of %u on %s", skill, player_target->getName().c_str());
-        systemMessage(player_target->getSession(), "{} removed skill line {} from you. ", m_session->GetPlayer()->getName(), skill);
+        blueSystemMessage(m_session,"Removed skill line {} from player {}.", skill, player_target->getName());
+        sGMLog.writefromsession(m_session, "Removed skill line {} from player {}.", skill, player_target->getName());
+        systemMessage(player_target->getSession(), "{} removed skill line {} from you.", m_session->GetPlayer()->getName(), skill);
     }
     else
     {
-        blueSystemMessage(m_session, "Player doesn't have skill line {}", skill);
+        redSystemMessage(m_session, "Player does not have skill line {}.", skill);
     }
     return true;
 }
@@ -307,14 +314,14 @@ bool ChatCommandHandler::HandleCharRemoveAurasCommand(const char* /*args*/, Worl
         return true;
 
     blueSystemMessage(m_session, "Removing all auras...");
-    for (uint16_t i = AuraSlots::REMOVABLE_SLOT_START; i < AuraSlots::REMOVABLE_SLOT_END; ++i)
+    for (const auto& aur : player_target->getRemovableAuraRange())
     {
-        if (auto* const aur = player_target->getAuraWithAuraSlot(i))
+        if (aur != nullptr)
             aur->removeAura();
     }
 
     if (player_target != m_session->GetPlayer())
-        sGMLog.writefromsession(m_session, "Removed all of %s's auras.", player_target->getName().c_str());
+        sGMLog.writefromsession(m_session, "Removed all auras from {}.", player_target->getName());
 
     return true;
 }
@@ -330,9 +337,9 @@ bool ChatCommandHandler::HandleCharRemoveSickessCommand(const char* /*args*/, Wo
 
     if (player_target != m_session->GetPlayer())
     {
-        blueSystemMessage(m_session, "Removed resurrection sickness from {}", player_target->getName());
-        blueSystemMessage(player_target->getSession(), "{} removed your resurection sickness.", m_session->GetPlayer()->getName());
-        sGMLog.writefromsession(m_session, "removed resurrection sickness from player %s", player_target->getName().c_str());
+        blueSystemMessage(m_session, "Removed resurrection sickness from player {}.", player_target->getName());
+        blueSystemMessage(player_target->getSession(), "{} removed your resurrection sickness.", m_session->GetPlayer()->getName());
+        sGMLog.writefromsession(m_session, "Removed resurrection sickness from player {}.", player_target->getName());
     }
     else
     {
@@ -356,12 +363,11 @@ bool ChatCommandHandler::HandleCharLearnCommand(const char* args, WorldSession* 
 
     if (AscEmu::Util::Strings::isEqual(args, "all"))
     {
-        sGMLog.writefromsession(m_session, "taught %s all spells.", selected_player->getName().c_str());
+        sGMLog.writefromsession(m_session, "Taught {} all spells.", selected_player->getName());
         systemMessage(m_session, "Taught {} all spells.", selected_player->getName());
 
-        static uint32_t spellarray[DRUID + 1][512] =
+        static uint32_t spellarrayLegacy[DRUID + 1][512] =
         {
-#if VERSION_STRING < Cata
             { 0 }, // N/A
             { 6673, 2457, 78, 100, 772, 6343, 1715, 284, 2687, 71, 6546, 7386, 355, 5242, 7384, 72, 1160, 6572, 285, 694, 2565, 676, 8198, 845, 6547, 20230, 12678, 6192, 5246, 7405, 6190, 5308, 1608, 6574, 1161, 6178, 871, 8204, 2458, 7369, 20252, 6548, 1464, 11549, 18499, 20658, 11564, 11554, 7379, 8380, 1680, 6552, 8820, 8205, 11608, 20660, 11565, 11572, 23922, 11550, 11555, 11600, 11578, 11604, 11596, 20661, 11566, 23923, 11580, 11609, 1719, 11573, 11551, 11556, 11601, 23924, 11605, 20662, 11567, 11597, 11581, 25289, 20569, 25286, 11574, 25288, 23925, 25241, 25202, 34428, 25269, 23920, 25234, 29707, 25258, 25225, 25264, 25231, 469, 25208, 2048, 25242, 25203, 25236, 30324, 3411, 30357, 30356, 46845, 47519, 47449, 47470, 47501, 47439, 47474, 55694, 47487, 47450, 47465, 47520, 47467, 47436, 47502, 47437, 47475, 47440, 47471, 57755, 57823, 47488, 674, 750, 64382, 0 }, // Warrior
             { 465, 643, 1032, 10290, 10291, 10292, 10293, 27149, 48941, 48942, 635, 21084, 19740, 20271, 498, 639, 853, 1152, 1022, 633, 19834, 53408, 7328, 19742, 647, 31789, 62124, 7294, 25780, 1044, 31785, 26573, 879, 19750, 5502, 19835, 19746, 1026, 20164, 19850, 5588, 5599, 10322, 10326, 19939, 1038, 10298, 5614, 53407, 19876, 20116, 19752, 1042, 2800, 20165, 19836, 19888, 19852, 642, 19940, 5615, 19891, 10324, 10299, 10278, 3472, 20166, 20922, 5589, 19895, 19837, 4987, 19941, 19853, 10312, 19897, 24275, 6940, 10328, 10300, 19899, 20772, 20923, 19942, 2812, 10310, 19838, 10313, 25782, 24274, 19896, 19854, 25894, 10308, 10329, 19898, 10301, 19943, 25291, 25290, 20924, 10314, 19900, 25898, 25916, 25899, 25918, 24239, 25292, 10318, 53651, 20773, 32223, 27135, 27151, 27142, 27143, 27137, 27150, 33776, 27138, 27152, 27180, 27139, 27154, 31884, 27140, 27173, 27153, 27141, 27136, 48935, 54428, 48937, 48816, 48949, 48931, 48800, 48933, 48784, 48805, 48818, 48781, 53600, 54043, 48943, 48936, 48945, 48938, 48947, 48817, 48788, 48932, 48801, 48785, 48934, 48950, 48819, 48806, 48782, 53601, 61411, 750, 20217, 53736, 33388, 0 }, // Paladin
@@ -374,7 +380,9 @@ bool ChatCommandHandler::HandleCharLearnCommand(const char* args, WorldSession* 
             { 59671, 687, 348, 686, 688, 172, 702, 1454, 695, 980, 5782, 6201, 696, 1120, 707, 697, 1108, 755, 705, 6222, 704, 689, 1455, 5697, 693, 1014, 5676, 706, 3698, 1094, 5740, 698, 1088, 712, 6202, 6205, 699, 126, 6223, 5138, 8288, 5500, 1714, 132, 1456, 17919, 710, 6366, 6217, 7658, 3699, 1106, 20752, 1086, 709, 1098, 5784, 1949, 2941, 691, 1490, 7646, 6213, 6229, 7648, 5699, 6219, 17920, 17951, 2362, 3700, 11687, 7641, 11711, 7651, 8289, 20755, 11733, 5484, 11665, 7659, 11707, 6789, 11683, 17921, 11739, 11671, 11725, 11693, 11659, 17952, 11729, 11721, 11699, 11688, 11677, 18647, 17727, 11712, 6353, 20756, 11719, 17925, 11734, 11667, 1122, 17922, 11708, 11675, 11694, 11660, 11740, 11672, 11700, 11684, 17928, 17953, 11717, 6215, 11689, 17924, 11730, 11713, 17926, 11726, 11678, 17923, 25311, 20757, 17728, 603, 11722, 11735, 54785, 11695, 11668, 25309, 50589, 18540, 11661, 50581, 28610, 27224, 23161, 27219, 28176, 25307, 29722, 27211, 27216, 27210, 27250, 28172, 29858, 27218, 27217, 27259, 27230, 27223, 27213, 27222, 29893, 27226, 27228, 30909, 27220, 28189, 27215, 27212, 27209, 27238, 30910, 27260, 32231, 30459, 27243, 30545, 47812, 50511, 47886, 61191, 47819, 47890, 47871, 47863, 47859, 60219, 47892, 47837, 47814, 47808, 47810, 47835, 47897, 47824, 47884, 47793, 47856, 47813, 47855, 47888, 47865, 47860, 47857, 47823, 47891, 47878, 47864, 57595, 47893, 47820, 47815, 47809, 60220, 47867, 47889, 48018, 48020, 47811, 47838, 57946, 58887, 47836, 61290, 47825, 0 }, // Warlock
             { 0 }, // N/A
             { 5185, 1126, 5176, 8921, 774, 467, 5177, 339, 5186, 5487, 99, 6795, 5232, 6807, 8924, 16689, 1058, 18960, 5229, 8936, 50769, 5211, 8946, 5187, 782, 5178, 1066, 8925, 1430, 779, 1062, 770, 16857, 2637, 6808, 16810, 8938, 768, 1082, 1735, 5188, 6756, 5215, 20484, 1079, 2912, 8926, 2090, 5221, 2908, 5179, 1822, 8939, 2782, 50768, 780, 1075, 5217, 2893, 1850, 5189, 6809, 8949, 5209, 3029, 8998, 5195, 8927, 16811, 2091, 9492, 6798, 778, 17390, 5234, 20739, 8940, 6800, 740, 783, 5180, 9490, 22568, 6778, 6785, 5225, 8972, 8928, 1823, 3627, 8950, 769, 8914, 22842, 9005, 8941, 50767, 9493, 6793, 5201, 5196, 8903, 18657, 16812, 8992, 8955, 6780, 9000, 20719, 22827, 16914, 29166, 8907, 8929, 20742, 8910, 8918, 9747, 9749, 17391, 9745, 6787, 9750, 8951, 22812, 9758, 1824, 9752, 9754, 9756, 8983, 9821, 9833, 9823, 9839, 9829, 8905, 9849, 9852, 22828, 16813, 9856, 50766, 9845, 21849, 9888, 17401, 9884, 9880, 9866, 20747, 9875, 9862, 9892, 9898, 9834, 9840, 9894, 9907, 17392, 9904, 9857, 9830, 9901, 9908, 9910, 9912, 22829, 9889, 9827, 9850, 9853, 18658, 33986, 33982, 9881, 9835, 17329, 9867, 9841, 9876, 31709, 31018, 21850, 25297, 17402, 9885, 20748, 9858, 25299, 50765, 9896, 25298, 9846, 9863, 53223, 27001, 26984, 26998, 26978, 22570, 24248, 26987, 26981, 33763, 27003, 26997, 26992, 33357, 26980, 26993, 27011, 33745, 27006, 27005, 27000, 26996, 27008, 26986, 26989, 33943, 33987, 33983, 27009, 27004, 26979, 26994, 26982, 50764, 26985, 33786, 26991, 27012, 26990, 26988, 27002, 26995, 26983, 53225, 48559, 48442, 49799, 40120, 62078, 50212, 48576, 48450, 48573, 48464, 48561, 48569, 48567, 48479, 48578, 48377, 49802, 53307, 48459, 48563, 48565, 48462, 48440, 52610, 48571, 48446, 53226, 48575, 48476, 48475, 48560, 49803, 48443, 48562, 53308, 48577, 53312, 48574, 48465, 48570, 48378, 48480, 48579, 48477, 50213, 48461, 48470, 48467, 48568, 48451, 48564, 48566, 48469, 48463, 50464, 48441, 50763, 49800, 48572, 48447, 53227, 61384, 62600, 0 }, // Druid
-#else
+        };
+        static uint32_t spellarrayCata[DRUID + 1][512] =
+        {
             { 0 }, // N/A
             { 750, 84614, 84615, 12809, 71, 7376, 20243, 676, 49410, 3411, 12975, 3127, 6572, 2565, 23922, 871, 46968, 23920, 12678, 7386, 355, 50720, 6673, 18499, 2458, 7381, 23881, 23885, 23880, 1161, 845, 469, 12292, 1160, 55694, 5308, 60970, 6544, /*52174,*/ 1134, 20252, /*20253,*/ 5246, 12323, 6552, 85288, 96103, 85384, 97462, 1719, 1464, 34428, 1680, 2457, 21156, 46924, 100, 86346, 1715, 78, 57755, 12294, 76858, 7384, 772, 94009, 20230, 64382, 64380, 88161, 12328, 85388, 6343, 86526, 72, 86479, 0 }, // Warrior
             { 750, 53563, 53652, 4987, 19746, 26573, 54968, 82326, 54428, 879, 19750, 635, 64891, 82327, 20473, 25912, 25914, 2812, 20187, 633, 53651, 7328, 20165, 10326, 85673, 53600, 26017, 20154, 82242, 19891, 31789, 25780, 20911, 84628, 84629, 20164, 86150, 20217, 465, 498, 642, 96231, 20271, 31804, 96231, 20066, 7294, 85285, 84963, 85256, 85696, 31801, 86525, 53385, 24275, 35395, 31935, 49410, 75806, 85043, 86150, 853, 53595, 1044, 1022, 62124, 6940, 1038, 20925, 31884, 19740, 31803, 32223, 86474, 0 }, // Paladin
@@ -387,24 +395,24 @@ bool ChatCommandHandler::HandleCharLearnCommand(const char* args, WorldSession* 
             { 126, 172, 348, 689, 698, 702, 980, 710, 755, 603, 687, 693, 1490, 1714, 6789, 6229, 29858, 18540, 30146, 691, 688, 1122, 712, 697, 5697, 1098, 85403, 19483, 20153, /*50590,*/ 50589, /*22703,*/ 29893, 28176, 5784, 71521, 6201, 29886, 54785, 54786, 48018, 48020, 47193, 23161, 89420, 1120, 5782, 50796, 17962, 29722, 91711, 5740, 42223, 5676, 47897, /*47960,*/ 30283, 6353, 1949, 5857, 48181, 5484, 1454, 18094, 18095, 27243, 27285, 86121, 86213, 30108, 91986, 85112, 80240, 18662, 80398, 93375, 93376, 77801, 77799, 79268, 19028, 74434, 86091, 86478, 0 }, // Warlock
             { 0 }, // N/A
             { 99, 339, 770, 774, 740, 783, 779, 33831, 24858, 24905, 16979, 49376, 80861, 33878, 33876, 84736, 24907, 33891, 50516, 61391, 48438, 50334, 81283, 81291, 62078, 5217, 5221, 78675, 80313, 80951, 48505, 50288, 78674, 93402, 61336, 5225, 1079, 40120, 52610, 2912, 467, 6785, 81170, 9005, 18960, 2908, 64801, 8936, 50769, 20484, 2782, 44203, 1066, 5421, 1178, 8998, 1850, 5229, 20719, 16857, 60089, 5209, 5211, 33943, 22842, 6807, 1126, 50464, 33745, 5185, 33763, 22570, 16914, 42231, 2637, 33786, 22812, 29166, 16689, 768, 1082, 5487, 22568, 1822, 5215, 6795, 8921, 86530, 16864, 80964, 80965, 88747, 88751, 77764, 62600, 77758, 77761, 5570, 86470, 0 }, // Druid
-#endif
         };
 
         uint8_t player_class = selected_player->getClass();
-        for (uint32_t i = 0; spellarray[player_class][i] != 0; ++i)
+        const bool cataclysmSpells = WoW::isServerContentAtLeast(WoW::Expansion::_Cata);
+        const uint32_t* classSpells = cataclysmSpells ? spellarrayCata[player_class] : spellarrayLegacy[player_class];
+        for (uint32_t i = 0; classSpells[i] != 0; ++i)
         {
-            spell_entry = sSpellMgr.getSpellInfo(spellarray[player_class][i]);
+            spell_entry = sSpellMgr.getSpellInfo(classSpells[i]);
             if (spell_entry == nullptr)
                 continue;
 
-            if (selected_player->hasSpell(spellarray[player_class][i]))
+            if (selected_player->hasSpell(classSpells[i]))
                 continue;
 
-            selected_player->addSpell(spellarray[player_class][i]);
+            selected_player->addSpell(classSpells[i]);
         }
 
-#if VERSION_STRING < Cata
-        static uint32_t paladinspellarray[DBC_NUM_RACES][5] =
+        static const uint32_t paladinspellarrayLegacy[][5] =
         {
             { 0 },                                  // RACE 0
             { 23214, 13819, 31801, 53720, 0 },      // HUMAN  Charger, Warhorse, Seal of Vengeance, Seal of Martyr
@@ -415,13 +423,10 @@ bool ChatCommandHandler::HandleCharLearnCommand(const char* args, WorldSession* 
             { 0 },                                  // TAUREN
             { 0 },                                  // GNOME
             { 0 },                                  // TROLL
-#if VERSION_STRING > Classic
             { 34767, 34769, 31892, 53736, 0 },      // BLOODELF  Summon Charger, Summon Warhorse, Seal of Blood, Seal of Corruption
             { 23214, 13819, 31801, 53720, 0 },      // DRAENEI  Charger, Warhorse, Seal of Vengeance, Seal of Martyr
-#endif
         };
-#else
-        static uint32_t paladinspellarray[DBC_NUM_RACES][3] =
+        static const uint32_t paladinspellarrayCata[][3] =
         {
             { 0 },                  // RACE 0
             { 13819, 23214, 0 },    // HUMAN  Summon Warhorse, Summon Charger
@@ -447,11 +452,9 @@ bool ChatCommandHandler::HandleCharLearnCommand(const char* args, WorldSession* 
             { 0 },                  // RACE 21
             { 0 },                  // WORGEN
         };
-#endif
 
-        static uint32_t shamanspellarray[DBC_NUM_RACES][2] =
+        static const uint32_t shamanspellarrayLegacy[][2] =
         {
-#if VERSION_STRING < Cata
             { 0 },                                  // RACE 0
             { 0 },                                  // HUMAN
             { 2825, 0 },                            // ORC Bloodlust
@@ -461,11 +464,11 @@ bool ChatCommandHandler::HandleCharLearnCommand(const char* args, WorldSession* 
             { 2825, 0 },                            // TAUREN Bloodlust
             { 0 },                                  // GNOME
             { 2825, 0 },                            // TROLL Bloodlust
-#if VERSION_STRING > Classic
             { 0 },                                  // BLOODELF
             { 32182, 0 },                           // DRAENEI Heroism
-#endif
-#else
+        };
+        static const uint32_t shamanspellarrayCata[][2] =
+        {
             { 0 },                                  // RACE 0
             { 0 },                                  // HUMAN
             { 2825, 0 },                            // ORC Bloodlust
@@ -488,11 +491,9 @@ bool ChatCommandHandler::HandleCharLearnCommand(const char* args, WorldSession* 
             { 0 },                                  // RACE 20
             { 0 },                                  // RACE 21
             { 0 },                                  // WORGEN
-#endif
         };
 
-#if VERSION_STRING < Cata
-        static uint32_t magespellarray[DBC_NUM_RACES][13] =
+        static const uint32_t magespellarrayLegacy[][13] =
         {
             { 0 },                                                                                  // RACE 0
             { 3561, 3562, 3565, 10059, 11416, 11419, 32266, 32271, 33690, 33691, 49359, 49360, 0 }, // HUMAN
@@ -503,13 +504,10 @@ bool ChatCommandHandler::HandleCharLearnCommand(const char* args, WorldSession* 
             { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },                                              // TAUREN
             { 3561, 3562, 3565, 10059, 11416, 11419, 32266, 32271, 33690, 33691, 49359, 49360, 0 }, // GNOME
             { 3563, 3566, 3567, 11417, 11418, 11420, 32267, 32272, 35715, 35717, 49358, 49361, 0 }, // TROLL
-#if VERSION_STRING > Classic
             { 3563, 3566, 3567, 11417, 11418, 11420, 32267, 32272, 35715, 35717, 49358, 49361, 0 }, // BLOODELF
             { 3561, 3562, 3565, 10059, 11416, 11419, 32266, 32271, 33690, 33691, 49359, 49360, 0 }, // DRAENEI
-#endif
         };
-#else
-        static uint32_t magespellarray[DBC_NUM_RACES][17] =
+        static const uint32_t magespellarrayCata[][17] =
         {
             { 0 },      // RACE 0
             { 3561, 3562, 3565, 10059, 11416, 11419, 32266, 32271, 53142, 33690, 33691, 49360, 49359, 53140, 88342, 88345, 0 },       // HUMAN
@@ -535,48 +533,53 @@ bool ChatCommandHandler::HandleCharLearnCommand(const char* args, WorldSession* 
             { 0 },       // RACE 21
             { 3561, 3562, 3565, 10059, 11416, 11419, 32266, 32271, 53142, 33690, 33691, 49360, 49359, 53140, 88342, 88345, 0 },       // WORGEN
         };
-#endif
 
-        uint8_t player_race = selected_player->getRace();
+        // the tables end at the last race that has spells
+        static const uint32_t noRaceSpells[1] = { 0 };
+        const uint8_t player_race = selected_player->getRace();
+        const auto raceSpells = [player_race](const auto& table) -> const uint32_t* { return player_race < std::size(table) ? table[player_race] : noRaceSpells; };
+        const uint32_t* paladinSpells = cataclysmSpells ? raceSpells(paladinspellarrayCata) : raceSpells(paladinspellarrayLegacy);
+        const uint32_t* mageSpells = cataclysmSpells ? raceSpells(magespellarrayCata) : raceSpells(magespellarrayLegacy);
+        const uint32_t* shamanSpells = cataclysmSpells ? raceSpells(shamanspellarrayCata) : raceSpells(shamanspellarrayLegacy);
         switch (player_class)
         {
             case PALADIN:
-                for (uint32_t i = 0; paladinspellarray[player_race][i] != 0; ++i)
+                for (uint32_t i = 0; paladinSpells[i] != 0; ++i)
                 {
-                    spell_entry = sSpellMgr.getSpellInfo(paladinspellarray[player_race][i]);
+                    spell_entry = sSpellMgr.getSpellInfo(paladinSpells[i]);
                     if (spell_entry == nullptr)
                         continue;
 
-                    if (selected_player->hasSpell(paladinspellarray[player_race][i]))
+                    if (selected_player->hasSpell(paladinSpells[i]))
                         continue;
 
-                    selected_player->addSpell(paladinspellarray[player_race][i]);
+                    selected_player->addSpell(paladinSpells[i]);
                 }
                 break;
             case MAGE:
-                for (uint32_t i = 0; magespellarray[player_race][i] != 0; ++i)
+                for (uint32_t i = 0; mageSpells[i] != 0; ++i)
                 {
-                    spell_entry = sSpellMgr.getSpellInfo(magespellarray[player_race][i]);
+                    spell_entry = sSpellMgr.getSpellInfo(mageSpells[i]);
                     if (spell_entry == nullptr)
                         continue;
 
-                    if (selected_player->hasSpell(magespellarray[player_race][i]))
+                    if (selected_player->hasSpell(mageSpells[i]))
                         continue;
 
-                    selected_player->addSpell(magespellarray[player_race][i]);
+                    selected_player->addSpell(mageSpells[i]);
                 }
                 break;
             case SHAMAN:
-                for (uint32_t i = 0; shamanspellarray[player_race][i] != 0; ++i)
+                for (uint32_t i = 0; shamanSpells[i] != 0; ++i)
                 {
-                    spell_entry = sSpellMgr.getSpellInfo(shamanspellarray[player_race][i]);
+                    spell_entry = sSpellMgr.getSpellInfo(shamanSpells[i]);
                     if (spell_entry == nullptr)
                         continue;
 
-                    if (selected_player->hasSpell(shamanspellarray[player_race][i]))
+                    if (selected_player->hasSpell(shamanSpells[i]))
                         continue;
 
-                    selected_player->addSpell(shamanspellarray[player_race][i]);
+                    selected_player->addSpell(shamanSpells[i]);
                 }
                 break;
         }
@@ -598,22 +601,22 @@ bool ChatCommandHandler::HandleCharLearnCommand(const char* args, WorldSession* 
 
     if (!selected_player->getSession()->HasGMPermissions() && (spell_entry->getEffect(0) == SPELL_EFFECT_INSTANT_KILL || spell_entry->getEffect(1) == SPELL_EFFECT_INSTANT_KILL || spell_entry->getEffect(2) == SPELL_EFFECT_INSTANT_KILL))
     {
-        systemMessage(m_session, "don't be an idiot and teach players instakill spells. this action has been logged.");
-        sGMLog.writefromsession(m_session, "is an idiot and tried to tought player %s instakill spell %u", selected_player->getName().c_str(), spell);
+        systemMessage(m_session, "Teaching instant-kill spells is not allowed. This action has been logged.");
+        sGMLog.writefromsession(m_session, "Attempted to teach instant-kill spell {} to player {}.", spell, selected_player->getName());
         return true;
     }
 
     if (selected_player->hasSpell(spell))
     {
-        systemMessage(m_session, "{} already knows that spell.", selected_player->getName());
+        systemMessage(m_session, "Player {} already knows spell {}.", selected_player->getName(), spell);
         return true;
     }
 
     selected_player->addSpell(spell);
 
-    sGMLog.writefromsession(m_session, "Taught %s spell %u", selected_player->getName().c_str(), spell);
-    blueSystemMessage(selected_player->getSession(), "{} taught you Spell {}", m_session->GetPlayer()->getName(), spell);
-    greenSystemMessage(m_session, "Taught {} Spell {}", selected_player->getName(), spell);
+    sGMLog.writefromsession(m_session, "Taught spell {} to {}.", selected_player->getName(), spell);
+    blueSystemMessage(selected_player->getSession(), "Taught spell {} to {}.", m_session->GetPlayer()->getName(), spell);
+    greenSystemMessage(m_session, "Taught spell {} to {}.", selected_player->getName(), spell);
 
     return true;
 }
@@ -629,15 +632,14 @@ bool ChatCommandHandler::HandleCharAddHonorPointsCommand(const char* args, World
     if (player_target == nullptr)
         return true;
 
-    blueSystemMessage(m_session, "{} honor points added to Player {}.", honor_amount, player_target->getName());
-    greenSystemMessage(player_target->getSession(), "{} added %u honor points to your character.", m_session->GetPlayer()->getName(), honor_amount);
-    sGMLog.writefromsession(m_session, "added %u honor points to character %s", honor_amount, player_target->getName().c_str());
+    blueSystemMessage(m_session, "Added {} honor points to player {}.", honor_amount, player_target->getName());
+    greenSystemMessage(player_target->getSession(), "{} added {} honor points to you.", m_session->GetPlayer()->getName(), honor_amount);
+    sGMLog.writefromsession(m_session, "Added {} honor points to player {}.", honor_amount, player_target->getName());
 
     HonorHandler::AddHonorPointsToPlayer(player_target, honor_amount);
 
     return true;
 }
-
 
 //.character add honorkill
 bool ChatCommandHandler::HandleCharAddHonorKillCommand(const char* args, WorldSession* m_session)
@@ -648,15 +650,13 @@ bool ChatCommandHandler::HandleCharAddHonorKillCommand(const char* args, WorldSe
         return true;
 
     blueSystemMessage(m_session, "{} honor kill points added to Player {}.", kill_amount, player_target->getName());
-    greenSystemMessage(player_target->getSession(), "{} added %u honor kill points to your character.", m_session->GetPlayer()->getName(), kill_amount);
-    sGMLog.writefromsession(m_session, "added %u honor kill points to character %s", kill_amount, player_target->getName().c_str());
+    greenSystemMessage(player_target->getSession(), "{} added {} honor kill points to your character.", m_session->GetPlayer()->getName(), kill_amount);
+    sGMLog.writefromsession(m_session, "Added {} honor kills to player {}.", kill_amount, player_target->getName());
 
     player_target->incrementKills(kill_amount);
 
-#if VERSION_STRING != Classic
     player_target->setFieldKills(uint32_t(player_target->getKillsToday() | (player_target->getKillsYesterday() << 16)));
     player_target->setLifetimeHonorableKills(player_target->getKillsLifetime());
-#endif
 
     return true;
 }
@@ -693,15 +693,16 @@ bool ChatCommandHandler::HandleCharAddItemCommand(const char* args, WorldSession
         numadded -= player_target->getItemInterface()->GetItemCount(itemid);
         bool result = player_target->getItemInterface()->AddItemById(itemid, count, randomprop);
         numadded += player_target->getItemInterface()->GetItemCount(itemid);
+
         if (result == true)
         {
-            if (count == 0)
+            if (count == 0 || numadded >= static_cast<int32_t>(count))
             {
-                sGMLog.writefromsession(m_session, "used add item command, item id %u [%s], quantity %u, to %s", item_proto->ItemId, item_proto->Name.c_str(), numadded, player_target->getName().c_str());
+                sGMLog.writefromsession(m_session, "Used add item command, item id {} [{}], quantity {}, to {}.", item_proto->ItemId, item_proto->Name, numadded, player_target->getName());
             }
             else
             {
-                sGMLog.writefromsession(m_session, "used add item command, item id %u [%s], quantity %u (only %i added due to full inventory), to %s", item_proto->ItemId, item_proto->Name.c_str(), count, numadded, player_target->getName().c_str());
+                sGMLog.writefromsession(m_session, "Used add item command, item id {} [{}], quantity {} (only {} added due to full inventory), to {}.", item_proto->ItemId, item_proto->Name, count, numadded, player_target->getName());
             }
 
             systemMessage(m_session, "Added item {} (id: {}), quantity {}, to {}'s inventory.", sMySQLStore.getItemLinkByProto(item_proto, m_session->language), item_proto->ItemId, numadded, player_target->getName());
@@ -739,8 +740,8 @@ bool ChatCommandHandler::HandleCharAddItemSetCommand(const char* args, WorldSess
         return true;
     }*/
 
-    blueSystemMessage(m_session, "Searching item set {}...", setid);
-    sGMLog.writefromsession(m_session, "used add item set command, set %u, target %s", setid, player->getName().c_str());
+    blueSystemMessage(m_session, "Searching for item set {}...", setid);
+    sGMLog.writefromsession(m_session, "Requested item set {} for player {}.", setid, player->getName());
 
     uint32_t itemset_items_count = 0;
 
@@ -756,7 +757,7 @@ bool ChatCommandHandler::HandleCharAddItemSetCommand(const char* args, WorldSess
 
         if (!player->getItemInterface()->AddItemById(it->ItemId, 1, 0))
         {
-            m_session->SendNotification("No free slots left!");
+            m_session->sendNotification("No free slots left!");
             return true;
         }
 
@@ -768,6 +769,43 @@ bool ChatCommandHandler::HandleCharAddItemSetCommand(const char* args, WorldSess
         greenSystemMessage(m_session, "Added set to inventory complete.");
     else
         redSystemMessage(m_session, "Itemset ID: {} is not defined in tems table!", setid);
+
+    return true;
+}
+
+//.character add currency
+bool ChatCommandHandler::HandleCharAddCurrencyCommand(const char* args, WorldSession* m_session)
+{
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        redSystemMessage(m_session, "Currencies are not available in this expansion.");
+        return true;
+    }
+
+    uint32_t currencyId = 0;
+    int32_t amount = 0;
+
+    if (sscanf(args, "%u %d", &currencyId, &amount) != 2 || currencyId == 0 || amount == 0)
+    {
+        redSystemMessage(m_session, "Command must be in format: .character add currency <currencyId> <amount>.");
+        return true;
+    }
+
+    if (sCurrencyTypesStore.lookupEntry(currencyId) == nullptr)
+    {
+        redSystemMessage(m_session, "Currency id {} is not a valid CurrencyTypes.dbc entry!", currencyId);
+        return true;
+    }
+
+    auto player_target = GetSelectedPlayer(m_session, true, true);
+    if (player_target == nullptr)
+        return true;
+
+    player_target->modifyCurrency(currencyId, amount);
+
+    blueSystemMessage(m_session, "Added {} of currency {} to {}.", amount, currencyId, player_target->getName());
+    greenSystemMessage(player_target->getSession(), "{} added {} of currency {} to you.", m_session->GetPlayer()->getName(), amount, currencyId);
+    sGMLog.writefromsession(m_session, "Added {} of currency {} to {}.", amount, currencyId, player_target->getName());
 
     return true;
 }
@@ -792,11 +830,7 @@ bool ChatCommandHandler::HandleCharAddCopperCommand(const char* args, WorldSessi
     uint32_t silver = (uint32_t)std::floor(Util::int32abs<float>(total) / 100.0f) % 100;
     uint32_t copper = Util::int32abs<uint32_t>(total) % 100;
 
-#if VERSION_STRING < Cata
-    uint32_t newgold = player_target->getCoinage() + total;
-#else
     uint64_t newgold = player_target->getCoinage() + total;
-#endif
 
     if (newgold == 0)
     {
@@ -818,13 +852,13 @@ bool ChatCommandHandler::HandleCharAddCopperCommand(const char* args, WorldSessi
 
             blueSystemMessage(m_session, "Adding {} gold, {} silver, {} copper to {}'s backpack...", gold, silver, copper, player_target->getName());
             greenSystemMessage(player_target->getSession(), "{} added {} gold, {} silver, {} copper to your backpack.", m_session->GetPlayer()->getName(), gold, silver, copper);
-            sGMLog.writefromsession(m_session, "added %u gold, %u silver, %u copper to %s's backpack.", gold, silver, copper , player_target->getName().c_str());
+            sGMLog.writefromsession(m_session, "Added {} gold, {} silver, {} copper to {}'s backpack.", gold, silver, copper , player_target->getName());
         }
         else
         {
             blueSystemMessage(m_session, "Taking {} gold, {} silver, {} copper from {}'s backpack...", gold, silver, copper, player_target->getName());
             greenSystemMessage(player_target->getSession(), "{} took {} gold, {} silver, {} copper from your backpack.", m_session->GetPlayer()->getName(), gold, silver, copper);
-            sGMLog.writefromsession(m_session, "took %u gold, %u silver, %u copper from %s's backpack.", gold, silver, copper, player_target->getName().c_str());
+            sGMLog.writefromsession(m_session, "Took {} gold, {} silver, {} copper from {}'s backpack.", gold, silver, copper, player_target->getName());
         }
     }
 
@@ -852,11 +886,7 @@ bool ChatCommandHandler::HandleCharAddSilverCommand(const char* args, WorldSessi
     uint32_t gold = (uint32_t)std::floor(Util::int32abs<float>(total) / 10000.0f);
     uint32_t silver = (uint32_t)std::floor(Util::int32abs<float>(total) / 100.0f) % 100;
 
-#if VERSION_STRING < Cata
-    uint32_t newgold = player_target->getCoinage() + total;
-#else
     uint64_t newgold = player_target->getCoinage() + total;
-#endif
 
     if (newgold == 0)
     {
@@ -878,13 +908,13 @@ bool ChatCommandHandler::HandleCharAddSilverCommand(const char* args, WorldSessi
 
             blueSystemMessage(m_session, "Adding {} gold, {} silver to {}'s backpack...", gold, silver, player_target->getName());
             greenSystemMessage(player_target->getSession(), "{} added {} gold, {} silver to your backpack.", m_session->GetPlayer()->getName(), gold, silver);
-            sGMLog.writefromsession(m_session, "added %u gold, %u silver to %s's backpack.", gold, silver, player_target->getName().c_str());
+            sGMLog.writefromsession(m_session, "Added {} gold, {} silver to {}'s backpack.", gold, silver, player_target->getName());
         }
         else
         {
             blueSystemMessage(m_session, "Taking {} gold, {} silver from {}'s backpack...", gold, silver, player_target->getName());
             greenSystemMessage(player_target->getSession(), "{} took {} gold, {} silver from your backpack.", m_session->GetPlayer()->getName(), gold, silver);
-            sGMLog.writefromsession(m_session, "took %u gold, %u silver from %s's backpack.", gold, silver, player_target->getName().c_str());
+            sGMLog.writefromsession(m_session, "Took {} gold, {} silver from {}'s backpack.", gold, silver, player_target->getName());
         }
     }
 
@@ -911,11 +941,7 @@ bool ChatCommandHandler::HandleCharAddGoldCommand(const char* args, WorldSession
 
     uint32_t gold = (uint32_t)std::floor(Util::int32abs<float>(total) / 10000.0f);
 
-#if VERSION_STRING < Cata
-    uint32_t newgold = player_target->getCoinage() + total;
-#else
     uint64_t newgold = player_target->getCoinage() + total;
-#endif
 
     if (newgold == 0)
     {
@@ -937,13 +963,13 @@ bool ChatCommandHandler::HandleCharAddGoldCommand(const char* args, WorldSession
 
             blueSystemMessage(m_session, "Adding {} gold to {}'s backpack...", gold, player_target->getName());
             greenSystemMessage(player_target->getSession(), "{} added {} gold to your backpack.", m_session->GetPlayer()->getName(), gold);
-            sGMLog.writefromsession(m_session, "added %u gold to %s's backpack.", gold, player_target->getName().c_str());
+            sGMLog.writefromsession(m_session, "Added {} gold to {}'s backpack.", gold, player_target->getName());
         }
         else
         {
             blueSystemMessage(m_session, "Taking {} gold from {}'s backpack...", gold, player_target->getName());
             greenSystemMessage(player_target->getSession(), "{} took {} gold from your backpack.", m_session->GetPlayer()->getName(), gold);
-            sGMLog.writefromsession(m_session, "took %u gold from %s's backpack.", gold, player_target->getName().c_str());
+            sGMLog.writefromsession(m_session, "Took {} gold from {}'s backpack.", gold, player_target->getName());
         }
     }
 
@@ -952,10 +978,15 @@ bool ChatCommandHandler::HandleCharAddGoldCommand(const char* args, WorldSession
     return true;
 }
 
-#if VERSION_STRING >= TBC // support classic
 //.character resetskills
 bool ChatCommandHandler::HandleCharResetSkillsCommand(const char* /*args*/, WorldSession* m_session)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+    {
+        redSystemMessage(m_session, "This command is not available in this expansion.");
+        return true;
+    }
+
     Player* selected_player = GetSelectedPlayer(m_session, true, true);
     if (selected_player == nullptr)
         return true;
@@ -969,18 +1000,17 @@ bool ChatCommandHandler::HandleCharResetSkillsCommand(const char* /*args*/, Worl
 
     if (selected_player != m_session->GetPlayer())
     {
-        systemMessage(m_session, "Reset skills of {}.", selected_player->getName());
+        systemMessage(m_session, "Reset all skills for player {}.", selected_player->getName());
         blueSystemMessage(selected_player->getSession(), "{} reset all your skills.", m_session->GetPlayer()->getName());
-        sGMLog.writefromsession(m_session, "reset skills of %s", selected_player->getName().c_str());
+        sGMLog.writefromsession(m_session, "Reset all skills for player {}.", selected_player->getName());
     }
     else
     {
-        blueSystemMessage(m_session, "Your skills are reset to default.");
+        blueSystemMessage(selected_player->getSession(), "Your skills have been reset to their default values.");
     }
 
     return true;
 }
-#endif
 
 //.character removeitem
 bool ChatCommandHandler::HandleCharRemoveItemCommand(const char* args, WorldSession* m_session)
@@ -1019,13 +1049,13 @@ bool ChatCommandHandler::HandleCharRemoveItemCommand(const char* args, WorldSess
     {
         if (selected_player != m_session->GetPlayer())
         {
-            sGMLog.writefromsession(m_session, "used remove item %s (id: %u) count %u from %s", item_properties->Name.c_str(), item_id, ocount, selected_player->getName().c_str());
-            blueSystemMessage(m_session, "Removing {} copies of item {} (id: {}) from {}'s inventory.", ocount, sMySQLStore.getItemLinkByProto(item_properties, m_session->language), item_id, selected_player->getName());
+            sGMLog.writefromsession(m_session, "Removed {} copies of item {} (ID: {}) from player {}.", ocount, item_properties->Name, item_id, selected_player->getName());
+            blueSystemMessage(m_session, "Removed {} copies of item {} (ID: {}) from player {}.", ocount, sMySQLStore.getItemLinkByProto(item_properties, m_session->language), item_id, selected_player->getName());
             blueSystemMessage(selected_player->getSession(), "{} removed {} copies of item {} from your inventory.", m_session->GetPlayer()->getName(), ocount, sMySQLStore.getItemLinkByProto(item_properties, selected_player->getSession()->language));
         }
         else
         {
-            blueSystemMessage(m_session, "Removing {} copies of item {} (id: {}) from your inventory.", ocount, sMySQLStore.getItemLinkByProto(item_properties, m_session->language), item_id);
+            blueSystemMessage(m_session, "Removed {} copies of item {} (ID: {}) from your inventory.", ocount, sMySQLStore.getItemLinkByProto(item_properties, m_session->language), item_id);
         }
     }
     else
@@ -1049,7 +1079,7 @@ bool ChatCommandHandler::HandleCharResetTalentsCommand(const char* /*args*/, Wor
     {
         systemMessage(m_session, "Reset talents of {}.", selected_player->getName());
         blueSystemMessage(selected_player->getSession(), "{} reset all your talents.", m_session->GetPlayer()->getName());
-        sGMLog.writefromsession(m_session, "reset talents of %s", selected_player->getName().c_str());
+        sGMLog.writefromsession(m_session, "Reset talents of {}.", selected_player->getName());
     }
     else
     {
@@ -1077,8 +1107,8 @@ bool ChatCommandHandler::HandleAdvanceAllSkillsCommand(const char* args, WorldSe
 
     if (selected_player != m_session->GetPlayer())
     {
-        greenSystemMessage(selected_player->getSession(), "{} advanced all your skill lines by {} points.", m_session->GetPlayer()->getName(),  amt);
-        sGMLog.writefromsession(m_session, "advanced all skills by %u on %s", amt, selected_player->getName().c_str());
+        greenSystemMessage(selected_player->getSession(), "{} advanced all your skill lines by {} points.", m_session->GetPlayer()->getName(), amt);
+        sGMLog.writefromsession(m_session, "Advanced all skill lines by {} points for player {}.", amt, selected_player->getName());
     }
     else
     {
@@ -1117,25 +1147,25 @@ bool ChatCommandHandler::HandleCharIncreaseWeaponSkill(const char* args, WorldSe
         switch (proto->SubClass)
         {
             // Weapons
-            case 0:    // 1 handed axes
+            case 0: // 1 handed axes
                 SubClassSkill = SKILL_AXES;
                 break;
-            case 1:    // 2 handed axes
+            case 1: // 2 handed axes
                 SubClassSkill = SKILL_2H_AXES;
                 break;
-            case 2:    // bows
+            case 2: // bows
                 SubClassSkill = SKILL_BOWS;
                 break;
-            case 3:    // guns
+            case 3: // guns
                 SubClassSkill = SKILL_GUNS;
                 break;
-            case 4:    // 1 handed mace
+            case 4: // 1 handed mace
                 SubClassSkill = SKILL_MACES;
                 break;
-            case 5:    // 2 handed mace
+            case 5: // 2 handed mace
                 SubClassSkill = SKILL_2H_MACES;
                 break;
-            case 6:    // polearms
+            case 6: // polearms
                 SubClassSkill = SKILL_POLEARMS;
                 break;
             case 7: // 1 handed sword
@@ -1162,11 +1192,10 @@ bool ChatCommandHandler::HandleCharIncreaseWeaponSkill(const char* args, WorldSe
             case 15: // daggers
                 SubClassSkill = SKILL_DAGGERS;
                 break;
-#if VERSION_STRING <= Cata
-            case 16: // thrown
-                SubClassSkill = SKILL_THROWN;
+            case 16: // thrown, removed in Mop
+                if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+                    SubClassSkill = SKILL_THROWN;
                 break;
-#endif
             case 18: // crossbows
                 SubClassSkill = SKILL_CROSSBOWS;
                 break;
@@ -1193,9 +1222,9 @@ bool ChatCommandHandler::HandleCharIncreaseWeaponSkill(const char* args, WorldSe
 
     if (selected_player != m_session->GetPlayer())
     {
-        blueSystemMessage(selected_player->getSession(), "{} modified your skill line {}. Advancing {} times.", m_session->GetPlayer()->getName(), skill, cnt);
-        blueSystemMessage(m_session, "Modifying skill line {}. Advancing {} times for {}.", skill, cnt, selected_player->getName());
-        sGMLog.writefromsession(m_session, "increased weapon skill (%u) of %s by %u", skill, selected_player->getName().c_str(), cnt);
+        blueSystemMessage(selected_player->getSession(), "{} advanced your skill line {} by {} points.", m_session->GetPlayer()->getName(), skill, cnt);
+        blueSystemMessage(m_session, "Advanced skill line {} by {} points for player {}.", skill, cnt, selected_player->getName());
+        sGMLog.writefromsession(m_session,"Advanced skill line {} by {} points for player {}.", skill, cnt, selected_player->getName());
     }
     else
     {
@@ -1226,9 +1255,9 @@ bool ChatCommandHandler::HandleCharResetReputationCommand(const char* /*args*/, 
 
     if (selected_player != m_session->GetPlayer())
     {
-        systemMessage(selected_player->getSession(), "{} resets your reputation. Relog for changes to take effect.", m_session->GetPlayer()->getName());
-        sGMLog.writefromsession(m_session, "used reset reputation for %s", selected_player->getName().c_str());
-        systemMessage(m_session, "Reputation reset for {}", selected_player->getName());
+        systemMessage(selected_player->getSession(), "{} reset your reputation. Relog for the changes to take effect.", m_session->GetPlayer()->getName());
+        sGMLog.writefromsession(m_session, "Reset reputation for player {}.", selected_player->getName());
+        systemMessage(m_session, "Reset reputation for player {}. Relog for the changes to take effect.", selected_player->getName());
     }
     else
     {
@@ -1249,9 +1278,9 @@ bool ChatCommandHandler::HandleCharResetSpellsCommand(const char* /*args*/, Worl
 
     if (selected_player != m_session->GetPlayer())
     {
-        systemMessage(m_session, "Reset spells of {} to level 1.", selected_player->getName());
-        blueSystemMessage(selected_player->getSession(), "{} reset all your spells to starting values.", m_session->GetPlayer()->getName());
-        sGMLog.writefromsession(m_session, "reset spells of %s", selected_player->getName().c_str());
+        systemMessage(m_session, "Reset all spells for player {} to level 1.", selected_player->getName());
+        blueSystemMessage(selected_player->getSession(), "{} reset all your spells to level 1.", m_session->GetPlayer()->getName());
+        sGMLog.writefromsession(m_session, "Reset all spells for player {} to level 1.", selected_player->getName());
     }
     else
     {
@@ -1270,18 +1299,16 @@ bool ChatCommandHandler::HandleCharSetAllExploredCommand(const char* /*args*/, W
     if (player_target == nullptr)
         return true;
 
-    systemMessage(m_session, "{} has explored all zones now.", player_target->getName());
-    greenSystemMessage(player_target->getSession(), "{} sets all areas as explored for you.", m_session->GetPlayer()->getName());
-    sGMLog.writefromsession(m_session, "sets all areas as explored for player %s", player_target->getName().c_str());
+    systemMessage(m_session, "Set all zones as explored for player {}.", player_target->getName());
+    greenSystemMessage(player_target->getSession(), "{} set all zones as explored for you.", m_session->GetPlayer()->getName());
+    sGMLog.writefromsession(m_session, "Set all zones as explored for player {}.", player_target->getName());
 
-    for (uint8_t i = 0; i < WOWPLAYER_EXPLORED_ZONES_COUNT; ++i)
+    for (uint32_t i = 0; i < Version::fieldCount(PlayerField::ExploredZones); ++i)
     {
         player_target->setExploredZone(i, 0xFFFFFFFF);
     }
 
-#if VERSION_STRING > TBC
-    player_target->getAchievementMgr()->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EXPLORE_AREA); // update
-#endif
+    player_target->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EXPLORE_AREA); // update
     return true;
 }
 
@@ -1292,7 +1319,6 @@ bool ChatCommandHandler::HandleCharSetGenderCommand(const char* args, WorldSessi
     if (player_target == nullptr)
         return true;
 
-    uint32_t displayId = player_target->getNativeDisplayId();
     uint8_t gender;
     if (*args == 0)
     {
@@ -1300,32 +1326,34 @@ bool ChatCommandHandler::HandleCharSetGenderCommand(const char* args, WorldSessi
     }
     else
     {
-        gender = (uint8_t)atoi(args);
-        if (gender > 1)
-            gender = 1;
+        gender = static_cast<uint8_t>(atoi(args));
+        gender = std::min<uint8_t>(gender, 1);
     }
 
     if (gender == player_target->getGender())
     {
-        systemMessage(m_session, "{}'s gender is already set to {}({}).", player_target->getName(), gender ? "Female" : "Male", gender);
+        systemMessage(m_session, "{}'s gender is already set to {} ({}).", player_target->getName(), gender ? "Female" : "Male", gender);
         return true;
     }
 
     player_target->setGender(gender);
-    systemMessage(m_session, "Set {}'s gender to {}({}).", player_target->getName(), gender ? "Female" : "Male", gender);
+    systemMessage(m_session, "Set gender for player {} to {} ({}).", player_target->getName(), gender ? "Female" : "Male", gender);
 
-#if VERSION_STRING > Classic
-    if (player_target->getGender() == 0)
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
     {
-        player_target->setDisplayId((player_target->getRace() == RACE_BLOODELF) ? ++displayId : --displayId);
-        player_target->setNativeDisplayId(displayId);
+        uint32_t displayId = player_target->getNativeDisplayId();
+
+        if (player_target->getGender() == 0)
+        {
+            player_target->setDisplayId((player_target->getRace() == RACE_BLOODELF) ? ++displayId : --displayId);
+            player_target->setNativeDisplayId(displayId);
+        }
+        else
+        {
+            player_target->setDisplayId((player_target->getRace() == RACE_BLOODELF) ? --displayId : ++displayId);
+            player_target->setNativeDisplayId(displayId);
+        }
     }
-    else
-    {
-        player_target->setDisplayId((player_target->getRace() == RACE_BLOODELF) ? --displayId : ++displayId);
-        player_target->setNativeDisplayId(displayId);
-    }
-#endif
 
     player_target->eventModelChange();
 
@@ -1376,13 +1404,13 @@ bool ChatCommandHandler::HandleCharSetItemsRepairedCommand(const char* /*args*/,
 
     if (player_target != m_session->GetPlayer())
     {
-        blueSystemMessage(m_session, "All items has been repaired for Player {}", player_target->getName());
+        blueSystemMessage(m_session, "All items have been repaired for player {}.", player_target->getName());
         greenSystemMessage(player_target->getSession(), "{} repaired all your items.", m_session->GetPlayer()->getName());
-        sGMLog.writefromsession(m_session, "repaired all items for player %s.", player_target->getName().c_str());
+        sGMLog.writefromsession(m_session, "Repaired all items for player {}.", player_target->getName());
     }
     else
     {
-        blueSystemMessage(m_session, "You repaired all your items.");
+        blueSystemMessage(m_session, "All your items have been repaired.");
     }
 
     return true;
@@ -1411,13 +1439,13 @@ bool ChatCommandHandler::HandleCharSetLevelCommand(const char* args, WorldSessio
 
     if (player_target != m_session->GetPlayer())
     {
-        blueSystemMessage(m_session, "Setting the level of {} to {}.", player_target->getName(), new_level);
-        greenSystemMessage(player_target->getSession(), "{} set your level to %u.", m_session->GetPlayer()->getName(), new_level);
-        sGMLog.writefromsession(m_session, "set level on %s, level %u", player_target->getName().c_str(), new_level);
+        blueSystemMessage(m_session, "Set level of {} to {}.", player_target->getName(), new_level);
+        greenSystemMessage(player_target->getSession(), "{} set your level to {}.", m_session->GetPlayer()->getName(), new_level);
+        sGMLog.writefromsession(m_session, "Set level of {} to {}.", player_target->getName(), new_level);
     }
     else
     {
-        blueSystemMessage(m_session, "You set your own level to {}.", new_level);
+        blueSystemMessage(m_session, "Your level has been set to {}.", new_level);
     }
 
     player_target->applyLevelInfo(new_level);
@@ -1432,24 +1460,88 @@ bool ChatCommandHandler::HandleCharSetNameCommand(const char* args, WorldSession
         return false;
 
     constexpr std::size_t maxNameLength = 100;
-
+    std::istringstream iss(std::string{ args });
     std::string current_name;
     std::string new_name_cmd;
 
-    std::istringstream iss(std::string{ args });
+    if (m_session->getClientProtocol().isForever())
+    {
+        std::string current_surname;
+        std::string new_surname_cmd;
+        std::string extraArgument;
+
+        if (!(iss >> current_name >> current_surname >> new_name_cmd >> new_surname_cmd) || (iss >> extraArgument))
+            return false;
+
+        if (current_name.size() > maxNameLength || current_surname.empty() || current_surname.size() > maxNameLength ||
+            new_name_cmd.empty() || new_name_cmd.size() > maxNameLength ||
+            new_surname_cmd.empty() || new_surname_cmd.size() > maxNameLength)
+            return false;
+
+        auto isAlphaAscii = [](unsigned char c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        };
+
+        if (!std::all_of(new_name_cmd.begin(), new_name_cmd.end(), isAlphaAscii) ||
+            !std::all_of(new_surname_cmd.begin(), new_surname_cmd.end(), isAlphaAscii))
+        {
+            redSystemMessage(m_session, "Name and surname may only contain letters.");
+            return true;
+        }
+
+        std::string new_name = new_name_cmd;
+        std::string new_surname = new_surname_cmd;
+        AscEmu::Util::Strings::capitalize(new_name);
+        AscEmu::Util::Strings::capitalize(new_surname);
+
+        const auto pi = sObjectMgr.getCachedCharacterInfoByNameAndSurname(current_name, current_surname);
+        if (pi == nullptr)
+        {
+            redSystemMessage(m_session, "Player not found with this name and surname.");
+            return true;
+        }
+
+        const auto existingCharacter = sObjectMgr.getCachedCharacterInfoByNameAndSurname(new_name, new_surname);
+        if (existingCharacter != nullptr && existingCharacter != pi)
+        {
+            redSystemMessage(m_session, "Name '{} {}' is already in use.", new_name, new_surname);
+            return true;
+        }
+
+        sObjectMgr.updateCachedCharacterInfoNameAndSurname(pi, new_name, new_surname);
+
+        Player* plr = sObjectMgr.getPlayer(pi->guid);
+        if (plr != nullptr)
+        {
+            plr->setName(new_name);
+            plr->setSurname(new_surname);
+            blueSystemMessage(plr->getSession(), "{} changed your name to '{} {}'.", m_session->GetPlayer()->getName(), new_name, new_surname);
+            plr->saveToDB(false);
+        }
+        else
+        {
+            CharacterDatabase.execute("UPDATE characters SET name = '%s', surname = '%s' WHERE guid = %u", CharacterDatabase.escapeString(new_name).c_str(),
+                CharacterDatabase.escapeString(new_surname).c_str(), pi->guid);
+        }
+
+        greenSystemMessage(m_session, "Changed name of '{}' to '{} {}'.", current_name + " " + current_surname, new_name, new_surname);
+        sGMLog.writefromsession(m_session, "Renamed character {} {} (GUID: {}) to {} {}.", current_name, current_surname, pi->guid, new_name, new_surname);
+        sPlrLog.writefromsession(m_session, "GM renamed character {} {} (GUID: {}) to {} {}.", current_name, current_surname, pi->guid, new_name, new_surname);
+        return true;
+    }
 
     if (!(iss >> current_name >> new_name_cmd))
         return false;
 
-    if (current_name.empty() || current_name.size() > maxNameLength ||
-        new_name_cmd.empty() || new_name_cmd.size() > maxNameLength)
+    if (current_name.empty() || current_name.size() > maxNameLength || new_name_cmd.empty() || new_name_cmd.size() > maxNameLength)
     {
         return false;
     }
 
-    auto isAlphaAscii = [](unsigned char c) {
+    auto isAlphaAscii = [](unsigned char c)
+    {
         return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-        };
+    };
 
     if (!std::all_of(new_name_cmd.begin(), new_name_cmd.end(), isAlphaAscii))
     {
@@ -1484,12 +1576,12 @@ bool ChatCommandHandler::HandleCharSetNameCommand(const char* args, WorldSession
     }
     else
     {
-        CharacterDatabase.Execute("UPDATE characters SET name = '%s' WHERE guid = %u", CharacterDatabase.EscapeString(new_name).c_str(), pi->guid);
+        CharacterDatabase.execute("UPDATE characters SET name = '%s' WHERE guid = %u", CharacterDatabase.escapeString(new_name).c_str(), pi->guid);
     }
 
     greenSystemMessage(m_session, "Changed name of '{}' to '{}'.", current_name, new_name);
-    sGMLog.writefromsession(m_session, "renamed character %s (GUID: %u) to %s", current_name.c_str(), pi->guid, new_name.c_str());
-    sPlrLog.writefromsession(m_session, "GM renamed character %s (GUID: %u) to %s", current_name.c_str(), pi->guid, new_name.c_str());
+    sGMLog.writefromsession(m_session, "Renamed character {} (GUID: {}) to {}.", current_name, pi->guid, new_name);
+    sPlrLog.writefromsession(m_session, "GM renamed character {} (GUID: {}) to {}.", current_name, pi->guid, new_name);
     return true;
 }
 
@@ -1511,9 +1603,9 @@ bool ChatCommandHandler::HandleCharSetPhaseCommand(const char* args, WorldSessio
 
     if (player_target != m_session->GetPlayer())
     {
-        blueSystemMessage(m_session, "Setting the phase of {} to {}.", player_target->getName(), phase);
+        blueSystemMessage(m_session, "Set player {} phase to {}.", player_target->getName(), phase);
         greenSystemMessage(player_target->getSession(), "{} set your phase to {}.", m_session->GetPlayer()->getName(), phase);
-        sGMLog.writefromsession(m_session, "set phase on %s, phase %u", player_target->getName().c_str(), phase);
+        sGMLog.writefromsession(m_session, "Set phase for player {} to {}.", player_target->getName(), phase);
     }
     else
     {
@@ -1526,8 +1618,9 @@ bool ChatCommandHandler::HandleCharSetPhaseCommand(const char* args, WorldSessio
 //.character set speed
 bool ChatCommandHandler::HandleCharSetSpeedCommand(const char* args, WorldSession* m_session)
 {
-    float speed = float(atof(args));
-    if (speed == 0.0f || speed > 255.0f || speed < 0.1f)
+    char* endPtr = nullptr;
+    float speed = std::strtof(args, &endPtr);
+    if (endPtr == args || speed > 255.0f || speed < 0.1f)
     {
         redSystemMessage(m_session, "Invalid speed set. Value range 0.1f ... 255.0f Use .character set speed <speed>");
         return true;
@@ -1540,8 +1633,12 @@ bool ChatCommandHandler::HandleCharSetSpeedCommand(const char* args, WorldSessio
     if (player_target != m_session->GetPlayer())
     {
         blueSystemMessage(m_session, "Setting the speed of {} to {}.", player_target->getName(), speed);
-        greenSystemMessage(player_target->getSession(), "{} set your speed to {}.", m_session->GetPlayer()->getName(), speed);
-        sGMLog.writefromsession(m_session, "modified speed of %s to %3.2f.", player_target->getName().c_str(), speed);
+
+        if (WorldSession* targetSession = player_target->getSession())
+        {
+            greenSystemMessage(targetSession, "{} set your speed to {}.", m_session->GetPlayer()->getName(), speed);
+        }
+        sGMLog.writefromsession(m_session, "Modified speed of {} to {:.2f}.", player_target->getName(), speed);
     }
     else
     {
@@ -1550,7 +1647,7 @@ bool ChatCommandHandler::HandleCharSetSpeedCommand(const char* args, WorldSessio
 
     player_target->setSpeedRate(TYPE_RUN, speed, true);
     player_target->setSpeedRate(TYPE_SWIM, speed, true);
-    player_target->setSpeedRate(TYPE_RUN_BACK, speed / 2, true);
+    player_target->setSpeedRate(TYPE_RUN_BACK, speed * 0.5f, true);
     player_target->setSpeedRate(TYPE_FLY, speed * 2, true);
 
     return true;
@@ -1577,13 +1674,13 @@ bool ChatCommandHandler::HandleCharSetStandingCommand(const char* args, WorldSes
 
     if (player_target != m_session->GetPlayer())
     {
-        blueSystemMessage(m_session, "Setting standing of {} to {} on {}.", faction, standing, player_target->getName());
-        greenSystemMessage(player_target->getSession(), "{} set your standing of faction {} to {}.", m_session->GetPlayer()->getName(), faction, standing);
-        sGMLog.writefromsession(m_session, "set standing of faction %u to %u for %s", faction, standing, player_target->getName().c_str());
+        blueSystemMessage(m_session, "Set faction {} standing for player {} to {}.", faction, player_target->getName(), standing);
+        greenSystemMessage(player_target->getSession(), "{} set your faction {} standing to {}.", m_session->GetPlayer()->getName(), faction, standing);
+        sGMLog.writefromsession(m_session, "Set faction {} standing for player {} to {}.", faction, player_target->getName(), standing);
     }
     else
     {
-        blueSystemMessage(m_session, "Setting standing of {} to {} on you.", faction, standing);
+        blueSystemMessage(m_session, "Your standing with faction {} has been set to {}.", faction, standing);
     }
 
     return true;
@@ -1595,11 +1692,7 @@ bool ChatCommandHandler::HandleCharSetTalentpointsCommand(const char* args, Worl
     if (!args)
     {
         redSystemMessage(m_session, "No amount of talentpoints entered.");
-#ifdef FT_DUAL_SPEC
         redSystemMessage(m_session, "Use: .character set talentpoints <primary_amount> <secondary_amount>");
-#else
-        redSystemMessage(m_session, "Use: .character set talentpoints <amount>");
-#endif
         return true;
     }
 
@@ -1612,47 +1705,43 @@ bool ChatCommandHandler::HandleCharSetTalentpointsCommand(const char* args, Worl
 
     std::stringstream ss(args);
     ss >> primary_amount;
-#ifdef FT_DUAL_SPEC
     ss >> secondary_amount;
-#endif
 
-#ifdef FT_DUAL_SPEC
-    player_target->m_specs[SPEC_PRIMARY].setTalentPoints(primary_amount);
-    player_target->m_specs[SPEC_SECONDARY].setTalentPoints(secondary_amount);
-#else
-    player_target->m_spec.setTalentPoints(primary_amount);
-#endif
-
-    player_target->smsg_TalentsInfo(false);
-
-    if (player_target != m_session->GetPlayer())
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
     {
-#ifdef FT_DUAL_SPEC
-        blueSystemMessage(m_session, "Setting talentpoints primary: {}, secondary: {} for player {}.", primary_amount, secondary_amount, player_target->getName());
-        greenSystemMessage(player_target->getSession(), "{} set your talenpoints to primary: {}, secondary: {}.", m_session->GetPlayer()->getName(), primary_amount, secondary_amount);
-        sGMLog.writefromsession(m_session, "set talenpoints primary: %u, secondary: %u for player %s", primary_amount, secondary_amount, player_target->getName().c_str());
-#else
-        blueSystemMessage(m_session, "Setting talent points {} for player {}.", primary_amount, player_target->getName());
-        greenSystemMessage(player_target->getSession(), "{} set your talent points to {}.", m_session->GetPlayer()->getName(), primary_amount);
-        sGMLog.writefromsession(m_session, "set talent points %u for player %s", primary_amount, player_target->getName().c_str());
-#endif
+        player_target->getActiveSpec().setTalentPoints(primary_amount);
     }
     else
     {
-#ifdef FT_DUAL_SPEC
+        player_target->m_specs[SPEC_PRIMARY].setTalentPoints(primary_amount);
+        player_target->m_specs[SPEC_SECONDARY].setTalentPoints(secondary_amount);
+    }
+
+    player_target->sendTalentsInfo();
+
+    if (player_target != m_session->GetPlayer())
+    {
+        blueSystemMessage(m_session, "Set talent points for player {}: primary {}, secondary {}.", player_target->getName(), primary_amount, secondary_amount);
+        greenSystemMessage(player_target->getSession(), "{} set your talent points: primary {}, secondary {}.", m_session->GetPlayer()->getName(), primary_amount, secondary_amount);
+        sGMLog.writefromsession(m_session, "Set talent points for player {}: primary {}, secondary {}.", player_target->getName(), primary_amount, secondary_amount);
+    }
+    else
+    {
         blueSystemMessage(m_session, "Your talent points were set - primary: {}, secondary: {}.", primary_amount, secondary_amount);
-#else
-        blueSystemMessage(m_session, "Your talent points were set to {}.", primary_amount);
-#endif
     }
 
     return true;
 }
 
 //.character set title
-bool ChatCommandHandler::HandleCharSetTitleCommand(const char* args, WorldSession* m_session)
+bool ChatCommandHandler::HandleCharSetTitleCommand([[maybe_unused]] const char* args, WorldSession* m_session)
 {
-#if VERSION_STRING > Classic
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_TBC))
+    {
+        redSystemMessage(m_session, "Titles are not available in this expansion.");
+        return true;
+    }
+
     auto player_target = GetSelectedPlayer(m_session, true, true);
     if (player_target == nullptr)
         return true;
@@ -1666,10 +1755,8 @@ bool ChatCommandHandler::HandleCharSetTitleCommand(const char* args, WorldSessio
     if (title == 0)
     {
         player_target->setKnownTitles(0, 0);
-#if VERSION_STRING > TBC
         player_target->setKnownTitles(1, 0);
         player_target->setKnownTitles(2, 0);
-#endif
     }
     else if (title > 0)
     {
@@ -1680,25 +1767,19 @@ bool ChatCommandHandler::HandleCharSetTitleCommand(const char* args, WorldSessio
         player_target->setKnownPvPTitle(static_cast<RankTitles>(-title), false);
     }
 
-#if VERSION_STRING > Classic
-    player_target->setChosenTitle(0);  // better remove chosen one
-#endif
+    player_target->setChosenTitle(0); // better remove chosen one
     systemMessage(m_session, "Title has been {}.", title > 0 ? "set" : "reset");
 
-    std::stringstream logtext;
-    logtext << "has ";
     if (title > 0)
-        logtext << "set the title field of " << player_target->getName().c_str() << "to " << title << ".";
+    {
+        sGMLog.writefromsession(m_session, "Set title field for player {} to {}.", player_target->getName(), title);
+    }
     else
-        logtext << "reset the title field of " << player_target->getName().c_str();
-
-    sGMLog.writefromsession(m_session, logtext.str().c_str());
+    {
+        sGMLog.writefromsession(m_session, "Reset title field for player {}.", player_target->getName());
+    }
 
     return true;
-#else
-    redSystemMessage(m_session, "This command is not available for Classic!");
-    return true;
-#endif
 }
 
 //.character set forcerename
@@ -1718,7 +1799,7 @@ bool ChatCommandHandler::HandleCharSetForceRenameCommand(const char* args, World
     Player* plr = sObjectMgr.getPlayer(pi->guid);
     if (plr == nullptr)
     {
-        CharacterDatabase.Execute("UPDATE characters SET login_flags = %u WHERE guid = %u", (uint32_t)LOGIN_FORCED_RENAME, pi->guid);
+        CharacterDatabase.execute("UPDATE characters SET login_flags = %u WHERE guid = %u", (uint32_t)LOGIN_FORCED_RENAME, pi->guid);
     }
     else
     {
@@ -1727,9 +1808,9 @@ bool ChatCommandHandler::HandleCharSetForceRenameCommand(const char* args, World
         blueSystemMessage(plr->getSession(), "{} forced your character to be renamed next logon.", m_session->GetPlayer()->getName());
     }
 
-    CharacterDatabase.Execute("INSERT INTO banned_names VALUES('%s')", CharacterDatabase.EscapeString(pi->name).c_str());
-    greenSystemMessage(m_session, "Forcing {} to rename his character next logon.", args);
-    sGMLog.writefromsession(m_session, "forced %s to rename his charater (%u)", pi->name.c_str(), pi->guid);
+    CharacterDatabase.execute("INSERT INTO banned_names VALUES('%s')", CharacterDatabase.escapeString(pi->name).c_str());
+    greenSystemMessage(m_session, "Forced player {} to rename character on next login.", args);
+    sGMLog.writefromsession(m_session, "Forced player {} (GUID: {}) to rename character on next login.", pi->name, pi->guid);
     return true;
 }
 
@@ -1751,17 +1832,17 @@ bool ChatCommandHandler::HandleCharSetCustomizeCommand(const char* args, WorldSe
     Player* plr = sObjectMgr.getPlayer(pi->guid);
     if (plr == nullptr)
     {
-        CharacterDatabase.Execute("UPDATE characters SET login_flags = %u WHERE guid = %u", (uint32_t)LOGIN_CUSTOMIZE_LOOKS, pi->guid);
+        CharacterDatabase.execute("UPDATE characters SET login_flags = %u WHERE guid = %u", (uint32_t)LOGIN_CUSTOMIZE_LOOKS, pi->guid);
     }
     else
     {
         plr->setLoginFlag(LOGIN_CUSTOMIZE_LOOKS);
         plr->saveToDB(false);
-        blueSystemMessage(plr->getSession(), "{} flagged your character for customization at next login.", m_session->GetPlayer()->getName());
+        blueSystemMessage(plr->getSession(), "{} has forced your character to be customized on next login.", m_session->GetPlayer()->getName());
     }
 
-    greenSystemMessage(m_session, "{} flagged to customize his character next logon.", args);
-    sGMLog.writefromsession(m_session, "flagged %s for customization for charater (%u)", pi->name.c_str(), pi->guid);
+    greenSystemMessage(m_session, "Marked player {} for character customization on next login.", args);
+    sGMLog.writefromsession(m_session, "Marked player {} (GUID: {}) for character customization on next login.", pi->name, pi->guid);
     return true;
 }
 
@@ -1783,17 +1864,17 @@ bool ChatCommandHandler::HandleCharSetFactionChangeCommand(const char* args, Wor
     Player* plr = sObjectMgr.getPlayer(pi->guid);
     if (plr == nullptr)
     {
-        CharacterDatabase.Execute("UPDATE characters SET login_flags = %u WHERE guid = %u", (uint32_t)LOGIN_CUSTOMIZE_FACTION, pi->guid);
+        CharacterDatabase.execute("UPDATE characters SET login_flags = %u WHERE guid = %u", (uint32_t)LOGIN_CUSTOMIZE_FACTION, pi->guid);
     }
     else
     {
         plr->setLoginFlag(LOGIN_CUSTOMIZE_FACTION);
         plr->saveToDB(false);
-        blueSystemMessage(plr->getSession(), "{} flagged your character for a faction change at next login.", m_session->GetPlayer()->getName());
+        blueSystemMessage(plr->getSession(), "{} has marked your character for faction change on next login.", m_session->GetPlayer()->getName());
     }
 
-    greenSystemMessage(m_session, "{} flagged for a faction change next logon.", args);
-    sGMLog.writefromsession(m_session, "flagged %s for a faction change for charater (%u)", pi->name.c_str(), pi->guid);
+    greenSystemMessage(m_session, "Marked player {} for faction change on next login.", args);
+    sGMLog.writefromsession(m_session, "Marked player {} (GUID: {}) for faction change on next login.", pi->name, pi->guid);
     return true;
 }
 
@@ -1815,17 +1896,17 @@ bool ChatCommandHandler::HandleCharSetRaceChangeCommand(const char* args, WorldS
     Player* plr = sObjectMgr.getPlayer(pi->guid);
     if (plr == nullptr)
     {
-        CharacterDatabase.Execute("UPDATE characters SET login_flags = %u WHERE guid = %u", (uint32_t)LOGIN_CUSTOMIZE_RACE, pi->guid);
+        CharacterDatabase.execute("UPDATE characters SET login_flags = %u WHERE guid = %u", (uint32_t)LOGIN_CUSTOMIZE_RACE, pi->guid);
     }
     else
     {
         plr->setLoginFlag(LOGIN_CUSTOMIZE_RACE);
         plr->saveToDB(false);
-        blueSystemMessage(plr->getSession(), "{} flagged your character for a race change at next login.", m_session->GetPlayer()->getName());
+        blueSystemMessage(plr->getSession(), "{} has marked your character for race change on next login.", m_session->GetPlayer()->getName());
     }
 
-    greenSystemMessage(m_session, "{} flagged for a race change next logon.", args);
-    sGMLog.writefromsession(m_session, "flagged %s for a race change for charater (%u)", pi->name.c_str(), pi->guid);
+    greenSystemMessage(m_session, "Marked player {} for race change on next login.", args);
+    sGMLog.writefromsession(m_session, "Marked player {} (GUID: {}) for race change on next login.", pi->name, pi->guid);
     return true;
 }
 
@@ -1838,25 +1919,24 @@ bool ChatCommandHandler::HandleCharListSkillsCommand(const char* /*args*/, World
     if (player_target == nullptr)
         return true;
 
-    uint16_t nobonus = 0;
-    int16_t bonus = 0;
-    uint16_t max = 0;
-
     blueSystemMessage(m_session, "===== {} has skills =====", player_target->getName());
 
-    for (uint16_t SkillId = 0; SkillId <= SkillNameManager->maxskill; SkillId++)
+    for (uint32_t skillId32 = 0; skillId32 <= SkillNameManager->maxSkill; skillId32++)
     {
+        const auto SkillId = static_cast<uint16_t>(skillId32);
         if (player_target->hasSkillLine(SkillId))
         {
-            char* SkillName = SkillNameManager->SkillNames[SkillId].get();
+            const char* SkillName = SkillNameManager->SkillNames[SkillId].get();
             if (!SkillName)
             {
                 redSystemMessage(m_session, "Invalid skill: {}", SkillId);
                 continue;
             }
-            nobonus = player_target->getSkillLineCurrent(SkillId, false);
-            bonus = player_target->getSkillLineCurrent(SkillId, true) - nobonus;
-            max = player_target->getSkillLineMax(SkillId);
+
+            uint16_t nobonus = player_target->getSkillLineCurrent(SkillId, false);
+            int16_t bonus = static_cast<int16_t>(player_target->getSkillLineCurrent(SkillId, true) - nobonus);
+            uint16_t max = player_target->getSkillLineMax(SkillId);
+
             blueSystemMessage(m_session, " {}: Value: {}, MaxValue: {}. (+ {} bonus)", SkillName, nobonus, max, bonus);
         }
     }
@@ -1904,17 +1984,35 @@ bool ChatCommandHandler::handleCharListSpellsCommand(const char* args, WorldSess
 //.character list standing
 bool ChatCommandHandler::HandleCharListStandingCommand(const char* args, WorldSession* m_session)
 {
-    uint32_t faction = atoi(args);
-    auto player_target = GetSelectedPlayer(m_session, true, true);
-    if (player_target == nullptr)
+    if (!args || !*args)
+    {
+        systemMessage(m_session, "Syntax: .character list standing <factionId>");
+        return true;
+    }
+
+    while (*args == ' ')
+    {
+        ++args;
+    }
+
+    uint32_t faction = 0;
+    auto [ptr, ec] = std::from_chars(args, args + std::strlen(args), faction);
+    if (ec != std::errc{})
+    {
+        systemMessage(m_session, "Unknown faction ID.");
+        return true;
+    }
+
+    auto playerTarget = GetSelectedPlayer(m_session, true, true);
+    if (playerTarget == nullptr)
         return true;
 
-    int32_t standing = player_target->getFactionStanding(faction).value_or(0);
-    int32_t bstanding = player_target->getBaseFactionStanding(faction).value_or(0);
+    int32_t standing = playerTarget->getFactionStanding(faction).value_or(0);
+    int32_t baseStanding = playerTarget->getBaseFactionStanding(faction).value_or(0);
 
-    systemMessage(m_session, "==== {} standing ====", player_target->getName());
+    systemMessage(m_session, "==== {} standing ====", playerTarget->getName());
     systemMessage(m_session, "Reputation for faction {}:", faction);
-    systemMessage(m_session, " Base Standing: {}", bstanding);
+    systemMessage(m_session, " Base Standing: {}", baseStanding);
     systemMessage(m_session, " Standing: {}", standing);
     return true;
 }
@@ -1927,14 +2025,12 @@ bool ChatCommandHandler::HandleCharListItemsCommand(const char* /*args*/, WorldS
         return true;
 
     systemMessage(m_session, "==== {} has items ====", player_target->getName());
-    int itemcount = 0;
     ItemIterator itr(player_target->getItemInterface());
     itr.BeginSearch();
     for (; !itr.End(); itr.Increment())
     {
         if (!(*itr))
             return false;
-        itemcount++;
         sendItemLinkToPlayer((*itr)->getItemProperties(), m_session, true, player_target, m_session->language);
     }
     itr.EndSearch();
@@ -1968,15 +2064,12 @@ bool ChatCommandHandler::HandleCharListInstanceCommand(const char* /*args*/, Wor
     std::stringstream ss;
     ss << "Show persistent instances of " << MSG_COLOR_CYAN << player_target->getName().c_str() << "|r\n";
 
-    for (uint32_t mapId = 0; mapId < MAX_NUM_MAPS; mapId++)
+    for (const auto& mapId : sMapStore | std::views::keys)
     {
-        const auto save = player_target->getInstanceSave(mapId, false);
-
-        if (save)
+        if (const auto save = player_target->getInstanceSave(mapId, false))
         {
             count++;
-            MySQLStructure::MapInfo const* mapInfo = sMySQLStore.getWorldMapInfo(mapId);
-            if (mapInfo)
+            if (MySQLStructure::MapInfo const* mapInfo = sMySQLStore.getWorldMapInfo(mapId))
             {
                 ss << " - " << MSG_COLOR_CYAN << mapInfo->mapid << "|r";
                 ss << " (" << MSG_COLOR_CYAN << mapInfo->name << "|r)";
@@ -1988,8 +2081,7 @@ bool ChatCommandHandler::HandleCharListInstanceCommand(const char* /*args*/, Wor
                 }
                 ss << " - ";
 
-                InstanceMap* instance = sMapMgr.findInstanceMap(save->getInstanceId());
-                if (instance == nullptr)
+                if (InstanceMap* instance = sMapMgr.findInstanceMap(save->getInstanceId()); instance == nullptr)
                     ss << MSG_COLOR_LIGHTRED << "Shut Down|r";
                 else
                 {
@@ -1998,7 +2090,6 @@ bool ChatCommandHandler::HandleCharListInstanceCommand(const char* /*args*/, Wor
                     else
                         ss << MSG_COLOR_GREEN << "In use|r";
                 }
-
             }
         }
         ss << "\n";
@@ -2010,6 +2101,6 @@ bool ChatCommandHandler::HandleCharListInstanceCommand(const char* /*args*/, Wor
         ss << "Player is assigned to " << MSG_COLOR_CYAN << count << "|r persistent instances.\n";
 
     SendMultilineMessage(m_session, ss.str().c_str());
-    sGMLog.writefromsession(m_session, "used show instances command on %s,", player_target->getName().c_str());
+    sGMLog.writefromsession(m_session, "Used show instances command on {}.", player_target->getName());
     return true;
 }

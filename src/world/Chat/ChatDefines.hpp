@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -62,37 +62,41 @@ enum ChatMsg : uint8_t
     CHAT_MSG_PARTY_LEADER               = 51
 };
 
-enum Languages
+enum Languages : int32_t
 {
-    LANG_ADDON          = -1,
-    LANG_UNIVERSAL      = 0x00,
-    LANG_ORCISH         = 0x01,
-    LANG_DARNASSIAN     = 0x02,
-    LANG_TAURAHE        = 0x03,
-    LANG_DWARVISH       = 0x06,
-    LANG_COMMON         = 0x07,
-    LANG_DEMONIC        = 0x08,
-    LANG_TITAN          = 0x09,
-    LANG_THELASSIAN     = 0x0A,
-    LANG_DRACONIC       = 0x0B,
-    LANG_KALIMAG        = 0x0C,
-    LANG_GNOMISH        = 0x0D,
-    LANG_TROLL          = 0x0E,
-    LANG_GUTTERSPEAK    = 0x21,
-    LANG_DRAENEI        = 0x23,
-#if VERSION_STRING < Cata
-    NUM_LANGUAGES       = 0x24
-#else
-    LANG_ZOMBIE         = 0x24,
-    LANG_GNOMISH_BINARY = 0x25,
-    LANG_GOBLIN_BINARY  = 0x26,
-    LANG_WORGEN         = 0x27,
-    LANG_GOBLIN         = 0x28,
-    NUM_LANGUAGES       = 0x29
-#endif
-    //LANG_PANDAREN_NEUTRAL ,
-    //LANG_PANDAREN_ALLIANCE ,
-    //LANG_PANDAREN_HORDE
+    LANG_ADDON              = -1,
+    LANG_UNIVERSAL          = 0x000,
+    LANG_ORCISH             = 0x001,
+    LANG_DARNASSIAN         = 0x002,
+    LANG_TAURAHE            = 0x003,
+    LANG_DWARVISH           = 0x006,
+    LANG_COMMON             = 0x007,
+    LANG_DEMONIC            = 0x008,
+    LANG_TITAN              = 0x009,
+    LANG_THELASSIAN         = 0x00A,
+    LANG_DRACONIC           = 0x00B,
+    LANG_KALIMAG            = 0x00C,
+    LANG_GNOMISH            = 0x00D,
+    LANG_TROLL              = 0x00E,
+    LANG_GUTTERSPEAK        = 0x021,
+    LANG_DRAENEI            = 0x023,
+    LANG_ZOMBIE             = 0x024,
+    LANG_GNOMISH_BINARY     = 0x025,
+    LANG_GOBLIN_BINARY      = 0x026,
+    LANG_WORGEN             = 0x027,
+    LANG_GOBLIN             = 0x028,
+    LANG_PANDAREN_NEUTRAL   = 0x02A,
+    LANG_PANDAREN_ALLIANCE  = 0x02B,
+    LANG_PANDAREN_HORDE     = 0x02C,
+    LANG_RIKKITUN           = 0x0A8,
+    NUM_LANGUAGES           = 0x0A9
+};
+
+struct LanguageSkillSpell
+{
+    Languages languageId;
+    uint32_t skillId;
+    uint32_t spellId;
 };
 
 #define MSG_COLOR_LIGHTRED          "|cffff6060"
@@ -121,3 +125,49 @@ enum Languages
 #define MSG_COLOR_SEXPINK           "|cffC67171"
 #define MSG_COLOR_SEXBLUE           "|cff00E5EE"
 #define MSG_COLOR_SEXHOTPINK        "|cffFF6EB4"
+
+struct ClassicChatTypeMapping
+{
+    uint32_t classicWireType;
+    uint32_t internalChatType;
+};
+
+static constexpr std::array<ClassicChatTypeMapping, 17> classicChatMap = { {
+    { 0,  CHAT_MSG_SAY },
+    { 1,  CHAT_MSG_PARTY },
+    { 2,  CHAT_MSG_RAID },
+    { 3,  CHAT_MSG_GUILD },
+    { 4,  CHAT_MSG_OFFICER },
+    { 5,  CHAT_MSG_YELL },
+    { 6,  CHAT_MSG_WHISPER },
+    { 7,  CHAT_MSG_WHISPER_INFORM },
+    { 8,  CHAT_MSG_EMOTE },
+    { 9,  CHAT_MSG_TEXT_EMOTE },
+    { 10, CHAT_MSG_SYSTEM },
+    { 14, CHAT_MSG_CHANNEL },
+    { 20, CHAT_MSG_AFK },
+    { 21, CHAT_MSG_DND },
+    { 22, CHAT_MSG_IGNORED },
+    { 31, CHAT_MSG_BATTLEGROUND },
+    { 32, CHAT_MSG_BATTLEGROUND_LEADER }
+} };
+
+[[nodiscard]] static constexpr uint32_t mapClassicToInternalType(uint32_t wireType) noexcept
+{
+    for (const auto& entry : classicChatMap)
+    {
+        if (entry.classicWireType == wireType)
+            return entry.internalChatType;
+    }
+    return wireType;
+}
+
+[[nodiscard]] static constexpr uint8_t mapInternalToClassicType(uint32_t internalType) noexcept
+{
+    for (const auto& entry : classicChatMap)
+    {
+        if (entry.internalChatType == internalType)
+            return static_cast<uint8_t>(entry.classicWireType);
+    }
+    return static_cast<uint8_t>(internalType);
+}

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -93,7 +93,7 @@ bool FormationMovementGenerator::doUpdate(Creature* owner, uint32_t diff)
                 {
                     const auto currentWaypoint = leader->getCurrentWaypointInfo().first;
                     if (currentWaypoint == _point1 || currentWaypoint == _point2)
-                        _angle = float(M_PI) * 2 - _angle;
+                        _angle = AscEmu::Math::PiF * 2 - _angle;
                 }
             }
         }

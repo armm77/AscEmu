@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -60,21 +60,17 @@ bool ChatCommandHandler::HandleBGMenuCommand(const char* args, WorldSession* m_s
     if (!*args)
         return false;
 
-    uint32_t type = atoi(args);
-    if (type >= BATTLEGROUND_NUM_TYPES)
+    const uint32_t type = static_cast<uint32_t>(atoi(args));
+    if (!sBattlegroundManager.isValidBattlegroundType(type))
         return false;
 
     Player* selected_player = GetSelectedPlayer(m_session, true, true);
     if (selected_player == nullptr)
         return true;
 
-#if VERSION_STRING <= WotLK
-    sBattlegroundManager.handleBattlegroundListPacket(selected_player->getSession(), type);
-#else
     WoWGuid guid;
-    guid.init(uint64_t(0));
+    guid.init(static_cast<uint64_t>(0));
     sBattlegroundManager.handleBattlegroundListPacket(guid, selected_player->getSession(), type);
-#endif
 
     return true;
 }
@@ -158,21 +154,24 @@ bool ChatCommandHandler::HandleBGSetWorldStatesCommand(const char* args, WorldSe
 }
 
 //.battleground start
-bool ChatCommandHandler::HandleBGStartCommand(const char* /*args*/, WorldSession* m_session)
+bool ChatCommandHandler::handleBGStartCommand(std::string_view /*args*/, WorldSession* m_session)
 {
-    if (!m_session->GetPlayer()->getBattleground())
+    auto* player = m_session->GetPlayer();
+    auto* battleground = player->getBattleground();
+
+    if (battleground == nullptr)
     {
         redSystemMessage(m_session, "You are not in a battleground.");
         return true;
     }
 
-    m_session->GetPlayer()->getBattleground()->sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, 0,
-        m_session->LocalizedWorldSrv(SS_THE_BATTLE_FOR_HAS_BEGUN),
-        m_session->LocalizedWorldSrv(m_session->GetPlayer()->getBattleground()->GetNameID()));
+    const auto battleMessage = m_session->localizedWorldSrv(SS_THE_BATTLE_FOR_HAS_BEGUN);
+    const auto battlegroundName = m_session->localizedWorldSrv(battleground->GetNameID());
 
-    sEventMgr.RemoveEvents(m_session->GetPlayer()->getBattleground(), EVENT_BATTLEGROUND_COUNTDOWN);
+    battleground->sendChatMessage(CHAT_MSG_BG_EVENT_NEUTRAL, 0, fmt::runtime(battleMessage), battlegroundName);
+    sEventMgr.RemoveEvents(battleground, EVENT_BATTLEGROUND_COUNTDOWN);
 
-    m_session->GetPlayer()->getBattleground()->startBattleground();
+    battleground->startBattleground();
 
     return true;
 }

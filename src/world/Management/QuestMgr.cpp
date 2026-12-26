@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -20,6 +20,8 @@
  */
 
 #include "QuestMgr.h"
+#include "Management/Achievements/AchievementEvents.hpp"
+#include "Server/ClientProtocol.hpp"
 
 #include "Group.h"
 #include "MailMgr.h"
@@ -43,13 +45,23 @@
 #include "Spell/SpellAura.hpp"
 #include "Spell/SpellMgr.hpp"
 #include "Server/Packets/MsgQuestPushResult.h"
+#include "Server/Packets/SmsgQuestgiverOfferReward.h"
 #include "Server/Packets/SmsgQuestgiverQuestComplete.h"
+#include "Server/Packets/SmsgQuestgiverQuestDetails.h"
+#include "Server/Packets/SmsgQuestgiverQuestList.h"
+#include "Server/Packets/SmsgQuestgiverRequestItems.h"
 #include "Server/Packets/SmsgQuestLogFull.h"
 #include "Server/Packets/SmsgQuestgiverQuestInvalid.h"
 #include "Server/Packets/SmsgQuestupdateFailedTimer.h"
 #include "Server/Packets/SmsgQuestupdateFailed.h"
 #include "Server/Packets/SmsgQuestgiverQuestFailed.h"
+#include "Server/Packets/SmsgSpellStart.h"
+#include "Server/Packets/SmsgSpellGo.h"
+#include "Server/Packets/SmsgQuestupdateAddItem.h"
+#include "Server/Packets/SmsgQuestupdateAddKill.h"
 #include "Storage/WorldStrings.h"
+
+#include <algorithm>
 #include "Utilities/Strings.hpp"
 #include "Server/Script/CreatureAIScript.hpp"
 #include "Server/Script/QuestScript.hpp"
@@ -57,6 +69,7 @@
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Narrow.hpp"
 #include "Utilities/TimeTracker.hpp"
+#include <Server/WorldSessionLog.hpp>
 
 using namespace AscEmu::Packets;
 
@@ -163,27 +176,24 @@ uint32_t QuestMgr::PlayerMeetsReqs(Player* plr, QuestProperties const* qst, bool
         status = QuestStatus::NotAvailable;
 
     // Check One of Quest Prequest
-    bool questscompleted = false;
     if (!qst->quest_list.empty())
     {
-        for (auto iter = qst->quest_list.begin(); iter != qst->quest_list.end(); ++iter)
+        bool questsCompleted = false;
+        for (unsigned int questId : qst->quest_list)
         {
-            if (QuestProperties const* questcheck = sMySQLStore.getQuestProperties(*iter))
+            if (sMySQLStore.getQuestProperties(questId) != nullptr && plr->hasQuestFinished(questId))
             {
-                if (plr->hasQuestFinished((*iter)))
-                {
-                    questscompleted = true;
-                    break;
-                }
+                questsCompleted = true;
+                break;
             }
         }
-        if (!questscompleted)   // If none of listed quests is done, next part isn't available.
+        if (!questsCompleted) // If none of listed quests is done, next part isn't available.
             return QuestStatus::NotAvailable;
     }
 
-    for (uint8_t i = 0; i < 4; ++i)
+    for (unsigned int requiredQuest : qst->required_quests)
     {
-        if (qst->required_quests[i] > 0 && !plr->hasQuestFinished(qst->required_quests[i]))
+        if (requiredQuest > 0 && !plr->hasQuestFinished(requiredQuest))
         {
             return QuestStatus::NotAvailable;
         }
@@ -377,636 +387,6 @@ uint32_t QuestMgr::ActiveQuestsCount(Object* quest_giver, Player* plr)
     return questCount;
 }
 
-void QuestMgr::BuildOfferReward(WorldPacket* data, QuestProperties const* qst, Object* qst_giver, uint32_t /*menutype*/, uint32_t language, Player* plr)
-{
-#if VERSION_STRING < Cata
-    MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
-    ItemProperties const* it;
-
-    data->SetOpcode(SMSG_QUESTGIVER_OFFER_REWARD);
-    *data << uint64_t(qst_giver->getGuid());
-    *data << uint32_t(qst->id);
-
-    if (lq != nullptr)
-    {
-        *data << lq->title;
-        *data << lq->completionText;
-    }
-    else
-    {
-        *data << qst->title;
-        *data << qst->completiontext;
-    }
-
-    //uint32_t a = 0, b = 0, c = 1, d = 0, e = 1;
-
-    *data << (qst->next_quest_id ? uint8_t(1) : uint8_t(0));  // next quest shit
-    *data << qst->quest_flags;
-    *data << qst->suggestedplayers;
-
-    *data << qst->completionemotecount;
-    for (uint8_t i = 0; i < qst->completionemotecount; i++)
-    {
-        *data << qst->completionemote[i];
-        *data << qst->completionemotedelay[i];
-    }
-
-    *data << uint32_t(qst->count_reward_choiceitem);
-    if (qst->count_reward_choiceitem)
-    {
-        for (uint8_t i = 0; i < 6; ++i)
-        {
-            if (qst->reward_choiceitem[i])
-            {
-                *data << qst->reward_choiceitem[i];
-                *data << qst->reward_choiceitemcount[i];
-                it = sMySQLStore.getItemProperties(qst->reward_choiceitem[i]);
-                *data << (it ? it->DisplayInfoID : uint32_t(0));
-            }
-        }
-    }
-
-    *data << uint32_t(qst->count_reward_item);
-    if (qst->count_reward_item)
-    {
-        for (uint8_t i = 0; i < 4; ++i)
-        {
-            if (qst->reward_item[i])
-            {
-                *data << qst->reward_item[i];
-                *data << qst->reward_itemcount[i];
-                it = sMySQLStore.getItemProperties(qst->reward_item[i]);
-                *data << (it ? it->DisplayInfoID : uint32_t(0));
-            }
-        }
-    }
-
-    *data << uint32_t(0);
-    uint32_t xp = 0;
-    if (plr->getLevel() < plr->getMaxLevel())
-    {
-        xp = Util::float2int32(GenerateQuestXP(plr, qst) * worldConfig.getFloatRate(RATE_QUESTXP));
-    }
-    *data << uint32_t(xp); //VLack: The quest will give you this amount of XP
-
-    *data << (qst->bonushonor * 10);
-    *data << float(0);
-    *data << uint32_t(0);
-    *data << qst->reward_spell;
-    *data << qst->effect_on_player;
-    *data << qst->rewardtitleid;
-    *data << qst->rewardtalents;
-    *data << qst->bonusarenapoints;
-    *data << uint32_t(0);
-
-    for (uint8_t i = 0; i < 5; ++i)              // reward factions ids
-    {
-        *data << uint32_t(0);
-    }
-
-    for (uint8_t i = 0; i < 5; ++i)              // columnid in QuestFactionReward.dbc (zero based)?
-    {
-        *data << uint32_t(0);
-    }
-
-    for (uint8_t i = 0; i < 5; ++i)              // reward reputation override?
-    {
-        *data << uint32_t(0);
-    }
-
-#else
-    MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
-
-    std::string questGiverTextWindow = "";
-    std::string questGiverTargetName = "";
-    std::string questTurnTextWindow = "";
-    std::string questTurnTargetName = "";
-
-    data->SetOpcode(SMSG_QUESTGIVER_OFFER_REWARD);
-    *data << uint64_t(qst_giver->getGuid());
-    *data << uint32_t(qst->id);
-
-    *data << (lq ? lq->title : qst->title);
-    *data << (lq ? lq->completionText : qst->completiontext);
-
-    *data << questGiverTextWindow;
-    *data << questGiverTargetName;
-    *data << questTurnTextWindow;
-    *data << questTurnTargetName;
-
-    *data << uint32_t(0);                                                   // giver portrait
-    *data << uint32_t(0);                                                   // turn in portrait
-
-    *data << uint8_t(qst->next_quest_id ? 1 : 0);
-    *data << uint32_t(qst->quest_flags);
-    *data << uint32_t(qst->suggestedplayers);
-
-    *data << qst->completionemotecount;
-    for (uint8_t i = 0; i < qst->completionemotecount; i++)
-    {
-        *data << uint32_t(qst->completionemote[i]);
-        *data << uint32_t(qst->completionemotedelay[i]);
-    }
-
-    *data << uint32_t(qst->count_reward_choiceitem);
-    for (uint8_t i = 0; i < 6; ++i)
-    {
-        *data << uint32_t(qst->reward_choiceitem[i]);
-    }
-
-    for (uint8_t i = 0; i < 6; ++i)
-    {
-        *data << uint32_t(qst->reward_choiceitemcount[i]);
-    }
-
-    for (uint8_t i = 0; i < 6; ++i)
-    {
-        if (ItemProperties const* ip = sMySQLStore.getItemProperties(qst->reward_choiceitem[i]))
-        {
-            *data << uint32_t(ip->DisplayInfoID);
-        }
-        else
-        {
-            *data << uint32_t(0);
-        }
-    }
-
-    *data << uint32_t(qst->count_required_item);
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        *data << uint32_t(qst->reward_item[i]);
-    }
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        *data << uint32_t(qst->reward_itemcount[i]);
-    }
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        if (ItemProperties const* ip = sMySQLStore.getItemProperties(qst->reward_item[i]))
-        {
-            *data << uint32_t(ip->DisplayInfoID);
-        }
-        else
-        {
-            *data << uint32_t(0);
-        }
-    }
-
-    *data << uint32_t(GenerateRewardMoney(plr, qst));                       // Money reward
-    *data << uint32_t(GenerateQuestXP(plr, qst));
-
-    *data << uint32_t(qst->rewardtitleid);
-    *data << uint32_t(0);                                                   // Honor reward
-    *data << float(0.0f);                                                   // New 3.3
-    *data << uint32_t(0);                                                   // reward talent
-    *data << uint32_t(0);                                                   // unk
-    *data << uint32_t(0);                                                   // reputationmask
-
-    for (uint8_t i = 0; i < 5; ++i)
-    {
-        *data << uint32_t(0);
-    }
-
-    for (uint8_t i = 0; i < 5; ++i)
-    {
-        *data << int32_t(0);
-    }
-
-    for (uint8_t i = 0; i < 5; ++i)
-    {
-        *data << uint32_t(0);
-    }
-
-    *data << uint32_t(0);                                                   // reward spell
-    *data << uint32_t(0);                                                   // reward spell cast
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        *data << uint32_t(0);
-    }
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        *data << uint32_t(0);
-    }
-
-    *data << uint32_t(0);                                                   // rewskill
-    *data << uint32_t(0);                                                   // rewskillpoint
-
-    *data << uint32_t(4);                                                   // emote count
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        *data << uint32_t(qst->detailemote[i]);
-        *data << uint32_t(qst->detailemotedelay[i]);
-    }
-#endif
-}
-
-void QuestMgr::BuildQuestDetails(WorldPacket* data, QuestProperties const* qst, Object* qst_giver, uint32_t /*menutype*/, uint32_t language, Player* plr)
-{
-#if VERSION_STRING < Cata
-    MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
-    //std::map<uint32_t, uint8_t>::const_iterator itr;
-
-    data->SetOpcode(SMSG_QUESTGIVER_QUEST_DETAILS);
-
-    *data << qst_giver->getGuid(); // npc guid
-#if VERSION_STRING > TBC
-    *data << uint64_t(qst_giver->isPlayer() ? qst_giver->getGuid() : 0); // (questsharer?) guid
-#endif
-    *data << qst->id; // quest id
-
-    if (lq != nullptr)
-    {
-        *data << lq->title;
-        *data << lq->details;
-        *data << lq->objectives;
-    }
-    else
-    {
-        *data << qst->title;
-        *data << qst->details;
-        *data << qst->objectives;
-    }
-
-#if VERSION_STRING > TBC
-    *data << uint8_t(1);                    // Activate accept
-    *data << qst->quest_flags;
-    *data << qst->suggestedplayers;         // "Suggested players"
-    *data << uint8_t(0);                    // MANGOS: IsFinished? value is sent back to server in quest accept packet
-#else
-    *data << uint32_t(1);                   // active quest
-    *data << qst->suggestedplayers;
-#endif
-
-    ItemProperties const* ip;
-
-    *data << uint32_t(qst->count_reward_choiceitem);
-
-    for (uint8_t i = 0; i < 6; ++i)
-    {
-        if (!qst->reward_choiceitem[i])
-            continue;
-
-        *data << qst->reward_choiceitem[i];
-        *data << qst->reward_choiceitemcount[i];
-
-        ip = sMySQLStore.getItemProperties(qst->reward_choiceitem[i]);
-        *data << (ip ? ip->DisplayInfoID : uint32_t(0));
-
-    }
-
-    *data << uint32_t(qst->count_reward_item);
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        if (!qst->reward_item[i])
-            continue;
-
-        *data << qst->reward_item[i];
-        *data << qst->reward_itemcount[i];
-
-        ip = sMySQLStore.getItemProperties(qst->reward_item[i]);
-        *data << (ip ? ip->DisplayInfoID : uint32_t(0));
-    }
-
-    *data << GenerateRewardMoney(plr, qst);     // Money reward
-
-#if VERSION_STRING > TBC
-    *data << uint32_t(0);                       // New 3.3 - this is the XP you'll see on the quest reward panel too, but I think it is fine not to show it, because it can change if the player levels up before completing the quest.
-    *data << (qst->bonushonor * 10);            // Honor reward
-    *data << float(0);                          // New 3.3
-#endif
-
-    *data << qst->reward_spell;                 // this is the spell (id) the quest finisher teaches you, or the icon of the spell if effect_on_player is not 0
-
-#if VERSION_STRING > TBC
-    *data << qst->effect_on_player;             // this is the spell (id) the quest finisher casts on you as a reward
-    *data << qst->rewardtitleid;                // Title reward (ID)
-    *data << qst->rewardtalents;                // Talent reward
-    *data << qst->bonusarenapoints;             // Arena Points reward
-    *data << GenerateQuestXP(plr, qst);         // new 3.3.0
-
-    for (uint8_t i = 0; i < 5; ++i)
-        *data << uint32_t(0);
-
-    for (uint8_t i = 0; i < 5; ++i)
-        *data << uint32_t(0);
-
-    for (uint8_t i = 0; i < 5; ++i)
-        *data << uint32_t(0);
-
-    *data << qst->detailemotecount;             // Amount of emotes (4?)
-
-    for (uint8_t i = 0; i < qst->detailemotecount; i++)
-    {
-        *data << qst->detailemote[i];           // Emote ID
-        *data << qst->detailemotedelay[i];      // Emote Delay
-    }
-#else
-    *data << uint32_t(0);                       //unk
-    *data << uint32_t(0);                       //unk
-    *data << uint32_t(0);                       //reward pvp title
-    *data << uint32_t(1);                       //emotecount
-    *data << uint32_t(EMOTE_ONESHOT_TALK);
-    *data << uint32_t(0);                       // emote delay
-#endif
-
-#else
-    MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
-
-    std::string questEndText = "";
-    std::string questGiverTextWindow = "";
-    std::string questGiverTargetName = "";
-    std::string questTurnTextWindow = "";
-    std::string questTurnTargetName = "";
-
-    data->SetOpcode(SMSG_QUESTGIVER_QUEST_DETAILS);
-    *data << uint64_t(qst_giver->getGuid());                                // npc guid
-    *data << uint64_t(0);                                                   // (questsharer?) guid
-    *data << uint32_t(qst->id);
-
-    *data << (lq ? lq->title : qst->title);
-    *data << (lq ? lq->details : qst->details);
-    *data << (lq ? lq->objectives : qst->objectives);
-
-    *data << questGiverTextWindow;                                          // 4.x
-    *data << questGiverTargetName;                                          // 4.x
-    *data << questTurnTextWindow;                                           // 4.x
-    *data << questTurnTargetName;                                           // 4.x
-
-    *data << uint32_t(0);                                                   // 4.x - qgportait
-    *data << uint32_t(0);                                                   // 4.x - qgturninportrait
-
-    *data << uint8_t(1);                                                    // Activate accept
-
-    *data << uint32_t(qst->quest_flags);
-    *data << uint32_t(qst->suggestedplayers);
-
-    *data << uint8_t(0);                                                    // finished? value is sent back to server in quest accept packet
-    *data << uint8_t(0);                                                    // 4.x Starts at AreaTrigger
-    *data << uint32_t(0);                                                   // required spell
-
-    *data << uint32_t(qst->count_reward_choiceitem);
-    for (uint8_t i = 0; i < 6; ++i)
-    {
-        *data << uint32_t(qst->reward_choiceitem[i]);
-    }
-
-    for (uint8_t i = 0; i < 6; ++i)
-    {
-        *data << uint32_t(qst->reward_choiceitemcount[i]);
-    }
-
-    for (uint8_t i = 0; i < 6; ++i)
-    {
-        if (ItemProperties const* ip = sMySQLStore.getItemProperties(qst->reward_choiceitem[i]))
-        {
-            *data << uint32_t(ip->DisplayInfoID);
-        }
-        else
-        {
-            *data << uint32_t(0);
-        }
-    }
-
-    *data << uint32_t(qst->count_required_item);
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        *data << uint32_t(qst->reward_item[i]);
-    }
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        *data << uint32_t(qst->reward_itemcount[i]);
-    }
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        if (ItemProperties const* ip = sMySQLStore.getItemProperties(qst->reward_item[i]))
-        {
-            *data << uint32_t(ip->DisplayInfoID);
-        }
-        else
-        {
-            *data << uint32_t(0);
-        }
-    }
-
-    *data << uint32_t(GenerateRewardMoney(plr, qst));                       // Money reward
-    *data << uint32_t(GenerateQuestXP(plr, qst));
-
-    *data << uint32_t(qst->rewardtitleid);
-    *data << uint32_t(0);                                                   // Honor reward
-    *data << float(0.0f);                                                   // New 3.3
-    *data << uint32_t(0);                                                   // reward talent
-    *data << uint32_t(0);                                                   // unk
-    *data << uint32_t(0);                                                   // reputationmask
-
-    for (uint8_t i = 0; i < 5; ++i)
-    {
-        *data << uint32_t(0);
-    }
-
-    for (uint8_t i = 0; i < 5; ++i)
-    {
-        *data << int32_t(0);
-    }
-
-    for (uint8_t i = 0; i < 5; ++i)
-    {
-        *data << uint32_t(0);
-    }
-
-    *data << uint32_t(0);                                                   // reward spell
-    *data << uint32_t(0);                                                   // reward spell cast
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        *data << uint32_t(0);
-    }
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        *data << uint32_t(0);
-    }
-
-    *data << uint32_t(0);                                                   // rewskill
-    *data << uint32_t(0);                                                   // rewskillpoint
-
-    *data << uint32_t(4);                                                   // emote count
-
-    for (uint8_t i = 0; i < 4; ++i)
-    {
-        *data << uint32_t(qst->detailemote[i]);
-        *data << uint32_t(qst->detailemotedelay[i]);
-    }
-#endif
-}
-
-void QuestMgr::BuildRequestItems(WorldPacket* data, QuestProperties const* qst, Object* qst_giver, uint32_t status, uint32_t language)
-{
-#if VERSION_STRING < Cata
-    MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
-
-    ItemProperties const* it;
-    data->SetOpcode(SMSG_QUESTGIVER_REQUEST_ITEMS);
-
-    *data << qst_giver->getGuid();
-    *data << qst->id;
-
-    if (lq != nullptr)
-    {
-        *data << lq->title;
-        *data << ((lq->incompleteText[0]) ? lq->incompleteText : lq->details);
-    }
-    else
-    {
-        *data << qst->title;
-        *data << (qst->incompletetext[0] ? qst->incompletetext : qst->details);
-    }
-
-#if VERSION_STRING < WotLK
-
-    if (status == QuestStatus::NotFinished)
-    {
-        *data << qst->incompleteemote;
-    }
-    else
-    {
-        *data << qst->completeemote;
-    }
-
-    *data << uint32_t(1);
-
-    *data << qst->quest_flags;
-    *data << qst->suggestedplayers;
-    *data << uint32_t(qst->reward_money < 0 ? -qst->reward_money : 0);
-
-#else
-    *data << uint32_t(0);
-
-    if (status == QuestStatus::NotFinished)
-    {
-        *data << qst->incompleteemote;
-    }
-    else
-    {
-        *data << qst->completeemote;
-    }
-
-    *data << uint32_t(0);
-    *data << qst->quest_flags;
-    *data << qst->suggestedplayers;
-    *data << uint32_t(qst->reward_money < 0 ? -qst->reward_money : 0); // Required Money
-#endif
-    // item count
-    *data << uint32_t(qst->count_required_item);
-
-    // (loop for each item)
-    for (uint8_t i = 0; i < MAX_REQUIRED_QUEST_ITEM; ++i)
-    {
-        if (qst->required_item[i] != 0)
-        {
-            *data << qst->required_item[i];
-            *data << qst->required_itemcount[i];
-            it = sMySQLStore.getItemProperties(qst->required_item[i]);
-            *data << (it ? it->DisplayInfoID : uint32_t(0));
-        }
-        else
-        {
-            *data << uint32_t(0);
-            *data << uint32_t(0);
-            *data << uint32_t(0);
-        }
-    }
-
-    // wtf is this?
-    if (status == QuestStatus::NotFinished)
-    {
-        *data << uint32_t(0); //incomplete button
-    }
-    else
-    {
-        *data << uint32_t(3);
-    }
-
-#if VERSION_STRING > TBC
-    *data << uint32_t(4);
-#endif
-    *data << uint32_t(8);
-    *data << uint32_t(10);
-
-#else
-    MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
-
-    data->SetOpcode(SMSG_QUESTGIVER_REQUEST_ITEMS);
-    *data << uint64_t(qst_giver->getGuid());
-    *data << uint32_t(qst->id);
-
-    *data << (lq ? lq->title : qst->title);
-    *data << (lq ? lq->incompleteText : qst->incompletetext);
-
-    *data << uint32_t(0);
-
-    if (status == QuestStatus::NotFinished)
-    {
-        *data << qst->incompleteemote;
-    }
-    else
-    {
-        *data << qst->completeemote;
-    }
-
-    *data << uint32_t(1);                                                   // close on cancel
-    *data << uint32_t(qst->quest_flags);
-    *data << uint32_t(qst->suggestedplayers);
-
-    *data << uint32_t(qst->reward_money < 0 ? -qst->reward_money : 0);      // Required Money
-
-    *data << uint32_t(qst->count_required_item);                            // item count
-
-    // (loop for each item)
-    for (uint8_t i = 0; i < MAX_REQUIRED_QUEST_ITEM; ++i)
-    {
-        if (!qst->required_item[i])
-        {
-            continue;
-        }
-
-        *data << uint32_t(qst->required_item[i]);
-        *data << uint32_t(qst->required_itemcount[i]);
-        if (ItemProperties const* it = sMySQLStore.getItemProperties(qst->required_item[i]))
-        {
-            *data << uint32_t(it->DisplayInfoID);
-        }
-        else
-        {
-            *data << uint32_t(0);
-        }
-    }
-
-    *data << uint32_t(0);                                                   // required currency count
-
-
-    if (status == QuestStatus::NotFinished)
-    {
-        *data << uint32_t(0);                                               // incomplete button
-    }
-    else
-    {
-        *data << uint32_t(2);
-    }
-
-    *data << uint32_t(4);
-    *data << uint32_t(8);
-    *data << uint32_t(16);
-    *data << uint32_t(64);
-#endif
-}
 
 void QuestMgr::BuildQuestComplete(Player* plr, QuestProperties const* qst)
 {
@@ -1048,145 +428,20 @@ void QuestMgr::BuildQuestComplete(Player* plr, QuestProperties const* qst)
         }
     }
 
-    plr->sendPacket(SmsgQuestgiverQuestComplete(qst->id, xp, GenerateRewardMoney(plr, qst), qst->bonushonor * 10, rewardtalents, qst->bonusarenapoints).serialise().get());
-}
-
-void QuestMgr::BuildQuestList(WorldPacket* data, Object* qst_giver, Player* plr, uint32_t language)
-{
-    if (!plr || !plr->getSession()) return;
-    uint32_t status;
-    QuestRelationList::iterator it;
-    QuestRelationList::iterator st;
-    QuestRelationList::iterator ed;
-    std::map<uint32_t, uint8_t> tmp_map;
-
-    data->Initialize(SMSG_QUESTGIVER_QUEST_LIST);
-
-    *data << qst_giver->getGuid();
-
-    // Do not send hello line for gameobjects
-    //\ todo: some gameobjects may have gossip line, I'm not 100% sure, but majority definitely shouldn't have one -Appled
-    if (qst_giver->isGameObject())
-        *data << std::string("");
-    else
-        *data << plr->getSession()->LocalizedWorldSrv(ServerString::SS_HEY_HOW_CAN_I_HELP_YOU); // "Hey there, $N. How can I help you?" // Hello line
-    *data << uint32_t(1); // Emote Delay
-    *data << uint32_t(1); // Emote
-
-    bool bValid = false;
-    if (qst_giver->isGameObject())
-    {
-        GameObject* go = static_cast<GameObject*>(qst_giver);
-        GameObject_QuestGiver* go_quest_giver = nullptr;
-        if (go->getGoType() == GAMEOBJECT_TYPE_QUESTGIVER)
-        {
-            go_quest_giver = static_cast<GameObject_QuestGiver*>(go);
-            if (go_quest_giver->HasQuests())
-                bValid = true;
-        }
-        if (bValid)
-        {
-            st = go_quest_giver->QuestsBegin();
-            ed = go_quest_giver->QuestsEnd();
-        }
-    }
-    else if (qst_giver->isCreature())
-    {
-        bValid = static_cast< Creature* >(qst_giver)->HasQuests();
-        if (bValid)
-        {
-            st = static_cast< Creature* >(qst_giver)->QuestsBegin();
-            ed = static_cast< Creature* >(qst_giver)->QuestsEnd();
-        }
-    }
-
-    if (!bValid)
-    {
-        *data << uint8_t(0);
-        return;
-    }
-
-    *data << uint8_t(ActiveQuestsCount(qst_giver, plr));
-
-    for (it = st; it != ed; ++it)
-    {
-        status = CalcQuestStatus(qst_giver, plr, it->get());
-        if (status >= QuestStatus::AvailableChat)
-        {
-            if (tmp_map.find((*it)->qst->id) == tmp_map.end())
-            {
-                tmp_map.insert(std::map<uint32_t, uint8_t>::value_type((*it)->qst->id, static_cast<uint8_t>(1)));
-                MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest((*it)->qst->id, language) : nullptr;
-
-                *data << (*it)->qst->id;
-                /**data << CalcQuestStatus(qst_giver, plr, *it);
-                *data << uint32_t(0);*/
-
-                const auto questProp = (*it)->qst;
-                switch (status)
-                {
-                    case QuestStatus::NotFinished:
-                    case QuestStatus::Finished:
-                        *data << uint32_t(4);
-                        break;
-                    default:
-                        if (questProp->HasFlag(QUEST_FLAGS_AUTOCOMPLETE) && (questProp->HasFlag(QUEST_FLAGS_DAILY) || questProp->HasFlag(QUEST_FLAGS_WEEKLY)))
-                            *data << uint32_t(0);
-                        else if (questProp->HasFlag(QUEST_FLAGS_AUTOCOMPLETE))
-                            *data << uint32_t(4);
-                        else
-                            *data << uint32_t(2);
-                        break;
-                }
-                *data << int32_t((*it)->qst->questlevel);
-#if VERSION_STRING >= WotLK
-                *data << uint32_t((*it)->qst->quest_flags);
-                const auto isRepeatable = questProp->is_repeatable > 0 && !questProp->HasFlag(QUEST_FLAGS_DAILY) && !questProp->HasFlag(QUEST_FLAGS_WEEKLY);
-                *data << uint8_t(isRepeatable);   // According to MANGOS: "changes icon: blue question or yellow exclamation"
-#endif
-
-                if (lq != nullptr)
-                {
-                    *data << lq->title;
-                }
-                else
-                {
-                    *data << (*it)->qst->title;
-                }
-            }
-        }
-    }
-}
-
-void QuestMgr::BuildQuestUpdateAddItem(WorldPacket* data, uint32_t itemid, uint32_t count)
-{
-    data->Initialize(SMSG_QUESTUPDATE_ADD_ITEM);
-    *data << itemid;
-    *data << count;
+    SmsgQuestgiverQuestComplete managedPacket(qst->id, xp, GenerateRewardMoney(plr, qst), qst->bonushonor * 10, rewardtalents, qst->bonusarenapoints);
+    plr->getSession()->sendManagedPacket(managedPacket);
 }
 
 void QuestMgr::SendQuestUpdateAddKill(Player* plr, uint32_t questid, uint32_t entry, uint32_t count, uint32_t tcount, uint64_t guid)
 {
-    WorldPacket data(32);
-    data.SetOpcode(SMSG_QUESTUPDATE_ADD_KILL);
-    data << questid;
-    data << entry;
-    data << count;
-    data << tcount;
-    data << guid;
-    plr->getSession()->SendPacket(&data);
-}
-
-void QuestMgr::BuildQuestUpdateComplete(WorldPacket* data, QuestProperties const* qst)
-{
-    data->Initialize(SMSG_QUESTUPDATE_COMPLETE);
-
-    *data << qst->id;
+    SmsgQuestupdateAddKill addPacket(questid, entry, count, tcount, guid);
+    plr->getSession()->sendManagedPacket(addPacket);
 }
 
 void QuestMgr::SendPushToPartyResponse(Player* plr, Player* pTarget, uint8_t response)
 {
-    plr->getSession()->SendPacket(MsgQuestPushResult(pTarget->getGuid(), 0, response).serialise().get());
+    MsgQuestPushResult managedPacket(pTarget->getGuid(), 0, response);
+    plr->getSession()->sendManagedPacket(managedPacket);
 }
 
 bool QuestMgr::OnGameObjectActivate(Player* plr, GameObject* go)
@@ -1343,7 +598,7 @@ void QuestMgr::OnPlayerCast(Player* plr, uint32_t spellid, uint64_t & victimguid
     if (!plr || !plr->hasQuestSpell(spellid))
         return;
 
-    Unit* victim = plr->getWorldMap() ? plr->getWorldMap()->getUnit(victimguid) : nullptr;
+    Unit* victim = plr->getWorldMap() ? plr->getWorldMapUnit(victimguid) : nullptr;
 
     const uint32_t entry = victim ? victim->getEntry() : 0;
 
@@ -1412,13 +667,14 @@ void QuestMgr::OnPlayerItemPickup(Player* plr, Item* item)
                     if (const auto questScript = questLog->getQuestScript())
                         questScript->OnPlayerItemPickup(entry, pcount, plr, questLog);
 
+                    // newer clients read an item objective's count from the quest log's objective progress
+                    // (no SMSG_QUESTUPDATE_ADD_ITEM): send the slot again, its progress is counted in the bags
+                    plr->markFieldChanged(Version::PlayerField::QuestsQuestId, i);
+
                     if (pcount < questLog->getQuestProperties()->required_itemcount[j])
                     {
-                        WorldPacket data(8);
-                        data.SetOpcode(SMSG_QUESTUPDATE_ADD_ITEM);
-                        data << questLog->getQuestProperties()->required_item[j];
-                        data << uint32_t(1);
-                        plr->getSession()->SendPacket(&data);
+                        SmsgQuestupdateAddItem addPacket(questLog->getQuestProperties()->required_item[j], 1);
+                        plr->getSession()->sendManagedPacket(addPacket);
                     }
                     else
                     {
@@ -1515,7 +771,7 @@ void QuestMgr::GiveQuestRewardReputation(Player* plr, QuestProperties const* qst
             // Let's do this properly. Determine the faction of the creature, and give reputation to his faction.
             if (qst_giver->isCreature())
                 if (qst_giver->getServersideFactionEntry() != NULL)
-                    fact = qst_giver->getServersideFactionEntry()->ID;
+                    fact = qst_giver->getServersideFactionEntry()->id;
             if (qst_giver->isGameObject())
                 fact = static_cast< GameObject* >(qst_giver)->getFactionTemplate();
         }
@@ -1535,8 +791,11 @@ void QuestMgr::GiveQuestRewardReputation(Player* plr, QuestProperties const* qst
     }
 }
 
-void QuestMgr::OnQuestAccepted(Player* /*plr*/, QuestProperties const* /*qst*/, Object* /*qst_giver*/)
-{}
+void QuestMgr::OnQuestAccepted([[maybe_unused]] Player* plr, [[maybe_unused]] QuestProperties const* qst, Object* /*qst_giver*/)
+{
+    if (plr != nullptr && qst != nullptr)
+        plr->startAchievementCriteria(Achievements::StartAcceptQuest, qst->id);
+}
 
 void QuestMgr::OnQuestFinished(Player* plr, QuestProperties const* qst, Object* qst_giver, uint32_t reward_slot)
 {
@@ -1581,7 +840,7 @@ void QuestMgr::OnQuestFinished(Player* plr, QuestProperties const* qst, Object* 
     {
         if (!dynamic_cast<Creature*>(qst_giver)->HasQuest(qst->id, 2))
         {
-            //sCheatLog.writefromsession(plr->getSession(), "tried to finish quest from invalid npc.");
+            sGMLog.writefromsession(plr->getSession(), "Attempted to complete quest from invalid NPC."); // QuestID: {}, NPC Entry: {}.", qst->id, qst_giver->GetEntry());
             plr->getSession()->Disconnect();
             return;
         }
@@ -1604,6 +863,9 @@ void QuestMgr::OnQuestFinished(Player* plr, QuestProperties const* qst, Object* 
                 }
                 else
                 {
+                    if (ownsUniqueRewardItem(plr, proto))
+                        continue;
+
                     auto item_add = plr->getItemInterface()->FindItemLessMax(qst->reward_item[i], qst->reward_itemcount[i], false);
                     if (!item_add)
                     {
@@ -1713,6 +975,9 @@ void QuestMgr::OnQuestFinished(Player* plr, QuestProperties const* qst, Object* 
                 }
                 else
                 {
+                    if (ownsUniqueRewardItem(plr, proto))
+                        continue;
+
                     auto item_add = plr->getItemInterface()->FindItemLessMax(qst->reward_item[i], qst->reward_itemcount[i], false);
                     if (!item_add)
                     {
@@ -1791,30 +1056,16 @@ void QuestMgr::OnQuestFinished(Player* plr, QuestProperties const* qst, Object* 
         {
             if (!plr->hasSpell(qst->reward_spell))
             {
-                // "Teaching" effect
-                WorldPacket data(SMSG_SPELL_START, 42);
-                data << qst_giver->GetNewGUID();
-                data << qst_giver->GetNewGUID();
-                data << uint32_t(7763);
-                data << uint8_t(0);
-                data << uint16_t(0);
-                data << uint32_t(0);
-                data << uint16_t(2);
-                data << plr->getGuid();
-                plr->getSession()->SendPacket(&data);
+                SpellCastTargets target;
+                target.setTargetMask(2);
+                target.setUnitTarget(plr->getGuid());
 
-                data.Initialize(SMSG_SPELL_GO);
-                data << qst_giver->GetNewGUID();
-                data << qst_giver->GetNewGUID();
-                data << uint32_t(7763);             // spellID
-                data << uint8_t(0);
-                data << uint8_t(1);                 // flags
-                data << uint8_t(1);                 // amount of targets
-                data << plr->getGuid();             // target
-                data << uint8_t(0);
-                data << uint16_t(2);
-                data << plr->getGuid();
-                plr->getSession()->SendPacket(&data);
+                SmsgSpellStart startPacket(qst_giver->GetNewGUID(), qst_giver->GetNewGUID(), 7763, 0, 0, 0, 0, target);
+                plr->getSession()->sendManagedPacket(startPacket);
+
+                SmsgSpellGo goPacket(qst_giver->GetNewGUID(), qst_giver->GetNewGUID(), 7763, 0, 0, 0, 0, target);
+                goPacket.hittedTargets.push_back(SpellUniqueTarget(plr->getGuid(), {}));
+                plr->getSession()->sendManagedPacket(goPacket);
 
                 // Teach the spell
                 plr->addSpell(qst->reward_spell);
@@ -1840,13 +1091,17 @@ void QuestMgr::OnQuestFinished(Player* plr, QuestProperties const* qst, Object* 
             plr->addArenaPoints(qst->bonusarenapoints, true);
         }
 
-#if VERSION_STRING > TBC
+        for (uint8_t i = 0; i < 4; ++i)
+        {
+            if (qst->reward_currency_id[i] != 0 && qst->reward_currency_count[i] != 0)
+                plr->modifyCurrency(qst->reward_currency_id[i], static_cast<int32_t>(qst->reward_currency_count[i]));
+        }
+
         plr->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUEST_COUNT, 1, 0, 0);
         if (qst->reward_money)
             plr->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_QUEST_REWARD_GOLD, qst->reward_money, 0, 0);
         plr->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUESTS_IN_ZONE, qst->zone_id, 0, 0);
         plr->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUEST, qst->id, 0, 0);
-#endif
         // Remove quests that are listed to be removed on quest complete.
         std::set<uint32_t>::iterator iter = qst->remove_quest_list.begin();
         for (; iter != qst->remove_quest_list.end(); ++iter)
@@ -1881,9 +1136,7 @@ void QuestMgr::OnQuestFinished(Player* plr, QuestProperties const* qst, Object* 
                     itemGuid = pItem->getGuid();
                 }
             }
-#if VERSION_STRING > Classic
             sMailSystem.SendCreatureGameobjectMail(mailType, qst_giver->getEntry(), plr->getGuid(), mail_template->subject, mail_template->content, 0, 0, itemGuid, MAIL_STATIONERY_TEST1, MAIL_CHECK_MASK_HAS_BODY, qst->MailDelaySecs);
-#endif
         }
     }
 
@@ -1927,8 +1180,24 @@ QuestRelationList* QuestMgr::GetCreatureQuestList(uint32_t entryid)
     return itr == olist.end() ? nullptr : itr->second.get();
 }
 
+std::vector<uint32_t> const* QuestMgr::getQuestFinisherEntries(uint32_t questId) const
+{
+    const auto itr = m_questFinisherEntries.find(questId);
+    if (itr == m_questFinisherEntries.end())
+        return nullptr;
+
+    return &itr->second;
+}
+
 void QuestMgr::addCreatureQuest(uint32_t _entry, const QuestProperties* _questProp, uint8_t _type)
 {
+    if (_type & QUESTGIVER_QUEST_END)
+    {
+        auto& finisherEntries = m_questFinisherEntries[_questProp->id];
+        if (std::find(finisherEntries.begin(), finisherEntries.end(), _entry) == finisherEntries.end())
+            finisherEntries.push_back(_entry);
+    }
+
     const auto [itr, _] = m_npc_quests.try_emplace(_entry, Util::LazyInstanceCreator([] {
         return std::make_unique<QuestRelationList>();
     }));
@@ -1948,6 +1217,14 @@ void QuestMgr::addCreatureQuest(uint32_t _entry, const QuestProperties* _questPr
 
 void QuestMgr::addGameObjectQuest(uint32_t _entry, const QuestProperties* _questProp, uint8_t _type)
 {
+    if (_type & QUESTGIVER_QUEST_END)
+    {
+        auto& finisherEntries = m_questFinisherEntries[_questProp->id];
+        const uint32_t gameObjectEntry = _entry | 0x80000000;
+        if (std::find(finisherEntries.begin(), finisherEntries.end(), gameObjectEntry) == finisherEntries.end())
+            finisherEntries.push_back(gameObjectEntry);
+    }
+
     const auto [itr, _] = m_obj_quests.try_emplace(_entry, Util::LazyInstanceCreator([] {
         return std::make_unique<QuestRelationList>();
     }));
@@ -2127,14 +1404,12 @@ uint32_t QuestMgr::GenerateQuestXP(Player* plr, QuestProperties const* qst)
             }
         }
 
-#if VERSION_STRING > TBC
         if (const auto pXPData = sQuestXPStore.lookupEntry(baseLevel))
         {
             uint32_t rawXP = xpMultiplier * pXPData->xpIndex[qst->RewXPId] / 10;
 
             realXP = static_cast<uint32_t>(std::round(rawXP));
         }
-#endif
 
         return realXP;
     }
@@ -2150,7 +1425,8 @@ void QuestMgr::SendQuestInvalid(INVALID_REASON reason, Player* plyr)
     if (!plyr)
         return;
 
-    plyr->sendPacket(SmsgQuestgiverQuestInvalid(reason).serialise().get());
+    SmsgQuestgiverQuestInvalid managedPacket(reason);
+    plyr->getSession()->sendManagedPacket(managedPacket);
 
     sLogger.debug("WORLD:Sent SMSG_QUESTGIVER_QUEST_INVALID");
 }
@@ -2160,7 +1436,8 @@ void QuestMgr::SendQuestFailed(FAILED_REASON failed, QuestProperties const* qst,
     if (!plyr)
         return;
 
-    plyr->sendPacket(SmsgQuestgiverQuestFailed(qst->id, failed).serialise().get());
+    SmsgQuestgiverQuestFailed managedPacket(qst->id, failed);
+    plyr->getSession()->sendManagedPacket(managedPacket);
 
     sLogger.debug("WORLD:Sent SMSG_QUESTGIVER_QUEST_FAILED");
 }
@@ -2170,7 +1447,8 @@ void QuestMgr::SendQuestUpdateFailedTimer(QuestProperties const* pQuest, Player*
     if (!plyr)
         return;
 
-    plyr->sendPacket(SmsgQuestupdateFailedTimer(pQuest->id).serialise().get());
+    SmsgQuestupdateFailedTimer managedPacket(pQuest->id);
+    plyr->getSession()->sendManagedPacket(managedPacket);
 
     sLogger.debug("WORLD:Sent SMSG_QUESTUPDATE_FAILEDTIMER");
 }
@@ -2180,7 +1458,8 @@ void QuestMgr::SendQuestUpdateFailed(QuestProperties const* pQuest, Player* plyr
     if (!plyr)
         return;
 
-    plyr->sendPacket(SmsgQuestupdateFailed(pQuest->id).serialise().get());
+    SmsgQuestupdateFailed managedPacket(pQuest->id);
+    plyr->getSession()->sendManagedPacket(managedPacket);
 
     sLogger.debug("WORLD:Sent SMSG_QUESTUPDATE_FAILED");
 }
@@ -2190,7 +1469,9 @@ void QuestMgr::SendQuestLogFull(Player* plyr)
     if (!plyr)
         return;
 
-    plyr->sendPacket(SmsgQuestLogFull().serialise().get());
+    SmsgQuestLogFull managedPacket;
+    plyr->getSession()->sendManagedPacket(managedPacket);
+
     sLogger.debug("WORLD:Sent QUEST_LOG_FULL_MESSAGE");
 }
 
@@ -2228,6 +1509,350 @@ void QuestMgr::SetGameObjectLootQuest(uint32_t GO_Entry, uint32_t Item_Entry)
         sLogger.debug("QuestMgr : No corresponding quest was found for loot_gameobjects entryid {} quest item {}", GO_Entry, Item_Entry);*/
 }
 
+namespace
+{
+    // 6.x and later: the rewards block of the quest details and of the reward offer
+    QuestRewardsData buildQuestRewardsData(QuestProperties const* qst, uint32_t xp, uint32_t money)
+    {
+        QuestRewardsData rewards;
+        rewards.choiceItemCount = qst->count_reward_choiceitem;
+        for (uint8_t i = 0; i < 6; ++i)
+        {
+            rewards.choiceItems[i].itemId = qst->reward_choiceitem[i];
+            rewards.choiceItems[i].count = qst->reward_choiceitemcount[i];
+        }
+
+        rewards.itemCount = qst->count_reward_item;
+        for (uint8_t i = 0; i < 4; ++i)
+        {
+            rewards.items[i].itemId = qst->reward_item[i];
+            rewards.items[i].count = qst->reward_itemcount[i];
+        }
+
+        rewards.money = money;
+        rewards.xp = xp;
+        rewards.honor = qst->bonushonor;
+        rewards.title = qst->rewardtitleid;
+        rewards.talents = qst->rewardtalents;
+
+        for (uint8_t i = 0; i < 5; ++i)
+        {
+            rewards.factionId[i] = qst->reward_repfaction[i];
+            rewards.factionValue[i] = qst->reward_repvalue[i];
+        }
+
+        rewards.displaySpell = qst->reward_spell;
+        rewards.spell = qst->effect_on_player;
+
+        for (uint8_t i = 0; i < 4; ++i)
+        {
+            rewards.currencyId[i] = qst->reward_currency_id[i];
+            rewards.currencyCount[i] = qst->reward_currency_count[i];
+        }
+
+        return rewards;
+    }
+}
+
+std::vector<QuestObjectiveEntry> QuestMgr::buildQuestObjectiveList(QuestProperties const* qst, uint32_t language)
+{
+    MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
+
+    std::vector<QuestObjectiveEntry> objectives;
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        QuestObjectiveEntry objective;
+        objective.id = (qst->id << 4) | i;
+        objective.storageIndex = static_cast<int8_t>(i);
+        objective.amount = static_cast<int32_t>(qst->required_mob_or_go_count[i]);
+        objective.description = lq != nullptr ? lq->objectiveText[i] : qst->objectivetexts[i];
+
+        if (qst->required_mob_or_go[i] > 0)
+        {
+            objective.type = 0;
+            objective.objectId = qst->required_mob_or_go[i];
+        }
+        else if (qst->required_mob_or_go[i] < 0)
+        {
+            objective.type = 2;
+            objective.objectId = -qst->required_mob_or_go[i];
+        }
+        else if (qst->required_spell[i] != 0)
+        {
+            objective.type = 5;
+            objective.objectId = static_cast<int32_t>(qst->required_spell[i]);
+        }
+        else
+        {
+            continue;
+        }
+
+        objectives.push_back(std::move(objective));
+    }
+
+    uint8_t nextIndex = 4;
+    for (uint8_t i = 0; i < MAX_REQUIRED_QUEST_ITEM; ++i)
+    {
+        if (qst->required_item[i] == 0)
+            continue;
+
+        QuestObjectiveEntry objective;
+        objective.id = (qst->id << 4) | nextIndex;
+        objective.storageIndex = static_cast<int8_t>(nextIndex++);
+        objective.type = 1;
+        objective.objectId = static_cast<int32_t>(qst->required_item[i]);
+        objective.amount = static_cast<int32_t>(qst->required_itemcount[i]);
+        objectives.push_back(std::move(objective));
+    }
+
+    return objectives;
+}
+
+QuestgiverOfferRewardInput QuestMgr::buildOfferRewardInput(QuestProperties const* qst, Object* qst_giver, Player* plr, uint32_t language)
+{
+    QuestgiverOfferRewardInput input;
+
+    MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
+
+    input.questGiverGuid = qst_giver->getGuid();
+    input.questId = qst->id;
+    input.title = lq ? lq->title : qst->title;
+    input.completionText = lq ? lq->completionText : qst->completiontext;
+    input.hasNextQuest = qst->next_quest_id != 0;
+    input.questFlags = qst->quest_flags;
+    input.suggestedPlayers = qst->suggestedplayers;
+
+    for (uint8_t i = 0; i < qst->completionemotecount; i++)
+        input.completionEmotes.push_back({ qst->completionemote[i], qst->completionemotedelay[i] });
+
+    input.countRewardChoiceItem = qst->count_reward_choiceitem;
+    for (uint8_t i = 0; i < 6; ++i)
+    {
+        input.rewardChoiceItems[i].itemId = qst->reward_choiceitem[i];
+        input.rewardChoiceItems[i].count = qst->reward_choiceitemcount[i];
+        if (ItemProperties const* ip = sMySQLStore.getItemProperties(qst->reward_choiceitem[i]))
+            input.rewardChoiceItems[i].displayId = ip->DisplayInfoID;
+    }
+
+    input.countRewardItem = qst->count_reward_item;
+    input.countRequiredItem = qst->count_required_item;
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        input.rewardItems[i].itemId = qst->reward_item[i];
+        input.rewardItems[i].count = qst->reward_itemcount[i];
+        if (ItemProperties const* ip = sMySQLStore.getItemProperties(qst->reward_item[i]))
+            input.rewardItems[i].displayId = ip->DisplayInfoID;
+    }
+
+    if (plr->getLevel() < plr->getMaxLevel())
+        input.xp = Util::float2int32(GenerateQuestXP(plr, qst) * worldConfig.getFloatRate(RATE_QUESTXP));
+
+    input.bonusHonor = qst->bonushonor;
+    input.rewardSpell = qst->reward_spell;
+    input.effectOnPlayer = qst->effect_on_player;
+    input.rewardTitleId = qst->rewardtitleid;
+    input.rewardTalents = qst->rewardtalents;
+    input.bonusArenaPoints = qst->bonusarenapoints;
+
+    input.rewardMoney = GenerateRewardMoney(plr, qst);
+
+    for (uint8_t i = 0; i < 4; ++i)
+        input.detailEmotes[i] = { qst->detailemote[i], qst->detailemotedelay[i] };
+
+    input.rewards = buildQuestRewardsData(qst, input.xp, input.rewardMoney);
+    input.questInfoId = qst->type;
+    input.questGiverEntry = qst_giver->isCreature() ? qst_giver->getEntry() : 0;
+
+    return input;
+}
+
+QuestgiverQuestDetailsInput QuestMgr::buildQuestDetailsInput(QuestProperties const* qst, Object* qst_giver, Player* plr, uint32_t language)
+{
+    QuestgiverQuestDetailsInput input;
+
+    MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
+
+    input.questGiverGuid = qst_giver->getGuid();
+    input.questSharerGuid = qst_giver->isPlayer() ? qst_giver->getGuid() : 0;
+    input.questId = qst->id;
+    input.title = lq ? lq->title : qst->title;
+    input.details = lq ? lq->details : qst->details;
+    input.objectives = lq ? lq->objectives : qst->objectives;
+    input.questFlags = qst->quest_flags;
+    input.suggestedPlayers = qst->suggestedplayers;
+
+    input.countRewardChoiceItem = qst->count_reward_choiceitem;
+    for (uint8_t i = 0; i < 6; ++i)
+    {
+        input.rewardChoiceItems[i].itemId = qst->reward_choiceitem[i];
+        input.rewardChoiceItems[i].count = qst->reward_choiceitemcount[i];
+        if (ItemProperties const* ip = sMySQLStore.getItemProperties(qst->reward_choiceitem[i]))
+            input.rewardChoiceItems[i].displayId = ip->DisplayInfoID;
+    }
+
+    input.countRewardItem = qst->count_reward_item;
+    input.countRequiredItem = qst->count_required_item;
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        input.rewardItems[i].itemId = qst->reward_item[i];
+        input.rewardItems[i].count = qst->reward_itemcount[i];
+        if (ItemProperties const* ip = sMySQLStore.getItemProperties(qst->reward_item[i]))
+            input.rewardItems[i].displayId = ip->DisplayInfoID;
+    }
+
+    input.rewardMoney = GenerateRewardMoney(plr, qst);
+    input.xp = GenerateQuestXP(plr, qst); // Cata only, see struct comment
+    input.bonusHonor = qst->bonushonor;
+    input.rewardSpell = qst->reward_spell;
+    input.effectOnPlayer = qst->effect_on_player;
+    input.rewardTitleId = qst->rewardtitleid;
+    input.rewardTalents = qst->rewardtalents;
+    input.bonusArenaPoints = qst->bonusarenapoints;
+    input.detailEmoteCount = qst->detailemotecount;
+    for (uint8_t i = 0; i < 4; ++i)
+        input.detailEmotes[i] = { qst->detailemote[i], qst->detailemotedelay[i] };
+
+    input.rewards = buildQuestRewardsData(qst, input.xp, input.rewardMoney);
+    input.objectiveList = buildQuestObjectiveList(qst, language);
+    input.questInfoId = qst->type;
+    input.questGiverEntry = qst_giver->isCreature() ? qst_giver->getEntry() : 0;
+    // 6.x+: the item the quest was started from. The client offers such a quest as a "quest discovered" popup instead of the
+    // quest window, so only an item's own quest (ItemHandler) names it; srcitem is the item the quest hands out on accept.
+    input.startItem = qst_giver->isItem() ? qst_giver->getEntry() : 0;
+
+    return input;
+}
+
+QuestgiverRequestItemsInput QuestMgr::buildRequestItemsInput(QuestProperties const* qst, Object* qst_giver, uint32_t status, uint32_t language)
+{
+    QuestgiverRequestItemsInput input;
+
+    MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
+
+    input.questGiverGuid = qst_giver->getGuid();
+    input.questId = qst->id;
+
+    if (lq != nullptr)
+    {
+        input.title = lq->title;
+        input.requestItemsText = (lq->incompleteText[0]) ? lq->incompleteText : lq->details;
+    }
+    else
+    {
+        input.title = qst->title;
+        input.requestItemsText = qst->incompletetext[0] ? qst->incompletetext : qst->details;
+    }
+
+    input.isNotFinished = (status == QuestStatus::NotFinished);
+    input.statusEmote = input.isNotFinished ? qst->incompleteemote : qst->completeemote;
+    input.questFlags = qst->quest_flags;
+    input.suggestedPlayers = qst->suggestedplayers;
+    input.requiredMoney = static_cast<uint32_t>(qst->reward_money < 0 ? -qst->reward_money : 0);
+    input.countRequiredItem = qst->count_required_item;
+    input.questInfoId = qst->type;
+    input.questGiverEntry = qst_giver->isCreature() ? qst_giver->getEntry() : 0;
+
+    for (uint8_t i = 0; i < MAX_REQUIRED_QUEST_ITEM; ++i)
+    {
+        input.requiredItems[i].itemId = qst->required_item[i];
+        input.requiredItems[i].count = qst->required_itemcount[i];
+        if (qst->required_item[i])
+        {
+            if (ItemProperties const* it = sMySQLStore.getItemProperties(qst->required_item[i]))
+                input.requiredItems[i].displayId = it->DisplayInfoID;
+        }
+    }
+
+    return input;
+}
+
+QuestgiverQuestListInput QuestMgr::buildQuestListInput(Object* qst_giver, Player* plr, uint32_t language)
+{
+    QuestgiverQuestListInput input;
+
+    input.questGiverGuid = qst_giver->getGuid();
+    input.greeting = qst_giver->isGameObject() ? "" : plr->getSession()->localizedWorldSrv(ServerString::SS_HEY_HOW_CAN_I_HELP_YOU);
+
+    QuestRelationList::iterator st{};
+    QuestRelationList::iterator ed{};
+    bool bValid = false;
+
+    if (qst_giver->isGameObject())
+    {
+        GameObject* go = static_cast<GameObject*>(qst_giver);
+        GameObject_QuestGiver* go_quest_giver = nullptr;
+        if (go->getGoType() == GAMEOBJECT_TYPE_QUESTGIVER)
+        {
+            go_quest_giver = static_cast<GameObject_QuestGiver*>(go);
+            if (go_quest_giver->HasQuests())
+                bValid = true;
+        }
+        if (bValid)
+        {
+            st = go_quest_giver->QuestsBegin();
+            ed = go_quest_giver->QuestsEnd();
+        }
+    }
+    else if (qst_giver->isCreature())
+    {
+        bValid = static_cast<Creature*>(qst_giver)->HasQuests();
+        if (bValid)
+        {
+            st = static_cast<Creature*>(qst_giver)->QuestsBegin();
+            ed = static_cast<Creature*>(qst_giver)->QuestsEnd();
+        }
+    }
+
+    input.isValid = bValid;
+    if (!bValid)
+        return input;
+
+    input.activeQuestsCount = static_cast<uint8_t>(ActiveQuestsCount(qst_giver, plr));
+
+    std::map<uint32_t, uint8_t> tmp_map;
+
+    for (auto it = st; it != ed; ++it)
+    {
+        const uint32_t status = CalcQuestStatus(qst_giver, plr, it->get());
+        if (status < QuestStatus::AvailableChat)
+            continue;
+
+        if (tmp_map.find((*it)->qst->id) != tmp_map.end())
+            continue;
+
+        tmp_map.insert(std::map<uint32_t, uint8_t>::value_type((*it)->qst->id, static_cast<uint8_t>(1)));
+        MySQLStructure::LocalesQuest const* lq = (language > 0) ? sMySQLStore.getLocalizedQuest((*it)->qst->id, language) : nullptr;
+
+        QuestListEntry entry;
+        entry.questId = (*it)->qst->id;
+
+        const auto questProp = (*it)->qst;
+        switch (status)
+        {
+            case QuestStatus::NotFinished:
+            case QuestStatus::Finished:
+                entry.statusIcon = 4;
+                break;
+            default:
+                if (questProp->HasFlag(QUEST_FLAGS_AUTOCOMPLETE) && (questProp->HasFlag(QUEST_FLAGS_DAILY) || questProp->HasFlag(QUEST_FLAGS_WEEKLY)))
+                    entry.statusIcon = 0;
+                else if (questProp->HasFlag(QUEST_FLAGS_AUTOCOMPLETE))
+                    entry.statusIcon = 4;
+                else
+                    entry.statusIcon = 2;
+                break;
+        }
+        entry.questLevel = (*it)->qst->questlevel;
+        entry.questFlags = (*it)->qst->quest_flags;
+        entry.isRepeatable = questProp->is_repeatable > 0 && !questProp->HasFlag(QUEST_FLAGS_DAILY) && !questProp->HasFlag(QUEST_FLAGS_WEEKLY);
+        entry.title = lq ? lq->title : (*it)->qst->title;
+
+        input.quests.push_back(entry);
+    }
+
+    return input;
+}
+
 bool QuestMgr::OnActivateQuestGiver(Object* qst_giver, Player* plr)
 {
     if (qst_giver->isGameObject())
@@ -2248,8 +1873,6 @@ bool QuestMgr::OnActivateQuestGiver(Object* qst_giver, Player* plr)
         sLogger.debug("WORLD: Invalid NPC for CMSG_QUESTGIVER_HELLO.");
         return false;
     }
-
-    WorldPacket data(1004);
 
     if (questCount == 1)
     {
@@ -2304,8 +1927,8 @@ bool QuestMgr::OnActivateQuestGiver(Object* qst_giver, Player* plr)
 
         if ((status == QuestStatus::Available) || (status == QuestStatus::Repeatable) || (status == QuestStatus::AvailableChat))
         {
-            BuildQuestDetails(&data, (*itr)->qst, qst_giver, 1, plr->getSession()->language, plr); // 1 because we have 1 quest, and we want goodbye to function
-            plr->getSession()->SendPacket(&data);
+            SmsgQuestgiverQuestDetails detailsPacket(buildQuestDetailsInput((*itr)->qst, qst_giver, plr, plr->getSession()->language)); // 1 because we have 1 quest, and we want goodbye to function
+            plr->getSession()->sendManagedPacket(detailsPacket);
             sLogger.debug("WORLD: Sent SMSG_QUESTGIVER_QUEST_DETAILS.");
 
             if ((*itr)->qst->HasFlag(QUEST_FLAGS_AUTO_ACCEPT))
@@ -2313,22 +1936,21 @@ bool QuestMgr::OnActivateQuestGiver(Object* qst_giver, Player* plr)
         }
         else if (status == QuestStatus::Finished)
         {
-            BuildOfferReward(&data, (*itr)->qst, qst_giver, 1, plr->getSession()->language, plr);
-            plr->getSession()->SendPacket(&data);
-            //ss
+            SmsgQuestgiverOfferReward rewardPacket(buildOfferRewardInput((*itr)->qst, qst_giver, plr, plr->getSession()->language));
+            plr->getSession()->sendManagedPacket(rewardPacket);
             sLogger.debug("WORLD: Sent SMSG_QUESTGIVER_OFFER_REWARD.");
         }
         else if (status == QuestStatus::NotFinished)
         {
-            BuildRequestItems(&data, (*itr)->qst, qst_giver, status, plr->getSession()->language);
-            plr->getSession()->SendPacket(&data);
+            SmsgQuestgiverRequestItems requestItemsPacket(buildRequestItemsInput((*itr)->qst, qst_giver, status, plr->getSession()->language));
+            plr->getSession()->sendManagedPacket(requestItemsPacket);
             sLogger.debug("WORLD: Sent SMSG_QUESTGIVER_REQUEST_ITEMS.");
         }
     }
     else
     {
-        BuildQuestList(&data, qst_giver, plr, plr->getSession()->language);
-        plr->getSession()->SendPacket(&data);
+        SmsgQuestgiverQuestList listPacket(buildQuestListInput(qst_giver, plr, plr->getSession()->language));
+        plr->getSession()->sendManagedPacket(listPacket);
         sLogger.debug("WORLD: Sent SMSG_QUESTGIVER_QUEST_LIST.");
     }
     return true;
@@ -2362,6 +1984,10 @@ void QuestMgr::finalize()
     m_quest_associations.clear();
 }
 
+bool QuestMgr::ownsUniqueRewardItem(Player* plr, ItemProperties const* proto)
+{
+    return proto->Unique != 0 && plr->getItemInterface()->GetItemCount(proto->ItemId, true) >= proto->Unique;
+}
 
 bool QuestMgr::CanStoreReward(Player* plyr, QuestProperties const* qst, uint32_t reward_slot)
 {
@@ -2373,12 +1999,22 @@ bool QuestMgr::CanStoreReward(Player* plyr, QuestProperties const* qst, uint32_t
     {
         if (qst->reward_item[i])
         {
-            slotsrequired++;
             ItemProperties const* proto = sMySQLStore.getItemProperties(qst->reward_item[i]);
             if (!proto)
+            {
                 sLogger.failure("Invalid item prototype in quest reward! ID {}, quest {}", qst->reward_item[i], qst->id);
-            else if (plyr->getItemInterface()->CanReceiveItem(proto, qst->reward_itemcount[i]))
-                return false;
+                slotsrequired++;
+            }
+            else if (ownsUniqueRewardItem(plyr, proto))
+            {
+                continue;
+            }
+            else
+            {
+                slotsrequired++;
+                if (plyr->getItemInterface()->CanReceiveItem(proto, qst->reward_itemcount[i]))
+                    return false;
+            }
         }
     }
 
@@ -2464,7 +2100,7 @@ void QuestMgr::LoadExtraQuestStuff()
                     else
                     {
                         // if quest has neither valid gameobject, log it.
-                        sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Quest {} has required_mobtype[{}]=={}, it's not a valid GameObject.", qst->id, i, qst->required_mob_or_go[i]);
+                        sLogger.debugDbTables("Quest {} has required_mobtype[{}]=={}, it's not a valid GameObject.", qst->id, i, qst->required_mob_or_go[i]);
                     }
                 }
                 else
@@ -2475,7 +2111,7 @@ void QuestMgr::LoadExtraQuestStuff()
                     else
                     {
                         // if quest has neither valid creature, log it.
-                        sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Quest {} has required_mobtype[{}]=={}, it's not a valid Creature.", qst->id, i, qst->required_mob_or_go[i]);
+                        sLogger.debugDbTables("Quest {} has required_mobtype[{}]=={}, it's not a valid Creature.", qst->id, i, qst->required_mob_or_go[i]);
                     }
                 }
 
@@ -2511,73 +2147,68 @@ void QuestMgr::LoadExtraQuestStuff()
     // load creature starters
     uint32_t entry, quest;
 
-    auto pResult = sMySQLStore.getWorldDBQuery("SELECT * FROM creature_quest_starter WHERE min_build <= %u AND max_build >= %u", VERSION_STRING, VERSION_STRING);
+    auto pResult = sMySQLStore.getWorldDBQuery("SELECT * FROM creature_quest_starter WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (pResult)
     {
         do
         {
-            Field* data = pResult->Fetch();
+            Field* data = pResult->fetch();
             entry = data[0].asUint32();
             quest = data[1].asUint32();
 
             if (auto qst = sMySQLStore.getQuestProperties(quest))
                 addCreatureQuest(entry, qst, 1);  // 1 = starter
             else
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Tried to add starter to npc {} for non-existent quest {} in table creature_quest_starter.", entry, quest);
-
-        } while (pResult->NextRow());
+                sLogger.debugDbTables("Tried to add starter to npc {} for non-existent quest {} in table creature_quest_starter.", entry, quest);
+        } while (pResult->nextRow());
     }
 
-    pResult = sMySQLStore.getWorldDBQuery("SELECT * FROM creature_quest_finisher WHERE min_build <= %u AND max_build >= %u", VERSION_STRING, VERSION_STRING);
+    pResult = sMySQLStore.getWorldDBQuery("SELECT * FROM creature_quest_finisher WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (pResult)
     {
         do
         {
-            Field* data = pResult->Fetch();
+            Field* data = pResult->fetch();
             entry = data[0].asUint32();
             quest = data[1].asUint32();
 
             if (auto qst = sMySQLStore.getQuestProperties(quest))
-                addCreatureQuest(entry, qst, 2);  // 2 = finisher
+                addCreatureQuest(entry, qst, 2); // 2 = finisher
             else
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Tried to add finisher to npc {} for non-existent quest {} in table creature_quest_finisher.", entry, quest);
-
-        } while (pResult->NextRow());
+                sLogger.debugDbTables("Tried to add finisher to npc {} for non-existent quest {} in table creature_quest_finisher.", entry, quest);
+        } while (pResult->nextRow());
     }
 
-    pResult = sMySQLStore.getWorldDBQuery("SELECT * FROM gameobject_quest_starter WHERE min_build <= %u AND max_build >= %u", VERSION_STRING, VERSION_STRING);
+    pResult = sMySQLStore.getWorldDBQuery("SELECT * FROM gameobject_quest_starter WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (pResult)
     {
         do
         {
-            Field* data = pResult->Fetch();
+            Field* data = pResult->fetch();
             entry = data[0].asUint32();
             quest = data[1].asUint32();
 
             if (auto qst = sMySQLStore.getQuestProperties(quest))
-                addGameObjectQuest(entry, qst, 1);  // 1 = starter
+                addGameObjectQuest(entry, qst, 1); // 1 = starter
             else
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Tried to add starter to go {} for non-existent quest {} in table gameobject_quest_starter.", entry, quest);
-
-        } while (pResult->NextRow());
+                sLogger.debugDbTables("Tried to add starter to go {} for non-existent quest {} in table gameobject_quest_starter.", entry, quest);
+        } while (pResult->nextRow());
     }
 
-    pResult = sMySQLStore.getWorldDBQuery("SELECT * FROM gameobject_quest_finisher WHERE min_build <= %u AND max_build >= %u", VERSION_STRING, VERSION_STRING);
+    pResult = sMySQLStore.getWorldDBQuery("SELECT * FROM gameobject_quest_finisher WHERE min_expansion <= %u AND max_expansion >= %u AND (timeline_mask & %u) <> 0", WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineExpansion(), WoW::getConfigTimelineMask());
     if (pResult)
     {
         do
         {
-            Field* data = pResult->Fetch();
+            Field* data = pResult->fetch();
             entry = data[0].asUint32();
             quest = data[1].asUint32();
 
-            auto qst = sMySQLStore.getQuestProperties(quest);
             if (auto qst = sMySQLStore.getQuestProperties(quest))
-                addGameObjectQuest(entry, qst, 2);  // 2 = finish
+                addGameObjectQuest(entry, qst, 2); // 2 = finish
             else
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Tried to add finisher to go {} for non-existent quest {} in table gameobject_quest_finisher.", entry, quest);
-
-        } while (pResult->NextRow());
+                sLogger.debugDbTables("Tried to add finisher to go {} for non-existent quest {} in table gameobject_quest_finisher.", entry, quest);
+        } while (pResult->nextRow());
     }
 
     //sObjectMgr.ProcessGameobjectQuests();
@@ -2586,12 +2217,12 @@ void QuestMgr::LoadExtraQuestStuff()
     uint32_t item;
     uint8_t item_count;
 
-    pResult = WorldDatabase.Query("SELECT * FROM item_quest_association");
+    pResult = WorldDatabase.query("SELECT * FROM item_quest_association");
     if (pResult != NULL)
     {
         do
         {
-            Field* data = pResult->Fetch();
+            Field* data = pResult->fetch();
             item = data[0].asUint32();
             quest = data[1].asUint32();
             item_count = data[2].asUint8();
@@ -2599,26 +2230,26 @@ void QuestMgr::LoadExtraQuestStuff()
             auto qst = sMySQLStore.getQuestProperties(quest);
             if (qst == nullptr)
             {
-                sLogger.debugFlag(AscEmu::Logging::LF_DB_TABLES, "Tried to add association to item {} for non-existent quest {}.", item, quest);
+                sLogger.debugDbTables("Tried to add association to item {} for non-existent quest {}.", item, quest);
             }
             else
             {
                 AddItemQuestAssociation(item, qst, item_count);
             }
         }
-        while (pResult->NextRow());
+        while (pResult->nextRow());
     }
 
     m_QuestPOIMap.clear();
 
-    auto result = WorldDatabase.Query("SELECT questId, poiId, objIndex, mapId, mapAreaId, floorId, unk3, unk4 FROM quest_poi");
+    auto result = WorldDatabase.query("SELECT questId, poiId, objIndex, mapId, mapAreaId, floorId, unk3, unk4 FROM quest_poi");
     if (result != NULL)
     {
         uint32_t count = 0;
 
         do
         {
-            Field* fields = result->Fetch();
+            Field* fields = result->fetch();
 
             uint32_t questId = fields[0].asUint32();
             uint32_t poiId = fields[1].asUint32();
@@ -2634,17 +2265,17 @@ void QuestMgr::LoadExtraQuestStuff()
 
             count++;
         }
-        while (result->NextRow());
+        while (result->nextRow());
 
         sLogger.info("QuestMgr : Point Of Interest (POI) data loaded for {} quests.", count);
 
-        auto points = WorldDatabase.Query("SELECT questId, poiId, x, y FROM quest_poi_points");
+        auto points = WorldDatabase.query("SELECT questId, poiId, x, y FROM quest_poi_points");
         if (points != NULL)
         {
             count = 0;
             do
             {
-                Field* pointFields = points->Fetch();
+                Field* pointFields = points->fetch();
 
                 uint32_t questId = pointFields[0].asUint32();
                 uint32_t poiId = pointFields[1].asUint32();
@@ -2665,7 +2296,7 @@ void QuestMgr::LoadExtraQuestStuff()
 
                 count++;
             }
-            while (points->NextRow());
+            while (points->nextRow());
 
             sLogger.info("QuestMgr : {} quest Point Of Interest points loaded.", count);
         }
@@ -2713,7 +2344,7 @@ void QuestMgr::OnPlayerEmote(Player* plr, uint32_t emoteid, uint64_t & victimgui
     if (!plr || !emoteid || !victimguid)
         return;
 
-    Unit* victim = plr->getWorldMap() ? plr->getWorldMap()->getUnit(victimguid) : nullptr;
+    Unit* victim = plr->getWorldMap() ? plr->getWorldMapUnit(victimguid) : nullptr;
 
     uint8_t j;
     const uint32_t entry = victim ? victim->getEntry() : 0;
@@ -2766,53 +2397,13 @@ void QuestMgr::OnPlayerEmote(Player* plr, uint32_t emoteid, uint64_t & victimgui
     }
 }
 
-void QuestMgr::BuildQuestPOIResponse(WorldPacket& data, uint32_t questid)
+QuestPOIVector* QuestMgr::getQuestPOIMap(uint32_t questId)
 {
-    QuestProperties const* q = sMySQLStore.getQuestProperties(questid);
-    if (q != nullptr)
-    {
-        QuestPOIVector const* POI = nullptr;
+    QuestPOIMap::iterator itr = m_QuestPOIMap.find(questId);
+    if (itr != m_QuestPOIMap.end())
+        return &(itr->second);
 
-        QuestPOIMap::iterator itr = m_QuestPOIMap.find(questid);
-        if (itr != m_QuestPOIMap.end())
-            POI = &(itr->second);
-
-        if (POI != NULL)
-        {
-            data << uint32_t(questid);
-            data << uint32_t(POI->size());
-
-            for (QuestPOIVector::const_iterator iterator = POI->begin(); iterator != POI->end(); ++iterator)
-            {
-                data << uint32_t(iterator->PoiId);
-                data << int32_t(iterator->ObjectiveIndex);
-                data << uint32_t(iterator->MapId);
-                data << uint32_t(iterator->MapAreaId);
-                data << uint32_t(iterator->FloorId);
-                data << uint32_t(iterator->Unk3);
-                data << uint32_t(iterator->Unk4);
-                data << uint32_t(iterator->points.size());
-
-                for (std::vector< QuestPOIPoint >::const_iterator itr2 = iterator->points.begin(); itr2 != iterator->points.end(); ++itr2)
-                {
-                    data << int32_t(itr2->x);
-                    data << int32_t(itr2->y);
-                }
-            }
-
-        }
-        else
-        {
-            data << uint32_t(questid);
-            data << uint32_t(0);
-        }
-
-    }
-    else
-    {
-        data << uint32_t(questid);
-        data << uint32_t(0);
-    }
+    return nullptr;
 }
 
 void QuestMgr::FillQuestMenu(Creature* giver, Player* plr, GossipMenu & menu)

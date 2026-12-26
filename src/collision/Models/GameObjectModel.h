@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2005-2010 MaNGOS <http://getmangos.com/>
  *
  * This program is free software: you can redistribute it and/or modify
@@ -39,6 +39,8 @@ struct GameObjectDisplayInfoEntry;
 class GameObjectModelOwnerBase
 {
 public:
+    virtual ~GameObjectModelOwnerBase() = default;
+
     virtual bool IsSpawned() const { return false; }
     virtual uint32_t GetDisplayId() const { return 0; }
     virtual uint32_t GetPhaseMask() const { return 0; }
@@ -76,6 +78,9 @@ public:
     bool getLiquidLevel(G3D::Vector3 const& point, VMAP::LocationInfo& info, float& liqHeight) const;
 
     static std::unique_ptr<GameObjectModel> Create(std::unique_ptr<GameObjectModelOwnerBase> modelOwner, std::string const& dataPath);
+
+    // whether the model of a display is a wmo, from the model list of the vmaps (false if the list is not loaded)
+    static bool isMapObjectDisplay(uint32_t displayId);
 
     bool UpdatePosition();
 

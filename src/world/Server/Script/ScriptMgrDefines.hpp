@@ -1,11 +1,9 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
-
-#include "AEVersion.hpp"
 
 #include <cstdint>
 #include <list>
@@ -30,9 +28,9 @@ class GossipScript;
 class EventScript;
 class QuestScript;
 
-namespace Arcemu
+namespace AscEmu::Platform
 {
-    class DynLib;
+    class DynamicLibrary;
 }
 
 class CreatureAIScript;
@@ -44,9 +42,7 @@ enum ScriptTypes
     SCRIPT_TYPE_SCRIPT_ENGINE   = 0x20
 };
 
-#ifdef FT_ACHIEVEMENTS
 typedef std::unordered_map<uint32_t, AchievementCriteriaScript*> AchievementCriteriaScripts;
-#endif
 typedef std::unordered_map<uint32_t, SpellScript*> SpellScripts;
 
 // Factory Imports (from script lib)
@@ -77,7 +73,7 @@ typedef std::unordered_map<uint32_t, GossipScript*> GossipMap;
 typedef std::set<EventScript*> EventScripts;
 typedef std::set<QuestScript*> QuestScripts;
 
-typedef std::list<std::unique_ptr<Arcemu::DynLib>> DynamicLibraryMap;
+typedef std::list<std::unique_ptr<AscEmu::Platform::DynamicLibrary>> DynamicLibraryMap;
 
 enum RangeStatus
 {
@@ -96,11 +92,9 @@ typedef std::pair<RangeStatus, float> RangeStatusPair;
 
 enum EncounterFrameType
 {
-#if VERSION_STRING > WotLK
-    EncounterFrameSetCombatResLimit,
+    EncounterFrameSetCombatResLimit, // > WotLK = 0
     EncounterFrameResetCombatResLimit,
-#endif
-    EncounterFrameEngage,
+    EncounterFrameEngage, // <= WotLK = 0
     EncounterFrameDisengaged,
     EncounterFrameUpdatePriority,
     EncounterFrameAddTimer,
@@ -108,9 +102,7 @@ enum EncounterFrameType
     EncounterFrameUpdateObjective,
     EncounterFrameDisableObjective,
     EncounterFrameUnknown,
-#if VERSION_STRING > WotLK
     EncounterFrameAddCombatResLimit,
-#endif
 };
 
 enum EncounterStates : uint8_t

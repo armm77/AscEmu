@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -105,10 +105,15 @@ bool ChatCommandHandler::HandleModifyEnergy(const char* args, WorldSession* sess
     return false;
 }
 
-#if VERSION_STRING >= WotLK
 //.modify runicpower
 bool ChatCommandHandler::HandleModifyRunicpower(const char* args, WorldSession* session)
 {
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+    {
+        redSystemMessage(session, "Runic power is not available in this expansion.");
+        return true;
+    }
+
     if (!args)
         return true;
 
@@ -128,7 +133,6 @@ bool ChatCommandHandler::HandleModifyRunicpower(const char* args, WorldSession* 
 
     return false;
 }
-#endif
 
 //.modify strength
 bool ChatCommandHandler::HandleModifyStrength(const char* args, WorldSession* session)
@@ -526,15 +530,20 @@ bool ChatCommandHandler::HandleModifyDynamicflags(const char* args, WorldSession
 
     sendModifySystemMessage(session, unitTarget, "dynamicflags", value, oldDynamicFlags);
 
-    unitTarget->setDynamicFlags(value);
+    unitTarget->setDynamicFlags(static_cast<uint16_t>(value));
 
     return false;
 }
 
-#if VERSION_STRING < Cata
 //.modify happiness
 bool ChatCommandHandler::HandleModifyHappiness(const char* args, WorldSession* session)
 {
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        redSystemMessage(session, "Pet happiness is not available in this expansion.");
+        return true;
+    }
+
     if (!args)
         return true;
 
@@ -551,7 +560,6 @@ bool ChatCommandHandler::HandleModifyHappiness(const char* args, WorldSession* s
 
     return false;
 }
-#endif
 
 //.modify boundingradius
 bool ChatCommandHandler::HandleModifyBoundingradius(const char* args, WorldSession* session)
@@ -679,19 +687,17 @@ void ChatCommandHandler::sendModifySystemMessage(WorldSession* session, Unit* un
     {
         if (const auto player = dynamic_cast<Player*>(unitTarget))
         {
-            sGMLog.writefromsession(session, "used modify %s from %u to %u on %s (%u)", modType.c_str(), oldValue, newValue, player->getName().c_str(), player->getGuidLow());
-
-            blueSystemMessage(session, "You modify '{}' of {} from {} to {}.", modType, player->getName(), oldValue, newValue);
-            greenSystemMessage(player->getSession(), "{} modify your {} from {} to {}.", session->GetPlayer()->getName(), modType, oldValue, newValue);
+            sGMLog.writefromsession(session, "Modified {} of {} (GUID: {}) from {} to {}.", modType, player->getName(), player->getGuidLow(), oldValue, newValue);
+            blueSystemMessage(session, "Modified {} of {} from {} to {}.", modType, player->getName(), oldValue, newValue);
+            greenSystemMessage(player->getSession(), "{} modified your {} from {} to {}.", session->GetPlayer()->getName(), modType, oldValue, newValue);
         }
     }
     else if (unitTarget->isCreature())
     {
         if (auto creature = dynamic_cast<Creature*>(unitTarget))
         {
-            sGMLog.writefromsession(session, "used modify %s from %u to %u on %s (%u)", modType.c_str(), oldValue, newValue, creature->GetCreatureProperties()->Name.c_str(), creature->GetCreatureProperties()->Id);
-
-            blueSystemMessage(session, "You modify '{}' of {} from {} to {}.", modType, creature->GetCreatureProperties()->Name, oldValue, newValue);
+            sGMLog.writefromsession(session, "Modified {} of creature {} (entry: {}) from {} to {}.", modType, creature->GetCreatureProperties()->Name, creature->GetCreatureProperties()->Id, oldValue, newValue);
+            blueSystemMessage(session, "Modified {} of creature {} from {} to {}.", modType, creature->GetCreatureProperties()->Name, oldValue, newValue);
         }
     }
 }
@@ -702,19 +708,17 @@ void ChatCommandHandler::sendModifySystemMessage(WorldSession* session, Unit* un
     {
         if (const auto player = dynamic_cast<Player*>(unitTarget))
         {
-            sGMLog.writefromsession(session, "used modify %s from %f to %f on %s (%u)", modType.c_str(), oldValue, newValue, player->getName().c_str(), player->getGuidLow());
-
-            blueSystemMessage(session, "You modify '{}' of {} from {} to {}.", modType, player->getName(), oldValue, newValue);
-            greenSystemMessage(player->getSession(), "{} modify your {} from {} to {}.", session->GetPlayer()->getName(), modType, oldValue, newValue);
+            sGMLog.writefromsession(session, "Modified {} of player {} (GUID: {}) from {} to {}.", modType, player->getName(), player->getGuidLow(), oldValue, newValue);
+            blueSystemMessage(session, "Modified {} of player {} from {} to {}.", modType, player->getName(), oldValue, newValue);
+            greenSystemMessage(player->getSession(), "{} modified your {} from {} to {}.", session->GetPlayer()->getName(), modType, oldValue, newValue);
         }
     }
     else if (unitTarget->isCreature())
     {
         if (auto creature = dynamic_cast<Creature*>(unitTarget))
         {
-            sGMLog.writefromsession(session, "used modify %s from %f to %f on %s (%u)", modType.c_str(), oldValue, newValue, creature->GetCreatureProperties()->Name.c_str(), creature->GetCreatureProperties()->Id);
-
-            blueSystemMessage(session, "You modify '{}' of {} from {} to {}.", modType, creature->GetCreatureProperties()->Name, oldValue, newValue);
+            sGMLog.writefromsession(session, "Modified {} of creature {} (entry: {}) from {} to {}.", modType, creature->GetCreatureProperties()->Name, creature->GetCreatureProperties()->Id, oldValue, newValue);
+            blueSystemMessage(session, "Modified {} of creature {} from {} to {}.", modType, creature->GetCreatureProperties()->Name, oldValue, newValue);
         }
     }
 }

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -9,15 +9,13 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Logging/Logger.hpp"
 #include "Objects/Item.hpp"
 #include "Management/ObjectMgr.hpp"
+#include "Server/ClientProtocol.hpp"
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/WorldSession.h"
+#include "Server/PacketBroadcast.hpp"
 
-#if VERSION_STRING < Cata
 #include "Server/Packets/MsgQueryGuildBankText.h"
-#else
-#include "Server/Packets/SmsgGuildBankQueryTextResult.h"
-#endif
 
 using namespace AscEmu::Packets;
 
@@ -40,7 +38,7 @@ bool GuildBankTab::loadGuildBankTabItemFromDB(Field* fields)
     auto pItem = sObjectMgr.loadItem(fields[3].asUint32());
     if (pItem == nullptr)
     {
-        CharacterDatabase.Execute("DELETE FROM guild_bank_items WHERE itemGuid = %u AND guildId = %u AND tabId = %u",
+        CharacterDatabase.execute("DELETE FROM guild_bank_items WHERE itemGuid = %u AND guildId = %u AND tabId = %u",
             fields[3].asUint32(), mGuildId, static_cast<uint32_t>(fields[1].asUint8()));
     }
 
@@ -65,22 +63,24 @@ void GuildBankTab::removeBankTabItemFromDB(bool removeItemsFromDB)
 
 void GuildBankTab::writeInfoPacket(WorldPacket& data) const
 {
-#if VERSION_STRING < Cata
-    uint8_t count = 0;
+    // up to wotlk the tab info is the slot list, from cata on name and icon
+    if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+    {
+        uint8_t count = 0;
 
-    size_t pos = data.wpos();
-    data << uint8_t(0);
+        size_t pos = data.wpos();
+        data << uint8_t(0);
 
-    for (uint8_t slotId = 0; slotId < MAX_GUILD_BANK_SLOTS; ++slotId)
-        if (writeSlotPacket(data, slotId))
-            ++count;
+        for (uint8_t slotId = 0; slotId < MAX_GUILD_BANK_SLOTS; ++slotId)
+            if (writeSlotPacket(data, slotId))
+                ++count;
 
-    data.put<uint8_t>(pos, count);
-#else
+        data.put<uint8_t>(pos, count);
+        return;
+    }
 
     data << mName;
     data << mIcon;
-#endif
 }
 
 bool GuildBankTab::writeSlotPacket(WorldPacket& data, uint8_t slotId, bool ignoreEmpty) const
@@ -137,7 +137,7 @@ void GuildBankTab::setInfo(std::string const& name, std::string const& icon)
     mName = name;
     mIcon = icon;
 
-    CharacterDatabase.Execute("UPDATE guild_bank_tabs SET tabName = '%s' , tabIcon = '%s' WHERE guildId = '%u' AND tabId = '%u' ",
+    CharacterDatabase.execute("UPDATE guild_bank_tabs SET tabName = '%s' , tabIcon = '%s' WHERE guildId = '%u' AND tabId = '%u' ",
         mName.c_str(), mIcon.c_str(), mGuildId, static_cast<uint32_t>(mTabId));
 }
 
@@ -148,28 +148,23 @@ void GuildBankTab::setText(std::string const& text)
 
     mText = text;
 
-    CharacterDatabase.Execute("UPDATE guild_bank_tabs SET tabText = '%s' , tabIcon = '%s' WHERE guildId = %u AND tabId = %u ",
+    CharacterDatabase.execute("UPDATE guild_bank_tabs SET tabText = '%s' , tabIcon = '%s' WHERE guildId = %u AND tabId = %u ",
         mText.c_str(), mIcon.c_str(), mGuildId, static_cast<uint32_t>(mTabId));
 }
 
 void GuildBankTab::sendText(Guild const* guild, WorldSession* session) const
 {
     if (session)
-        sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "sendText % s: Tabid: % u, Text : % s", session->GetPlayer()->getName(), static_cast<uint32_t>(mTabId), mText);
+        sLogger.debugOpcode("sendText: Player: {}, TabId: {}, Text: \"{}\".", session->GetPlayer()->getName(), mTabId, mText);
     else
-        sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "sendText (Broadcast): Tabid: {}, Text: {}", static_cast<uint32_t>(mTabId), mText);
+        sLogger.debugOpcode("sendText: Broadcast, TabId: {}, Text: \"{}\".", mTabId, mText);
 
-#if VERSION_STRING < Cata
+    MsgQueryGuildBankText managedPacket(mTabId, mText);
+
     if (session)
-        session->SendPacket(MsgQueryGuildBankText(mTabId, mText).serialise().get());
+        session->sendManagedPacket(managedPacket);
     else
-        guild->broadcastPacket(MsgQueryGuildBankText(mTabId, mText).serialise().get());
-#else
-    if (session)
-        session->SendPacket(SmsgGuildBankQueryTextResult(mTabId, mText).serialise().get());
-    else
-        guild->broadcastPacket(SmsgGuildBankQueryTextResult(mTabId, mText).serialise().get());
-#endif
+        PacketBroadcast::sendFromGuild(*guild, managedPacket);
 }
 
 std::string const& GuildBankTab::getName() const
@@ -197,7 +192,7 @@ std::unique_ptr<Item> GuildBankTab::getItemHolder(uint8_t slotId)
     if (slotId >= MAX_GUILD_BANK_SLOTS)
         return nullptr;
 
-    CharacterDatabase.Execute("DELETE FROM guild_bank_items WHERE guildId = %u AND tabId = %u AND slotId = %u", mGuildId, static_cast<uint32_t>(mTabId), static_cast<uint32_t>(slotId));
+    CharacterDatabase.execute("DELETE FROM guild_bank_items WHERE guildId = %u AND tabId = %u AND slotId = %u", mGuildId, static_cast<uint32_t>(mTabId), static_cast<uint32_t>(slotId));
 
     std::unique_ptr<Item> tmpHolder = std::move(mItems[slotId]);
     return tmpHolder;
@@ -229,12 +224,12 @@ bool GuildBankTab::setItem(uint8_t slotId, std::unique_ptr<Item> item)
         }
 
         mItems[slot_id] = std::move(item);
-        CharacterDatabase.Execute("INSERT INTO guild_bank_items VALUES (%u, %u, %u, %u)", mGuildId, static_cast<uint32_t>(mTabId), slot_id, itemGuid);
+        CharacterDatabase.execute("INSERT INTO guild_bank_items VALUES (%u, %u, %u, %u)", mGuildId, static_cast<uint32_t>(mTabId), slot_id, itemGuid);
     }
     else
     {
         mItems[slotId] = nullptr;
-        CharacterDatabase.Execute("DELETE FROM guild_bank_items WHERE guildId = %u AND tabId = %u AND slotId = %u", mGuildId, static_cast<uint32_t>(mTabId), static_cast<uint32_t>(slotId));
+        CharacterDatabase.execute("DELETE FROM guild_bank_items WHERE guildId = %u AND tabId = %u AND slotId = %u", mGuildId, static_cast<uint32_t>(mTabId), static_cast<uint32_t>(slotId));
     }
 
     return true;

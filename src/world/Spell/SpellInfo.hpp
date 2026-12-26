@@ -1,17 +1,18 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "AEVersion.hpp"
 #include "Definitions/AuraEffects.hpp"
 #include "Definitions/PowerType.hpp"
 #include "SpellDefines.hpp"
 #include "SpellScript.hpp"
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 #include "Storage/WDB/WDBDefines.hpp"
+
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -63,7 +64,6 @@ struct SERVER_DECL SpellRankInfo
 {
     friend class SpellMgr;
 
-public:
     // Returns nullptr from the first rank in rank chain
     SpellInfo const* getPreviousSpell() const;
     // Returns nullptr from the last rank in rank chain
@@ -116,6 +116,7 @@ public:
     // Note; this can cause false positives if aura has multiple effects
     // Use isAuraEffectAffectingSpell in that case to check individual effects
     bool isAffectingSpell(SpellInfo const* spellInfo) const;
+    // This function assumes spell family names match
     bool isEffectIndexAffectingSpell(uint8_t effIndex, SpellInfo const* spellInfo) const;
     bool isAuraEffectAffectingSpell(AuraEffect auraEffect, SpellInfo const* spellInfo) const;
 
@@ -158,17 +159,18 @@ public:
     bool canKnowOnlySingleRank() const;
 
     int32_t calculateEffectValue(uint8_t effIndex, Unit* unitCaster = nullptr, Item* itemCaster = nullptr, SpellForcedBasePoints forcedBasePoints = SpellForcedBasePoints()) const;
+    float calculateEffectRadius(uint8_t effIndex, Unit* unitCaster = nullptr, Spell* spell = nullptr, Aura* aur = nullptr) const;
 
     bool doesEffectApplyAura(uint8_t effIndex) const;
 
-    bool isAreaAuraEffect(uint8_t effIndex) const;
+    bool isAreaAuraEffect(uint8_t effIndex, bool includePersistent = true) const;
+    bool hasAreaAuraEffect(bool includePersistent = true) const;
     bool appliesAreaAura(uint32_t auraType) const;
-    uint32_t getAreaAuraEffect() const;
 
     bool isTriggerSpellCastedByCaster(SpellInfo const* triggeringSpell) const;
 
-    float_t getMinRange(bool friendly = false) const;
-    float_t getMaxRange(bool friendly = false, Object* caster = nullptr, Spell* spell = nullptr) const;
+    float getMinRange(bool friendly = false) const;
+    float getMaxRange(bool friendly = false, Object* caster = nullptr, Spell* spell = nullptr) const;
 
     // Getters for spell data
     uint32_t getId() const { return Id; }
@@ -273,7 +275,7 @@ public:
     uint32_t getSpellFamilyName() const { return SpellFamilyName; }
 
     uint32_t getSpellFamilyFlags(uint8_t idx) const;
-    uint32_t const* getSpellFamilyFlags() const { return SpellFamilyFlags; }
+    std::array<uint32_t, 3> const& getSpellFamilyFlags() const { return SpellFamilyFlags; }
 
     uint32_t getMaxTargets() const { return MaxTargets; }
     uint32_t getDmgClass() const { return DmgClass; }
@@ -281,18 +283,18 @@ public:
 
     float getEffectDamageMultiplier(uint8_t idx) const;
 
-#if VERSION_STRING > Classic
     uint32_t getTotemCategory(uint8_t idx) const;
-#endif
 
     int32_t getRequiresAreaId() const { return AreaGroupId; }
     uint32_t getSchoolMask() const { return SchoolMask; }
     uint32_t getRuneCostID() const { return RuneCostID; }
 
-    float getEffectBonusMultiplier(uint8_t idx) const;
-    float const* getEffectBonusMultiplier() const { return EffectBonusMultiplier; }
+    float getEffectSpellPowerCoefficient(uint8_t idx) const;
+    std::array<float, MAX_SPELL_EFFECTS> const& getEffectSpellPowerCoefficients() const { return EffectSpellPowerCoefficient; }
 
     uint32_t getSpellDifficultyID() const { return SpellDifficultyId; }
+
+    float getAttackPowerCoefficient() const { return AttackPowerCoefficient; }
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Custom values
@@ -400,9 +402,9 @@ private:
     void setEffectItemType(uint32_t itemEntryId, uint8_t idx);
     void setEffectMiscValue(int32_t misc, uint8_t idx); // used in HackFixes.cpp / ObjectMgr.cpp
     void setEffectMiscValueB(int32_t miscB, uint8_t idx);
-    void setEffectTriggerSpell(uint32_t spell, uint8_t idx);    // used in ObjectMgr.cpp
+    void setEffectTriggerSpell(uint32_t spell, uint8_t idx); // used in ObjectMgr.cpp
     void setEffectPointsPerComboPoint(float effectPoints, uint8_t idx); // used in HackFixes.cpp
-    void setEffectSpellClassMask(uint32_t spellClass, uint8_t idx1, uint8_t idx2);  // used in HackFixes.cpp
+    void setEffectSpellClassMask(uint32_t spellClass, uint8_t idx1, uint8_t idx2); // used in HackFixes.cpp
 
     void setSpellVisual(uint8_t visualIndex, uint32_t value) { SpellVisual[visualIndex] = value; }
     void setSpellIconID(uint32_t value) { spellIconID = value; }
@@ -424,25 +426,23 @@ private:
 
     void setEffectDamageMultiplier(float dmgMultiplier, uint8_t idx); // used in HackFixes.cpp
 
-#if VERSION_STRING > Classic
     void setTotemCategory(uint32_t category, uint8_t idx);
-#endif
 
     void setRequiresAreaId(int32_t value) { AreaGroupId = value; }
     void setSchoolMask(uint32_t value) { SchoolMask = value; } // used in HackFixes.cpp
     void setRuneCostID(uint32_t value) { RuneCostID = value; }
 
-    void setEffectBonusMultiplier(float value, uint8_t idx);
+    void setEffectSpellPowerCoefficient(float value, uint8_t idx);
 
     void setSpellDifficultyID(uint32_t value) { SpellDifficultyId = value; }
 
-#if VERSION_STRING >= Cata
+    void setAttackPowerCoefficient(float value) { AttackPowerCoefficient = value; }
+
     void setEffectRadiusMaxIndex(uint32_t value, uint8_t idx);
 
     void setEffectSpellId(uint32_t value, uint8_t idx);
 
     void setEffectIndex(uint32_t value, uint8_t idx);
-#endif
 
     void setSpellRankData(SpellRankInfo rankData) { m_spellRankInfo = rankData; }
 
@@ -544,11 +544,10 @@ private:
     uint32_t EffectTriggerSpell[MAX_SPELL_EFFECTS];
     float EffectPointsPerComboPoint[MAX_SPELL_EFFECTS];
     uint32_t EffectSpellClassMask[MAX_SPELL_EFFECTS][3];
-#if VERSION_STRING >= Cata
     uint32_t EffectRadiusMaxIndex[MAX_SPELL_EFFECTS];
     uint32_t EffectSpellId[MAX_SPELL_EFFECTS];
     uint32_t EffectIndex[MAX_SPELL_EFFECTS];
-#endif
+
     // Data from Spell.dbc (in Cataclysm)
     uint32_t SpellVisual[2];
     uint32_t spellIconID = 0;
@@ -566,7 +565,7 @@ private:
     uint32_t MaxTargetLevel = 0;
     // Data from SpellClassOptions.dbc (in Cataclysm)
     uint32_t SpellFamilyName = 0;
-    uint32_t SpellFamilyFlags[MAX_SPELL_EFFECTS];
+    std::array<uint32_t, 3> SpellFamilyFlags;
     // Data from SpellTargetRestrictions.dbc (in Cataclysm)
     uint32_t MaxTargets = 0;
     // Data from SpellCategories.dbc (in Cataclysm)
@@ -574,19 +573,19 @@ private:
     uint32_t PreventionType = 0;
     // Data from SpellEffect.dbc (in Cataclysm)
     float EffectDamageMultiplier[MAX_SPELL_EFFECTS];
-#if VERSION_STRING > Classic
     // Data from SpellTotems.dbc (in Cataclysm)
     uint32_t TotemCategory[MAX_SPELL_TOTEM_CATEGORIES];
-#endif
     // Data from SpellCastingRequirements.dbc (in Cataclysm)
     int32_t AreaGroupId = 0;
     // Data from Spell.dbc (in Cataclysm)
     uint32_t SchoolMask = 0;
     uint32_t RuneCostID = 0;
     // Data from SpellEffect.dbc (in Cataclysm)
-    float EffectBonusMultiplier[MAX_SPELL_EFFECTS];
+    std::array<float, MAX_SPELL_EFFECTS> EffectSpellPowerCoefficient;
     // Data from SpellDifficulty.dbc (in Cataclysm)
     uint32_t SpellDifficultyId = 0;
+    // Data from Spell.dbc (in Cataclysm)
+    float AttackPowerCoefficient = 0.0f;
 
     // Spell rank data
     std::optional<SpellRankInfo> m_spellRankInfo = std::nullopt;
@@ -599,38 +598,23 @@ private:
     void* (*auraScriptLink) = nullptr;
 
 public:
-#if VERSION_STRING >= Cata
     // DBC links
-    uint32_t SpellScalingId = 0;                              // SpellScaling.dbc
-    uint32_t SpellAuraOptionsId = 0;                          // SpellAuraOptions.dbc
-    uint32_t SpellAuraRestrictionsId = 0;                     // SpellAuraRestrictions.dbc
-    uint32_t SpellCastingRequirementsId = 0;                  // SpellCastingRequirements.dbc
-    uint32_t SpellCategoriesId = 0;                           // SpellCategories.dbc
-    uint32_t SpellClassOptionsId = 0;                         // SpellClassOptions.dbc
-    uint32_t SpellCooldownsId = 0;                            // SpellCooldowns.dbc
-    uint32_t SpellEquippedItemsId = 0;                        // SpellEquippedItems.dbc
-    uint32_t SpellInterruptsId = 0;                           // SpellInterrupts.dbc
-    uint32_t SpellLevelsId = 0;                               // SpellLevels.dbc
-    uint32_t SpellPowerId = 0;                                // SpellPower.dbc
-    uint32_t SpellReagentsId = 0;                             // SpellReagents.dbc
-    uint32_t SpellShapeshiftId = 0;                           // SpellShapeshift.dbc
-    uint32_t SpellTargetRestrictionsId = 0;                   // SpellTargetRestrictions.dbc
-    uint32_t SpellTotemsId = 0;                               // SpellTotems.dbc
-#endif
+    uint32_t SpellScalingId = 0; // SpellScaling.dbc
+    uint32_t SpellAuraOptionsId = 0; // SpellAuraOptions.dbc
+    uint32_t SpellAuraRestrictionsId = 0; // SpellAuraRestrictions.dbc
+    uint32_t SpellCastingRequirementsId = 0; // SpellCastingRequirements.dbc
+    uint32_t SpellCategoriesId = 0; // SpellCategories.dbc
+    uint32_t SpellClassOptionsId = 0; // SpellClassOptions.dbc
+    uint32_t SpellCooldownsId = 0; // SpellCooldowns.dbc
+    uint32_t SpellEquippedItemsId = 0; // SpellEquippedItems.dbc
+    uint32_t SpellInterruptsId = 0; // SpellInterrupts.dbc
+    uint32_t SpellLevelsId = 0; // SpellLevels.dbc
+    uint32_t SpellPowerId = 0; // SpellPower.dbc
+    uint32_t SpellReagentsId = 0; // SpellReagents.dbc
+    uint32_t SpellShapeshiftId = 0; // SpellShapeshift.dbc
+    uint32_t SpellTargetRestrictionsId = 0; // SpellTargetRestrictions.dbc
+    uint32_t SpellTotemsId = 0; // SpellTotems.dbc
 
-    //////////////////////////////////////////////////////////////////////////////////////////
-    // Spell coefficients
-
-    // Direct damage or direct heal coefficient
-    float_t spell_coeff_direct = -1.0f;
-
-    // Damage or healing over-time coefficient (NOTE: This is per tick)
-    float_t spell_coeff_overtime = -1.0f;
-
-    // Attack power coefficient (only set in SQL table spell_coefficient_override)
-    float_t spell_ap_coeff_direct = 0.0f;
-    // This is per tick
-    float_t spell_ap_coeff_overtime = 0.0f;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Custom values

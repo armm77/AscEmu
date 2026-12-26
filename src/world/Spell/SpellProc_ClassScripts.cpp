@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -33,7 +33,7 @@
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Warrior ProcScripts
-class DamageShieldSpellProc : public SpellProc
+class DamageShieldSpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<DamageShieldSpellProc>(); }
@@ -60,7 +60,7 @@ public:
     }
 };
 
-class JuggernautSpellProc : public SpellProc
+class JuggernautSpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<JuggernautSpellProc>(); }
@@ -173,7 +173,7 @@ public:
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Shaman ProcScripts
-class FrostBrandAttackSpellProc : public SpellProc
+class FrostBrandAttackSpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<FrostBrandAttackSpellProc>(); }
@@ -190,7 +190,7 @@ public:
     }
 };
 
-class FlametongueWeaponSpellProc : public SpellProc
+class FlametongueWeaponSpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<FlametongueWeaponSpellProc>(); }
@@ -340,7 +340,7 @@ protected:
     uint32_t mProcPerMinute;
 };
 
-class WoundPoisonSpellProc : public PoisonSpellProc
+class WoundPoisonSpellProc final : public PoisonSpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<WoundPoisonSpellProc>(); }
@@ -353,7 +353,7 @@ public:
     }
 };
 
-class InstantPoisonSpellProc : public PoisonSpellProc
+class InstantPoisonSpellProc final : public PoisonSpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<InstantPoisonSpellProc>(); }
@@ -366,7 +366,7 @@ public:
     }
 };
 
-class WaylaySpellProc : public SpellProc
+class WaylaySpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<WaylaySpellProc>(); }
@@ -380,7 +380,7 @@ public:
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Priest ProcScripts
-class SpiritTapSpellProc : public SpellProc
+class SpiritTapSpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<SpiritTapSpellProc>(); }
@@ -391,7 +391,7 @@ public:
     }
 };
 
-class ImprovedDevouringPlagueSpellProc : public SpellProc
+class ImprovedDevouringPlagueSpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<ImprovedDevouringPlagueSpellProc>(); }
@@ -403,7 +403,7 @@ public:
 
         // Get total ticks
         auto amplitude = castingSpell->getEffectAmplitude(0) == 0 ? 1 : castingSpell->getEffectAmplitude(0);
-        int ticks = GetDuration(sSpellDurationStore.lookupEntry(castingSpell->getDurationIndex())) / amplitude;
+        int ticks = getDuration(sSpellDurationStore.lookupEntry(castingSpell->getDurationIndex())) / amplitude;
 
         setOverrideEffectDamage(0, dmg * ticks * (getOriginalSpell()->calculateEffectValue(0)) / 100);
 
@@ -411,7 +411,7 @@ public:
     }
 };
 
-class EmpoweredRenewSpellProc : public SpellProc
+class EmpoweredRenewSpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<EmpoweredRenewSpellProc>(); }
@@ -422,7 +422,7 @@ public:
         const uint32_t dmg = castingSpell->calculateEffectValue(0);
 
         // Get total ticks
-        int ticks = GetDuration(sSpellDurationStore.lookupEntry(castingSpell->getDurationIndex())) / castingSpell->getEffectAmplitude(0);
+        int ticks = getDuration(sSpellDurationStore.lookupEntry(castingSpell->getDurationIndex())) / castingSpell->getEffectAmplitude(0);
 
         // Total periodic effect is a single tick amount multiplied by number of ticks
         setOverrideEffectDamage(0, dmg * ticks * (getOriginalSpell()->calculateEffectValue(0)) / 100);
@@ -444,7 +444,7 @@ public:
     }
 };
 
-class MiserySpellProc : public SpellProc
+class MiserySpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<MiserySpellProc>(); }
@@ -458,7 +458,7 @@ public:
     }
 };
 
-class PrayerOfMendingProc : public SpellProc
+class PrayerOfMendingProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<PrayerOfMendingProc>(); }
@@ -506,35 +506,7 @@ public:
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Paladin ProcScripts
-class SealOfCommandSpellProc : public SpellProc
-{
-public:
-    static std::unique_ptr<SpellProc> Create() { return std::make_unique<SealOfCommandSpellProc>(); }
-
-    void init(Object* /*obj*/) override
-    {
-        // default chance of proc
-        setProcChance(25);
-
-        setProcFlags(PROC_ON_DONE_MELEE_HIT);
-
-        /* The formula for SoC proc rate is: [ 7 / (60 / Weapon Speed) - from wowwiki */
-        if (!getProcOwner()->isPlayer())
-            return;
-
-        uint32_t weapspeed = 1;
-
-        auto item = static_cast<Player*>(getProcOwner())->getItemInterface()->GetInventoryItem(EQUIPMENT_SLOT_MAINHAND);
-        if (item != nullptr)
-            weapspeed = item->getItemProperties()->Delay;
-
-        setProcChance(7 * weapspeed / 600);
-        if (getProcChance() >= 50)
-            setProcChance(50);
-    }
-};
-
-class GraceOfTheNaaruSpellProc : public SpellProc
+class GraceOfTheNaaruSpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<GraceOfTheNaaruSpellProc>(); }
@@ -545,7 +517,7 @@ public:
     }
 };
 
-class SpiritualAttunementSpellProc : public SpellProc
+class SpiritualAttunementSpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<SpiritualAttunementSpellProc>(); }
@@ -559,20 +531,9 @@ public:
     }
 };
 
-class PaladinSealsSpellProc : public SpellProc
-{
-public:
-    static std::unique_ptr<SpellProc> Create() { return std::make_unique<PaladinSealsSpellProc>(); }
-
-    void init(Object* /*obj*/) override
-    {
-        this->setProcFlags(PROC_ON_DONE_MELEE_HIT);
-    }
-};
-
 //////////////////////////////////////////////////////////////////////////////////////////
 // DeathKnight ProcScripts
-class BladeBarrierSpellProc : public SpellProc
+class BladeBarrierSpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<BladeBarrierSpellProc>(); }
@@ -599,7 +560,7 @@ private:
     DeathKnight* dk;
 };
 
-class DeathRuneMasterySpellProc : public SpellProc
+class DeathRuneMasterySpellProc final : public SpellProc
 {
 public:
     static std::unique_ptr<SpellProc> Create() { return std::make_unique<DeathRuneMasterySpellProc>(); }
@@ -896,26 +857,6 @@ void SpellProcMgr::SetupSpellProcClassScripts()
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Paladin
-    uint32_t sealOfCommand[] =
-    {
-        //SPELL_HASH_SEAL_OF_COMMAND
-        20375,
-        20424,
-        29385,
-        33127,
-        41469,
-        42058,
-        57769,
-        57770,
-        66004,
-        68020,
-        68021,
-        68022,
-        69403,
-        0
-    };
-    addByIds(sealOfCommand, &SealOfCommandSpellProc::Create);
-
     addById(43742, &GraceOfTheNaaruSpellProc::Create);
 
     uint32_t spiritualAttunement[] =
@@ -927,10 +868,6 @@ void SpellProcMgr::SetupSpellProcClassScripts()
         0
     };
     addByIds(spiritualAttunement, &SpiritualAttunementSpellProc::Create);
-
-    addById(20167, &PaladinSealsSpellProc::Create);
-    addById(20168, &PaladinSealsSpellProc::Create);
-    addById(20170, &PaladinSealsSpellProc::Create);
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // DeathKnight

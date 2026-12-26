@@ -1,15 +1,16 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 #include "Definitions/AuraRemoveMode.hpp"
 #include "Definitions/ProcFlags.hpp"
 #include "Definitions/SpellFailure.hpp"
 #include "SpellScriptDefines.hpp"
+
 #include <cstdint>
 #include <vector>
 #include <math.h>
@@ -50,7 +51,7 @@ public:
     // Called on a dummy or scripted spell effect
     virtual SpellScriptCheckDummy onDummyOrScriptedEffect(Spell* spell, uint8_t effIndex);
     // Called after spell effect is handled
-    virtual void afterSpellEffect(Spell* spell, uint8_t effIndex);
+    virtual void afterSpellEffect(Spell* spell, uint8_t effIndex, DamageInfo const& damageInfo);
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Aura
@@ -68,7 +69,10 @@ public:
     // Called on a dummy aura effect, non-periodic and periodic
     virtual SpellScriptCheckDummy onAuraDummyEffect(Aura* aur, AuraEffectModifier* aurEff, bool apply);
     // Called when periodic tick happens
+    // Note; not called for periodic trigger dummy effect
     virtual SpellScriptExecuteState onAuraPeriodicTick(Aura* aur, AuraEffectModifier* aurEff, float_t* damage);
+    // Called when aura absorbs damage
+    virtual SpellScriptExecuteState onAuraAbsorb(Aura* aur, AuraEffectModifier* aurEff, uint32_t* absorbed, uint32_t* dmg, bool initialCheck);
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Spell proc

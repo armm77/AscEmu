@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -10,10 +10,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Units/Stats.h"
 #include "Management/QuestDefines.hpp"
 #include "Management/ObjectUpdates/UpdateManager.hpp"
-#include "Data/WoWPlayer.hpp"
-#include "AEVersion.hpp"
 #include "Logging/Log.hpp"
-#include "Server/UpdateFieldInclude.h"
 #include "Objects/ItemDefines.hpp"
 
 // todo include header for now struct InstancePlayerBind definition
@@ -23,7 +20,8 @@ This file is released under the MIT license. See README-MIT for more information
 
 #include <mutex>
 
-#include "Utilities/CallBack.h"
+#include "Utilities/CallBack.hpp"
+#include "Version/LayoutLimits.hpp"
 
 class QueryResult;
 
@@ -32,16 +30,22 @@ namespace WDB::Structures
     struct SpellShapeshiftFormEntry;
     struct ChrClassesEntry;
     struct ChrRacesEntry;
-#if VERSION_STRING > TBC
     struct ScalingStatValuesEntry;
     struct ScalingStatDistributionEntry;
-#endif
 }
 
 //struct InstancePlayerBind;
 struct ItemSet;
 class AchievementMgr;
+class PlayerTraits;
 class Mailbox;
+
+namespace AscEmu::Packets
+{
+    class ManagedPacket;
+}
+
+class CUFProfileMgr;
 
 namespace MySQLStructure
 {
@@ -96,7 +100,6 @@ typedef std::unordered_map<uint32_t, time_t> InstanceTimeMap;
 // 3. move stuff out of this class
 // 4. Check out the members (there are duplicats)
 // 5. Get rid of legacy files (Player.Legacy.cpp) - done!?
-struct WoWPlayer;
 
 class SERVER_DECL Player : public Unit
 {
@@ -104,26 +107,21 @@ public:
     friend class WorldSession;
     friend class Pet;
 
-    Player(uint32_t guid);
-    ~Player();
+    explicit Player(uint32_t guid);
+    ~Player() override;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Essential functions
-    void Update(unsigned long time_passed);             // hides function Unit::Update
-    void AddToWorld();                                  // hides virtual function Object::AddToWorld
-    void AddToWorld(WorldMap* pMapMgr);                 // hides virtual function Object::AddToWorld
-    // void PushToWorld(WorldMap*);                     // not used
-    // void RemoveFromWorld(bool free_guid);            // not used
-    void OnPrePushToWorld() override;                   // overrides virtual function  Object::OnPrePushToWorld
-    void OnPushToWorld() override;                      // overrides virtual function  Object::OnPushToWorld
-    // void OnPreRemoveFromWorld();                     // not used
-    // void OnRemoveFromWorld();                        // not used
+    void Update(unsigned long time_passed) override;
+    void onPreAttachToWorld() override;
+    void onAttachToWorld() override;
 
-    void removeFromWorld();
+    void onPreDetachFromWorld() override;
+    //virtual void onDetachFromWorld() override;
+
     bool m_isReadyToBeRemoved = false;
 
 private:
-    const WoWPlayer* playerData() const { return reinterpret_cast<WoWPlayer*>(wow_data); }
 public:
     //////////////////////////////////////////////////////////////////////////////////////////
     // Data
@@ -142,15 +140,19 @@ public:
     uint32_t getGuildRank() const;
     void setGuildRank(uint32_t guildRank);
 
-#if VERSION_STRING >= Cata
     uint32_t getGuildLevel() const;
     void setGuildLevel(uint32_t guildLevel);
-#endif
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // bytes begin
     uint32_t getPlayerBytes() const;
     void setPlayerBytes(uint32_t bytes);
+
+    // 9.x and later: the look as the customization choices of the client, empty for a look converted from the bytes
+    std::vector<CharacterCustomizations::ChrCustomizationChoice> const& getCustomizations() const { return m_customizations; }
+    void setCustomizations(std::vector<CharacterCustomizations::ChrCustomizationChoice> customizations) { m_customizations = std::move(customizations); }
+    void refreshCustomizationsFromLook();
+    std::vector<CharacterCustomizations::ChrCustomizationChoice> m_customizations;
 
     uint8_t getSkinColor() const;
     void setSkinColor(uint8_t color);
@@ -169,6 +171,7 @@ public:
     //////////////////////////////////////////////////////////////////////////////////////////
     // bytes2 begin
     uint32_t getPlayerBytes2() const;
+    uint32_t getStoredPlayerBytes2() const;
     void setPlayerBytes2(uint32_t bytes2);
 
     uint8_t getFacialFeatures() const;
@@ -197,10 +200,8 @@ public:
     uint8_t getPvpRank() const;
     void setPvpRank(uint8_t rank);
 
-#if VERSION_STRING >= TBC
     uint8_t getArenaFaction() const;
     void setArenaFaction(uint8_t faction);
-#endif
     // bytes3 end
     //////////////////////////////////////////////////////////////////////////////////////////
 
@@ -218,13 +219,8 @@ public:
     uint32_t getQuestLogStateForSlot(uint8_t slot) const;
     void setQuestLogStateBySlot(uint8_t slot, uint32_t state);
 
-#if VERSION_STRING > TBC
     uint64_t getQuestLogRequiredMobOrGoForSlot(uint8_t slot) const;
     void setQuestLogRequiredMobOrGoBySlot(uint8_t slot, uint64_t mobOrGoCount);
-#else
-    uint32_t getQuestLogRequiredMobOrGoForSlot(uint8_t slot) const;
-    void setQuestLogRequiredMobOrGoBySlot(uint8_t slot, uint32_t mobOrGoCount);
-#endif
 
     uint32_t getQuestLogExpireTimeForSlot(uint8_t slot) const;
     void setQuestLogExpireTimeBySlot(uint8_t slot, uint32_t expireTime);
@@ -235,13 +231,8 @@ public:
     // VisibleItem start
     uint32_t getVisibleItemEntry(uint32_t slot) const;
     void setVisibleItemEntry(uint32_t slot, uint32_t entry);
-#if VERSION_STRING > TBC
-    uint16_t getVisibleItemEnchantment(uint32_t slot, uint8_t pos) const;
-    void setVisibleItemEnchantment(uint32_t slot, uint8_t pos, uint16_t enchantment);
-#else
     uint32_t getVisibleItemEnchantment(uint32_t slot, uint8_t pos) const;
     void setVisibleItemEnchantment(uint32_t slot, uint8_t pos, uint32_t enchantment);
-#endif
     // VisibleItem end
     //////////////////////////////////////////////////////////////////////////////////////////
 
@@ -260,38 +251,35 @@ public:
     uint64_t getVendorBuybackSlot(uint8_t slot) const;
     void setVendorBuybackSlot(uint8_t slot, uint64_t guid);
 
-#if VERSION_STRING < Cata
+    uint64_t getProfessionSlotItemGuid(uint8_t slot) const;
+    void setProfessionSlotItemGuid(uint8_t slot, uint64_t guid);
+
     uint64_t getKeyRingSlotItemGuid(uint8_t slot) const;
     void setKeyRingSlotItemGuid(uint8_t slot, uint64_t guid);
-#endif
 
-#if VERSION_STRING == TBC
     uint64_t getVanityPetSlotItemGuid(uint8_t slot) const;
     void setVanityPetSlotItemGuid(uint8_t slot, uint64_t guid);
-#endif
 
-#if VERSION_STRING == WotLK
     uint64_t getCurrencyTokenSlotItemGuid(uint8_t slot) const;
     void setCurrencyTokenSlotItemGuid(uint8_t slot, uint64_t guid);
-#endif
 
     uint64_t getFarsightGuid() const;
     void setFarsightGuid(uint64_t farsightGuid);
 
-#if VERSION_STRING > Classic
     uint64_t getKnownTitles(uint8_t index) const;
     void setKnownTitles(uint8_t index, uint64_t title);
-#endif
 
-#if VERSION_STRING > Classic
     uint32_t getChosenTitle() const;
     void setChosenTitle(uint32_t title);
-#endif
 
-#if VERSION_STRING == WotLK
     uint64_t getKnownCurrencies() const;
     void setKnownCurrencies(uint64_t currencies);
-#endif
+
+    uint32_t getCurrentSpecId() const;
+    void setCurrentSpecId(uint32_t specializationId);
+
+    // CMSG_SET_PRIMARY_TALENT_TREE - chooses the class specialization for the active spec slot (once, cannot be changed by this opcode)
+    void setPrimaryTalentSpecialization(uint32_t specializationTabId);
 
     uint32_t getXp() const;
     void setXp(uint32_t xp);
@@ -300,7 +288,9 @@ public:
     uint32_t getNextLevelXp() const;
     void setNextLevelXp(uint32_t xp);
 
-#if VERSION_STRING < Cata
+    // number of skill positions in the player fields
+    uint32_t getSkillFieldPositionCount() const;
+
     uint16_t getSkillInfoId(uint32_t index) const;
     uint16_t getSkillInfoStep(uint32_t index) const;
     uint16_t getSkillInfoCurrentValue(uint32_t index) const;
@@ -313,27 +303,11 @@ public:
     void setSkillInfoMaxValue(uint32_t index, uint16_t max);
     void setSkillInfoBonusTemporary(uint32_t index, uint16_t bonus);
     void setSkillInfoBonusPermanent(uint32_t index, uint16_t bonus);
-#else
-    uint16_t getSkillInfoId(uint32_t index, uint8_t offset) const;
-    uint16_t getSkillInfoStep(uint32_t index, uint8_t offset) const;
-    uint16_t getSkillInfoCurrentValue(uint32_t index, uint8_t offset) const;
-    uint16_t getSkillInfoMaxValue(uint32_t index, uint8_t offset) const;
-    uint16_t getSkillInfoBonusTemporary(uint32_t index, uint8_t offset) const;
-    uint16_t getSkillInfoBonusPermanent(uint32_t index, uint8_t offset) const;
     uint32_t getProfessionSkillLine(uint32_t index) const;
-    void setSkillInfoId(uint32_t index, uint8_t offset, uint16_t id);
-    void setSkillInfoStep(uint32_t index, uint8_t offset, uint16_t step);
-    void setSkillInfoCurrentValue(uint32_t index, uint8_t offset, uint16_t current);
-    void setSkillInfoMaxValue(uint32_t index, uint8_t offset, uint16_t max);
-    void setSkillInfoBonusTemporary(uint32_t index, uint8_t offset, uint16_t bonus);
-    void setSkillInfoBonusPermanent(uint32_t index, uint8_t offset, uint16_t bonus);
     void setProfessionSkillLine(uint32_t index, uint32_t value);
-#endif
 
     uint32_t getFreeTalentPoints() const;
-#if VERSION_STRING < Cata
     void setFreeTalentPoints(uint32_t points);
-#endif
 
     uint32_t getFreePrimaryProfessionPoints() const;
     void setFreePrimaryProfessionPoints(uint32_t points);
@@ -354,7 +328,6 @@ public:
     float getParryPercentage() const;
     void setParryPercentage(float value);
 
-#if VERSION_STRING >= TBC
     uint32_t getExpertise() const;
     void setExpertise(uint32_t value);
     void modExpertise(int32_t value);
@@ -362,7 +335,6 @@ public:
     uint32_t getOffHandExpertise() const;
     void setOffHandExpertise(uint32_t value);
     void modOffHandExpertise(int32_t value);
-#endif
 
     float getMeleeCritPercentage() const;
     void setMeleeCritPercentage(float value);
@@ -370,7 +342,6 @@ public:
     float getRangedCritPercentage() const;
     void setRangedCritPercentage(float value);
 
-#if VERSION_STRING >= TBC
     float getOffHandCritPercentage() const;
     void setOffHandCritPercentage(float value);
 
@@ -379,12 +350,9 @@ public:
 
     uint32_t getShieldBlock() const;
     void setShieldBlock(uint32_t value);
-#endif
 
-#if VERSION_STRING >= WotLK
     float getShieldBlockCritPercentage() const;
     void setShieldBlockCritPercentage(float value);
-#endif
 
     uint32_t getExploredZone(uint32_t idx) const;
     void setExploredZone(uint32_t idx, uint32_t data);
@@ -395,45 +363,33 @@ public:
     uint32_t getWatchedFaction() const;
     void setWatchedFaction(uint32_t factionId);
 
-#if VERSION_STRING == TBC
     float getManaRegeneration() const;
     void setManaRegeneration(float value);
 
     float getManaRegenerationWhileCasting() const;
     void setManaRegenerationWhileCasting(float value);
-#endif
 
     uint32_t getMaxLevel() const;
     void setMaxLevel(uint32_t level);
 
-#if VERSION_STRING >= WotLK
     float getRuneRegen(uint8_t rune) const;
     void setRuneRegen(uint8_t rune, float regen);
-#endif
 
     uint32_t getRestStateXp() const;
     void setRestStateXp(uint32_t xp);
 
     //\brief: the playerfield coinage is an uint64_t since cata
-#if VERSION_STRING < Cata
-    uint32_t getCoinage() const;
-    void setCoinage(uint32_t coinage);
-    bool hasEnoughCoinage(uint32_t coinage) const;
-    void modCoinage(int32_t coinage);
-#else
     uint64_t getCoinage() const;
     void setCoinage(uint64_t coinage);
     bool hasEnoughCoinage(uint64_t coinage) const;
     void modCoinage(int64_t coinage);
-#endif
 
-#if VERSION_STRING == Classic
+    // own player fields in classic, the unit fields since TBC
     uint32_t getResistanceBuffModPositive(uint8_t type) const;
     void setResistanceBuffModPositive(uint8_t type, uint32_t value);
 
     uint32_t getResistanceBuffModNegative(uint8_t type) const;
     void setResistanceBuffModNegative(uint8_t type, uint32_t value);
-#endif
 
     uint32_t getModDamageDonePositive(uint16_t school) const;
     void setModDamageDonePositive(uint16_t school, uint32_t value);
@@ -443,10 +399,10 @@ public:
     void setModDamageDoneNegative(uint16_t school, uint32_t value);
     void modModDamageDoneNegative(uint16_t school, int32_t value);
 
-    float getModDamageDonePct(uint8_t shool) const;
-    void setModDamageDonePct(float damagePct, uint8_t shool);
+    float getModDamageDonePct(uint8_t school) const;
+    void setModDamageDonePct(float damagePct, uint8_t school);
+    void modModDamageDonePct(float damagePct, uint8_t school);
 
-#if VERSION_STRING >= TBC
     uint32_t getModHealingDone() const;
     void setModHealingDone(uint32_t value);
     void modModHealingDone(int32_t value);
@@ -460,7 +416,6 @@ public:
     uint32_t getModTargetPhysicalResistance() const;
     void setModTargetPhysicalResistance(uint32_t value);
     void modModTargetPhysicalResistance(int32_t value);
-#endif
 
     // playerfieldbytes start
     uint32_t getPlayerFieldBytes() const;
@@ -475,10 +430,8 @@ public:
     void setEnabledActionBars(uint8_t actionBarId);
     // playerfieldbytes end
 
-#if VERSION_STRING < Cata
     uint32_t getAmmoId() const;
     void setAmmoId(uint32_t id);
-#endif
 
     uint32_t getBuybackPriceSlot(uint8_t slot) const;
     void setBuybackPriceSlot(uint8_t slot, uint32_t price);
@@ -486,20 +439,14 @@ public:
     uint32_t getBuybackTimestampSlot(uint8_t slot) const;
     void setBuybackTimestampSlot(uint8_t slot, uint32_t timestamp);
 
-#if VERSION_STRING > Classic
     uint32_t getFieldKills() const;
     void setFieldKills(uint32_t kills);
-#endif
 
-#if VERSION_STRING > Classic
-#if VERSION_STRING < Cata
     uint32_t getContributionToday() const;
     void setContributionToday(uint32_t contribution);
 
     uint32_t getContributionYesterday() const;
     void setContributionYesterday(uint32_t contribution);
-#endif
-#endif
 
     uint32_t getLifetimeHonorableKills() const;
     void setLifetimeHonorableKills(uint32_t kills);
@@ -518,7 +465,6 @@ public:
     void setCombatRating(uint8_t combatRating, uint32_t value);
     void modCombatRating(uint8_t combatRating, int32_t value);
 
-#if VERSION_STRING > Classic
     // field_arena_team_info start
     uint32_t getArenaTeamId(uint8_t teamSlot) const;
     void setArenaTeamId(uint8_t teamSlot, uint32_t teamId);
@@ -526,10 +472,7 @@ public:
     uint32_t getArenaTeamMemberRank(uint8_t teamSlot) const;
     void setArenaTeamMemberRank(uint8_t teamSlot, uint32_t rank);
     // field_arena_team_info end
-#endif
 
-#if VERSION_STRING > Classic
-#if VERSION_STRING < Cata
     uint32_t getHonorCurrency() const;
     void setHonorCurrency(uint32_t amount);
     void modHonorCurrency(int32_t value);
@@ -537,10 +480,7 @@ public:
     uint32_t getArenaCurrency() const;
     void setArenaCurrency(uint32_t amount);
     void modArenaCurrency(int32_t value);
-#endif
-#endif
 
-#if VERSION_STRING >= WotLK
     uint32_t getNoReagentCost(uint8_t index) const;
     void setNoReagentCost(uint8_t index, uint32_t value);
 
@@ -552,11 +492,9 @@ public:
 
     uint32_t getGlyphsEnabled() const;
     void setGlyphsEnabled(uint32_t glyphs);
-#endif
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Movement/Position
-public:
     void resendSpeed();
 
     bool isMoving() const;
@@ -570,7 +508,8 @@ public:
 
     void handleAuraInterruptForMovementFlags(MovementInfo const& movement_info);
 
-    bool isInCity() const;
+    // Zyres: not used
+    //bool isInCity() const;
 
     void handleBreathing(MovementInfo const& movement_info, WorldSession* session);
     void initialiseNoseLevel();
@@ -591,11 +530,46 @@ public:
     //\Todo: this function is not as "safe" as the one above, reduce it to one function.
     void safeTeleport(WorldMap* mgr, const LocationVector& vec);
 
+    void resetMovementStateForTeleport();
+
+    void resetPossessionBeforeRelocation();
+    void resetVisibilityBeforeRelocation();
+    void refreshVisibilityAfterRelocation();
+
+    void collectVisibleObjectGuidsForRelocation(std::vector<WoWGuid>& out) const;
+    void clearVisibleObjectCachesForRelocation();
+
     void setTransferStatus(uint8_t status);
     uint8_t getTransferStatus() const;
     bool isTransferPending() const;
 
-    uint32_t getTeleportState() const;
+    enum class TeleportState : uint8_t
+    {
+        NONE = 0,
+        PENDING_ACK = 1,
+        ATTACHING = 2
+    };
+
+    TeleportState getTeleportState() const { return m_teleportState.load(); }
+    void setTeleportState(TeleportState state) { m_teleportState.store(state); }
+
+    void setTeleportTransport(const WoWGuid& guid, const LocationVector& offset)
+    {
+        m_teleportTransportGuid = guid;
+        m_teleportTransportOffset = offset;
+        m_hasTeleportTransport = true;
+    }
+
+    void clearTeleportTransport()
+    {
+        m_teleportTransportGuid = WoWGuid();
+        m_teleportTransportOffset = LocationVector();
+        m_hasTeleportTransport = false;
+    }
+
+    bool hasTeleportTransport() const { return m_hasTeleportTransport; }
+    const WoWGuid& getTeleportTransportGuid() const { return m_teleportTransportGuid; }
+    const LocationVector& getTeleportTransportOffset() const { return m_teleportTransportOffset; }
 
     void sendTeleportPacket(LocationVector position);
     void sendTeleportAckPacket(LocationVector position);
@@ -623,8 +597,12 @@ protected:
     float m_noseLevel = .0f;
 
     LocationVector m_sentTeleportPosition;
+    WoWGuid m_teleportTransportGuid;
+    LocationVector m_teleportTransportOffset;
+    bool m_hasTeleportTransport = false;
     uint8_t m_transferStatus = TRANSFER_NONE;
-    uint32_t m_teleportState = 1;
+
+    std::atomic<TeleportState> m_teleportState{TeleportState::PENDING_ACK};
 
     uint32_t m_indoorCheckTimer = 0;
 
@@ -633,6 +611,7 @@ protected:
     //////////////////////////////////////////////////////////////////////////////////////////
     // Instance, Zone, Area, Phase
 public:
+    void sendPhaseShift();
     void setPhase(uint8_t command = PHASE_SET, uint32_t newPhase = 1) override;
 
     void zoneUpdate(uint32_t zoneId);
@@ -646,7 +625,7 @@ public:
 
     void ejectFromInstance();
     bool exitInstance();
-private:
+
     //////////////////////////////////////////////////////////////////////////////////////////
     // Basic
 public:
@@ -657,6 +636,8 @@ public:
 
     utf8_string getName() const;
     void setName(std::string name);
+    utf8_string getSurname() const;
+    void setSurname(std::string surname);
 
     uint32_t getLoginFlag() const;
     void setLoginFlag(uint32_t flag);
@@ -729,6 +710,7 @@ private:
     uint32_t m_classicMaxLevel = 60;
 
     utf8_string m_name;
+    std::string m_surname;
 
     uint32_t m_loginFlag = LOGIN_NO_FLAG;
 
@@ -736,7 +718,7 @@ private:
     uint32_t m_bgTeam = 0;
 
     //\note: 0 = played on level, 1 = played total, 2 = played session
-    uint32_t m_playedTime[3] = { 0, 0, static_cast<uint32_t>(UNIXTIME) };
+    uint32_t m_playedTime[3] = {0, 0, static_cast<uint32_t>(UNIXTIME)};
     uint32_t m_onlineTime = static_cast<uint32_t>(UNIXTIME);
     uint32_t m_timeLogoff = 0;
 
@@ -755,6 +737,8 @@ public:
 
     void outPacket(uint16_t opcode, uint16_t length, const void* data) override;
     void sendPacket(WorldPacket* packet) override;
+    // serialises the packet for the client version of this player's session
+    void sendManagedPacket(AscEmu::Packets::ManagedPacket& packet);
     void outPacketToSet(uint16_t opcode, uint16_t length, const void* data, bool sendToSelf) override;
     void sendMessageToSet(WorldPacket* data, bool sendToSelf, bool sendToOwnTeam = false) override;
 
@@ -770,6 +754,7 @@ public:
     void copyAndSendDelayedPacket(WorldPacket* data);
 
     void setEnteringToWorld();
+    bool isEnteringWorld() const { return m_enteringWorld; }
 
     Creature* getCreatureWhenICanInteract(WoWGuid const& guid, uint32_t npcflagmask);
 
@@ -779,6 +764,8 @@ private:
     UpdateManager m_updateMgr;
 
     bool m_enteringWorld = false;
+    uint32_t m_lastObjectUpdateFailedResend = 0; // throttle for MoP resend create
+    uint32_t m_objectUpdateFailedResendCount = 0; // cap resends to avoid infinite loop when client rejects player create
 
 protected:
     WorldSession* m_session = nullptr;
@@ -789,14 +776,35 @@ protected:
     //////////////////////////////////////////////////////////////////////////////////////////
     // Visiblility
 public:
-    void addVisibleObject(uint64_t guid);
-    void removeVisibleObject(uint64_t guid);
-    bool isVisibleObject(uint64_t guid);
+    void _visAdd(const WoWGuid& g)
+    {
+        visible_.any.insert(g.getRawGuid());
+    }
 
-    void removeIfVisiblePushOutOfRange(uint64_t guid);
+    void _visRemove(const WoWGuid& g)
+    {
+        visible_.any.erase(g.getRawGuid());
+    }
 
-protected:
-    std::set<uint64_t> m_visibleObjects;
+    void _visReset()
+    {
+        visible_.clear();
+    }
+
+    visibility::VisibleCache& visible() noexcept { return visible_; }
+    const visibility::VisibleCache& visible() const noexcept { return visible_; }
+
+    bool seesGuid(const WoWGuid& g) const { return visible_.any.count(g.getRawGuid()) != 0; }
+    bool seesPlayer(const WoWGuid& g) const { return g.getHighType() == HighGuid::Player && seesGuid(g); }
+
+    bool seesCreature(const WoWGuid& g) const
+    {
+        const auto high = g.getHighType();
+        return (high == HighGuid::Unit || high == HighGuid::Vehicle) && seesGuid(g);
+    }
+
+private:
+    visibility::VisibleCache visible_;
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Stats
@@ -806,24 +814,18 @@ public:
 
     // Not same as Unit::regeneratePowers
     void regeneratePlayerPowers(uint16_t diff);
-#if VERSION_STRING >= Cata
     void resetHolyPowerTimer();
-#endif
 
     // PlayerStats.cpp
     void updateManaRegeneration(bool initialUpdate = false);
     void updateRageRegeneration(bool initialUpdate = false);
-#if VERSION_STRING >= WotLK
     void updateRunicPowerRegeneration(bool initialUpdate = false);
-#endif
     // Returns health regen value per 2 sec
     float_t calculateHealthRegenerationValue(bool inCombat) const;
 
 private:
     // Regenerate timers
-#if VERSION_STRING >= Cata
     uint16_t m_holyPowerRegenerateTimer = 0;
-#endif
 
     // This timer ticks even if the player is not eating or drinking
     uint16_t m_foodDrinkSpellVisualTimer = 5000;
@@ -855,6 +857,12 @@ public:
     void removeShapeShiftSpell(uint32_t spellId);
     SpellSet const& getShapeshiftSpells() const;
 
+    void addPetAuraSpell(uint32_t spellId, bool castedByPet = false, bool isTemporary = false);
+    void removePetAuraSpell(uint32_t spellId);
+    void castPetAuraSpells();
+    // Removes auras but does not remove from pet spell map
+    void removePetAuraSpells();
+
     void sendAvailSpells(WDB::Structures::SpellShapeshiftFormEntry const* shapeshiftFormEntry, bool active);
 
     bool isInFeralForm();
@@ -878,21 +886,15 @@ public:
     void setManaFromSpell(uint32_t value) { m_manaFromSpell = value; }
 
     void calcResistance(uint8_t type);
-    float getResistMCrit() { return m_resistCritical[0]; }
-    void setResistMCrit(float newvalue) { m_resistCritical[0] = newvalue; }
-
-    float getResistRCrit() { return m_resistCritical[1]; }
-    void setResistRCrit(float newvalue) { m_resistCritical[1] = newvalue; }
-
-    float m_resistCritical[2] = { 0 }; // when we are a victim we can have talents to decrease chance for critical hit. This is a negative value and it's added to critchances
 
     // Cooldowns
     bool hasSpellOnCooldown(SpellInfo const* spellInfo);
     bool hasSpellGlobalCooldown(SpellInfo const* spellInfo);
     // Do NOT add cooldownTime if you don't know what you're doing (it's required for spells with dynamic cooldown)
     void addSpellCooldown(SpellInfo const* spellInfo, Item const* itemCaster, Spell* castingSpell = nullptr, int32_t cooldownTime = 0);
-    void addGlobalCooldown(SpellInfo const* spellInfo, Spell* castingSpell, const bool sendPacket = false);
-    void sendSpellCooldownPacket(SpellInfo const* spellInfo, const uint32_t duration, const bool isGcd);
+    void addGlobalCooldown(SpellInfo const* spellInfo, Spell* castingSpell, bool sendPacket = false);
+    void sendSpellCooldownPacket(SpellInfo const* spellInfo, uint32_t duration, bool isGcd, uint32_t sharedCategory = 0);
+    void sendSpellCategoryCooldowns() const;
     void clearCooldownForSpell(uint32_t spellId);
     void clearGlobalCooldown();
     void resetAllCooldowns();
@@ -918,6 +920,8 @@ public:
     void advanceAllSkills(uint16_t amount = 1);
     void advanceSkillLine(uint16_t skillLine, uint16_t amount = 1);
     void addSkillLine(uint16_t skillLine, uint16_t currentValue, uint16_t maxValue, bool noSpellLearning = false, bool initializeProfession = false);
+    // a skill step effect: the skill line gets the step, professions their maximum
+    void applySkillStep(uint16_t skillLine, uint16_t step);
     bool hasSkillLine(uint16_t skillLine, bool strict = false) const;
     uint16_t getSkillLineCurrent(uint16_t skillLine, bool includeBonus = true) const;
     uint16_t getSkillLineMax(uint16_t skillLine) const;
@@ -930,9 +934,7 @@ public:
     void removeAllSkills();
     void updateSkillMaximumValues();
     float getSkillUpChance(uint16_t id);
-#if VERSION_STRING >= Cata
     void setInitialPlayerProfessions();
-#endif
 
     uint32_t getArmorProficiency() const;
     void addArmorProficiency(uint32_t proficiency);
@@ -942,11 +944,9 @@ public:
     void removeWeaponProficiency(uint32_t proficiency);
     void applyItemProficienciesFromSpell(SpellInfo const* spellInfo, bool apply);
 
-#ifdef FT_GLYPHS
     // Glyphs
     // Initializes glyph slots or updates them on levelup
     void updateGlyphs();
-#endif
     // Combo Points
     uint64_t getComboPointTarget() const;
     int8_t getComboPoints() const;
@@ -965,13 +965,21 @@ private:
     SpellSet m_deletedSpellSet;
     SpellSet m_shapeshiftSpells;
 
+    struct PetAuraSpellData
+    {
+        bool castedByPet = false;
+        bool temporary = false; // Temporary aura spells are removed from map when pet is unsummoned
+    };
+
+    std::unordered_map<uint32_t, PetAuraSpellData> m_petAuraSpells;
+
     bool m_canDualWield2H = false;
 
     // Skills
     void _verifySkillValues(WDB::Structures::SkillLineEntry const* skillEntry, uint16_t* currentValue, uint16_t* maxValue, uint16_t* skillStep, bool* requireUpdate);
     void _verifySkillValues(WDB::Structures::SkillLineEntry const* skillEntry, uint16_t* currentValue, uint16_t* maxValue, uint16_t* skillStep);
-    void _updateSkillFieldOnValueChange(const PlayerSkillFieldPosition fieldPosition, uint16_t skillStep, uint16_t currentValue, uint16_t maxValue);
-    void _updateSkillBonusFields(const PlayerSkillFieldPosition fieldPosition, uint16_t tempBonus, uint16_t permBonus);
+    void _updateSkillFieldOnValueChange(PlayerSkillFieldPosition fieldPosition, uint16_t skillStep, uint16_t currentValue, uint16_t maxValue);
+    void _updateSkillBonusFields(PlayerSkillFieldPosition fieldPosition, uint16_t tempBonus, uint16_t permBonus);
     SkillMap m_skills;
 
     uint32_t armorProficiency = 0;
@@ -994,7 +1002,7 @@ public:
 
     uint32_t getTalentPointsFromQuests() const;
     void setTalentPointsFromQuests(uint32_t talentPoints);
-    void smsg_TalentsInfo(bool SendPetTalents); // TODO: classic and tbc
+    void sendTalentsInfo(); // TODO: classic and tbc
 
     void activateTalentSpec(uint8_t specId);
 
@@ -1018,13 +1026,13 @@ public:
     void saveTutorials();
 
 protected:
-    uint32_t m_tutorials[8] = {0};
+    uint32_t m_tutorials[8] = {};
     bool m_tutorialsDirty = true;
 
     /////////////////////////////////////////////////////////////////////////////////////////
     // Actionbar
 public:
-    void setActionButton(uint8_t button, uint32_t action, uint8_t type, uint8_t misc);
+    void setActionButton(uint8_t button, uint32_t action, uint32_t type, uint8_t misc);
     // Action param
     // 0: Normal action, sends bars
     // 1: Sent after changing talent spec, sends bars and client will check if spell is known
@@ -1037,7 +1045,6 @@ public:
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Trade
-public:
     Player* getTradeTarget() const;
     TradeData* getTradeData() const;
     void cancelTrade(bool sendToSelfAlso, bool silently = false);
@@ -1050,14 +1057,26 @@ private:
     //////////////////////////////////////////////////////////////////////////////////////////
     // Messages
 public:
-    void sendReportToGmMessage(std::string playerName, std::string damageLog);
-    void broadcastMessage(const char* Format, ...);
-    void sendAreaTriggerMessage(const char* message, ...);
+    template <typename... Args>
+    void broadcastMessage(fmt::format_string<Args...> format, Args&&... args)
+    {
+        broadcastMessage(fmt::format(fmt::runtime(format), std::forward<Args>(args)...));
+    }
 
+    void broadcastMessage(std::string_view message);
+
+    template <typename... Args>
+    void sendAreaTriggerMessage(fmt::format_string<Args...> format, Args&&... args)
+    {
+        sendAreaTriggerMessage(fmt::format(fmt::runtime(format), std::forward<Args>(args)...));
+    }
+
+    void sendAreaTriggerMessage(std::string_view message);
+
+    void sendReportToGmMessage(std::string playerName, std::string damageLog);
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Commands
-public:
     void disableSummoning(bool disable);
     bool isSummoningDisabled() const;
     void disableAppearing(bool disable);
@@ -1108,8 +1127,9 @@ private:
         uint32_t summonerId = 0;
         uint32_t mapId = 0;
         uint32_t instanceId = 0;
-        LocationVector position = { 0, 0, 0, 0 };
+        LocationVector position = {0, 0, 0, 0};
     };
+
     SummonData m_summonData;
 
     std::string afkReason;
@@ -1125,11 +1145,9 @@ public:
 
     bool hasItem(uint32_t itemId, uint32_t amount = 1, bool checkBankAlso = false) const;
 
-#if VERSION_STRING > TBC
     void calculateHeirloomBonus(ItemProperties const* proto, int16_t slot, bool apply);
     WDB::Structures::ScalingStatDistributionEntry const* getScalingStatDistributionFor(ItemProperties const& itemProto) const;
     WDB::Structures::ScalingStatValuesEntry const* getScalingStatValuesFor(ItemProperties const& itemProto) const;
-#endif
 
     // Player's item storage
     ItemInterface* getItemInterface() const;
@@ -1161,17 +1179,20 @@ public:
     uint8_t getRaidDifficulty();
 
 private:
-    uint8_t m_dungeonDifficulty = 0;
-    uint8_t m_raidDifficulty = 0;
+    uint8_t m_dungeonDifficulty = InstanceDifficulty::defaultDungeonDifficulty();
+    uint8_t m_raidDifficulty = InstanceDifficulty::defaultRaidDifficulty();
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Die, Corpse & Repop
 public:
     void die(Unit* unitAttacker, uint32_t damage, uint32_t spellId) override;
 
-    void setCorpseData(LocationVector position, int32_t instanceId);
+    void setCorpseData(LocationVector position, uint32_t mapId);
+    void clearCorpseData();
+    bool hasCorpseData() const;
     LocationVector getCorpseLocation() const;
-    int32_t getCorpseInstanceId() const;
+    uint32_t getCorpseMapId() const;
+    bool loadCorpseDataFromDB();
 
     void setAllowedToCreateCorpse(bool allowed);
     bool isAllowedToCreateCorpse() const;
@@ -1202,9 +1223,11 @@ public:
 private:
     struct CorpseData
     {
-        LocationVector location = {0,0,0,0};
-        int32_t instanceId = 0;
+        LocationVector location = {0, 0, 0, 0};
+        uint32_t mapId = 0;
+        bool valid = false;
     };
+
     CorpseData m_corpseData;
 
     bool m_isCorpseCreationAllowed = true;
@@ -1214,7 +1237,7 @@ private:
     uint32_t m_resurrectMana = 0;
     uint32_t m_resurrectInstanceID = 0;
     uint32_t m_resurrectMapId = 0;
-    LocationVector m_resurrectPosition = { 0, 0, 0, 0 };
+    LocationVector m_resurrectPosition = {0, 0, 0, 0};
 
     uint64_t m_areaSpiritHealerGuid = 0;
 
@@ -1232,10 +1255,11 @@ public:
 private:
     struct BindData
     {
-        LocationVector location = { 0, 0, 0, 0 };
+        LocationVector location = {0, 0, 0, 0};
         uint32_t mapId = 0;
         uint32_t zoneId = 0;
     };
+
     BindData m_bindData;
 
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -1246,14 +1270,16 @@ public:
     LocationVector getBGEntryPosition() const;
     uint32_t getBGEntryMapId() const;
     int32_t getBGEntryInstanceId() const;
+    bool hasValidBGEntryPoint() const;
 
 private:
     struct BGEntryData
     {
-        LocationVector location = { 0, 0, 0, 0 };
+        LocationVector location = {0, 0, 0, 0};
         uint32_t mapId = 0;
         int32_t instanceId = 0;
     };
+
     BGEntryData m_bgEntryData;
 
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -1266,7 +1292,7 @@ public:
     void initialiseCharters();
 
 private:
-    std::array<Charter*, NUM_CHARTER_TYPES> m_charters = { nullptr };
+    std::array<Charter*, NUM_CHARTER_TYPES> m_charters = {nullptr};
 
     //////////////////////////////////////////////////////////////////////////////////////////
     // Guild
@@ -1350,7 +1376,7 @@ public:
     uint32_t getInviteArenaTeamId() const;
 
 private:
-    std::array<ArenaTeam*, NUM_ARENA_TEAM_TYPES> m_arenaTeams = { nullptr };
+    std::array<ArenaTeam*, NUM_ARENA_TEAM_TYPES> m_arenaTeams = {nullptr};
     uint32_t m_arenaPoints = 0;
     uint32_t m_inviteArenaTeamId = 0;
 
@@ -1434,6 +1460,10 @@ public:
     void setBgQueueType(uint32_t type);
     uint32_t getBgQueueType() const;
 
+    // join time of the current queue, the ticket of 6.x+ clients
+    void setBgQueueJoinTime(uint32_t time);
+    uint32_t getBgQueueJoinTime() const;
+
     bool hasBgFlag() const;
     void setHasBgFlag(bool set);
 
@@ -1443,7 +1473,8 @@ public:
     void fillRandomBattlegroundReward(bool wonBattleground, uint32_t& honorPoints, uint32_t& arenaPoints);
     void applyRandomBattlegroundReward(bool wonBattleground);
 
-    uint32_t getLevelGrouping();
+    [[nodiscard]] static uint32_t getLevelGrouping(uint32_t level) noexcept;
+    [[nodiscard]] uint32_t getLevelGrouping() const noexcept;
 
     BGScore m_bgScore;
 
@@ -1458,6 +1489,7 @@ private:
     bool m_hasWonRbgToday = false;
 
     uint32_t m_bgQueueType = 0;
+    uint32_t m_bgQueueJoinTime = 0;
 
     bool m_bgHasFlag = false;
 
@@ -1473,6 +1505,7 @@ public:
     bool hasAnyQuestInQuestSlot() const;
     bool hasQuestInQuestLog(uint32_t questId) const;
     uint8_t getFreeQuestSlot() const;
+    uint32_t getMaxQuestSlots() const;
 
     QuestLogEntry* getQuestLogByQuestId(uint32_t questId) const;
     QuestLogEntry* getQuestLogBySlotId(uint32_t slotId) const;
@@ -1579,7 +1612,6 @@ private:
     //Wallclimb
     //Itemstacking (spell/attack power stacking)
 
-#if VERSION_STRING > WotLK
     /////////////////////////////////////////////////////////////////////////////////////////
     // Void Storage
 public:
@@ -1597,16 +1629,16 @@ public:
     void deleteVoidStorageItem(uint8_t slot);
     bool swapVoidStorageItem(uint8_t oldSlot, uint8_t newSlot);
 
-    VoidStorageItem* getVoidStorageItem(uint8_t slot) const;
     VoidStorageItem* getVoidStorageItem(uint64_t id, uint8_t& slot) const;
 
 private:
     std::array<std::unique_ptr<VoidStorageItem>, VOID_STORAGE_MAX_SLOT> _voidStorageItems;
-#endif
+
+public:
+    VoidStorageItem* getVoidStorageItem(uint8_t slot) const;
 
     /////////////////////////////////////////////////////////////////////////////////////////
     // Taxi
-public:
     bool activateTaxiPathTo(std::vector<uint32_t> const& nodes, Creature* npc = nullptr, uint32_t spellid = 0);
     bool activateTaxiPathTo(uint32_t taxi_path_id, uint32_t spellid = 0);
     bool activateTaxiPathTo(uint32_t taxi_path_id, Creature* npc);
@@ -1652,24 +1684,27 @@ public:
     std::optional<int32_t> getFactionStanding(uint32_t faction) const;
     std::optional<int32_t> getBaseFactionStanding(uint32_t faction) const;
     void modFactionStanding(uint32_t faction, int32_t value);
-    
+
     Standing getFactionStandingRank(uint32_t faction) const;
 
     void applyForcedReaction(uint32_t faction_id, Standing rank, bool apply);
+    std::optional<Standing> getForcedReputationRank(uint32_t factionId) const;
     std::optional<Standing> getForcedReputationRank(WDB::Structures::FactionTemplateEntry const* factionTemplateEntry) const;
 
     void setFactionAtWar(uint32_t faction, bool set);
 
     bool isHostileBasedOnReputation(WDB::Structures::FactionEntry const* factionEntry, bool skipForcedReactions = false) const;
-    void updateInrangeSetsBasedOnReputation();
 
     void onKillUnitReputation(Unit* unit, bool innerLoop);
+    void onKillUnitCurrency(Unit* unit, bool innerLoop);
     void onTalkReputation(WDB::Structures::FactionEntry const* factionEntry);
-    
+
     void setFactionInactive(uint32_t faction, bool set);
     bool addNewFaction(WDB::Structures::FactionEntry const* factionEntry, int32_t standing, bool base);
     void onModStanding(WDB::Structures::FactionEntry const* factionEntry, FactionReputation* reputation);
     uint32_t getExaltedCount() const;
+    uint32_t getFactionCountAtLeast(int32_t standing) const;
+    uint32_t getVisibleFactionCount() const;
 
     void sendSmsgInitialFactions();
     void initialiseReputation();
@@ -1683,9 +1718,29 @@ public:
 private:
     ReputationMap m_reputation;
     int32_t m_pctReputationMod = 0;
-    std::array<FactionReputation*, PLAYER_REPUTATION_COUNT> m_reputationByListId = { nullptr };
+    std::array<FactionReputation*, PLAYER_REPUTATION_COUNT> m_reputationByListId = {nullptr};
 
     uint32_t m_championingFactionId = 0;
+
+    /////////////////////////////////////////////////////////////////////////////////////////
+    // Currency (Cata+, CurrencyTypes.dbc-driven, non-itemized)
+public:
+    uint32_t getCurrency(uint32_t id, bool usePrecision = true) const;
+    // the amount gained in the current season
+    uint32_t getTrackedCurrency(uint32_t id) const;
+    bool hasCurrency(uint32_t id, uint32_t count) const;
+
+private:
+    CurrencyMap m_currencies;
+
+public:
+    bool loadCurrencies(QueryResult* result);
+    bool saveCurrencies(bool newCharacter, QueryBuffer* buf);
+
+    void setCurrency(uint32_t id, uint32_t count);
+    void modifyCurrency(uint32_t id, int32_t count, bool printLog = true, bool ignoreMultipliers = false);
+    void resetCurrencyWeekCap();
+    void sendSmsgSetupCurrency();
 
     /////////////////////////////////////////////////////////////////////////////////////////
     // Drunk system
@@ -1784,7 +1839,6 @@ public:
     uint8_t getStableSlotCount() const;
 
     void eventSummonPet(Pet* summonPet);
-    void eventDismissPet();
 
     Object* getSummonedObject() const;
     void setSummonedObject(Object* summonedObject);
@@ -1841,18 +1895,16 @@ public:
     void sendPlaySoundPacket(uint32_t soundId);
     void sendExploreExperiencePacket(uint32_t areaId, uint32_t experience);
     void sendSpellCooldownEventPacket(uint32_t spellId);
-#if VERSION_STRING < Cata
+    // up to 3.x one packet per spell group, 4.x+ one packet for all groups
     void sendSpellModifierPacket(uint8_t spellGroup, uint8_t spellType, int32_t modifier, bool isPct);
-#else
     void sendSpellModifierPacket(uint8_t spellType, std::vector<std::pair<uint8_t, float>> modValues, bool isPct);
-#endif
-    void sendLoginVerifyWorldPacket(uint32_t mapId, float posX, float posY, float posZ, float orientation);
+    void sendLoginVerifyWorldPacket();
     void sendMountResultPacket(uint32_t result);
     void sendDismountResultPacket(uint32_t result);
 
-    void sendCastFailedPacket(uint32_t spellId, uint8_t errorMessage, uint8_t multiCast, uint32_t extra1, uint32_t extra2 = 0);
+    void sendCastFailedPacket(uint32_t spellId, uint16_t errorMessage, uint8_t multiCast, uint32_t extra1, uint32_t extra2 = 0);
     void sendLevelupInfoPacket(uint32_t level, uint32_t hp, uint32_t mana, uint32_t stat0, uint32_t stat1, uint32_t stat2, uint32_t stat3, uint32_t stat4);
-    void sendItemPushResultPacket(bool created, bool recieved, bool sendtoset, uint8_t destbagslot, uint32_t destslot, uint32_t count, uint32_t entry, uint32_t suffix, uint32_t randomprop, uint32_t stack);
+    void sendItemPushResultPacket(bool created, bool recieved, bool sendtoset, uint8_t destbagslot, uint32_t destslot, uint32_t count, uint32_t entry, uint32_t suffix, uint32_t randomprop, uint32_t stack, WoWGuid itemGuid);
     void sendClientControlPacket(Unit* target, uint8_t allowMove);
     void sendGuildMotd();
 
@@ -1877,18 +1929,18 @@ public:
     void sendRaidGroupOnly(uint32_t timeInMs, uint32_t type);
 
     void setVisibleItemFields(uint32_t slot, Item* item);
-#if VERSION_STRING >= Cata
     void applyReforgeEnchantment(Item* item, bool apply);
-#endif
 
     bool isAtGroupRewardDistance(Object* pRewardSource);
 
     void tagUnit(Object* object);
 
-#if VERSION_STRING > TBC
     void updateAchievementCriteria(AchievementCriteriaTypes type, int32_t miscValue1 = 0, int32_t miscValue2 = 0, uint32_t miscValue3 = 0, Unit* unit = nullptr);
+    // the start and fail events of criteria with timers
+    void startAchievementCriteria(uint8_t startEvent, uint32_t asset);
+    void failAchievementCriteria(uint8_t failEvent, uint32_t asset);
     AchievementMgr* getAchievementMgr();
-#endif
+    PlayerTraits& getTraits();
 
     void sendUpdateDataToSet(ByteBuffer* groupBuf, ByteBuffer* nonGroupBuf, bool sendToSelf);
     void sendWorldStateUpdate(uint32_t worldState, uint32_t value);
@@ -1902,6 +1954,9 @@ public:
 
     void resetTimeSync();
     void sendTimeSync();
+    void handleTimeSyncResponse(uint32_t counter, uint32_t clientTicks);
+    // 9.x+: the client clock sent after its own creation block, a time sync of its own
+    void handleInitActiveMoverComplete(uint32_t clientTicks);
 
 private:
     uint16_t m_spellAreaUpdateTimer = 1000;
@@ -1909,9 +1964,8 @@ private:
     uint16_t m_partyUpdateTimer = 1000;
     uint32_t m_itemUpdateTimer = 0;
 
-#if VERSION_STRING > TBC
     std::unique_ptr<AchievementMgr> m_achievementMgr;
-#endif
+    std::unique_ptr<PlayerTraits> m_traits;
 
     uint32_t m_timeSyncCounter = 0;
     uint32_t m_timeSyncTimer = 0;
@@ -1930,7 +1984,7 @@ public:
     void calculateDamage() override;
     float m_offhandDmgMod = 0.5f;
 
-    int32_t GetDamageDoneMod(uint16_t school) override
+    int32_t GetDamageDoneMod(uint8_t school) const override
     {
         if (school >= TOTAL_SPELL_SCHOOLS)
             return 0;
@@ -1938,12 +1992,12 @@ public:
         return static_cast<int32_t>(getModDamageDonePositive(school)) - static_cast<int32_t>(getModDamageDoneNegative(school));
     }
 
-    float GetDamageDonePctMod(uint16_t school) override
+    float GetDamageDonePctMod(uint8_t school) const override
     {
         if (school >= TOTAL_SPELL_SCHOOLS)
             return 0;
 
-        return getModDamageDonePct(static_cast<uint8_t>(school));
+        return getModDamageDonePct(school);
     }
 
     uint32_t getMainMeleeDamage(uint32_t attackPowerOverride); // I need this for windfury
@@ -1953,7 +2007,7 @@ public:
     void eventTalentHearthOfWildChange(bool apply);
 
 protected:
-    int m_hearthOfWildPct = 0;        // druid hearth of wild talent used on shapeshifting. We either know what is last talent level or memo on learn
+    int m_hearthOfWildPct = 0; // druid hearth of wild talent used on shapeshifting. We either know what is last talent level or memo on learn
 
     std::list<LoginAura> m_loginAuras;
 
@@ -1972,59 +2026,72 @@ public:
 
     bool saveReputations(bool newCharacter, QueryBuffer* buf);
     bool saveSkills(bool newCharacter, QueryBuffer* buf);
+    bool saveCustomizations(bool newCharacter, QueryBuffer* buf);
 
     bool m_firstLogin = false;
 
+private:
+    Field* validateLoginQuery(QueryResultVector& results);
+    bool initBaseCharacterData(Field* field);
+    void loadCheatFlags(uint32_t activeCheats);
+    void loadCustomizations(QueryResult* result);
+    void loadAppearanceAndPosition(Field* field);
+    void loadWorldAndLoginState(Field* field);
+    void reconcileDeathState(DeathState persistedState);
+    uint32_t clampPointLimit(uint32_t value, uint32_t maxLimit, std::string_view pointName);
+    void loadTransportData(Field* field);
+    void loadActionBars(Field* field, uint8_t specCount);
+    void loadLoginAuras(std::string_view raw);
+    void loadFinishedQuests(std::string_view finishedRaw, std::string_view dailiesRaw);
+    void loadHonorAndDrunkState(Field* field);
+    void loadSpecsAndTalents(Field* field, uint8_t specCount);
+    void loadMiscFlagsAndSpecs(Field* field);
+    void resolveLoginDestination();
+    void deduplicateUniqueGems();
+    void restoreTaxiPath(std::string_view taxiNodes, uint32_t currentNode);
+
     /////////////////////////////////////////////////////////////////////////////////////////
     // Talent Specs
+public:
     uint16_t m_maxTalentPoints = 0;
     uint8_t m_talentSpecsCount = 1;
     uint8_t m_talentActiveSpec = 0;
-#if VERSION_STRING >= Cata
-    uint32_t m_FirstTalentTreeLock = 0;
-#endif
 
-#ifdef FT_DUAL_SPEC
+    // since Cata - lock first talentTree
+    uint32_t m_FirstTalentTreeLock = 0;
+
+    // only on for versions <= TBC
     PlayerSpec m_specs[MAX_SPEC_COUNT];
-#else
-    PlayerSpec m_spec;
-#endif
 
     PlayerSpec& getActiveSpec();
 
-#ifdef FT_GLYPHS
+    // since WotLK
     uint16_t getGlyph(uint8_t spec, uint16_t slot) const { return m_specs[spec].getGlyph(slot); }
-#endif
 
     /////////////////////////////////////////////////////////////////////////////////////////
     // Attack stuff
-public:
     void eventAttackStart();
     void eventAttackStop();
 
     void eventDeath();
 
     /////////////////////////////////////////////////////////////////////////////////////////
-    // Inrange
-    void addToInRangeObjects(Object* object) override;
+    // Inrange / visibility bridge
     void onRemoveInRangeObject(Object* object) override;
-    void clearInRangeSets() override;
 
     /////////////////////////////////////////////////////////////////////////////////////////
     // PVP Stuff
     float m_spellHasteRatingBonus = 1.0f;
     void updateAttackSpeed();
 
-#if VERSION_STRING >= TBC // support classic
     float getDefenseChance(uint32_t opLevel);
     float getDodgeChance();
     float getBlockChance();
     float getParryChance();
     void updateChances();
-#endif
     void updateStats();
     uint32_t getBlockDamageReduction();
-    void applyFeralAttackPower(bool apply, Item* item = NULL);
+    void applyFeralAttackPower(bool apply, Item* item = nullptr);
 
     float getSpellCritFromSpell() { return m_spellCritFromSpell; }
     float getHitFromSpell() { return m_hitFromSpell; }
@@ -2033,8 +2100,8 @@ public:
 
     uint32_t m_nextSave;
 
-    int m_lifeTapBonus = 0;             // warlock spell related
-    bool m_requiresNoAmmo = false;      // warlock spell related
+    int m_lifeTapBonus = 0; // warlock spell related
+    bool m_requiresNoAmmo = false; // warlock spell related
 
     // Misc
     void eventCannibalize(uint32_t amount);
@@ -2042,47 +2109,47 @@ public:
     uint32_t m_modBlockAbsorbValue = 0;
     uint32_t m_modBlockValueFromSpells = 0;
 
-    uint32_t m_flatResistanceModifierPos[TOTAL_SPELL_SCHOOLS] = { 0 };
-    uint32_t m_flatResistanceModifierNeg[TOTAL_SPELL_SCHOOLS] = { 0 };
-    uint32_t m_baseResistanceModPctPos[TOTAL_SPELL_SCHOOLS] = { 0 };
-    uint32_t m_baseResistanceModPctNeg[TOTAL_SPELL_SCHOOLS] = { 0 };
-    uint32_t m_resistanceModPctPos[TOTAL_SPELL_SCHOOLS] = { 0 };
-    uint32_t m_resistanceModPctNeg[TOTAL_SPELL_SCHOOLS] = { 0 };
-    float m_resistHit[2] = { 0 };                           // 0 = melee; 1= ranged;
-    int32_t m_resistHitSpell[TOTAL_SPELL_SCHOOLS] = { 0 };  // spell resist per school
+    uint32_t m_flatResistanceModifierPos[TOTAL_SPELL_SCHOOLS] = {};
+    uint32_t m_flatResistanceModifierNeg[TOTAL_SPELL_SCHOOLS] = {};
+    uint32_t m_baseResistanceModPctPos[TOTAL_SPELL_SCHOOLS] = {};
+    uint32_t m_baseResistanceModPctNeg[TOTAL_SPELL_SCHOOLS] = {};
+    uint32_t m_resistanceModPctPos[TOTAL_SPELL_SCHOOLS] = {};
+    uint32_t m_resistanceModPctNeg[TOTAL_SPELL_SCHOOLS] = {};
+    float m_resistHit[2] = {}; // 0 = melee; 1= ranged;
+    int32_t m_resistHitSpell[TOTAL_SPELL_SCHOOLS] = {}; // spell resist per school
     uint32_t m_modPhysCritDmgPct = 0;
-    uint32_t m_rootedCritChanceBonus = 0;                   // Class Script Override: Shatter
+    uint32_t m_rootedCritChanceBonus = 0; // Class Script Override: Shatter
     uint32_t m_increaseDmgSnaredSlowed = 0;
 
     // SPELL_AURA_MOD_MANA_REGEN_INTERRUPT
     uint32_t m_modInterrManaRegenPct = 0;
     // SPELL_AURA_REGEN_MANA_STAT_PCT
-    int32_t m_modManaRegenFromStat[STAT_COUNT] = { 0 };
+    int32_t m_modManaRegenFromStat[STAT_COUNT] = {};
     float m_RegenManaOnSpellResist = 0.0f;
-    uint32_t m_castedAmount[TOTAL_SPELL_SCHOOLS] = { 0 };   // Last casted spells amounts. Need for some spells. Like Ignite etc. DOesn't count HoTs and DoTs. Only directs
+    uint32_t m_castedAmount[TOTAL_SPELL_SCHOOLS] = {}; // Last cast spells amounts. Need for some spells. Like Ignite etc. Doesn't count HoTs and DoTs. Only directs
 
-    uint32_t m_flatStatModPos[5] = { 0 };
-    uint32_t m_flatStatModNeg[5] = { 0 };
-    uint32_t m_statModPctPos[5] = { 0 };
-    uint32_t m_statModPctNeg[5] = { 0 };
-    uint32_t m_totalStatModPctPos[5] = { 0 };
-    uint32_t m_totalStatModPctNeg[5] = { 0 };
-    int32_t m_increaseDamageByType[12] = { 0 };             // mod dmg by creature type
-    float m_increaseDamageByTypePct[12] = { 0 };
-    float m_increaseCricticalByTypePct[12] = { 0 };
+    uint32_t m_flatStatModPos[5] = {};
+    uint32_t m_flatStatModNeg[5] = {};
+    uint32_t m_statModPctPos[5] = {};
+    uint32_t m_statModPctNeg[5] = {};
+    uint32_t m_totalStatModPctPos[5] = {};
+    uint32_t m_totalStatModPctNeg[5] = {};
+    int32_t m_increaseDamageByType[12] = {}; // mod dmg by creature type
+    float m_increaseDamageByTypePct[12] = {};
+    float m_increaseCricticalByTypePct[12] = {};
     int32_t m_detectedRange = 0;
-    uint32_t m_retaineDrage = 0;                            // Warrior spell related
+    uint32_t m_retaineDrage = 0; // Warrior spell related
 
     void calcStat(uint8_t t);
     float calcRating(PlayerCombatRating t);
     void regenerateHealth(bool inCombat);
 
-    uint64_t m_misdirectionTarget = 0;                      // Hunter spell related
+    uint64_t m_misdirectionTarget = 0; // Hunter spell related
 
     uint64_t getMisdirectionTarget() { return m_misdirectionTarget; }
     void setMisdirectionTarget(uint64_t PlayerGUID) { m_misdirectionTarget = PlayerGUID; }
 
-    bool m_reincarnation = false;                           // Shaman spell related
+    bool m_reincarnation = false; // Shaman spell related
 
     std::map<uint32_t, WeaponModifier> m_damageDone;
     std::map<uint32_t, WeaponModifier> m_toCritChance;
@@ -2102,7 +2169,7 @@ public:
 
     //bool m_Autojoin = false;
     //bool m_AutoAddMem = false;
-    void sendMirrorTimer(MirrorTimerTypes mirrorType, uint32_t max, uint32_t current, int32_t regen);
+    void sendMirrorTimer(MirrorTimerTypes mirrorType, uint32_t current, uint32_t max, int32_t regen);
 
     void updateChanceFields();
 
@@ -2117,7 +2184,7 @@ public:
     void loadBoundInstances();
 
     // permanent binds and solo binds by difficulty
-    BoundInstancesMap m_boundInstances[InstanceDifficulty::MAX_DIFFICULTY];
+    BoundInstancesMap m_boundInstances[InstanceDifficulty::MAX_BIND_DIFFICULTY];
     InstancePlayerBind* getBoundInstance(uint32_t mapId, InstanceDifficulty::Difficulties difficulty, bool withExpired = false);
     BoundInstancesMap& getBoundInstances(InstanceDifficulty::Difficulties difficulty) { return m_boundInstances[difficulty]; }
     InstanceSaved* getInstanceSave(uint32_t mapId, bool isRaid);
@@ -2150,11 +2217,14 @@ private:
     uint32_t m_pendingBindId = 0;
     uint32_t m_pendingBindTimer = 0;
 
+private:
+    void leaveCurrentWorldMapForTransfer();
+
 public:
     //movement/position
     void _Relocate(uint32_t mapid, const LocationVector& v, bool sendpending, bool force_new_world, uint32_t instance_id);
 
-    std::map<uint32_t, std::set<uint32_t> > m_summonSpells;
+    std::map<uint32_t, std::set<uint32_t>> m_summonSpells;
     std::map<uint32_t, std::map<SpellInfo const*, uint16_t>*> m_petSpells;
 
     void addSummonSpell(uint32_t entry, uint32_t spellId);
@@ -2180,6 +2250,7 @@ public:
     SpellInfo const* m_lastHealSpell = nullptr;
 
     std::unique_ptr<Mailbox> m_mailBox;
+    std::unique_ptr<CUFProfileMgr> m_cufProfiles;
     bool m_finishingMovesDodge = false;
 
     bool isAttacking() { return m_attacking; }
@@ -2216,7 +2287,7 @@ protected:
     // Raid
     uint8_t m_targetIcon = 0;
 
-    uint32_t _fields[getSizeOfStructure(WoWPlayer)];
+    uint32_t _fields[Version::kMaxPlayerValues];
 
 public:
     std::map<uint32_t, Standing> m_forcedReactions;
@@ -2235,7 +2306,7 @@ public:
 
     uint32_t checkDamageLimits(uint32_t damage, uint32_t spellId);
 
-    void loadFieldsFromString(const char* string, uint16_t firstField, uint32_t fieldsNum);
+    void loadFieldsFromString(const char* string, uint32_t firstField, uint32_t fieldsNum);
 
     // Avenging Wrath
     void avengingWrath() { m_avengingWrath = true; }

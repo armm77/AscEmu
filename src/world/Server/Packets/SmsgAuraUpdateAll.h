@@ -1,23 +1,24 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include "AuraDataBfA.h"
+#include "AuraDataShadowlands.h"
+#include "AuraDataLegion.h"
+#include "AuraDataTheWarWithin.h"
+#include "Spell/SpellAuraDefines.hpp"
 
-#if VERSION_STRING >= Mop
-#include "Spell/SpellAura.hpp"
-#endif
+#include <cstdint>
+#include <vector>
 
 namespace AscEmu::Packets
 {
     class SmsgAuraUpdateAll : public ManagedPacket
     {
-#if VERSION_STRING > TBC
     public:
         WoWGuid guid;
 
@@ -25,11 +26,8 @@ namespace AscEmu::Packets
         {
             uint8_t visualSlot = 0;
             uint32_t spellId = 0;
-#if VERSION_STRING < Cata
-            uint8_t flags = 0;
-#else
+            uint32_t spellVisualId = 0;         // SpellXSpellVisual row of the aura (7.x and later clients with own data)
             uint16_t flags = 0;
-#endif
             uint8_t level = 0;
             uint8_t stackCount = 0;
             WoWGuid casterGuid;
@@ -47,7 +45,7 @@ namespace AscEmu::Packets
         SmsgAuraUpdateAll(WoWGuid guid, std::vector<AuraUpdate> aura_updates) :
             ManagedPacket(SMSG_AURA_UPDATE_ALL, 200),
             guid(guid),
-            aura_updates(move(aura_updates))
+            aura_updates(std::move(aura_updates))
         {
         }
 
@@ -61,165 +59,236 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-#if VERSION_STRING < Mop
-            packet << guid;
+            if (m_protocol.expansion < WoW::Expansion::_TBC)
+                return false;
 
-            for (const auto& auras : aura_updates)
+            if (m_protocol.isWoD())
             {
-                packet << auras.visualSlot;
-                packet << auras.spellId;
+                // 6.x sends the full update as SMSG_AURA_UPDATE with the update all bit: the unit and the count first
+                packet.initialize(SMSG_AURA_UPDATE, 24 + aura_updates.size() * 40);
+                packet.writeBit(true);
+                packet.flushBits();
+                packet << guid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                packet << uint32_t(aura_updates.size());
 
-                packet << auras.flags;
+                for (const auto& auras : aura_updates)
+                    writeAuraSlotWoD(packet, auras, false, m_protocol.realmId, m_receiverMapId);
 
-                packet << auras.level;
-                packet << auras.stackCount;
-
-                if (!(auras.flags & 0x08))  // AFLAG_NOT_CASTER
-                    packet << auras.casterGuid;
-
-                if (auras.flags & 0x20)         // AFLAG_DURATION
-                {
-                    packet << auras.duration;
-                    packet << auras.timeLeft;
-                }
-
-                if (auras.flags & 0x40) // AFLAG_SEND_EFFECT_AMOUNT
-                {
-                    if (auras.flags & 0x01) // AFLAG_EFFECT_1
-                        packet << auras.effAmount[0];
-
-                    if (auras.flags & 0x02) // AFLAG_EFFECT_2
-                        packet << auras.effAmount[1];
-
-                    if (auras.flags & 0x04) // AFLAG_EFFECT_3
-                        packet << auras.effAmount[2];
-                }
-            }
-#else
-            WoWGuid targetGuid = guid.getRawGuid();
-
-            for (const auto& auras : aura_updates)
-
-            packet.writeBit(targetGuid[7]);
-            packet.writeBit(1);                                   // Is AURA_UPDATE_ALL
-            packet.writeBits(aura_updates.size(), 24);           // Aura Count
-            packet.writeBit(targetGuid[6]);
-            packet.writeBit(targetGuid[1]);
-            packet.writeBit(targetGuid[3]);
-            packet.writeBit(targetGuid[0]);
-            packet.writeBit(targetGuid[4]);
-            packet.writeBit(targetGuid[2]);
-            packet.writeBit(targetGuid[5]);
-
-            for (const auto& auras : aura_updates)
-            {
-                packet.writeBit(1);                               // Not remove
-
-                if (auras.flags & AFLAG_SEND_EFFECT_AMOUNT)
-                {
-                    uint8_t effCount = 0;
-                    if (auras.flags & 0x01) // AFLAG_EFFECT_1
-                        effCount++;
-
-                    if (auras.flags & 0x02) // AFLAG_EFFECT_2
-                        effCount++;
-
-                    if (auras.flags & 0x04) // AFLAG_EFFECT_3
-                            effCount++;
-
-                    packet.writeBits(effCount, 22);               // Effect Count
-                }
-                else
-                    packet.writeBits(0, 22);                      // Effect Count
-
-                packet.writeBit(!(auras.flags & AFLAG_IS_CASTER));         // HasCasterGuid
-
-                if (!(auras.flags & AFLAG_IS_CASTER))
-                {
-                    WoWGuid casterGuid = auras.casterGuid.getRawGuid();
-                    packet.writeBit(casterGuid[3]);
-                    packet.writeBit(casterGuid[4]);
-                    packet.writeBit(casterGuid[6]);
-                    packet.writeBit(casterGuid[1]);
-                    packet.writeBit(casterGuid[5]);
-                    packet.writeBit(casterGuid[2]);
-                    packet.writeBit(casterGuid[0]);
-                    packet.writeBit(casterGuid[7]);
-                }
-
-                packet.writeBits(0, 22);                          // Unk effect count
-                packet.writeBit(auras.flags & AFLAG_DURATION);          // HasDuration
-                packet.writeBit(auras.flags & AFLAG_DURATION);          // HasMaxDuration
+                return true;
             }
 
-            packet.flushBits();
-
-            for (const auto& auras : aura_updates)
+            if (m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
             {
-                if (!(auras.flags & AFLAG_IS_CASTER))
+                // 7.x sends the full update as SMSG_AURA_UPDATE with the update all bit
+                packet.initialize(SMSG_AURA_UPDATE, 16 + aura_updates.size() * 40);
+                // 12.x: the unit and the count as value follow the update all bit, 1.60 keeps the count bits
+                const bool countValue = m_protocol.isMidnight() && !m_protocol.isForever();
+                packet.writeBit(true);
+                if (!countValue)
+                    packet.writeBits(static_cast<uint32_t>(aura_updates.size()), 9);
+                packet.flushBits();
+                if (m_protocol.isMidnight())
+                    packet << guid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                if (countValue)
+                    packet << uint32_t(aura_updates.size());
+
+                for (const auto& auras : aura_updates)
                 {
-                    WoWGuid casterGuid = auras.casterGuid.getRawGuid();
-                    packet.WriteByteSeq(casterGuid[3]);
-                    packet.WriteByteSeq(casterGuid[2]);
-                    packet.WriteByteSeq(casterGuid[1]);
-                    packet.WriteByteSeq(casterGuid[6]);
-                    packet.WriteByteSeq(casterGuid[4]);
-                    packet.WriteByteSeq(casterGuid[0]);
-                    packet.WriteByteSeq(casterGuid[5]);
-                    packet.WriteByteSeq(casterGuid[7]);
+                    if (m_protocol.isTheWarWithinOrLater())
+                        writeAuraSlotTheWarWithin(packet, auras, false, m_protocol.realmId, m_receiverMapId, guid.getLowGuid());
+                    else if (m_protocol.isShadowlands() || m_protocol.isDragonflight())
+                        writeAuraSlotShadowlands(packet, auras, false, m_protocol.realmId, m_receiverMapId, guid.getLowGuid());
+                    else if (m_protocol.isBfA())
+                        writeAuraSlotBfA(packet, auras, false, m_protocol.realmId, m_receiverMapId, guid.getLowGuid());
+                    else
+                        writeAuraSlotLegion(packet, auras, false, m_protocol.realmId, m_receiverMapId, guid.getLowGuid());
                 }
 
-                packet << uint8_t(auras.flags);
-                packet << uint16_t(auras.level);
-                packet << uint32_t(auras.spellId);
-
-                if (auras.flags & AFLAG_DURATION)
-                {
-                    packet << uint32_t(auras.duration);   //maxduration
-                    packet << uint32_t(auras.duration);
-                }
-
-                // send stack amount for aura which could be stacked (never 0 - causes incorrect display) or charges
-                // stack amount has priority over charges (checked on retail with spell 50262)
-                packet << uint8_t(auras.stackCount);
-                packet << uint32_t(0);    //effekt mask
-
-                if (auras.flags & AFLAG_SEND_EFFECT_AMOUNT)
-                {
-                    if (auras.flags & 0x01) // AFLAG_EFFECT_1
-                        packet << float(auras.effAmount[0]);
-                    else
-                        packet << float(0.f);
-
-                    if (auras.flags & 0x02) // AFLAG_EFFECT_2
-                        packet << float(auras.effAmount[1]);
-                    else
-                        packet << float(0.f);
-
-                    if (auras.flags & 0x04) // AFLAG_EFFECT_3
-                        packet << float(auras.effAmount[2]);
-                    else
-                        packet << float(0.f);
-
-                }
-
-                packet << uint8_t(auras.visualSlot);
+                if (!m_protocol.isMidnight())
+                    packet << guid.toGuid128(m_protocol.realmId, m_receiverMapId);
+                return true;
             }
 
-            packet.WriteByteSeq(targetGuid[2]);
-            packet.WriteByteSeq(targetGuid[6]);
-            packet.WriteByteSeq(targetGuid[7]);
-            packet.WriteByteSeq(targetGuid[1]);
-            packet.WriteByteSeq(targetGuid[3]);
-            packet.WriteByteSeq(targetGuid[4]);
-            packet.WriteByteSeq(targetGuid[0]);
-            packet.WriteByteSeq(targetGuid[5]);
-#endif
+            if (m_protocol.expansion < WoW::Expansion::_Mop)
+            {
+                packet << guid;
+
+                for (const auto& auras : aura_updates)
+                {
+                    packet << auras.visualSlot;
+                    packet << auras.spellId;
+
+                    if (m_protocol.expansion < WoW::Expansion::_Cata)
+                        packet << static_cast<uint8_t>(auras.flags);
+                    else
+                        packet << auras.flags;
+
+                    packet << auras.level;
+                    packet << auras.stackCount;
+
+                    if (!(auras.flags & AFLAG_IS_CASTER))
+                        packet << auras.casterGuid;
+
+                    if (auras.flags & AFLAG_DURATION)
+                    {
+                        packet << auras.duration;
+                        packet << auras.timeLeft;
+                    }
+
+                    if (auras.flags & AFLAG_SEND_EFFECT_AMOUNT)
+                    {
+                        if (auras.flags & AFLAG_EFFECT_1)
+                            packet << auras.effAmount[0];
+
+                        if (auras.flags & AFLAG_EFFECT_2)
+                            packet << auras.effAmount[1];
+
+                        if (auras.flags & AFLAG_EFFECT_3)
+                            packet << auras.effAmount[2];
+                    }
+                }
+            }
+            else // Mop
+            {
+                WoWGuid targetGuid = guid.getRawGuid();
+
+                packet.writeBit(targetGuid[7]);
+                packet.writeBit(1); // Is AURA_UPDATE_ALL
+                packet.writeBits(aura_updates.size(), 24); // Aura Count
+                packet.writeBit(targetGuid[6]);
+                packet.writeBit(targetGuid[1]);
+                packet.writeBit(targetGuid[3]);
+                packet.writeBit(targetGuid[0]);
+                packet.writeBit(targetGuid[4]);
+                packet.writeBit(targetGuid[2]);
+                packet.writeBit(targetGuid[5]);
+
+                for (const auto& auras : aura_updates)
+                {
+                    packet.writeBit(1); // Not remove
+
+                    // Client indexes effects by slot: count must be (highest active effect index + 1),
+                    // zero-padding gaps, not the number of active effect flags.
+                    if (auras.flags & AFLAG_SEND_EFFECT_AMOUNT)
+                    {
+                        uint8_t effCount = 0;
+                        if (auras.flags & AFLAG_EFFECT_1)
+                            effCount = 1;
+
+                        if (auras.flags & AFLAG_EFFECT_2)
+                            effCount = 2;
+
+                        if (auras.flags & AFLAG_EFFECT_3)
+                            effCount = 3;
+
+                        packet.writeBits(effCount, 22); // Effect Count
+                    }
+                    else
+                        packet.writeBits(0, 22); // Effect Count
+
+                    packet.writeBit(!(auras.flags & AFLAG_IS_CASTER)); // HasCasterGuid
+
+                    if (!(auras.flags & AFLAG_IS_CASTER))
+                    {
+                        WoWGuid casterGuid = auras.casterGuid.getRawGuid();
+                        packet.writeBit(casterGuid[3]);
+                        packet.writeBit(casterGuid[4]);
+                        packet.writeBit(casterGuid[6]);
+                        packet.writeBit(casterGuid[1]);
+                        packet.writeBit(casterGuid[5]);
+                        packet.writeBit(casterGuid[2]);
+                        packet.writeBit(casterGuid[0]);
+                        packet.writeBit(casterGuid[7]);
+                    }
+
+                    packet.writeBits(0, 22); // Unk effect count
+                    packet.writeBit(auras.flags & AFLAG_DURATION); // HasDuration
+                    packet.writeBit(auras.flags & AFLAG_DURATION); // HasMaxDuration
+                }
+
+                packet.flushBits();
+
+                for (const auto& auras : aura_updates)
+                {
+                    if (!(auras.flags & AFLAG_IS_CASTER))
+                    {
+                        WoWGuid casterGuid = auras.casterGuid.getRawGuid();
+                        packet.writeByteSeq(casterGuid[3]);
+                        packet.writeByteSeq(casterGuid[2]);
+                        packet.writeByteSeq(casterGuid[1]);
+                        packet.writeByteSeq(casterGuid[6]);
+                        packet.writeByteSeq(casterGuid[4]);
+                        packet.writeByteSeq(casterGuid[0]);
+                        packet.writeByteSeq(casterGuid[5]);
+                        packet.writeByteSeq(casterGuid[7]);
+                    }
+
+                    // Mop completely renumbered AURA_FLAGS on the wire (dropped the WotLK/Cata
+                    // per-effect-index bits, added a dedicated "positive" bit)
+                    uint8_t mopFlags = 0;
+                    if (auras.flags & AFLAG_IS_CASTER)
+                        mopFlags |= 0x01; // AFLAG_CASTER
+                    if (!(auras.flags & AFLAG_NEGATIVE))
+                        mopFlags |= 0x02; // AFLAG_POSITIVE
+                    if (auras.flags & AFLAG_DURATION)
+                        mopFlags |= 0x04; // AFLAG_DURATION
+                    if (auras.flags & AFLAG_SEND_EFFECT_AMOUNT)
+                        mopFlags |= 0x08; // AFLAG_ANY_EFFECT_AMOUNT_SENT
+                    if (auras.flags & AFLAG_NEGATIVE)
+                        mopFlags |= 0x10; // AFLAG_NEGATIVE
+
+                    packet << uint8_t(mopFlags);
+                    packet << uint16_t(auras.level);
+                    packet << uint32_t(auras.spellId);
+
+                    if (auras.flags & AFLAG_DURATION)
+                    {
+                        packet << uint32_t(auras.duration); // maxduration
+                        packet << uint32_t(auras.timeLeft);
+                    }
+
+                    packet << uint8_t(auras.stackCount);
+                    packet << uint32_t(auras.flags & (AFLAG_EFFECT_1 | AFLAG_EFFECT_2 | AFLAG_EFFECT_3)); // effect mask
+
+                    if (auras.flags & AFLAG_SEND_EFFECT_AMOUNT)
+                    {
+                        // Must write exactly effCount floats to match the bit-header count written above
+                        uint8_t effCount = 0;
+                        if (auras.flags & AFLAG_EFFECT_1)
+                            effCount = 1;
+
+                        if (auras.flags & AFLAG_EFFECT_2)
+                            effCount = 2;
+
+                        if (auras.flags & AFLAG_EFFECT_3)
+                            effCount = 3;
+
+                        if (effCount >= 1)
+                            packet << (auras.flags & AFLAG_EFFECT_1 ? float(auras.effAmount[0]) : float(0.f));
+
+                        if (effCount >= 2)
+                            packet << (auras.flags & AFLAG_EFFECT_2 ? float(auras.effAmount[1]) : float(0.f));
+
+                        if (effCount >= 3)
+                            packet << (auras.flags & AFLAG_EFFECT_3 ? float(auras.effAmount[2]) : float(0.f));
+                    }
+
+                    packet << uint8_t(auras.visualSlot);
+                }
+
+                packet.writeByteSeq(targetGuid[2]);
+                packet.writeByteSeq(targetGuid[6]);
+                packet.writeByteSeq(targetGuid[7]);
+                packet.writeByteSeq(targetGuid[1]);
+                packet.writeByteSeq(targetGuid[3]);
+                packet.writeByteSeq(targetGuid[4]);
+                packet.writeByteSeq(targetGuid[0]);
+                packet.writeByteSeq(targetGuid[5]);
+            }
 
             return true;
         }
 
         bool internalDeserialise(WorldPacket& /*packet*/) override { return false; }
-#endif
     };
 }

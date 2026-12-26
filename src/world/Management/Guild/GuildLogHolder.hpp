@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -22,10 +22,10 @@ public:
     void writeLogHolderPacket(WorldPacket& data) const;
     uint32_t getNextGUID();
     GuildLog* getGuildLog();
+    GuildLog const& getLog() const { return mLog; }
 
 private:
     GuildLog mLog;
-    uint32_t mGuildId;
     uint32_t mMaxRecords;
     uint32_t mNextGUID;
 };

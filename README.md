@@ -12,45 +12,43 @@ AscEmu is derived from ArcEmu to keep up the Antrix-Ascent-Arcemu way of Framewo
 We focus on optimizing the codebase and improving the ingame functionality.
 
 You can help us by contributing. It is completely open source and can be used by everyone.
-This project is for educational purpose. So, if you're looking for serverfiles to run your server or create some "custom" scripts  this is the wrong place for you. If you want to discuss/develop/work on an open source project and on important stuff for the framework feel free to join our community.
+This project is for educational purpose. So, if you're looking for serverfiles to run your server or create some "custom" scripts 
+this is the wrong place for you. If you want to discuss/develop/work on an open source project and on important stuff for the framework feel free to join our community.
 
 Discord                                | Codefactor                                      | Openhub
 :------------------------------------: | :---------------------------------------------: | :--------------------------------------:
 [![Discord][DiscordBadge]][DiscordUrl] | [![Codefactor][CodefactorBadge]][CodefactorUrl] | [![Openhub][OpenhubBadge]][OpenhubUrl] |
 
 ## Multiversion
-AscEmu supports several versions as listed below. We achieved to handle different versions of the serverside code in one repo. The biggest advantage of that is that we always develop for all our supported versions without wasting time to merge features across all repos.
+AscEmu supports several versions as listed below. We achieved to handle different versions of the serverside code in one repo.
+The biggest advantage of that is that we always develop for all our supported versions without wasting time to merge features across all repos.
 
-Beside our multiversion-core we developed our world database with this attitude. Compared to other projects we are still a small project but with one core and database we are able to work on different versions at the same time. Beside all that we are able to show the changes to the game side by side in our code and database.
+Beside our multiversion-core we developed our world database with this attitude. Compared to other projects we are still
+a small project but with one core and database we are able to work on different versions at the same time.
+Beside all that we are able to show the changes to the game side by side in our code and database.
 
-Description       | Classic    | TBC        | WotLK      | Cata       | MoP
-:---------------: | :--------: | :--------: | :--------: | :--------: | :--------:
-Authentification  | ✔️         | ✔️         | ✔️         | ✔️         | ✔️
-Worldsocket       | ✔️         | ✔️         | ✔️         | ✔️         | ✔️
-Char Enum         | ✔️         | ✔️         | ✔️         | ✔️         | ✔️
-Log into world    | ✔️         | ✔️         | ✔️         | ✔️         | ❌
+Description              | Authentification   | Worldsocket   | Char Enum    | Log into world
+:----------------------: | :----------------: | :-----------: | :----------: | :----------------:
+Classic 1.12.1 (5875)    | ✔                 | ✔            | ✔          | ✔
+TBC 2.4.3 (8606)         | ✔                 | ✔            | ✔          | ✔
+WotLK 3.3.5a (12340)     | ✔                 | ✔            | ✔          | ✔
+Cata 4.3.4 (15595)       | ✔                 | ✔            | ✔          | ✔
+MoP 5.4.8 (18414)        | ✔                 | ✔            | ✔          | ✔
+WoD 6.2.4 (21742)        | ✔                 | ✔            | ✔          | ✔
+Legion 7.3.5 (26972)     | ✔                 | ✔            | ✔          | ✔
+BfA 8.3.7 (35662)        | ✔                 | ✔            | ✔          | ✔
+SL 9.2.7 (45745)         | ✔                 | ✔            | ✔          | ✔
+DF 10.2.7 (55664)        | ✔                 | ✔            | ✔          | ✔
+TWW 11.2.7 (65299)       | ✔                 | ✔            | ✔          | ✔
+MN 12.1.7 (71401)        | ✔                 | ✔            | ✔          | ✔
+Forever 1.60.1 (71542)   | ✔                 | ✔            | ✔          | ✔
 
+## Contributing & Issues
 
-## Contributing
-Feel free to contribute any corrections but make sure it is useful and tested before opening PRs.
+> [!IMPORTANT]
+> Before opening a new issue or submitting a contribution, please read [CONTRIBUTING.md](CONTRIBUTING.md).
 
-What are "useful" commits?
- 1. Fixing an [open issue](https://github.com/AscEmu/AscEmu/issues).
- 2. Related to the milestones.
- 3. Making the Framework stable/safer
- 4. Adding blizzlike related functions
-
-We strive to make all in-game content to be blizzlike!
-
-Feel free to join our [Discord server](https://discord.com/invite/CBdgrh7).
-
-Click on the "🌟 Star" button to help us gain more visibility on Github!
-
-## Opening new issues
-Be patient with us and give us details.
- 1. How to reproduce the issue
- 2. How should it work
- 3. Images will help us a lot
+Following the guidelines helps us process requests and review changes more efficiently.
 
 ## Install
 HowTo install - detailed guides on our wiki.
@@ -58,11 +56,11 @@ HowTo install - detailed guides on our wiki.
 * [macOS](https://ascemu.github.io/Wiki/docs/installation/macOS/)
 * [Windows](https://ascemu.github.io/Wiki/docs/installation/windows/)
 
-## Links
+## Useful links
 * [Web](http://www.ascemu.org)
-* [Forums](https://github.com/AscEmu/AscEmu/discussions)
 * [Wiki](https://ascemu.github.io/Wiki/)
 * [World DB](https://github.com/AscEmu/OneDB)
+* [Forums](https://github.com/AscEmu/AscEmu/discussions)
 
 ## Copyright and other stuff
 * [License](LICENSE.md)
@@ -70,10 +68,16 @@ HowTo install - detailed guides on our wiki.
 * [Terms of use](TERMS_OF_USE_AGREEMENT.md)
 
 ## Special Thanks
-[JetBrains](https://www.jetbrains.com/) - For supporting Open Source projects.
+* [JetBrains](https://www.jetbrains.com/) - For supporting Open Source projects.
+* [PVS-Studio](https://pvs-studio.com/en/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - Static analyzer for C, C++, C#, and Java code.
 
-## SAST Tools
-[PVS-Studio](https://pvs-studio.com/en/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - Static analyzer for C, C++, C#, and Java code.
+## What’s next?
+> [!IMPORTANT]
+> **Click on the "⭐ Star" button to help us gain more visibility on Github!**
+
+We’re always happy to get your feedback and contributions whether it’s a bug report, a feature idea, or a pull request.
+
+Feel free to join our [Discord server](https://discord.com/invite/CBdgrh7).
 
 <!-- Undercover:start:status -->
 [AscEmuClangMasterMacOSBadge]: https://github.com/AscEmu/AscEmu/actions/workflows/clang-macos-test-x64.yml/badge.svg?branch=master
@@ -105,4 +109,3 @@ HowTo install - detailed guides on our wiki.
 [CodefactorUrl]: https://www.codefactor.io/repository/github/ascemu/ascemu
 [OpenhubUrl]: https://www.openhub.net/p/AscEmu
 <!-- Undercover:end:community -->
-

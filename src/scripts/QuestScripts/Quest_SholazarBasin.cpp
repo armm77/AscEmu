@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2008-2015 Sun++ Team <http://www.sunplusplus.info>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
@@ -55,7 +55,7 @@ public:
         // Let's see if we are netted
         if (Aura* a = getCreature()->getAuraWithId(51959))
         {
-            Unit* Caster = a->GetUnitCaster();
+            Unit* Caster = a->getUnitCaster();
             if (Caster == nullptr)
                 return;
 

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -29,6 +29,7 @@ void SetupBloodmystIsle(ScriptMgr* mgr);
 void SetupBurningSteppes(ScriptMgr* mgr);
 void SetupDesolace(ScriptMgr* mgr);
 void SetupDragonblight(ScriptMgr* mgr);
+void SetupDunMorogh(ScriptMgr* mgr);
 void SetupDurotar(ScriptMgr* mgr);
 void SetupDuskwood(ScriptMgr* mgr);
 void SetupDustwallowMarsh(ScriptMgr* mgr);
@@ -65,6 +66,9 @@ void SetupZangarmarsh(ScriptMgr* mgr);
 void SetupBarrens(ScriptMgr* mgr);
 void SetupBoreanTundra(ScriptMgr* mgr);
 void SetupSholazarBasin(ScriptMgr* mgr);
+
+void SetupWanderingIsle(ScriptMgr* mgr);
+
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Misc

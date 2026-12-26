@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -7,13 +7,18 @@ This file is released under the MIT license. See README-MIT for more information
 
 #include <cstdint>
 
+    #include <string_view>
+    #include <cstddef>
+
 class Field
 {
 public:
     bool isSet() const;
     void setValue(char* value);
+    void setValue(const char* value, std::size_t length);
 
     const char* asCString() const;
+    std::string_view asStringView() const;
 
     float asFloat() const;
     bool asBool() const;
@@ -31,5 +36,6 @@ public:
     int64_t asInt64() const;
 
 private:
-    char* m_value;
+    const char* m_value = nullptr;
+    std::size_t m_length = 0;
 };

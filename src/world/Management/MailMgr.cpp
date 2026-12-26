@@ -1,6 +1,6 @@
 /**
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as published by
@@ -25,7 +25,8 @@
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/Packets/SmsgReceivedMail.h"
-#include "CommonTime.hpp"
+#include "Utilities/CommonTime.hpp"
+#include "Server/WorldSession.h"
 
 MailSystem& MailSystem::getInstance()
 {
@@ -47,7 +48,10 @@ MailError MailSystem::DeliverMessage(uint64_t recipent, MailMessage* message)
     {
         plr->m_mailBox->AddMessage(message);
         if ((uint32_t)UNIXTIME >= message->delivery_time)
-            plr->sendPacket(AscEmu::Packets::SmsgReceivedMail().serialise().get());
+        {
+            AscEmu::Packets::SmsgReceivedMail managedPacket;
+            plr->getSession()->sendManagedPacket(managedPacket);
+        }
     }
 
     SaveMessageToSQL(message);
@@ -63,7 +67,7 @@ void Mailbox::DeleteMessage(uint32_t MessageId, bool sql)
 {
     Messages.erase(MessageId);
     if (sql)
-        CharacterDatabase.WaitExecute("DELETE FROM mailbox WHERE message_id = %u", MessageId);
+        CharacterDatabase.waitExecute("DELETE FROM mailbox WHERE message_id = %u", MessageId);
 }
 
 void Mailbox::CleanupExpiredMessages()
@@ -89,7 +93,7 @@ void MailSystem::SaveMessageToSQL(MailMessage* message)
     ss << message->message_id;
     ss << ";";
 
-    CharacterDatabase.ExecuteNA(ss.str().c_str());
+    CharacterDatabase.executeNA(ss.str().c_str());
 
     ss.rdbuf()->str("");
 
@@ -99,8 +103,8 @@ void MailSystem::SaveMessageToSQL(MailMessage* message)
         << message->message_type << ","
         << message->player_guid << ","
         << message->sender_guid << ",\'"
-        << CharacterDatabase.EscapeString(message->subject) << "\',\'"
-        << CharacterDatabase.EscapeString(message->body) << "\',"
+        << CharacterDatabase.escapeString(message->subject) << "\',\'"
+        << CharacterDatabase.escapeString(message->body) << "\',"
         << message->money << ",'";
 
     for (itr = message->items.begin(); itr != message->items.end(); ++itr)
@@ -114,7 +118,7 @@ void MailSystem::SaveMessageToSQL(MailMessage* message)
         << message->checked_flag << ","
         << message->deleted_flag << ");";
 
-    CharacterDatabase.ExecuteNA(ss.str().c_str());
+    CharacterDatabase.executeNA(ss.str().c_str());
 }
 
 void MailSystem::RemoveMessageIfDeleted(uint32_t message_id, Player* plr)
@@ -139,7 +143,7 @@ void MailSystem::SendAutomatedMessage(uint32_t type, uint64_t sender, uint64_t r
     msg.money = money;
     msg.cod = cod;
     for (std::vector<uint64_t>::iterator itr = item_guids.begin(); itr != item_guids.end(); ++itr)
-        msg.items.push_back(WoWGuid::getGuidLowPartFromUInt64(*itr));
+        msg.items.push_back(WoWGuid::getLowGuidFromRaw(*itr));
 
     msg.stationery = stationery;
     msg.delivery_time = (uint32_t)UNIXTIME + deliverdelay;
@@ -191,7 +195,7 @@ void Mailbox::Load(QueryResult* result)
 
     do
     {
-        fields = result->Fetch();
+        fields = result->fetch();
         uint32_t expiry_time = fields[10].asUint32();
 
         // Do not load expired mails!
@@ -243,5 +247,5 @@ void Mailbox::Load(QueryResult* result)
         AddMessage(&msg);
 
     }
-    while (result->NextRow());
+    while (result->nextRow());
 }

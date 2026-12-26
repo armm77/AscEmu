@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -34,7 +34,7 @@ public:
         // Make sure player has the quest and Zelemar isn't spawned yet
         if (!pPlayer->hasQuestInQuestLog(9692)) // The Path of the Adept
         {
-            pPlayer->getSession()->SendNotification("Request quest `The Path of the Adept`.");
+            pPlayer->getSession()->sendNotification("Request quest `The Path of the Adept`.");
             return;
         }
 
@@ -43,7 +43,7 @@ public:
             return;
 
         // Spawn Zelemar the Wrathful
-        Zelemar = _gameobject->getWorldMap()->getInterface()->spawnCreature(17830, LocationVector(-370.133f, 162.519f, -21.1299f, -1.29154f), true, false, 0, 0);
+        Zelemar = _gameobject->getWorldMap()->getInterface()->spawnCreature(17830, LocationVector(-370.133f, 162.519f, -21.1299f, -1.29154f));
         if (Zelemar)
         {
             Zelemar->m_noRespawn = true;

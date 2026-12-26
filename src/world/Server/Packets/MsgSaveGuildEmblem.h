@@ -1,14 +1,12 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
-#include "WorldPacket.h"
+#include <cstdint>
 
 class EmblemInfo;
 
@@ -38,18 +36,44 @@ namespace AscEmu::Packets
 
         bool internalSerialise(WorldPacket& packet) override
         {
-            packet << error;
-            return true;
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                packet.setOpcode(SMSG_PLAYER_SAVE_GUILD_EMBLEM);
+                packet << int32_t(error);
+                return true;
+            }
+
+            if (m_protocol.expansion >= WoW::Expansion::_Vanilla)
+            {
+                packet << error;
+                return true;
+            }
+
+            return false;
         }
 
         bool internalDeserialise(WorldPacket& packet) override
         {
-            uint64_t unpackedGuid;
-            packet >> unpackedGuid;
-            guid.init(unpackedGuid);
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() || m_protocol.isTheWarWithinOrLater())
+            {
+                WoWGuid128 vendor;
+                packet >> vendor;
+                guid = WoWGuid::fromGuid128(vendor);
+                emblemInfo.readEmblemInfoFromPacket(packet);
+                return true;
+            }
 
-            emblemInfo.readEmblemInfoFromPacket(packet);
-            return true;
+            if (m_protocol.expansion >= WoW::Expansion::_Vanilla)
+            {
+                uint64_t unpackedGuid;
+                packet >> unpackedGuid;
+                guid.init(unpackedGuid);
+
+                emblemInfo.readEmblemInfoFromPacket(packet);
+                return true;
+            }
+
+            return false;
         }
     };
 }

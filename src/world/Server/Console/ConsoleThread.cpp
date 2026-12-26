@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -7,55 +7,45 @@ This file is released under the MIT license. See README-MIT for more information
 
 #include "Server/Console/BaseConsole.h"
 #include "Server/Console/ConsoleThread.h"
-#include "Logging/Log.hpp"
 #include "Logging/Logger.hpp"
-#include "Threading/LegacyThreadPool.h"
+#include "Threading/Thread.hpp"
 
-#ifndef WIN32
-    #include <poll.h>
+#include <chrono>
+#include <thread>
+
+#ifndef _WIN32
+#include <poll.h>
 #endif
 
-bool ConsoleThread::runThread()
+void ConsoleThread::run(AscEmu::Threading::AEThread& thread)
 {
-    SetThreadName("Console Interpreter");
-
-    LocalConsole g_localConsole;
-
-#ifndef WIN32
-    struct pollfd pollInput;
-    pollInput.fd = 0;
-    pollInput.events = POLLIN | POLLPRI;
-    pollInput.revents = 0;
-#endif
-
+    LocalConsole localConsole;
     mStopConsoleThread = false;
     mIsConsoleThreadRunning = true;
 
-    while (mStopConsoleThread != true)
+    while (!mStopConsoleThread && !thread.isKilled())
     {
-        std::string cmdInputText;
-        std::getline(std::cin, cmdInputText);
+        std::string cmd;
+        std::getline(std::cin, cmd);
 
-        if (cmdInputText.empty())
-            continue;
-
-        if (mStopConsoleThread)
+        if (mStopConsoleThread || thread.isKilled())
             break;
 
-        processConsoleInput(&g_localConsole, cmdInputText);
+        if (cmd.empty())
+            continue;
+
+        processConsoleInput(&localConsole, cmd);
     }
 
     mIsConsoleThreadRunning = false;
-
-    return false;
 }
 
 void ConsoleThread::stopThread()
 {
     mStopConsoleThread = true;
 
-#ifdef WIN32
-    /* write the return keydown/keyup event */
+#ifdef _WIN32
+    // write the return keydown/keyup event
     DWORD tempDWORD;
     INPUT_RECORD inputRecord[2];
 
@@ -77,7 +67,7 @@ void ConsoleThread::stopThread()
 
     while (mIsConsoleThreadRunning)
     {
-        Arcemu::Sleep(100);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
     sLogger.info("Console shut down.");

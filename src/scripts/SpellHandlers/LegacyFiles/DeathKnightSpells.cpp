@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
@@ -22,12 +22,17 @@
 #include "Map/Maps/WorldMap.hpp"
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/Opcodes.hpp"
+#include "Server/PacketBroadcast.hpp"
+#include "Server/Packets/SmsgMonsterMove.h"
 #include "Server/Script/ScriptMgr.hpp"
 #include "Spell/Spell.hpp"
 #include "Spell/SpellAura.hpp"
 #include "Spell/SpellInfo.hpp"
 #include "Spell/SpellMgr.hpp"
 #include "Spell/Definitions/DispelType.hpp"
+#include "Utilities/MathConstants.hpp"
+
+using namespace AscEmu::Packets;
 
 enum
 {
@@ -43,7 +48,7 @@ bool Pestilence(uint8_t effectIndex, Spell* pSpell)
             return true;
 
         Unit* u_caster = pSpell->getUnitCaster();
-        Unit* Main = u_caster->getWorldMap()->getUnit(u_caster->getTargetGuid());
+        Unit* Main = u_caster->getWorldMapUnit(u_caster->getTargetGuid());
         if (Main == NULL)
             return true;
         bool blood = Main->hasAurasWithId(BLOOD_PLAGUE);
@@ -213,7 +218,7 @@ bool DeathGrip(uint8_t effectIndex, Spell* s)
         float alpha = atanf(deltaY / deltaX);
 
         if (deltaX < 0)
-            alpha += M_PI_FLOAT;
+            alpha += AscEmu::Math::PiF;
 
         posX = d * cosf(alpha) + unitTarget->GetPositionX();
         posY = d * sinf(alpha) + unitTarget->GetPositionY();
@@ -221,25 +226,13 @@ bool DeathGrip(uint8_t effectIndex, Spell* s)
 
         uint32_t time = uint32_t((unitTarget->CalcDistance(s->getCaster()) / ((unitTarget->getSpeedRate(TYPE_RUN, true) * 3.5f) * 0.001f)) + 0.5f);
 
-        WorldPacket data(SMSG_MONSTER_MOVE, 60);
-        data << unitTarget->GetNewGUID();
-        data << uint8_t(0); //VLack: the usual change in SMSG_MONSTER_MOVE packets, initial idea from Mangos
-        data << unitTarget->GetPositionX();
-        data << unitTarget->GetPositionY();
-        data << unitTarget->GetPositionZ();
-        data << uint32_t(Util::getMSTime());
-        data << uint8_t(0x00);
-        data << uint32_t(0x00001000);
-        data << time;
-        data << uint32_t(1);
-        data << posX;
-        data << posY;
-        data << posZ;
+        SmsgMonsterMove managedPacket(unitTarget->GetNewGUID(), unitTarget->GetPositionX(), unitTarget->GetPositionY(), unitTarget->GetPositionZ(),
+            uint32_t(Util::getMSTime()), uint32_t(0x00001000), time, posX, posY, posZ);
 
         if (unitTarget->isCreature())
             unitTarget->pauseMovement(2000);
 
-        unitTarget->sendMessageToSet(&data, true);
+        PacketBroadcast::sendToSet(*unitTarget, managedPacket, true);
         unitTarget->SetPosition(posX, posY, posZ, alpha, true);
         unitTarget->addUnitStateFlag(UNIT_STATE_MELEE_ATTACKING);
         unitTarget->smsg_AttackStart(unitTarget);
@@ -292,23 +285,6 @@ bool BladedArmor(uint8_t /*effectIndex*/, Spell* /*s*/)
     return true;
 }
 
-bool DeathAndDecay(uint8_t effectIndex, Aura* pAura, bool apply)
-{
-    if (apply)
-    {
-        Player* caster = pAura->GetPlayerCaster();
-        if (caster == NULL)
-            return true;
-
-        SpellForcedBasePoints forcedBasePoints;
-        forcedBasePoints.set(EFF_INDEX_0, static_cast<uint32_t>(pAura->getEffectDamage(effectIndex) + caster->getCalculatedAttackPower() * 0.064));
-
-        caster->castSpell(pAura->getOwner(), 52212, forcedBasePoints, true);
-    }
-
-    return true;
-}
-
 bool Hysteria(uint8_t effectIndex, Aura* pAura, bool apply)
 {
     if (!apply)
@@ -318,37 +294,6 @@ bool Hysteria(uint8_t effectIndex, Aura* pAura, bool apply)
 
     uint32_t dmg = (uint32_t)target->getMaxHealth() * (pAura->getSpellInfo()->getEffectBasePoints(effectIndex) + 1) / 100;
     target->addSimpleDamageBatchEvent(dmg, target, pAura->getSpellInfo());
-
-    return true;
-}
-
-bool WillOfTheNecropolis(uint8_t effectIndex, Spell* spell)
-{
-    if (effectIndex != 0)
-        return true;
-
-    Player* plr = spell->getPlayerCaster();
-
-    if (plr == NULL)
-        return true;
-
-    switch (spell->getSpellInfo()->getId())
-    {
-        case 49189:
-            plr->removeSpell(52285, false);
-            plr->removeSpell(52286, false);
-            break;
-
-        case 50149:
-            plr->removeSpell(52284, false);
-            plr->removeSpell(52286, false);
-            break;
-
-        case 50150:
-            plr->removeSpell(52284, false);
-            plr->removeSpell(52285, false);
-            break;
-    }
 
     return true;
 }
@@ -394,14 +339,5 @@ void SetupLegacyDeathKnightSpells(ScriptMgr* mgr)
     };
     mgr->register_dummy_spell(bladedarmorids, &BladedArmor);
 
-    mgr->register_dummy_aura(43265, &DeathAndDecay);
-    mgr->register_dummy_aura(49936, &DeathAndDecay);
-    mgr->register_dummy_aura(49937, &DeathAndDecay);
-    mgr->register_dummy_aura(49938, &DeathAndDecay);
-
     mgr->register_dummy_aura(49016, &Hysteria);
-
-    mgr->register_dummy_spell(49189, &WillOfTheNecropolis);   // Rank 1
-    mgr->register_dummy_spell(50149, &WillOfTheNecropolis);   // Rank 2
-    mgr->register_dummy_spell(50150, &WillOfTheNecropolis);   // Rank 3
 }

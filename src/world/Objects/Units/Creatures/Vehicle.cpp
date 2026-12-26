@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -9,8 +9,8 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Management/ObjectMgr.hpp"
 #include "Storage/MySQLDataStore.hpp"
 #include "Spell/SpellAura.hpp"
-#include "Spell/Definitions/PowerType.hpp"
 #include "Server/Packets/SmsgControlVehicle.h"
+#include "Server/Packets/SmsgOnCancelExpectedRideVehicleAura.h"
 #include "Server/Script/CreatureAIScript.hpp"
 #include "Movement/MovementManager.h"
 #include "Movement/Spline/MoveSplineInit.h"
@@ -18,8 +18,10 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/EventMgr.h"
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Storage/WDB/WDBStores.hpp"
+#include "Server/WorldSession.h"
 
-#ifdef FT_VEHICLES
+using namespace AscEmu::Packets;
+
 
 Vehicle::Vehicle(Unit* unit, WDB::Structures::VehicleEntry const* vehInfo, uint32_t creatureEntry) :
     usableSeatNum(0), _owner(unit), _vehicleInfo(vehInfo), _creatureEntry(creatureEntry), _status(STATUS_NONE), _lastShootPos()
@@ -89,9 +91,14 @@ void Vehicle::initSeats()
     // Set correct Flags to make the Vehicle clickable dependant on if its a Player or a Creature
     // to prevent any mistakes overwrited Database Data
     if (usableSeatNum)
-        getBase()->setNpcFlags((getBase()->isPlayer() ? UNIT_NPC_FLAG_PLAYER_VEHICLE : UNIT_NPC_FLAG_SPELLCLICK));
+    {
+        // questgivers and gossip npcs can carry a vehicle id - add the vehicle flag instead of replacing their npc flags
+        getBase()->addNpcFlags((getBase()->isPlayer() ? UNIT_NPC_FLAG_PLAYER_VEHICLE : UNIT_NPC_FLAG_SPELLCLICK));
+    }
     else
+    {
         getBase()->removeNpcFlags((getBase()->isPlayer() ? UNIT_NPC_FLAG_PLAYER_VEHICLE : UNIT_NPC_FLAG_SPELLCLICK));
+    }
 }
 
 void Vehicle::initMovementFlags()
@@ -111,18 +118,18 @@ void Vehicle::initMovementFlags()
 void Vehicle::initVehiclePowerTypes()
 {
     // Set Correct Power Type
-    switch (_vehicleInfo->powerType)
+    switch (static_cast<VehiclePower>(_vehicleInfo->powerType))
     {
-        case POWER_TYPE_STEAM:
-        case POWER_TYPE_HEAT:
-        case POWER_TYPE_BLOOD:
-        case POWER_TYPE_OOZE:
-        case POWER_TYPE_WRATH:
+        case VehiclePower::STEAM:
+        case VehiclePower::HEAT:
+        case VehiclePower::BLOOD:
+        case VehiclePower::OOZE:
+        case VehiclePower::WRATH:
             _owner->setPowerType(POWER_TYPE_ENERGY);
             _owner->setMaxPower(POWER_TYPE_ENERGY, 100);
             _owner->setPower(POWER_TYPE_ENERGY, 100);
             break;
-        case POWER_TYPE_PYRITE:
+        case VehiclePower::PYRITE:
             _owner->setPowerType(POWER_TYPE_ENERGY);
             _owner->setMaxPower(POWER_TYPE_ENERGY, 50);
             _owner->setPower(POWER_TYPE_ENERGY, 50);
@@ -227,16 +234,12 @@ void Vehicle::loadAccessory(uint32_t entry, int8_t seatId, bool minion, uint8_t 
     if (cp == nullptr)
         return;
 
-    Creature* accessory = getBase()->getWorldMap()->createCreature(entry);
-    accessory->Load(cp, getBase()->GetPositionX(), getBase()->GetPositionY(), getBase()->GetPositionZ(), getBase()->GetOrientation());
+    Creature* accessory = getBase()->getWorldMap()->getSpawnManager().summonCreature(entry, getBase()->GetPosition());
     accessory->setPhase(PHASE_SET, getBase()->GetPhase());
     accessory->setFaction(getBase()->getFactionTemplate());
-    accessory->PushToWorld(getBase()->getWorldMap());
 
-#if VERSION_STRING <= WotLK
     accessory->obj_movement_info.addMovementFlag(MOVEFLAG_TRANSPORT);
     accessory->addUnitMovementFlag(MOVEFLAG_TRANSPORT);
-#endif
 
     if (minion)
         accessory->addUnitStateFlag(UNIT_STATE_ACCESSORY);
@@ -322,7 +325,7 @@ bool Vehicle::isControler(Unit* _unit)
     return false;
 }
 
-void Vehicle::setLastShootPos(LocationVector const& pos) { _lastShootPos.ChangeCoords(pos); }
+void Vehicle::setLastShootPos(LocationVector const& pos) { _lastShootPos.changeCoords(pos); }
 LocationVector const& Vehicle::getLastShootPos() const { return _lastShootPos; }
 
 VehicleSeatAddon const* Vehicle::getSeatAddonForSeatOfPassenger(Unit const* passenger) const
@@ -384,7 +387,9 @@ Vehicle* Vehicle::removePassenger(Unit* unit)
     ASSERT(seat != Seats.end());
 
     if (seat->second._seatInfo->canEnterOrExit() && ++usableSeatNum)
-        getBase()->setNpcFlags((getBase()->isPlayer() ? UNIT_NPC_FLAG_PLAYER_VEHICLE : UNIT_NPC_FLAG_SPELLCLICK));
+    {
+        getBase()->addNpcFlags((getBase()->isPlayer() ? UNIT_NPC_FLAG_PLAYER_VEHICLE : UNIT_NPC_FLAG_SPELLCLICK));
+    }
 
     if (seat->second._seatInfo->flags & WDB::Structures::VehicleSeatFlags::VEHICLE_SEAT_FLAG_PASSENGER_NOT_SELECTABLE && !seat->second._passenger.isUnselectable)
         unit->removeUnitFlags(UNIT_FLAG_NOT_SELECTABLE);
@@ -395,6 +400,7 @@ Vehicle* Vehicle::removePassenger(Unit* unit)
     {
         unit->setCharmGuid(0);
         getBase()->setCharmedByGuid(0);
+        getBase()->setAItoUse(_aiEnabledBeforeControl);
 
         static_cast<Player*>(unit)->setFarsightGuid(0);
         getBase()->removeUnitFlags(UNIT_FLAG_PLAYER_CONTROLLED_CREATURE | UNIT_FLAG_PVP_ATTACKABLE);
@@ -420,9 +426,7 @@ Vehicle* Vehicle::removePassenger(Unit* unit)
     {
         if (!getBase()->GetTransport())
         {
-#if VERSION_STRING <= WotLK
             unit->removeUnitMovementFlag(MOVEFLAG_TRANSPORT);
-#endif
             unit->obj_movement_info.clearTransportData();
         }
         else
@@ -564,32 +568,31 @@ bool Vehicle::tryAddPassenger(Unit* passenger, SeatMap::iterator &Seat)
     WDB::Structures::VehicleSeatEntry const* veSeat = Seat->second._seatInfo;
     VehicleSeatAddon const* veSeatAddon = Seat->second._seatAddon;
 
+    if (veSeat->hasFlag(WDB::Structures::VehicleSeatFlags::VEHICLE_SEAT_FLAG_PASSENGER_NOT_SELECTABLE))
+        passenger->addUnitFlags(UNIT_FLAG_NOT_SELECTABLE);
+
     Player* player = passenger->ToPlayer();
     if (player)
     {
-        WorldPacket data(SMSG_ON_CANCEL_EXPECTED_RIDE_VEHICLE_AURA, 0);
-        player->sendPacket(&data);
+        SmsgOnCancelExpectedRideVehicleAura cancelRideManagedPacket;
+        player->getSession()->sendManagedPacket(cancelRideManagedPacket);
 
         if (!veSeat->hasFlag(WDB::Structures::VehicleSeatFlagsB::VEHICLE_SEAT_FLAG_B_KEEP_PET))
         {
             // Unsummon Pets
             player->unSummonPetTemporarily();
         }
+
+        AscEmu::Packets::SmsgControlVehicle managedPacket;
+        player->getSession()->sendManagedPacket(managedPacket);
     }
-
-    if (veSeat->hasFlag(WDB::Structures::VehicleSeatFlags::VEHICLE_SEAT_FLAG_PASSENGER_NOT_SELECTABLE))
-        passenger->addUnitFlags(UNIT_FLAG_NOT_SELECTABLE);
-
-    passenger->sendPacket(AscEmu::Packets::SmsgControlVehicle().serialise().get());
 
     float o = veSeatAddon ? veSeatAddon->seatOrientationOffset : 0.f;
     float x = veSeat->attachmentOffsetX;
     float y = veSeat->attachmentOffsetY;
     float z = veSeat->attachmentOffsetZ;
 
-#if VERSION_STRING <= WotLK
     passenger->addUnitMovementFlag(MOVEFLAG_TRANSPORT);
-#endif
     passenger->obj_movement_info.transport_position.changeCoords(x, y, z, o);
     passenger->obj_movement_info.transport_time = 0;
     passenger->obj_movement_info.transport_seat = Seat->first;
@@ -604,13 +607,23 @@ bool Vehicle::tryAddPassenger(Unit* passenger, SeatMap::iterator &Seat)
     if (getBase()->isCreature() && passenger->isPlayer() &&
         veSeat->hasFlag(WDB::Structures::VehicleSeatFlags::VEHICLE_SEAT_FLAG_CAN_CONTROL))
     {
-        passenger->sendPacket(AscEmu::Packets::SmsgControlVehicle().serialise().get());
-        static_cast<Player*>(passenger)->setFarsightGuid(getBase()->getGuid());
-        static_cast<Player*>(passenger)->sendClientControlPacket(getBase(), 1);
+        if (player)
+        {
+            AscEmu::Packets::SmsgControlVehicle managedPacket;
+            player->getSession()->sendManagedPacket(managedPacket);
+
+            player->setFarsightGuid(getBase()->getGuid());
+            player->sendClientControlPacket(getBase(), 1);
+        }
 
         passenger->setCharmGuid(getBase()->getGuid());
         getBase()->setCharmedByGuid(passenger->getGuid());
         getBase()->addUnitFlags(UNIT_FLAG_PLAYER_CONTROLLED_CREATURE);
+
+        // the driver takes over, the own AI rests until the seat is free again
+        _aiEnabledBeforeControl = getBase()->isAIEnabled();
+        getBase()->setAItoUse(false);
+        getBase()->stopMoving();
 
         if (auto* c = getBase()->ToCreature())
         {
@@ -664,4 +677,3 @@ bool Vehicle::tryAddPassenger(Unit* passenger, SeatMap::iterator &Seat)
             getBase()->GetPositionX(), getBase()->GetPositionY(),
             getBase()->GetPositionZ(), getBase()->GetOrientation());
     }
-#endif

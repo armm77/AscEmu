@@ -1,23 +1,23 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-
 #include "ManagedPacket.h"
+#include <cstdint>
 
 struct ArenaTeamsList
 {
     uint64_t playerGuid;
-    uint16_t teamType;
+    uint8_t slot;
     uint32_t teamId;
     uint32_t teamRating;
-    uint32_t playedWeek;
-    uint32_t wonWeek;
-    uint32_t playedSeason;
+    uint32_t seasonGames;
+    uint32_t seasonWins;
+    uint32_t memberSeasonGames;
+    uint32_t memberPersonalRating;
 };
 
 namespace AscEmu::Packets
@@ -40,24 +40,35 @@ namespace AscEmu::Packets
         }
 
     protected:
-        size_t expectedSize() const override { return static_cast<size_t>(8 + 2 + 4 + 4 + 4 + 4 + 4) * arenaTeams.size(); }
+        size_t expectedSize() const override { return static_cast<size_t>(8 + 1 + 4 + 4 + 4 + 4 + 4 + 4) * arenaTeams.size(); }
 
         bool internalSerialise(WorldPacket& packet) override
         {
-            for (const auto& teamMembers : arenaTeams)
+            if (m_protocol.expansion > WoW::Expansion::_Vanilla && m_protocol.expansion <= WoW::Expansion::_Cata)
             {
-                packet << teamMembers.playerGuid << teamMembers.teamType << teamMembers.teamId << 
-                    teamMembers.teamRating << teamMembers.playedWeek << teamMembers.wonWeek << teamMembers.playedSeason;
+                for (const auto& teamMembers : arenaTeams)
+                {
+                    packet << teamMembers.playerGuid << teamMembers.slot << teamMembers.teamId <<
+                        teamMembers.teamRating << teamMembers.seasonGames << teamMembers.seasonWins <<
+                        teamMembers.memberSeasonGames << teamMembers.memberPersonalRating;
+                }
+                return true;
             }
-            return true;
+
+            return false;
         }
 
         bool internalDeserialise(WorldPacket& packet) override
         {
-            uint64_t unpackedGuid;
-            packet >> unpackedGuid;
-            guid.init(unpackedGuid);
-            return true;
+            if (m_protocol.expansion > WoW::Expansion::_Vanilla && m_protocol.expansion <= WoW::Expansion::_Cata)
+            {
+                uint64_t unpackedGuid;
+                packet >> unpackedGuid;
+                guid.init(unpackedGuid);
+                return true;
+            }
+
+            return false;
         }
     };
 }

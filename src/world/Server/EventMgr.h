@@ -1,6 +1,6 @@
 /*
  * AscEmu Framework based on ArcEmu MMORPG Server
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -23,7 +23,7 @@
 
 #include <map>
 
-#include "Utilities/CallBack.h"
+#include "Utilities/CallBack.hpp"
 
 enum EventTypes : uint16_t
 {
@@ -42,8 +42,6 @@ enum EventTypes : uint16_t
     EVENT_TIMED_QUEST_EXPIRE,
     //EVENT_PLAYER_TAXI_INTERPOLATE,
     EVENT_PLAYER_CHECKFORCHEATS,
-    EVENT_AURA_REMOVE,
-    EVENT_AURA_PERIODIC_HEAL,
     // EVENT_AURA_PERIOCIC_MANA,
     EVENT_CANNIBALIZE,
     // EVENT_DELETE_TIMER,
@@ -64,6 +62,10 @@ enum EventTypes : uint16_t
     EVENT_PLAYER_FORCED_RESURRECT,              /// Zack 2007 06 08: After player not pushing release spirit for 6 minutes while dead
     EVENT_PLAYER_SOFT_DISCONNECT,               /// Zack 2007 06 12: Kick AFK players to not eat resources
     EVENT_BATTLEGROUND_WSG_AUTO_RETURN_FLAG,
+    EVENT_BATTLEGROUND_WSG_FOCUSED_ASSAULT,
+    EVENT_BATTLEGROUND_WSG_BRUTAL_ASSAULT,
+    EVENT_BATTLEGROUND_TP_FOCUSED_ASSAULT,
+    EVENT_BATTLEGROUND_TP_BRUTAL_ASSAULT,
     EVENT_CORPSE_SPAWN_BONES,
     EVENT_DODGE_BLOCK_FLAG_EXPIRE,              /// yeah, there are more then 1 flags
     EVENT_REJUVENATION_FLAG_EXPIRE,
@@ -90,17 +92,13 @@ enum EventTypes : uint16_t
     EVENT_PLAYER_AVENGING_WRATH,
     EVENT_REMOVE_ITEM,
     EVENT_REMOVE_ITEM_FROM_REFUNDABLE_MAP,
-    EVENT_GROUP_AREA_AURA_UPDATE,
-    EVENT_RAID_AREA_AURA_UPDATE,
-    EVENT_PET_AREA_AURA_UPDATE,
-    EVENT_FRIEND_AREA_AURA_UPDATE,
-    EVENT_ENEMY_AREA_AURA_UPDATE,
     EVENT_IOC_CAPTURE_CP_1,
     EVENT_IOC_RESOURCES_UPDATE,
     EVENT_IOC_BUILD_WORKSHOP_VEHICLE,
     EVENT_SOTA_START_ROUND,
     EVENT_EVENT_SCRIPTS,
     EVENT_STOP_CHANNELING,
+    EVENT_WORLD_SOCKET_ENCRYPTION_DELAY,
     NUM_EVENT_TYPES
 };
 
@@ -136,143 +134,144 @@ class SERVER_DECL EventMgr
 {
     friend class MiniEventMgr;
 
-    private:
-        EventMgr() = default;
-        ~EventMgr() = default;
+private:
+    EventMgr() = default;
+    ~EventMgr() = default;
 
-    public:
-        static EventMgr& getInstance();
+public:
+    static EventMgr& getInstance();
 
-        EventMgr(EventMgr&&) = delete;
-        EventMgr(EventMgr const&) = delete;
-        EventMgr& operator=(EventMgr&&) = delete;
-        EventMgr& operator=(EventMgr const&) = delete;
+    EventMgr(EventMgr&&) = delete;
+    EventMgr(EventMgr const&) = delete;
+    EventMgr& operator=(EventMgr&&) = delete;
+    EventMgr& operator=(EventMgr const&) = delete;
 
-        template <class Class>
-        void AddEvent(Class* obj, void (Class::*method)(), uint32_t type, time_t time, uint32_t repeats, uint32_t flags)
+    template <class Class>
+    void AddEvent(Class* obj, void (Class::*method)(), uint32_t type, time_t time, uint32_t repeats, uint32_t flags)
+    {
+        // create a timed event
+        auto event = std::make_shared<TimedEvent>(obj, std::make_unique<CallbackP0<Class>>(obj, method), type, time, repeats, flags);
+
+        // add this to the object's list, updating will all be done later on...
+        obj->event_AddEvent(std::move(event));
+    }
+
+    template <class Class, typename P1>
+    void AddEvent(Class* obj, void (Class::*method)(P1), P1 p1, uint32_t type, time_t time, uint32_t repeats, uint32_t flags)
+    {
+        // create a timed event
+        auto event = std::make_shared<TimedEvent>(obj, std::make_unique<CallbackP1<Class, P1>>(obj, method, p1), type, time, repeats, flags);
+
+        // add this to the object's list, updating will all be done later on...
+        obj->event_AddEvent(std::move(event));
+    }
+
+    template <class Class, typename P1, typename P2>
+    void AddEvent(Class* obj, void (Class::*method)(P1, P2), P1 p1, P2 p2, uint32_t type, time_t time, uint32_t repeats, uint32_t flags)
+    {
+        // create a timed event
+        auto event = std::make_shared<TimedEvent>(obj, std::make_unique<CallbackP2<Class, P1, P2>>(obj, method, p1, p2), type, time, repeats, flags);
+
+        // add this to the object's list, updating will all be done later on...
+        obj->event_AddEvent(std::move(event));
+    }
+
+    template <class Class, typename P1, typename P2, typename P3>
+    void AddEvent(Class* obj, void (Class::*method)(P1, P2, P3), P1 p1, P2 p2, P3 p3, uint32_t type, time_t time, uint32_t repeats, uint32_t flags)
+    {
+        // create a timed event
+        auto event = std::make_shared<TimedEvent>(obj, std::make_unique<CallbackP3<Class, P1, P2, P3>>(obj, method, p1, p2, p3), type, time, repeats, flags);
+
+        // add this to the object's list, updating will all be done later on...
+        obj->event_AddEvent(std::move(event));
+    }
+
+    template <class Class, typename P1, typename P2, typename P3, typename P4>
+    void AddEvent(Class* obj, void (Class::*method)(P1, P2, P3, P4), P1 p1, P2 p2, P3 p3, P4 p4, uint32_t type, time_t time, uint32_t repeats, uint32_t flags)
+    {
+        // create a timed event
+        auto event = std::make_shared<TimedEvent>(obj, std::make_unique<CallbackP4<Class, P1, P2, P3, P4>>(obj, method, p1, p2, p3, p4), type, time, repeats, flags);
+
+        // add this to the object's list, updating will all be done later on...
+        obj->event_AddEvent(std::move(event));
+    }
+
+    /// \note Please remember the Aura class will call remove events!
+    /// Example: Aura::Virtual_Destructor calls: EventableObject::Virtual_Destructor & sEventMgr.RemoveEvents(this);
+
+    template <class Class> void RemoveEvents(Class* obj) { obj->event_RemoveEvents(static_cast<uint32_t>(-1)); }
+
+    template <class Class> void RemoveEvents(Class* obj, int32_t type)
+    {
+        obj->event_RemoveEvents(type);
+    }
+
+    template <class Class> void ModifyEventTimeLeft(Class* obj, uint32_t type, time_t time, bool unconditioned = true)
+    {
+        obj->event_ModifyTimeLeft(type, time, unconditioned);
+    }
+
+    template <class Class> void ModifyEventTimeAndTimeLeft(Class* obj, uint32_t type, time_t time)
+    {
+        obj->event_ModifyTimeAndTimeLeft(type, time);
+    }
+
+    template <class Class> void ModifyEventTime(Class* obj, uint32_t type, time_t time)
+    {
+        obj->event_ModifyTime(type, time);
+    }
+
+    template <class Class> bool HasEvent(Class* obj, uint32_t type)
+    {
+        return obj->event_HasEvent(type);
+    }
+
+    EventableObjectHolder* GetEventHolder(int32_t InstanceId)
+    {
+        std::lock_guard<std::mutex> guard(holderLock);
+
+        HolderMap::iterator itr = mHolders.find(InstanceId);
+
+        if (itr == mHolders.end())
         {
-            // create a timed event
-            auto event = std::make_shared<TimedEvent>(obj, std::make_unique<CallbackP0<Class>>(obj, method), type, time, repeats, flags);
-
-            // add this to the object's list, updating will all be done later on...
-            obj->event_AddEvent(std::move(event));
+            return nullptr;
         }
 
-        template <class Class, typename P1>
-        void AddEvent(Class* obj, void (Class::*method)(P1), P1 p1, uint32_t type, time_t time, uint32_t repeats, uint32_t flags)
+        return itr->second;
+    }
+
+    void AddEventHolder(EventableObjectHolder* holder, int32_t InstanceId)
+    {
+        std::lock_guard<std::mutex> guard(holderLock);
+
+        mHolders.insert(HolderMap::value_type(InstanceId, holder));
+    }
+
+    void RemoveEventHolder(int32_t InstanceId)
+    {
+        std::lock_guard<std::mutex> guard(holderLock);
+
+        mHolders.erase(InstanceId);
+    }
+
+    void RemoveEventHolder(EventableObjectHolder* holder)
+    {
+        std::lock_guard<std::mutex> guard(holderLock);
+
+        HolderMap::iterator itr = mHolders.begin();
+        for (; itr != mHolders.end(); ++itr)
         {
-            // create a timed event
-            auto event = std::make_shared<TimedEvent>(obj, std::make_unique<CallbackP1<Class, P1>>(obj, method, p1), type, time, repeats, flags);
-
-            // add this to the object's list, updating will all be done later on...
-            obj->event_AddEvent(std::move(event));
-        }
-
-        template <class Class, typename P1, typename P2>
-        void AddEvent(Class* obj, void (Class::*method)(P1, P2), P1 p1, P2 p2, uint32_t type, time_t time, uint32_t repeats, uint32_t flags)
-        {
-            // create a timed event
-            auto event = std::make_shared<TimedEvent>(obj, std::make_unique<CallbackP2<Class, P1, P2>>(obj, method, p1, p2), type, time, repeats, flags);
-
-            // add this to the object's list, updating will all be done later on...
-            obj->event_AddEvent(std::move(event));
-        }
-
-        template <class Class, typename P1, typename P2, typename P3>
-        void AddEvent(Class* obj, void (Class::*method)(P1, P2, P3), P1 p1, P2 p2, P3 p3, uint32_t type, time_t time, uint32_t repeats, uint32_t flags)
-        {
-            // create a timed event
-            auto event = std::make_shared<TimedEvent>(obj, std::make_unique<CallbackP3<Class, P1, P2, P3>>(obj, method, p1, p2, p3), type, time, repeats, flags);
-
-            // add this to the object's list, updating will all be done later on...
-            obj->event_AddEvent(std::move(event));
-        }
-
-        template <class Class, typename P1, typename P2, typename P3, typename P4>
-        void AddEvent(Class* obj, void (Class::*method)(P1, P2, P3, P4), P1 p1, P2 p2, P3 p3, P4 p4, uint32_t type, time_t time, uint32_t repeats, uint32_t flags)
-        {
-            // create a timed event
-            auto event = std::make_shared<TimedEvent>(obj, std::make_unique<CallbackP4<Class, P1, P2, P3, P4>>(obj, method, p1, p2, p3, p4), type, time, repeats, flags);
-
-            // add this to the object's list, updating will all be done later on...
-            obj->event_AddEvent(std::move(event));
-        }
-
-        /// \note Please remember the Aura class will call remove events!
-        /// Example: Aura::Virtual_Destructor calls: EventableObject::Virtual_Destructor & sEventMgr.RemoveEvents(this);
-
-        template <class Class> void RemoveEvents(Class* obj) { obj->event_RemoveEvents(static_cast<uint32_t>(-1)); }
-        template <class Class> void RemoveEvents(Class* obj, int32_t type)
-        {
-            obj->event_RemoveEvents(type);
-        }
-
-        template <class Class> void ModifyEventTimeLeft(Class* obj, uint32_t type, time_t time, bool unconditioned = true)
-        {
-            obj->event_ModifyTimeLeft(type, time, unconditioned);
-        }
-
-        template <class Class> void ModifyEventTimeAndTimeLeft(Class* obj, uint32_t type, time_t time)
-        {
-            obj->event_ModifyTimeAndTimeLeft(type, time);
-        }
-
-        template <class Class> void ModifyEventTime(Class* obj, uint32_t type, time_t time)
-        {
-            obj->event_ModifyTime(type, time);
-        }
-
-        template <class Class> bool HasEvent(Class* obj, uint32_t type)
-        {
-            return obj->event_HasEvent(type);
-        }
-
-        EventableObjectHolder* GetEventHolder(int32_t InstanceId)
-        {
-            std::lock_guard<std::mutex> guard(holderLock);
-
-            HolderMap::iterator itr = mHolders.find(InstanceId);
-
-            if (itr == mHolders.end())
+            if (itr->second == holder)
             {
-                return nullptr;
-            }
-
-            return itr->second;
-        }
-
-        void AddEventHolder(EventableObjectHolder* holder, int32_t InstanceId)
-        {
-            std::lock_guard<std::mutex> guard(holderLock);
-
-            mHolders.insert(HolderMap::value_type(InstanceId, holder));
-        }
-
-        void RemoveEventHolder(int32_t InstanceId)
-        {
-            std::lock_guard<std::mutex> guard(holderLock);
-
-            mHolders.erase(InstanceId);
-        }
-
-        void RemoveEventHolder(EventableObjectHolder* holder)
-        {
-            std::lock_guard<std::mutex> guard(holderLock);
-
-            HolderMap::iterator itr = mHolders.begin();
-            for (; itr != mHolders.end(); ++itr)
-            {
-                if (itr->second == holder)
-                {
-                    mHolders.erase(itr);
-                    return;
-                }
+                mHolders.erase(itr);
+                return;
             }
         }
+    }
 
-    protected:
-        HolderMap mHolders;
-        std::mutex holderLock;
+protected:
+    HolderMap mHolders;
+    std::mutex holderLock;
 };
 
 #define sEventMgr EventMgr::getInstance()

@@ -1,15 +1,16 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include <cstdint>
-#include <utility>
-
 #include "ManagedPacket.h"
 #include "Chat/ChannelDefines.hpp"
+
+#include <cstdint>
+#include <string>
+#include <utility>
 
 namespace AscEmu::Packets
 {
@@ -44,8 +45,86 @@ namespace AscEmu::Packets
             return 1 + channelName.size() + 1 + 8;
         }
 
+        bool serialiseLegion(WorldPacket& packet)
+        {
+            // joining and leaving a channel have their own packets
+            if (flag == CHANNEL_NOTIFY_FLAG_YOUJOINED)
+            {
+                packet.initialize(SMSG_CHANNEL_NOTIFY_JOINED, 2 + 4 + 4 + 8 + channelName.size());
+                packet.writeBits(static_cast<uint32_t>(channelName.length()), 7);
+                packet.writeBits(0, m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight() ? 11 : 10);          // welcome message
+                packet << uint32_t(extraFlag);
+                packet << uint32_t(channelId);
+                packet << uint64_t(0);                                      // instance
+                if (m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight())
+                    packet << WoWGuid128();                                 // channel
+                packet.writeString(channelName);
+                return true;
+            }
+
+            if (flag == CHANNEL_NOTIFY_FLAG_YOULEFT)
+            {
+                packet.initialize(SMSG_CHANNEL_NOTIFY_LEFT, 1 + 4 + channelName.size());
+                packet.writeBits(static_cast<uint32_t>(channelName.length()), 7);
+                packet.writeBit(false);                                     // suspended
+                packet << uint32_t(channelId);
+                packet.writeString(channelName);
+                return true;
+            }
+
+            // player names are resolved by the client, the sender of a notice is the player it is about
+            const WoWGuid128 senderGuid = WoWGuid(guid).toGuid128(m_protocol.realmId, 0);
+            const WoWGuid128 targetGuid = WoWGuid(sourceGuid).toGuid128(m_protocol.realmId, 0);
+
+            packet.writeBits(flag, 6);
+            packet.writeBits(static_cast<uint32_t>(channelName.length()), 7);
+            packet.writeBits(static_cast<uint32_t>(playerName.length()), 6);
+            packet << senderGuid;
+            packet << WoWGuid128();                                         // account of the sender
+            packet << uint32_t(m_protocol.getVirtualRealmAddress());
+            packet << targetGuid;
+            packet << uint32_t(m_protocol.getVirtualRealmAddress());
+            packet << uint32_t(channelId);
+
+            if (flag == CHANNEL_NOTIFY_FLAG_MODE_CHG)
+            {
+                packet << uint8_t(extraFlag);
+                packet << uint8_t(extraFlags2);
+            }
+
+            packet.writeString(channelName);
+            packet.writeString(playerName);
+            return true;
+        }
+
+        bool serialiseTheWarWithin(WorldPacket& packet)
+        {
+            // 11.x: joining a channel carries one more byte after the flags, every other notice is as 10.x
+            if (flag == CHANNEL_NOTIFY_FLAG_YOUJOINED)
+            {
+                packet.initialize(SMSG_CHANNEL_NOTIFY_JOINED, 2 + 4 + 1 + 4 + 8 + 16 + channelName.size());
+                packet.writeBits(static_cast<uint32_t>(channelName.length()), 7);
+                packet.writeBits(0, 11);                                    // welcome message
+                packet << uint32_t(extraFlag);
+                packet << uint8_t(0);                                       // unknown byte after the flags
+                packet << uint32_t(channelId);
+                packet << uint64_t(0);                                      // instance
+                packet << WoWGuid128();                                     // channel
+                packet.writeString(channelName);
+                return true;
+            }
+
+            return serialiseLegion(packet);
+        }
+
         bool internalSerialise(WorldPacket& packet) override
         {
+            if (m_protocol.isTheWarWithinOrLater())
+                return serialiseTheWarWithin(packet);
+
+            if (m_protocol.isWoD() || m_protocol.isLegion() || m_protocol.isBfA() || m_protocol.isShadowlands() || m_protocol.isDragonflight())
+                return serialiseLegion(packet);
+
             packet << flag;
             packet << channelName;
 
@@ -71,17 +150,21 @@ namespace AscEmu::Packets
                     packet << playerName;
                 break;
                 case CHANNEL_NOTIFY_FLAG_YOUJOINED:
-#if VERSION_STRING >= Classic
-                    packet << extraFlag << uint32_t(0);
-#else
-                    packet << extraFlag << channelId << uint32_t(0);
-#endif
+                    if (m_protocol.expansion == WoW::Expansion::_Vanilla)
+                    {
+                        packet << extraFlag << uint32_t(0);
+                    }
+                    else
+                    {
+                        packet << extraFlag << channelId << uint32_t(0);
+                    }
                 break;
-#if VERSION_STRING >= TBC
                 case CHANNEL_NOTIFY_FLAG_YOULEFT:
-                    packet << channelId << uint8_t(channelId != 0);
-                break;
-#endif
+                    if (m_protocol.expansion >= WoW::Expansion::_TBC)
+                    {
+                        packet << channelId << uint8_t(channelId != 0);
+                    }
+                    break;
                 case CHANNEL_NOTIFY_FLAG_MODE_CHG:
                     packet << guid << extraFlag << extraFlags2;
                 break;

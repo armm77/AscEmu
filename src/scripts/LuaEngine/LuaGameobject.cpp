@@ -1,9 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
+#include "Map/Maps/BaseMap.hpp"
 #include "LuaGameobject.hpp"
+#include "Map/Management/SpawnManager.hpp"
 
 #include "LUAEngine.hpp"
 
@@ -18,6 +20,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/GameObjectProperties.hpp"
 #include "Objects/Units/Creatures/Creature.h"
 #include "Objects/Units/Players/Player.hpp"
+#include "Server/ClientProtocol.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/Master.h"
 #include "Spell/Spell.hpp"
@@ -351,18 +354,16 @@ int LuaGameObject::SpawnCreature(lua_State* L, GameObject* ptr)
         lua_pushnil(L);
         return 1;
     }
-    Creature* pCreature = ptr->getWorldMap()->createCreature(entry);
+    Creature* pCreature = ptr->getWorldMap()->getSpawnManager().createCreature(entry, LocationVector(x, y, z, o));
     if (pCreature == nullptr)
     {
         lua_pushnil(L);
         return 1;
     }
-    pCreature->Load(p, x, y, z, o);
-    pCreature->m_loadedFromDB = true;
     pCreature->setFaction(faction);
-    pCreature->setVirtualItemSlotId(MELEE, equip1);
-    pCreature->setVirtualItemSlotId(OFFHAND, equip2);
-    pCreature->setVirtualItemSlotId(RANGED, equip3);
+    pCreature->setVirtualItemSlotOrDisplayId(MELEE, equip1);
+    pCreature->setVirtualItemSlotOrDisplayId(OFFHAND, equip2);
+    pCreature->setVirtualItemSlotOrDisplayId(RANGED, equip3);
     pCreature->setPhase(PHASE_SET, phase);
     pCreature->m_noRespawn = true;
     pCreature->PushToWorld(ptr->getWorldMap());
@@ -393,8 +394,12 @@ int LuaGameObject::SpawnGameObject(lua_State* L, GameObject* ptr)
     if (!entry_id)
         return 0;
 
-    GameObject* go = ptr->getWorldMap()->createGameObject(entry_id);
-    go->create(entry_id, ptr->getWorldMap(), ptr->GetPhase(), LocationVector(x, y, z, o), QuaternionData(), GO_STATE_CLOSED);
+    GameObject* go = ptr->getWorldMap()->getSpawnManager().createGameObject(entry_id, LocationVector(x, y, z, o));
+    if (!go)
+    {
+        lua_pushnil(L);
+        return 1;
+    }
     go->Phase(PHASE_SET, phase);
     go->setScale(scale);
     go->AddToWorld(ptr->getWorldMap());
@@ -738,9 +743,9 @@ int LuaGameObject::Update(lua_State* /*L*/, GameObject* ptr)
     }
 
     auto* mapmgr = ptr->getWorldMap();
-    uint32_t NewGuid = mapmgr->generateGameobjectGuid();
-    ptr->RemoveFromWorld(true);
-    ptr->SetNewGuid(NewGuid);
+    ptr->RemoveFromWorld(false);
+    if (!mapmgr->getSpawnManager().regenerateGameObjectGuid(ptr, ptr->getEntry()))
+        return 0;
     ptr->PushToWorld(mapmgr);
     ptr->saveToDB();
     return 0;
@@ -835,7 +840,7 @@ int LuaGameObject::GetDistanceYards(lua_State* L, GameObject* ptr)
     else
     {
         LocationVector vec = ptr->GetPosition();
-        lua_pushnumber(L, (float)vec.Distance(target->GetPosition()));
+        lua_pushnumber(L, (float)vec.distance(target->GetPosition()));
     }
     return 1;
 }
@@ -847,13 +852,10 @@ int LuaGameObject::PhaseSet(lua_State* L, GameObject* ptr)
     if (!ptr)
         return 0;
     ptr->Phase(PHASE_SET, newphase);
-    if (ptr->m_spawn)
-        ptr->m_spawn->phase = newphase;
     if (Save)
-    {
         ptr->saveToDB();
-        ptr->m_loadedFromDB = true;
-    }
+    else if (ptr->getWorldMap())
+        ptr->getWorldMap()->getSpawnManager().syncGameObjectSpawn(ptr);
     return 0;
 }
 
@@ -864,13 +866,10 @@ int LuaGameObject::PhaseAdd(lua_State* L, GameObject* ptr)
     if (!ptr)
         return 0;
     ptr->Phase(PHASE_ADD, newphase);
-    if (ptr->m_spawn)
-        ptr->m_spawn->phase |= newphase;
     if (Save)
-    {
         ptr->saveToDB();
-        ptr->m_loadedFromDB = true;
-    }
+    else if (ptr->getWorldMap())
+        ptr->getWorldMap()->getSpawnManager().syncGameObjectSpawn(ptr);
     return 0;
 }
 
@@ -881,13 +880,10 @@ int LuaGameObject::PhaseDelete(lua_State* L, GameObject* ptr)
     if (!ptr)
         return 0;
     ptr->Phase(PHASE_DEL, newphase);
-    if (ptr->m_spawn)
-        ptr->m_spawn->phase &= ~newphase;
     if (Save)
-    {
         ptr->saveToDB();
-        ptr->m_loadedFromDB = true;
-    }
+    else if (ptr->getWorldMap())
+        ptr->getWorldMap()->getSpawnManager().syncGameObjectSpawn(ptr);
     return 0;
 }
 
@@ -992,9 +988,9 @@ int LuaGameObject::AddLoot(lua_State* L, GameObject* ptr)
     bool perm = ((luaL_optinteger(L, 4, 0) == 1) ? true : false);
     if (perm)
     {
-        auto result = WorldDatabase.Query("SELECT * FROM loot_gameobjects WHERE entryid = %u, itemid = %u", ptr->getEntry(), itemid);
+        auto result = WorldDatabase.query("SELECT entryid FROM loot_gameobjects WHERE entryid = %u AND itemid = %u AND expansion = %u", ptr->getEntry(), itemid, WoW::getConfigExpansion());
         if (!result)
-        WorldDatabase.Execute("REPLACE INTO loot_gameobjects VALUES (%u, %u, %f, 0, 0, 0, %u, %u )", ptr->getEntry(), itemid, chance, mincount, maxcount);
+        WorldDatabase.execute("REPLACE INTO loot_gameobjects (entryid, expansion, difficulty, itemid, groupid, chance, groupindex, mincount, maxcount, is_currency) VALUES (%u, %u, 0, %u, 0, %f, 0, %u, %u, 0)", ptr->getEntry(), WoW::getConfigExpansion(), itemid, chance, mincount, maxcount);
     }
     sLootMgr.addLoot(&lt->loot, itemid, ichance, mincount, maxcount, ptr->getWorldMap()->getDifficulty());
     return 0;
@@ -1076,7 +1072,7 @@ int LuaGameObject::GetSpawnId(lua_State* L, GameObject* ptr)
         return 0;
     }
 
-    lua_pushnumber(L, ptr->m_spawn != NULL ? ptr->m_spawn->id : 0);
+    lua_pushnumber(L, ptr->getSpawnId());
     return 1;
 }
 
@@ -1102,9 +1098,12 @@ int LuaGameObject::SetPosition(lua_State* L, GameObject* ptr)
     }
 
     auto* mapMgr = ptr->getWorldMap();
-    uint32_t NewGuid = mapMgr->generateGameobjectGuid();
-    ptr->RemoveFromWorld(true);
-    ptr->SetNewGuid(NewGuid);
+    ptr->RemoveFromWorld(false);
+    if (!mapMgr->getSpawnManager().regenerateGameObjectGuid(ptr, ptr->getEntry()))
+    {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
     float x = CHECK_FLOAT(L, 1);
     float y = CHECK_FLOAT(L, 2);
     float z = CHECK_FLOAT(L, 3);
@@ -1142,9 +1141,12 @@ int LuaGameObject::ChangeScale(lua_State* L, GameObject* ptr)
     if (updateNow)
     {
         auto* mapMgr = ptr->getWorldMap();
-        uint32_t nguid = mapMgr->generateGameobjectGuid();
-        ptr->RemoveFromWorld(true);
-        ptr->SetNewGuid(nguid);
+        ptr->RemoveFromWorld(false);
+        if (!mapMgr->getSpawnManager().regenerateGameObjectGuid(ptr, ptr->getEntry()))
+        {
+            lua_pushboolean(L, 0);
+            return 1;
+        }
         ptr->PushToWorld(mapMgr);
     }
     RET_BOOL(true)
@@ -1266,7 +1268,7 @@ int LuaGameObject::GetWoWObject(lua_State* L, GameObject* ptr)
     }
 
     uint64_t guid = CHECK_GUID(L, 1);
-    Object* obj = ptr->getWorldMap()->getObject(guid);
+    Object* obj = ptr->getWorldMapObject(guid);
     if (obj != NULL && obj->isCreatureOrPlayer())
     PUSH_UNIT(L, obj);
     else if (obj != NULL && obj->isGameObject())

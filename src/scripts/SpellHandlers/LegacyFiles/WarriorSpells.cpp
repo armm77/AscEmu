@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (c) 2007-2015 Moon++ Team <http://www.moonplusplus.info>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  *
@@ -242,7 +242,7 @@ bool TacticalAndStanceMastery(uint8_t effectIndex, Aura* a, bool apply)
 
 bool SecondWind(uint8_t /*effectIndex*/, Aura* a, bool apply)
 {
-    Player* caster = a->GetPlayerCaster();
+    Player* caster = a->getPlayerCaster();
 
     if (caster == NULL)
         return true;
@@ -257,7 +257,7 @@ bool SecondWind(uint8_t /*effectIndex*/, Aura* a, bool apply)
 
 bool SecondWind2(uint8_t /*effectIndex*/, Aura* a, bool apply)
 {
-    Player* caster = a->GetPlayerCaster();
+    Player* caster = a->getPlayerCaster();
 
     if (caster == NULL)
         return true;

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -11,6 +11,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Spell/SpellMgr.hpp"
 #include "Spell/SpellProc.hpp"
 #include "Spell/SpellScript.hpp"
+#include "Spell/SpellTarget.h"
 #include "Spell/Definitions/SpellEffects.hpp"
 #include "Spell/Definitions/SpellEffectTarget.hpp"
 
@@ -32,11 +33,8 @@ enum PriestSpells
     SPELL_IMPROVED_MIND_BLAST_R1            = 15273,
     SPELL_IMPROVED_SPIRIT_TAP_R1            = 49694,
     SPELL_MIND_TRAUMA                       = 48301,
-#if VERSION_STRING < Cata
     SPELL_SURGE_OF_LIGHT_PROC               = 33151,
-#else
-    SPELL_SURGE_OF_LIGHT_PROC               = 88688,
-#endif
+    SPELL_SURGE_OF_LIGHT_PROC_CATA          = 88688,
     SPELL_VAMPIRIC_EMBRACE_DUMMY            = 15286,
     SPELL_VAMPIRIC_EMBRACE_HEAL             = 15290,
     SPELL_VAMPIRIC_TOUCH_R1                 = 34914,
@@ -47,7 +45,6 @@ enum PriestSpells
     SPELL_ICON_ABOLISH_DISEASE              = 264,
 };
 
-#if VERSION_STRING == WotLK
 class AbolishDisease : public SpellScript
 {
 public:
@@ -57,10 +54,7 @@ public:
         aur->getOwner()->removeAllAurasById(SPELL_BODY_AND_SOUL_POISON);
     }
 };
-#endif
 
-#if VERSION_STRING >= WotLK
-#if VERSION_STRING < Mop
 // Handles only the poison dispel proc (speed buff is handled by spellAuraEffectProcTriggerSpell)
 class BodyAndSoulDummy : public SpellScript
 {
@@ -70,11 +64,7 @@ class BodyAndSoulDummy : public SpellScript
         {
             // Dispel poison proc on Abolish Disease in wotlk and on Cure Disease in cata
             const uint32_t procMask[3] = { 0, 0x1, 0x400 };
-#if VERSION_STRING == WotLK
-            uint32_t spellId = SPELL_BODY_AND_SOUL_POISON;
-#elif VERSION_STRING == Cata
-            uint32_t spellId = SPELL_BODY_AND_SOUL_POISON_SINGLE;
-#endif
+            const uint32_t spellId = WoW::isServerExpansion(WoW::Expansion::_WotLK) ? SPELL_BODY_AND_SOUL_POISON : SPELL_BODY_AND_SOUL_POISON_SINGLE;
             auto spellProc = aur->getOwner()->addProcTriggerSpell(sSpellMgr.getSpellInfo(spellId), aur, aur->getCasterGuid(), procMask);
             if (spellProc != nullptr)
             {
@@ -84,18 +74,28 @@ class BodyAndSoulDummy : public SpellScript
         }
         else
         {
-#if VERSION_STRING == Cata
-            aur->getOwner()->removeProcTriggerSpell(SPELL_BODY_AND_SOUL_POISON_SINGLE, aur->getCasterGuid());
-#elif VERSION_STRING == WotLK
-            aur->getOwner()->removeProcTriggerSpell(SPELL_BODY_AND_SOUL_POISON, aur->getCasterGuid());
-#endif
+            if (WoW::isServerExpansion(WoW::Expansion::_Cata))
+                aur->getOwner()->removeProcTriggerSpell(SPELL_BODY_AND_SOUL_POISON_SINGLE, aur->getCasterGuid());
+            else if (WoW::isServerExpansion(WoW::Expansion::_WotLK))
+                aur->getOwner()->removeProcTriggerSpell(SPELL_BODY_AND_SOUL_POISON, aur->getCasterGuid());
         }
 
         return SpellScriptCheckDummy::DUMMY_OK;
     }
 };
 
-#if VERSION_STRING == WotLK
+class BodyAndSoulSpeed : public SpellScript
+{
+public:
+    void onCreateSpellProc(SpellProc* spellProc, Object* /*obj*/) override
+    {
+        // Should proc only on Power Word: Shield in Wotlk
+        spellProc->setProcClassMask(0, 0x1);
+        spellProc->setProcClassMask(1, 0);
+        spellProc->setProcClassMask(2, 0x400);
+    }
+};
+
 class BodyAndSoulPoison : public SpellScript
 {
     bool canProc(SpellProc* /*spellProc*/, Unit* /*victim*/, SpellInfo const* castingSpell, DamageInfo /*damageInfo*/) override
@@ -108,23 +108,7 @@ class BodyAndSoulPoison : public SpellScript
         return true;
     }
 };
-#endif
-#endif
 
-class BodyAndSoulSpeed : public SpellScript
-{
-public:
-    void onCreateSpellProc(SpellProc* spellProc, Object* /*obj*/) override
-    {
-        // Should proc only on Power Word: Shield
-        spellProc->setProcClassMask(0, 0x1);
-        spellProc->setProcClassMask(1, 0);
-        spellProc->setProcClassMask(2, 0x400);
-    }
-};
-#endif
-
-#if VERSION_STRING >= WotLK
 class DivineAegisDummy : public SpellScript
 {
 public:
@@ -164,7 +148,7 @@ public:
         if (victim == nullptr)
             return SpellScriptExecuteState::EXECUTE_PREVENT;
 
-        absorbAmount = static_cast<uint32_t>(std::ceil(damageInfo.realDamage * spellProc->getOverrideEffectDamage(EFF_INDEX_0) / 100.0f));
+        absorbAmount = static_cast<uint32_t>(std::round(damageInfo.realDamage * spellProc->getOverrideEffectDamage(EFF_INDEX_0) / 100.0f));
         // Patch 3.1.0: Divine Aegis effects will now stack, however the amount absorbed cannot exceed 125 * level(of the target).
         if (absorbAmount > (victim->getLevel() * 125))
             absorbAmount = victim->getLevel() * 125;
@@ -182,9 +166,7 @@ public:
 private:
     uint32_t absorbAmount = 0;
 };
-#endif
 
-#if VERSION_STRING == WotLK
 class EmpoweredRenewDummy : public SpellScript
 {
 public:
@@ -194,9 +176,7 @@ public:
         return SpellScriptCheckDummy::DUMMY_OK;
     }
 };
-#endif
 
-#if VERSION_STRING == TBC || VERSION_STRING == WotLK
 class HolyConcentration : public SpellScript
 {
 public:
@@ -205,10 +185,11 @@ public:
         // Should proc on critical Flash Heal, Greater Heal or Binding Heal
         spellProc->setProcClassMask(EFF_INDEX_0, 0x1800);
         spellProc->setProcClassMask(EFF_INDEX_1, 0x4);
-#if VERSION_STRING == WotLK
-        // or on critical Empowered Renew
-        spellProc->setProcClassMask(EFF_INDEX_2, 0x1000);
-#endif
+        if (WoW::isServerExpansion(WoW::Expansion::_WotLK))
+        {
+            // or on critical Empowered Renew in Wotlk
+            spellProc->setProcClassMask(EFF_INDEX_2, 0x1000);
+        }
         spellProc->setExtraProcFlags(EXTRA_PROC_ON_CRIT_ONLY);
     }
 
@@ -218,9 +199,7 @@ public:
         return true;
     }
 };
-#endif
 
-#if VERSION_STRING >= WotLK && VERSION_STRING < Mop
 class ImprovedDevouringPlagueDummy : public SpellScript
 {
 public:
@@ -241,9 +220,7 @@ public:
         return SpellScriptCheckDummy::DUMMY_OK;
     }
 };
-#endif
 
-#if VERSION_STRING >= WotLK && VERSION_STRING < Mop
 class ImprovedMindBlastDummy : public SpellScript
 {
 public:
@@ -272,37 +249,35 @@ public:
         return true;
     }
 };
-#endif
 
-#if VERSION_STRING < Mop && VERSION_STRING >= TBC
 class SurgeOfLight : public SpellScript
 {
 public:
     void onCreateSpellProc(SpellProc* spellProc, Object* /*obj*/) override
     {
-#if VERSION_STRING == Cata
-        // Should proc on Smite, Heal, Flash Heal, Binding Heal and Greater Heal
-        spellProc->setProcClassMask(EFF_INDEX_0, 0x41880);
-        spellProc->setProcClassMask(EFF_INDEX_1, 0x4);
-        spellProc->setProcClassMask(EFF_INDEX_2, 0);
-#endif
+        if (WoW::isServerExpansion(WoW::Expansion::_Cata))
+        {
+            // Should proc on Smite, Heal, Flash Heal, Binding Heal and Greater Heal
+            spellProc->setProcClassMask(EFF_INDEX_0, 0x41880);
+            spellProc->setProcClassMask(EFF_INDEX_1, 0x4);
+            spellProc->setProcClassMask(EFF_INDEX_2, 0);
+        }
         spellProc->setCastedOnProcOwner(true);
     }
 
-#if VERSION_STRING < Cata
     bool canProc(SpellProc* /*spellProc*/, Unit* /*victim*/, SpellInfo const* castingSpell, DamageInfo damageInfo) override
     {
-        // Should proc from critical spells only
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+            return true;
+
+        // Should proc from critical spells only in TBC and Wotlk
         if (castingSpell == nullptr || damageInfo.weaponType == RANGED)
             return false;
 
         return damageInfo.isCritical;
     }
-#endif
 };
-#endif
 
-#if VERSION_STRING == WotLK
 class ImprovedSpiritTap : public SpellScript
 {
 public:
@@ -334,7 +309,6 @@ public:
         return spellProc->getProcChance();
     }
 };
-#endif
 
 class VampiricEmbraceDummy : public SpellScript
 {
@@ -343,13 +317,16 @@ public:
     {
         if (apply)
         {
-#if VERSION_STRING >= Mop
-            // TODO: Mop
-#else
-            auto spellProc = aur->getOwner()->addProcTriggerSpell(sSpellMgr.getSpellInfo(SPELL_VAMPIRIC_EMBRACE_HEAL), aur, aur->getCasterGuid());
-            if (spellProc != nullptr)
-                spellProc->setOverrideEffectDamage(EFF_INDEX_0, aurEff->getEffectDamage());
-#endif
+            if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+            {
+                // TODO: Mop
+            }
+            else
+            {
+                auto spellProc = aur->getOwner()->addProcTriggerSpell(sSpellMgr.getSpellInfo(SPELL_VAMPIRIC_EMBRACE_HEAL), aur, aur->getCasterGuid());
+                if (spellProc != nullptr)
+                    spellProc->setOverrideEffectDamage(EFF_INDEX_0, aurEff->getEffectDamage());
+            }
         }
         else
         {
@@ -365,23 +342,27 @@ class VampiricEmbrace : public SpellScript
 public:
     void onCreateSpellProc(SpellProc* spellProc, Object* /*obj*/) override
     {
-#if VERSION_STRING < WotLK
-        spellProc->setCastedByProcCreator(true);
-#else
-        spellProc->setCastedOnProcOwner(true);
-#endif
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            spellProc->setCastedByProcCreator(true);
+        }
+        else
+        {
+            spellProc->setCastedOnProcOwner(true);
+        }
     }
 
-    bool canProc([[maybe_unused]]SpellProc* spellProc, [[maybe_unused]]Unit* victim, SpellInfo const* castingSpell, DamageInfo damageInfo) override
+    bool canProc(SpellProc* spellProc, Unit* victim, SpellInfo const* castingSpell, DamageInfo damageInfo) override
     {
         if (castingSpell == nullptr)
             return false;
 
-#if VERSION_STRING < WotLK
-        // Should proc only for the priest who casted Vampiric Embrace
-        if (victim == nullptr || victim->getGuid() != spellProc->getCasterGuid())
-            return false;
-#endif
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            // Should proc only for the priest who casted Vampiric Embrace in Classic and TBC
+            if (victim == nullptr || victim->getGuid() != spellProc->getCasterGuid())
+                return false;
+        }
 
         // Only on shadow damage
         // Check also that it's not procing from wand
@@ -389,8 +370,8 @@ public:
             return false;
 
         // Only on single target spells
-        //\ todo: not sure on this
-        if (!(castingSpell->hasTargetType(EFF_TARGET_SINGLE_ENEMY) || castingSpell->hasTargetType(EFF_TARGET_SELECTED_ENEMY_CHANNELED)))
+        const auto targetMask = castingSpell->getRequiredTargetMask(true);
+        if (targetMask & SPELL_TARGET_AREA_MASK)
             return false;
 
         // Check spell's effects
@@ -415,17 +396,22 @@ public:
     SpellScriptExecuteState onDoProcEffect(SpellProc* spellProc, Unit* /*victim*/, SpellInfo const* /*castingSpell*/, DamageInfo damageInfo) override
     {
         const auto healPct = spellProc->getOverrideEffectDamage(EFF_INDEX_0);
-        selfHeal = static_cast<uint32_t>(std::ceil(damageInfo.realDamage * healPct / 100.0f));
+        selfHeal = static_cast<uint32_t>(std::round(damageInfo.realDamage * healPct / 100.0f));
 
-#if VERSION_STRING >= Mop
-        // TODO: Mop
-#elif VERSION_STRING == Cata
-        const auto partyHealPct = std::round(healPct / 2.0f);
-        partyHeal = static_cast<uint32_t>(std::ceil(damageInfo.realDamage * partyHealPct / 100.0f));
-#elif VERSION_STRING == WotLK
-        const auto partyHealPct = std::round(healPct / 5.0f);
-        partyHeal = static_cast<uint32_t>(std::ceil(damageInfo.realDamage * partyHealPct / 100.0f));
-#endif
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        {
+            // TODO: Mop
+        }
+        else if (WoW::isServerExpansion(WoW::Expansion::_Cata))
+        {
+            const auto partyHealPct = std::round(healPct / 2.0f);
+            partyHeal = static_cast<uint32_t>(std::round(damageInfo.realDamage * partyHealPct / 100.0f));
+        }
+        else if (WoW::isServerExpansion(WoW::Expansion::_WotLK))
+        {
+            const auto partyHealPct = std::round(healPct / 5.0f);
+            partyHeal = static_cast<uint32_t>(std::round(damageInfo.realDamage * partyHealPct / 100.0f));
+        }
 
         if (selfHeal == 0)
             return SpellScriptExecuteState::EXECUTE_PREVENT;
@@ -435,35 +421,26 @@ public:
 
     SpellScriptExecuteState onCastProcSpell(SpellProc* /*spellProc*/, Unit* /*caster*/, Unit* /*victim*/, Spell* spell) override
     {
-#if VERSION_STRING < WotLK
-        // Same amount for party and self in Classic and TBC
-        spell->forced_basepoints->set(EFF_INDEX_0, selfHeal);
-#else
-        spell->forced_basepoints->set(EFF_INDEX_0, partyHeal);
-        spell->forced_basepoints->set(EFF_INDEX_1, selfHeal);
-#endif
+        if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK))
+        {
+            // Same amount for party and self in Classic and TBC
+            spell->forced_basepoints->set(EFF_INDEX_0, selfHeal);
+        }
+        else
+        {
+            spell->forced_basepoints->set(EFF_INDEX_0, partyHeal);
+            spell->forced_basepoints->set(EFF_INDEX_1, selfHeal);
+        }
         selfHeal = 0;
         partyHeal = 0;
         return SpellScriptExecuteState::EXECUTE_OK;
     }
-
-#if VERSION_STRING >= WotLK && VERSION_STRING < Mop
-    void filterEffectTargets(Spell* spell, uint8_t effIndex, std::vector<uint64_t>* effTargets) override
-    {
-        if (effIndex != EFF_INDEX_0)
-            return;
-
-        // Remove caster from party effect
-        effTargets->erase(std::remove(effTargets->begin(), effTargets->end(), spell->getCaster()->getGuid()), effTargets->end());
-    }
-#endif
 
 private:
     uint32_t selfHeal = 0;
     uint32_t partyHeal = 0;
 };
 
-#if VERSION_STRING >= TBC
 class VampiricTouchDummy : public SpellScript
 {
 public:
@@ -474,19 +451,25 @@ public:
 
         if (apply)
         {
-#if VERSION_STRING == TBC
-            auto spellProc = aur->getOwner()->addProcTriggerSpell(sSpellMgr.getSpellInfo(SPELL_VAMPIRIC_TOUCH_MANA), aur, aur->getCasterGuid());
-            if (spellProc != nullptr)
-                spellProc->setOverrideEffectDamage(EFF_INDEX_0, aurEff->getEffectDamage());
-#elif VERSION_STRING == Mop
-            // Should proc only when this aura deals damage
-            auto procMask = aur->getSpellInfo()->getSpellFamilyFlags();
-            aur->getOwner()->addProcTriggerSpell(sSpellMgr.getSpellInfo(SPELL_VAMPIRIC_TOUCH_MANA), aur, aur->getCasterGuid(), procMask);
-#else
-            // Should proc only on Mind Blast
-            uint32_t procMask[3] = { 0x2000, 0, 0 };
-            aur->getOwner()->addProcTriggerSpell(sSpellMgr.getSpellInfo(SPELL_VAMPIRIC_TOUCH_MANA), aur, aur->getCasterGuid(), procMask);
-#endif
+            if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+            {
+                auto spellProc = aur->getOwner()->addProcTriggerSpell(sSpellMgr.getSpellInfo(SPELL_VAMPIRIC_TOUCH_MANA), aur, aur->getCasterGuid());
+                if (spellProc != nullptr)
+                    spellProc->setOverrideEffectDamage(EFF_INDEX_0, aurEff->getEffectDamage());
+            }
+            else if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+            {
+                // Should proc only when this aura deals damage
+                const auto& spellFamilyMask = aur->getSpellInfo()->getSpellFamilyFlags();
+                uint32_t procMask[3] = { spellFamilyMask[0], spellFamilyMask[1], spellFamilyMask[2] };
+                aur->getOwner()->addProcTriggerSpell(sSpellMgr.getSpellInfo(SPELL_VAMPIRIC_TOUCH_MANA), aur, aur->getCasterGuid(), procMask);
+            }
+            else // Wotlk - Cata
+            {
+                // Should proc only on Mind Blast
+                uint32_t procMask[3] = { 0x2000, 0, 0 };
+                aur->getOwner()->addProcTriggerSpell(sSpellMgr.getSpellInfo(SPELL_VAMPIRIC_TOUCH_MANA), aur, aur->getCasterGuid(), procMask);
+            }
         }
         else
         {
@@ -496,20 +479,21 @@ public:
         return SpellScriptCheckDummy::DUMMY_OK;
     }
 
-#if VERSION_STRING == WotLK
     void onAuraRemove(Aura* aur, AuraRemoveMode mode) override
     {
+        if (!WoW::isServerExpansion(WoW::Expansion::_WotLK))
+            return;
+
         if (mode != AURA_REMOVE_ON_DISPEL)
             return;
 
         // Create backfire damage on dispel
         SpellForcedBasePoints forcedBasePoints;
         forcedBasePoints.set(EFF_INDEX_0, aur->getAuraEffect(EFF_INDEX_1)->getEffectDamage() * 8);
-        const auto caster = aur->GetUnitCaster();
+        const auto caster = aur->getUnitCaster();
         if (caster != nullptr)
             caster->castSpell(aur->getOwner(), SPELL_VAMPIRIC_TOUCH_DISPEL, forcedBasePoints, true);
     }
-#endif
 };
 
 class VampiricTouch : public SpellScript
@@ -534,26 +518,33 @@ public:
         return true;
     }
 
-    SpellScriptExecuteState onDoProcEffect(SpellProc* spellProc, Unit* /*victim*/, SpellInfo const* /*castingSpell*/, [[maybe_unused]]DamageInfo damageInfo) override
+    SpellScriptExecuteState onDoProcEffect(SpellProc* spellProc, Unit* /*victim*/, SpellInfo const* /*castingSpell*/, DamageInfo damageInfo) override
     {
-#if VERSION_STRING == TBC
-        manaReturn = static_cast<uint32_t>(std::ceil(damageInfo.realDamage * spellProc->getOverrideEffectDamage(EFF_INDEX_0) / 100.0f));
-        return SpellScriptExecuteState::EXECUTE_OK;
-#elif VERSION_STRING < Mop
-        const auto caster = spellProc->getProcOwner()->getWorldMapUnit(spellProc->getCasterGuid());
-        if (caster == nullptr)
-            return SpellScriptExecuteState::EXECUTE_PREVENT;
+        if (WoW::isServerExpansion(WoW::Expansion::_TBC))
+        {
+            manaReturn = static_cast<uint32_t>(std::round(damageInfo.realDamage * spellProc->getOverrideEffectDamage(EFF_INDEX_0) / 100.0f));
+            return SpellScriptExecuteState::EXECUTE_OK;
+        }
+        else if (!WoW::isServerExpansionAtLeast(WoW::Expansion::_Mop))
+        {
+            const auto caster = spellProc->getProcOwner()->getWorldMapUnit(spellProc->getCasterGuid());
+            if (caster == nullptr)
+                return SpellScriptExecuteState::EXECUTE_PREVENT;
 
-        caster->castSpell(caster, SPELL_REPLENISHMENT, true);
-        return SpellScriptExecuteState::EXECUTE_PREVENT;
-#else
-        return SpellScriptExecuteState::EXECUTE_OK;
-#endif
+            caster->castSpell(caster, SPELL_REPLENISHMENT, true);
+            return SpellScriptExecuteState::EXECUTE_PREVENT;
+        }
+        else
+        {
+            return SpellScriptExecuteState::EXECUTE_OK;
+        }
     }
 
-#if VERSION_STRING == TBC
     SpellScriptExecuteState onCastProcSpell(SpellProc* /*spellProc*/, Unit* /*caster*/, Unit* /*victim*/, Spell* spell) override
     {
+        if (!WoW::isServerExpansion(WoW::Expansion::_TBC))
+            return SpellScriptExecuteState::EXECUTE_NOT_HANDLED;
+
         spell->forced_basepoints->set(EFF_INDEX_0, manaReturn);
         manaReturn = 0;
         return SpellScriptExecuteState::EXECUTE_OK;
@@ -561,63 +552,52 @@ public:
 
 private:
     uint32_t manaReturn = 0;
-#endif
 };
-#endif
 
 void setupPriestSpells(ScriptMgr* mgr)
 {
     // Call legacy script setup
     SetupLegacyPriestSpells(mgr);
 
-#if VERSION_STRING >= WotLK
-#if VERSION_STRING < Mop
-    mgr->register_spell_script(SPELL_BODY_AND_SOUL_R1, new BodyAndSoulDummy);
-#endif
+    if (WoW::isServerContentBetween(WoW::Expansion::_TBC, WoW::Expansion::_WotLK))
+    {
+        mgr->register_spell_script(SPELL_HOLY_CONCENTRATION_R1, new HolyConcentration);
+    }
 
-#if VERSION_STRING == WotLK
-    mgr->register_spell_script(SPELL_ABOLISH_DISEASE, new AbolishDisease);
-    mgr->register_spell_script(SPELL_BODY_AND_SOUL_POISON, new BodyAndSoulPoison);
-#endif
+    if (WoW::isServerContentBetween(WoW::Expansion::_TBC, WoW::Expansion::_Cata))
+    {
+        const uint32_t surgeId = WoW::isServerContentAtLeast(WoW::Expansion::_Cata)
+                                     ? SPELL_SURGE_OF_LIGHT_PROC_CATA
+                                     : SPELL_SURGE_OF_LIGHT_PROC;
+        mgr->register_spell_script(surgeId, new SurgeOfLight);
+    }
 
-    mgr->register_spell_script(SPELL_BODY_AND_SOUL_SPEED_R1, new BodyAndSoulSpeed);
-#endif
+    if (WoW::isServerContentBetween(WoW::Expansion::_WotLK, WoW::Expansion::_Cata))
+    {
+        mgr->register_spell_script(SPELL_BODY_AND_SOUL_R1, new BodyAndSoulDummy);
+        mgr->register_spell_script(SPELL_BODY_AND_SOUL_SPEED_R1, new BodyAndSoulSpeed);
+        mgr->register_spell_script(SPELL_DIVINE_AEGIS_R1, new DivineAegisDummy);
+        mgr->register_spell_script(SPELL_DIVINE_AEGIS, new DivineAegis);
+        mgr->register_spell_script(SPELL_IMPROVED_DEVOURING_PLAGUE_R1, new ImprovedDevouringPlagueDummy);
+        mgr->register_spell_script(SPELL_IMPROVED_MIND_BLAST_R1, new ImprovedMindBlastDummy);
+        mgr->register_spell_script(SPELL_MIND_TRAUMA, new MindTrauma);
+    }
 
-#if VERSION_STRING >= WotLK
-    mgr->register_spell_script(SPELL_DIVINE_AEGIS_R1, new DivineAegisDummy);
-    mgr->register_spell_script(SPELL_DIVINE_AEGIS, new DivineAegis);
-#endif
-
-#if VERSION_STRING == WotLK
-    mgr->register_spell_script(SPELL_EMPOWERED_RENEW_R1, new EmpoweredRenewDummy);
-#endif
-
-#if VERSION_STRING == TBC || VERSION_STRING == WotLK
-    mgr->register_spell_script(SPELL_HOLY_CONCENTRATION_R1, new HolyConcentration);
-#endif
-
-#if VERSION_STRING < Mop && VERSION_STRING >= WotLK
-    mgr->register_spell_script(SPELL_IMPROVED_DEVOURING_PLAGUE_R1, new ImprovedDevouringPlagueDummy);
-#endif
-
-#if VERSION_STRING < Mop && VERSION_STRING >= WotLK
-    mgr->register_spell_script(SPELL_IMPROVED_MIND_BLAST_R1, new ImprovedMindBlastDummy);
-    mgr->register_spell_script(SPELL_MIND_TRAUMA, new MindTrauma);
-#endif
-
-#if VERSION_STRING == WotLK
-    mgr->register_spell_script(SPELL_IMPROVED_SPIRIT_TAP_R1, new ImprovedSpiritTap);
-#endif
-
-#if VERSION_STRING < Mop && VERSION_STRING >= TBC
-    mgr->register_spell_script(SPELL_SURGE_OF_LIGHT_PROC, new SurgeOfLight);
-#endif
+    if (WoW::isServerContent(WoW::Expansion::_WotLK))
+    {
+        mgr->register_spell_script(SPELL_ABOLISH_DISEASE, new AbolishDisease);
+        mgr->register_spell_script(SPELL_BODY_AND_SOUL_POISON, new BodyAndSoulPoison);
+        mgr->register_spell_script(SPELL_EMPOWERED_RENEW_R1, new EmpoweredRenewDummy);
+        mgr->register_spell_script(SPELL_IMPROVED_SPIRIT_TAP_R1, new ImprovedSpiritTap);
+    }
 
     mgr->register_spell_script(SPELL_VAMPIRIC_EMBRACE_DUMMY, new VampiricEmbraceDummy);
     mgr->register_spell_script(SPELL_VAMPIRIC_EMBRACE_HEAL, new VampiricEmbrace);
 
-#if VERSION_STRING >= TBC
-    mgr->register_spell_script(SPELL_VAMPIRIC_TOUCH_R1, new VampiricTouchDummy);
-    mgr->register_spell_script(SPELL_VAMPIRIC_TOUCH_MANA, new VampiricTouch);
-#endif
+    if (WoW::isServerContentAtLeast(WoW::Expansion::_TBC))
+    {
+        mgr->register_spell_script(SPELL_VAMPIRIC_TOUCH_R1, new VampiricTouchDummy);
+        if (WoW::isServerContentBefore(WoW::Expansion::_Legion))
+            mgr->register_spell_script(SPELL_VAMPIRIC_TOUCH_MANA, new VampiricTouch);
+    }
 }

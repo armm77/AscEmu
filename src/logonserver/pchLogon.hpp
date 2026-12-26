@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -11,20 +11,19 @@ This file is released under the MIT license. See README-MIT for more information
 #include <map>
 #include <sstream>
 #include <string>
-#include <CommonDefines.hpp>
-#include <Common.hpp>
-#include <WorldPacket.h>
+#include <BuildInfo.hpp>
+#include <Network/WorldPacket.hpp>
 #include <Logging/Log.hpp>
 #include <Logging/Logger.hpp>
-#include <ByteBuffer.h>
-#include <Config/Config.h>
+#include <Network/ByteBuffer.hpp>
+#include <Config/Config.hpp>
 #include <Utilities/Strings.hpp>
 #include <Utilities/Util.hpp>
-#include <Cryptography/BigNumber.h>
+#include <Cryptography/BigNumber.hpp>
 #include <Cryptography/Sha1.hpp>
 #include <Cryptography/WowCrypt.hpp>
-#include <Database/Database.h>
-#include <Network/Network.h>
+#include <Database/Database.hpp>
+#include <Network/Network.hpp>
 #include "LogonConf.hpp"
 #include "Console/LogonConsole.h"
 #include "Realm/RealmManager.hpp"

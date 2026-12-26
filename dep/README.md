@@ -4,7 +4,7 @@
 
 ## Folder: fmt
 - Web: https://github.com/fmtlib/fmt
-- Version: e69e5f977d458f2650bb346dadf2ad30c5320281 (2024/01/03)
+- Version: b4ffa39b9994c961418406f47358791d89a5aa48 (2026/10/12)
 
 ## Folder: recastnavigation
 - Web: https://github.com/recastnavigation/recastnavigation
@@ -24,7 +24,7 @@
 
 ## Folder: zlib
 - Web: http://www.zlib.net
-- Version: 1.3.1 (2024/01/22)
+- Version: 1.4 (2026/11/05)
 
 ## Folder: lualib
 - Web: https://www.lua.org
@@ -37,3 +37,8 @@
 ## Folder: g3dlite
 - Web: http://g3d.cs.williams.edu
 - Version: 9 (2013/06/11)
+
+## Folder: launcher
+- Web: https://github.com/aaron02/CustomLauncher
+- Version: 3962814 (2026/10/15) with the Forever 1.60.1.70862 changes of 2026/11/08
+- Not part of the CMake build: a C# WPF launcher for the Forever client, built with the .NET 8 SDK (see its README.md)

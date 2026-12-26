@@ -1,18 +1,20 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
+#include <cstdint>
 #include <unordered_map>
 #include <functional>
 #include <optional>
-#include "WorldPacket.h"
-#include "OpcodeTable.hpp"
+#include <string>
+#include "Network/WorldPacket.hpp"
+#include "Opcodes.hpp"
 
 // Define the number of supported versions (0 = Classic, 1 = TBC, etc.)
-constexpr int NUM_VERSIONS = 5;
+constexpr int NUM_VERSIONS = 12;
 
 class WorldSession;
 
@@ -39,27 +41,18 @@ public:
         return instance;
     }
 
-    // Overload for member functions with version flags
+    // Overload for member functions with version flags (Classic .. Midnight)
     template <OpcodeState State = STATUS_LOGGEDIN>
-    void registerOpcode(uint32_t opcode, void (WorldSession::* handler)(WorldPacket&), bool classic, bool tbc, bool wotlk, bool cata, bool mop)
+    void registerOpcode(uint32_t opcode, void (WorldSession::* handler)(WorldPacket&), bool classic, bool tbc, bool wotlk, bool cata, bool mop, bool wod, bool legion, bool bfa = false, bool shadowlands = false, bool dragonflight = false, bool theWarWithin = false, bool midnight = false)
     {
-        OpcodeEntry entry;
-        entry.handler = [handler](WorldSession& session, WorldPacket& packet) {
+        registerOpcode<State>(opcode, std::function<void(WorldSession&, WorldPacket&)>([handler](WorldSession& session, WorldPacket& packet) {
             (session.*handler)(packet);  // Call the member function
-            };
-        entry.state = State;
-        entry.versions[0] = classic;
-        entry.versions[1] = tbc;
-        entry.versions[2] = wotlk;
-        entry.versions[3] = cata;
-        entry.versions[4] = mop;
-
-        opcodeHandlers[opcode] = entry;
+            }), classic, tbc, wotlk, cata, mop, wod, legion, bfa, shadowlands, dragonflight, theWarWithin, midnight);
     }
 
-    // Overload for free functions or lambdas with version flags
+    // Overload for free functions or lambdas with version flags (Classic .. Midnight)
     template <OpcodeState State = STATUS_LOGGEDIN>
-    void registerOpcode(uint32_t opcode, std::function<void(WorldSession&, WorldPacket&)> handler, bool classic, bool tbc, bool wotlk, bool cata, bool mop)
+    void registerOpcode(uint32_t opcode, std::function<void(WorldSession&, WorldPacket&)> handler, bool classic, bool tbc, bool wotlk, bool cata, bool mop, bool wod, bool legion, bool bfa = false, bool shadowlands = false, bool dragonflight = false, bool theWarWithin = false, bool midnight = false)
     {
         OpcodeEntry entry;
         entry.handler = handler;
@@ -69,18 +62,38 @@ public:
         entry.versions[2] = wotlk;
         entry.versions[3] = cata;
         entry.versions[4] = mop;
+        entry.versions[5] = wod;
+        entry.versions[6] = legion;
+        entry.versions[7] = bfa;
+        entry.versions[8] = shadowlands;
+        entry.versions[9] = dragonflight;
+        entry.versions[10] = theWarWithin;
+        entry.versions[11] = midnight;
 
         opcodeHandlers[opcode] = entry;
     }
 
-    // Overload for member functions without version flags (default to true for all versions)
+    // Overloads with the flags up to Mop: the handler is not enabled for WoD, Legion, BfA, Shadowlands, Dragonflight, The War Within and Midnight clients, their packet
+    // layouts have to be checked before a handler is registered for them with the overloads above
+    template <OpcodeState State = STATUS_LOGGEDIN>
+    void registerOpcode(uint32_t opcode, void (WorldSession::* handler)(WorldPacket&), bool classic, bool tbc, bool wotlk, bool cata, bool mop)
+    {
+        registerOpcode<State>(opcode, handler, classic, tbc, wotlk, cata, mop, false, false);
+    }
+
+    template <OpcodeState State = STATUS_LOGGEDIN>
+    void registerOpcode(uint32_t opcode, std::function<void(WorldSession&, WorldPacket&)> handler, bool classic, bool tbc, bool wotlk, bool cata, bool mop)
+    {
+        registerOpcode<State>(opcode, handler, classic, tbc, wotlk, cata, mop, false, false);
+    }
+
+    // Overloads without version flags: enabled for Classic .. Mop
     template <OpcodeState State = STATUS_LOGGEDIN>
     void registerOpcode(uint32_t opcode, void (WorldSession::* handler)(WorldPacket&))
     {
         registerOpcode<State>(opcode, handler, true, true, true, true, true);
     }
 
-    // Overload for free functions or lambdas without version flags (default to true for all versions)
     template <OpcodeState State = STATUS_LOGGEDIN>
     void registerOpcode(uint32_t opcode, std::function<void(WorldSession&, WorldPacket&)> handler)
     {
@@ -89,6 +102,7 @@ public:
 
     // Handles the incoming packet using the internal ID
     bool handleOpcode(WorldSession& session, WorldPacket& packet);
+    static void logUnhandledOpcode(uint32_t rawOpcode, uint32_t internalId, const std::string& name);
 
 private:
     std::unordered_map<uint32_t, OpcodeEntry> opcodeHandlers;  // Map of internal IDs to handler functions and states

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -11,6 +11,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/WorldSessionLog.hpp"
 #include "Spell/SpellMgr.hpp"
 #include "Storage/MySQLDataStore.hpp"
+#include "Utilities/MathConstants.hpp"
 
 //.pet create
 bool ChatCommandHandler::HandlePetCreateCommand(const char* args, WorldSession* m_session)
@@ -26,7 +27,7 @@ bool ChatCommandHandler::HandlePetCreateCommand(const char* args, WorldSession* 
     CreatureProperties const* creature_proto = sMySQLStore.getCreatureProperties(entry);
     if (creature_proto == nullptr)
     {
-        redSystemMessage(m_session, "Creature Entry: {} is not a valid endtry!", entry);
+        redSystemMessage(m_session, "Creature Entry: {} is not a valid entry!", entry);
         return true;
     }
 
@@ -38,35 +39,42 @@ bool ChatCommandHandler::HandlePetCreateCommand(const char* args, WorldSession* 
 
     if (!selected_player->findFreeActivePetSlot().has_value())
     {
-#if VERSION_STRING < Cata
-        if (selected_player->isClassHunter())
-            redSystemMessage(m_session, "You must put your current pet to stables.");
+        if (WoW::isServerExpansionAtLeast(WoW::Expansion::_Cata))
+        {
+            redSystemMessage(m_session, "You must have one free active pet slot.");
+        }
         else
-            redSystemMessage(m_session, "You must dismiss your inactive pet.");
-#else
-        redSystemMessage(m_session, "You must have one free active pet slot.");
-#endif
+        {
+            if (selected_player->isClassHunter())
+            {
+                redSystemMessage(m_session, "You must put your current pet to stables.");
+            }
+            else
+            {
+                redSystemMessage(m_session, "You must dismiss your inactive pet.");
+            }
+        }
+
         return true;
     }
 
-    float followangle = -M_PI_FLOAT * 2;
+    float followAngle = -AscEmu::Math::PiF * 2;
     LocationVector vector(selected_player->GetPosition());
-    vector.x += (3 * (cosf(followangle + selected_player->GetOrientation())));
-    vector.y += (3 * (sinf(followangle + selected_player->GetOrientation())));
+    vector.x += (3 * (cosf(followAngle + selected_player->GetOrientation())));
+    vector.y += (3 * (sinf(followAngle + selected_player->GetOrientation())));
 
     const auto pet = sObjectMgr.createPet(entry, nullptr);
     if (!pet->createAsSummon(creature_proto, nullptr, selected_player, vector, 0, nullptr, 0, PET_TYPE_HUNTER))
     {
-        pet->DeleteMe();
+        pet->destroy();
         return true;
     }
 
     if (selected_player != m_session->GetPlayer())
     {
-        sGMLog.writefromsession(m_session, "used created pet with entry %u for player %s", entry, selected_player->getName().c_str());
-        blueSystemMessage(m_session, "Pet with entry {} created for player {}.", entry, selected_player->getName());
-        blueSystemMessage(selected_player->getSession(), "{} created a pet with entry {} for you.", m_session->GetPlayer()->getName(), entry);
-
+        sGMLog.writefromsession(m_session, "Created pet (entry: {}) for player {}.", entry, selected_player->getName());
+        blueSystemMessage(m_session, "Created pet (entry: {}) for player {}.", entry, selected_player->getName());
+        blueSystemMessage(selected_player->getSession(), "{} created a pet (entry: {}) for you.", m_session->GetPlayer()->getName(), entry);
     }
     else
     {
@@ -127,13 +135,13 @@ bool ChatCommandHandler::HandlePetDismissCommand(const char* /*args*/, WorldSess
     if (selected_creature != nullptr)
     {
         greenSystemMessage(m_session, "Dismissed {}'s pet.", selected_creature->GetCreatureProperties()->Name);
-        sGMLog.writefromsession(m_session, "used dismiss pet command on creature %s", selected_creature->GetCreatureProperties()->Name.c_str());
+        sGMLog.writefromsession(m_session, "Used dismiss pet command on creature {}.", selected_creature->GetCreatureProperties()->Name);
     }
     else if (selected_player != nullptr && selected_player != m_session->GetPlayer())
     {
         greenSystemMessage(m_session, "Dismissed {}'s pet.", selected_player->getName());
         systemMessage(selected_player->getSession(), "{} dismissed your pet.", m_session->GetPlayer()->getName());
-        sGMLog.writefromsession(m_session, "used dismiss pet command on player %s", selected_player->getName().c_str());
+        sGMLog.writefromsession(m_session, "Used dismiss pet command on player {}.", selected_player->getName());
     }
     else
     {
@@ -167,7 +175,7 @@ bool ChatCommandHandler::HandlePetRenameCommand(const char* args, WorldSession* 
     {
         greenSystemMessage(m_session, "Renamed {}'s pet to {}.", selected_player->getName(), args);
         systemMessage(selected_player->getSession(), "{} renamed your pet to {}.", m_session->GetPlayer()->getName(), args);
-        sGMLog.writefromsession(m_session, "renamed %s's pet to %s", selected_player->getName().c_str(), args);
+        sGMLog.writefromsession(m_session, "Renamed {}'s pet to {}.", selected_player->getName(), args);
     }
     else
     {
@@ -294,8 +302,8 @@ bool ChatCommandHandler::HandlePetSetLevelCommand(const char* args, WorldSession
     if (selected_player != m_session->GetPlayer())
     {
         greenSystemMessage(m_session, "Set {}'s pet to level {}.", selected_player->getName(), static_cast<uint32_t>(newLevel));
-        systemMessage(selected_player->getSession(), "{} set your pet to level {}.", m_session->GetPlayer()->getName(), newLevel);
-        sGMLog.writefromsession(m_session, "leveled %s's pet to %u", selected_player->getName().c_str(), static_cast<uint32_t>(newLevel));
+        systemMessage(selected_player->getSession(), "{} Set your pet to level {}.", m_session->GetPlayer()->getName(), newLevel);
+        sGMLog.writefromsession(m_session, "Leveled {}'s pet to {}.", selected_player->getName(), static_cast<uint32_t>(newLevel));
     }
     else
     {

@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -9,6 +9,8 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/CmsgQuestgiverAcceptQuest.h"
 #include "Server/Packets/CmsgQuestQuery.h"
 #include "Server/Packets/CmsgQuestPoiQuery.h"
+#include "Server/Packets/CmsgQuestNpcQuery.h"
+#include "Server/Packets/SmsgQuestNpcQueryResponse.h"
 #include "Server/Packets/CmsgQuestgiverHello.h"
 #include "Server/Packets/CmsgQuestgiverStatusQuery.h"
 #include "Server/Packets/SmsgQuestgiverStatus.h"
@@ -18,6 +20,11 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Packets/CmsgQuestgiverCompleteQuest.h"
 #include "Server/Packets/CmsgQuestgiverChooseReward.h"
 #include "Server/Packets/CmsgPushquesttoparty.h"
+#include "Server/Packets/SmsgQuestPoiQueryResponse.h"
+#include "Server/Packets/SmsgQuestgiverOfferReward.h"
+#include "Server/Packets/SmsgQuestgiverQuestDetails.h"
+#include "Server/Packets/SmsgQuestgiverRequestItems.h"
+#include "Server/Packets/SmsgQueryQuestInfoResponse.h"
 #include "Server/WorldSession.h"
 #include "Storage/MySQLDataStore.hpp"
 #include "Map/Management/MapMgr.hpp"
@@ -35,11 +42,17 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/Script/QuestScript.hpp"
 #include "Server/Script/ScriptMgr.hpp"
 
+#include <string>
+#include <utility>
+#include <vector>
+
 using namespace AscEmu::Packets;
 
-#if VERSION_STRING < Cata
-std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperties const* qst)
+std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponseLegacy(QuestProperties const* qst)
 {
+    // the 3.x layout holds more fields than the ones of 1.x and 2.x
+    const bool wotlkLayout = WoW::isServerExpansionAtLeast(WoW::Expansion::_WotLK);
+
     // 2048 bytes should be more than enough. The fields cost ~200 bytes.
     // better to allocate more at startup than have to realloc the buffer later on.
 
@@ -50,9 +63,8 @@ std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperti
     *data << uint32_t(qst->id);                                       // Quest ID
     *data << uint32_t(2);                                             // Unknown, always seems to be 2
 
-#if VERSION_STRING > TBC
-    *data << int32_t(qst->questlevel);                                // Quest level
-#endif
+    if (wotlkLayout)
+        *data << int32_t(qst->questlevel);                                // Quest level
 
     *data << uint32_t(qst->min_level);                                // Quest required level
 
@@ -72,37 +84,40 @@ std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperti
     *data << uint32_t(0);                                             // Unknown (always 0)
 
     *data << uint32_t(qst->next_quest_id);                            // Next Quest ID
-#if VERSION_STRING > TBC
-    *data << uint32_t(0);                                             // Column id +1 from QuestXp.dbc, entry is quest level
+    if (wotlkLayout)
+    {
+        *data << uint32_t(0);                                             // Column id +1 from QuestXp.dbc, entry is quest level
 
-    *data << uint32_t(sQuestMgr.GenerateRewardMoney(_player, qst));   // Copper reward
-    *data << uint32_t(qst->reward_money < 0 ? -qst->reward_money : 0);    // Required Money
+        *data << uint32_t(sQuestMgr.GenerateRewardMoney(_player, qst));   // Copper reward
+        *data << uint32_t(qst->reward_money < 0 ? -qst->reward_money : 0);    // Required Money
 
-    *data << uint32_t(qst->reward_spell);                             // Spell added to spellbook upon completion
-    *data << uint32_t(qst->effect_on_player);                         // Spell casted on player upon completion
+        *data << uint32_t(qst->reward_spell);                             // Spell added to spellbook upon completion
+        *data << uint32_t(qst->effect_on_player);                         // Spell casted on player upon completion
 
-    *data << uint32_t(qst->bonushonor);                               // 2.3.0 - bonus honor
-    *data << float(0);                                                // 3.3.0 - some multiplier for honor
-    *data << uint32_t(qst->srcitem);                                  // Item given at the start of a quest (srcitem)
-    *data << uint32_t(qst->quest_flags);                              // Quest Flags
-    *data << qst->rewardtitleid;                                      // 2.4.0 unk
-    *data << uint32_t(0);                                             // playerkillcount
-    *data << qst->rewardtalents;
-    *data << uint32_t(0);                                             // 3.3.0 Unknown
-    *data << uint32_t(0);                                             // 3.3.0 Unknown
-#else
-    *data << uint32_t(sQuestMgr.GenerateRewardMoney(_player, qst));   // Copper reward
-    *data << uint32_t(qst->reward_money < 0 ? -qst->reward_money : 0);    // Required Money
+        *data << uint32_t(qst->bonushonor);                               // 2.3.0 - bonus honor
+        *data << float(0);                                                // 3.3.0 - some multiplier for honor
+        *data << uint32_t(qst->srcitem);                                  // Item given at the start of a quest (srcitem)
+        *data << uint32_t(qst->quest_flags);                              // Quest Flags
+        *data << qst->rewardtitleid;                                      // 2.4.0 unk
+        *data << uint32_t(0);                                             // playerkillcount
+        *data << qst->rewardtalents;
+        *data << uint32_t(0);                                             // 3.3.0 Unknown
+        *data << uint32_t(0);                                             // 3.3.0 Unknown
+    }
+    else
+    {
+        *data << uint32_t(sQuestMgr.GenerateRewardMoney(_player, qst));   // Copper reward
+        *data << uint32_t(qst->reward_money < 0 ? -qst->reward_money : 0);    // Required Money
 
-    *data << uint32_t(qst->effect_on_player);                         // Spell casted on player upon completion
-    *data << uint32_t(qst->reward_spell);                             // Spell added to spellbook upon completion
+        *data << uint32_t(qst->effect_on_player);                         // Spell casted on player upon completion
+        *data << uint32_t(qst->reward_spell);                             // Spell added to spellbook upon completion
 
-    *data << uint32_t(qst->bonushonor);                               // 2.3.0 - bonus honor
+        *data << uint32_t(qst->bonushonor);                               // 2.3.0 - bonus honor
 
-    *data << uint32_t(qst->srcitem);                                  // Item given at the start of a quest (srcitem)
-    *data << uint32_t(qst->quest_flags);                              // Quest Flags
-    *data << qst->rewardtitleid;                                      // 2.4.0 unk
-#endif
+        *data << uint32_t(qst->srcitem);                                  // Item given at the start of a quest (srcitem)
+        *data << uint32_t(qst->quest_flags);                              // Quest Flags
+        *data << qst->rewardtitleid;                                      // 2.4.0 unk
+    }
 
     // (loop 4 times)
     for (i = 0; i < 4; ++i)
@@ -118,17 +133,18 @@ std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperti
         *data << qst->reward_choiceitemcount[i];    // Choice Reward Item Count [i]
     }
 
-#if VERSION_STRING > TBC
-    // (loop 5 times) - these 3 loops are here to allow displaying rep rewards in client (not handled in core yet)
-    for (i = 0; i < 5; ++i)
-        *data << uint32_t(qst->reward_repfaction[i]); // reward factions ids
+    if (wotlkLayout)
+    {
+        // (loop 5 times) - these 3 loops are here to allow displaying rep rewards in client (not handled in core yet)
+        for (i = 0; i < 5; ++i)
+            *data << uint32_t(qst->reward_repfaction[i]); // reward factions ids
 
-    for (i = 0; i < 5; ++i)
-        *data << uint32_t(0);                         // column index in QuestFactionReward.dbc but use unknown
+        for (i = 0; i < 5; ++i)
+            *data << uint32_t(0);                         // column index in QuestFactionReward.dbc but use unknown
 
-    for (i = 0; i < 5; ++i)                         // Unknown
-        *data << uint32_t(0);
-#endif
+        for (i = 0; i < 5; ++i)                         // Unknown
+            *data << uint32_t(0);
+    }
 
     *data << qst->point_mapid;
     *data << qst->point_x;
@@ -141,9 +157,8 @@ std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperti
         *data << lci->objectives;
         *data << lci->details;
         *data << lci->endText;
-#if VERSION_STRING > TBC
-        *data << uint8_t(0);
-#endif
+        if (wotlkLayout)
+            *data << uint8_t(0);
     }
     else
     {
@@ -151,31 +166,34 @@ std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperti
         *data << qst->objectives;                   // Objectives / description
         *data << qst->details;                      // Details
         *data << qst->endtext;                      // Subdescription
-#if VERSION_STRING > TBC
-        *data << uint8_t(0);                          // most 3.3.0 quests i seen have something like "Return to NPCNAME"
-#endif
+        if (wotlkLayout)
+            *data << uint8_t(0);                          // most 3.3.0 quests i seen have something like "Return to NPCNAME"
     }
 
     for (i = 0; i < 4; ++i)
     {
         *data << qst->required_mob_or_go[i];              // Kill mob entry ID [i]
         *data << qst->required_mob_or_go_count[i];         // Kill mob count [i]
-#if VERSION_STRING > TBC
-        *data << uint32_t(0);                         // Unknown
-        *data << uint32_t(0);                         // 3.3.0 Unknown
-#else
-        *data << qst->required_item[i];             // Collect item [i]
-        *data << qst->required_itemcount[i];        // Collect item count [i]
-#endif
+        if (wotlkLayout)
+        {
+            *data << uint32_t(0);                         // Unknown
+            *data << uint32_t(0);                         // 3.3.0 Unknown
+        }
+        else
+        {
+            *data << qst->required_item[i];             // Collect item [i]
+            *data << qst->required_itemcount[i];        // Collect item count [i]
+        }
     }
 
-#if VERSION_STRING > TBC
-    for (i = 0; i < MAX_REQUIRED_QUEST_ITEM; ++i)
+    if (wotlkLayout)
     {
-        *data << qst->required_item[i];             // Collect item [i]
-        *data << qst->required_itemcount[i];        // Collect item count [i]
+        for (i = 0; i < MAX_REQUIRED_QUEST_ITEM; ++i)
+        {
+            *data << qst->required_item[i];             // Collect item [i]
+            *data << qst->required_itemcount[i];        // Collect item count [i]
+        }
     }
-#endif
 
     if (lci != nullptr)
     {
@@ -194,8 +212,8 @@ std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperti
 
     return data;
 }
-#else
-std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperties const* qst)
+
+std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponseCata(QuestProperties const* qst)
 {
     auto data = std::make_unique<WorldPacket>(SMSG_QUEST_QUERY_RESPONSE, 100);
     MySQLStructure::LocalesQuest const* lci = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
@@ -305,6 +323,8 @@ std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperti
         *data << uint32_t(qst->required_itemcount[i]);                 // Collect item count [i]
     }
 
+    *data << uint32_t(0);                                              // 4-Byte Offset Fix (Cata Objective Header/Unk)
+
     for (uint8_t i = 0; i < 4; ++i)
         *data << (lci ? lci->objectiveText[i] : qst->objectivetexts[i]);
 
@@ -329,15 +349,318 @@ std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperti
 
     return data;
 }
-#endif
+
+std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponseModern(QuestProperties const* qst)
+{
+    MySQLStructure::LocalesQuest const* lci = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
+    const bool hiddenReward = qst->HasFlag(QUEST_FLAGS_HIDDEN_REWARDS);
+
+    QueryQuestInfoInput input;
+    input.questId = qst->id;
+    input.questLevel = qst->questlevel;
+    input.questMinLevel = static_cast<int32_t>(qst->min_level);
+    input.questSortId = qst->quest_sort > 0 ? -static_cast<int32_t>(qst->quest_sort) : static_cast<int32_t>(qst->zone_id);
+    input.questInfoId = static_cast<int32_t>(qst->type);
+    input.suggestedGroupNum = static_cast<int32_t>(qst->suggestedplayers);
+    input.rewardNextQuest = static_cast<int32_t>(qst->next_quest_id);
+    input.rewardXpDifficulty = static_cast<int32_t>(qst->RewXPId);
+    input.rewardMoney = hiddenReward ? 0 : static_cast<int32_t>(sQuestMgr.GenerateRewardMoney(_player, qst));
+    input.rewardBonusMoney = static_cast<int32_t>(qst->rew_money_at_max_level);
+    input.rewardDisplaySpell = static_cast<int32_t>(qst->reward_spell);
+    input.rewardSpell = static_cast<int32_t>(qst->effect_on_player);
+    input.rewardHonor = static_cast<int32_t>(qst->bonushonor);
+    input.startItem = static_cast<int32_t>(qst->srcitem);
+    input.flags = qst->quest_flags;
+
+    if (!hiddenReward)
+    {
+        for (uint8_t i = 0; i < 4; ++i)
+        {
+            input.rewardItems[i].itemId = qst->reward_item[i];
+            input.rewardItems[i].count = qst->reward_itemcount[i];
+        }
+
+        for (uint8_t i = 0; i < 6; ++i)
+        {
+            input.choiceItems[i].itemId = qst->reward_choiceitem[i];
+            input.choiceItems[i].count = qst->reward_choiceitemcount[i];
+            if (ItemProperties const* itemProperties = sMySQLStore.getItemProperties(qst->reward_choiceitem[i]))
+                input.choiceItems[i].displayId = itemProperties->DisplayInfoID;
+        }
+    }
+
+    input.poiContinent = static_cast<int32_t>(qst->point_mapid);
+    input.poiX = qst->point_x;
+    input.poiY = qst->point_y;
+    input.poiPriority = static_cast<int32_t>(qst->point_opt);
+    input.rewardTitle = static_cast<int32_t>(qst->rewardtitleid);
+    input.rewardTalents = static_cast<int32_t>(qst->rewardtalents);
+    input.rewardArenaPoints = static_cast<int32_t>(qst->bonusarenapoints);
+
+    for (uint8_t i = 0; i < 5; ++i)
+    {
+        input.factionId[i] = static_cast<int32_t>(qst->reward_repfaction[i]);
+        input.factionValue[i] = qst->reward_repvalue[i];
+    }
+
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        input.currencyId[i] = static_cast<int32_t>(qst->reward_currency_id[i]);
+        input.currencyCount[i] = static_cast<int32_t>(qst->reward_currency_count[i]);
+    }
+
+    input.timeAllowed = static_cast<int32_t>(qst->time);
+    input.objectives = sQuestMgr.buildQuestObjectiveList(qst, language);
+    input.logTitle = lci ? lci->title : qst->title;
+    input.logDescription = lci ? lci->objectives : qst->objectives;
+    input.questDescription = lci ? lci->details : qst->details;
+    input.areaDescription = lci ? lci->endText : qst->endtext;
+
+    SmsgQueryQuestInfoResponse managedPacket(std::move(input));
+    return buildPacket(managedPacket);
+}
+
+namespace
+{
+    struct QuestQueryObjective
+    {
+        uint32_t id = 0;
+        uint8_t index = 0;
+        uint8_t type = 0;
+        uint32_t objectId = 0;
+        int32_t amount = 0;
+        std::string description;
+    };
+
+    enum QuestQueryObjectiveType : uint8_t
+    {
+        QUEST_QUERY_OBJECTIVE_NPC = 0,
+        QUEST_QUERY_OBJECTIVE_ITEM = 1,
+        QUEST_QUERY_OBJECTIVE_GAMEOBJECT = 2,
+        QUEST_QUERY_OBJECTIVE_SPELL = 5
+    };
+
+    std::vector<QuestQueryObjective> buildQuestQueryObjectives(QuestProperties const* qst, MySQLStructure::LocalesQuest const* lci)
+    {
+        std::vector<QuestQueryObjective> objectives;
+
+        for (uint8_t i = 0; i < 4; ++i)
+        {
+            QuestQueryObjective objective;
+            objective.id = (qst->id << 4) | i;
+            objective.index = i;
+            objective.amount = static_cast<int32_t>(qst->required_mob_or_go_count[i]);
+            objective.description = lci != nullptr ? lci->objectiveText[i] : qst->objectivetexts[i];
+
+            if (qst->required_mob_or_go[i] > 0)
+            {
+                objective.type = QUEST_QUERY_OBJECTIVE_NPC;
+                objective.objectId = static_cast<uint32_t>(qst->required_mob_or_go[i]);
+            }
+            else if (qst->required_mob_or_go[i] < 0)
+            {
+                objective.type = QUEST_QUERY_OBJECTIVE_GAMEOBJECT;
+                objective.objectId = static_cast<uint32_t>(-qst->required_mob_or_go[i]);
+            }
+            else if (qst->required_spell[i] != 0)
+            {
+                objective.type = QUEST_QUERY_OBJECTIVE_SPELL;
+                objective.objectId = qst->required_spell[i];
+            }
+            else
+            {
+                continue;
+            }
+
+            objectives.push_back(objective);
+        }
+
+        uint8_t nextIndex = 4;
+        for (uint8_t i = 0; i < MAX_REQUIRED_QUEST_ITEM; ++i)
+        {
+            if (qst->required_item[i] == 0)
+                continue;
+
+            QuestQueryObjective objective;
+            objective.id = (qst->id << 4) | nextIndex;
+            objective.index = nextIndex++;
+            objective.type = QUEST_QUERY_OBJECTIVE_ITEM;
+            objective.objectId = qst->required_item[i];
+            objective.amount = static_cast<int32_t>(qst->required_itemcount[i]);
+            objectives.push_back(objective);
+        }
+
+        return objectives;
+    }
+}
+
+std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponseMop(QuestProperties const* qst)
+{
+    auto data = std::make_unique<WorldPacket>(SMSG_QUEST_QUERY_RESPONSE, 400);
+    MySQLStructure::LocalesQuest const* lci = (language > 0) ? sMySQLStore.getLocalizedQuest(qst->id, language) : nullptr;
+
+    const std::string title = lci ? lci->title : qst->title;
+    const std::string details = lci ? lci->details : qst->details;
+    const std::string objectives = lci ? lci->objectives : qst->objectives;
+    const std::string endText = lci ? lci->endText : qst->endtext;
+    const std::string completedText;
+    const std::string questGiverTextWindow;
+    const std::string questGiverTargetName;
+    const std::string questTurnTextWindow;
+    const std::string questTurnTargetName;
+
+    const bool hiddenReward = qst->HasFlag(QUEST_FLAGS_HIDDEN_REWARDS);
+    const auto objectiveList = buildQuestQueryObjectives(qst, lci);
+
+    *data << uint32_t(qst->id);
+
+    data->writeBit(1); // has data
+    data->writeBits(questTurnTextWindow.size(), 10);
+    data->writeBits(title.size(), 9);
+    data->writeBits(completedText.size(), 11);
+    data->writeBits(details.size(), 12);
+    data->writeBits(questTurnTargetName.size(), 8);
+    data->writeBits(questGiverTargetName.size(), 8);
+    data->writeBits(questGiverTextWindow.size(), 10);
+    data->writeBits(endText.size(), 9);
+    data->writeBits(objectiveList.size(), 19);
+    data->writeBits(objectives.size(), 12);
+
+    ByteBuffer objectiveData;
+    for (const auto& objective : objectiveList)
+    {
+        data->writeBits(objective.description.size(), 8);
+        data->writeBits(0, 22); // visual effects
+
+        objectiveData << int32_t(objective.amount);
+        objectiveData << uint32_t(objective.id);
+        objectiveData.writeString(objective.description);
+        objectiveData << uint32_t(0); // flags
+        objectiveData << uint8_t(objective.index);
+        objectiveData << uint8_t(objective.type);
+        objectiveData << uint32_t(objective.objectId);
+    }
+
+    data->flushBits();
+
+    data->append(objectiveData);
+    *data << uint32_t(0);                                                       // required source item 0
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitem[4]);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_item[3]);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_itemcount[1]);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitemcount[2]);
+
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        *data << uint32_t(qst->reward_currency_id[i]);
+        *data << uint32_t(qst->reward_currency_count[i]);
+    }
+
+    *data << uint32_t(qst->rewardtalents);
+    *data << float(qst->point_y);
+    *data << uint32_t(0);                                                       // sound turn in
+
+    for (uint8_t i = 0; i < 5; ++i)
+    {
+        *data << uint32_t(0);                                                   // reward faction value id
+        *data << uint32_t(0);                                                   // reward faction value id override
+        *data << uint32_t(qst->reward_repfaction[i]);
+    }
+
+    *data << uint32_t(hiddenReward ? 0 : sQuestMgr.GenerateRewardMoney(_player, qst));
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitemcount[4]);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitemcount[1]);
+    *data << uint32_t(0);                                                       // flags 2
+    data->writeString(endText);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitem[1]);
+    *data << uint32_t(qst->rew_money_at_max_level);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_item[0]);
+    data->writeString(completedText);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitem[3]);
+    *data << uint32_t(qst->bonushonor);
+    data->writeString(questGiverTextWindow);
+    data->writeString(objectives);
+    *data << uint32_t(0);                                                       // reward skill points
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitem[5]);
+    *data << uint32_t(qst->suggestedplayers);
+    *data << uint32_t(qst->id);
+    *data << uint32_t(0);                                                       // required source item 1
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_item[1]);
+    *data << int32_t(qst->min_level);
+    *data << uint32_t(0);                                                       // reward reputation mask
+    *data << uint32_t(qst->point_opt);
+    *data << int32_t(qst->questlevel);
+    *data << uint32_t(2);                                                       // method: 2 = normal quest
+    *data << uint32_t(0);                                                       // required source item count 2
+    *data << uint32_t(qst->RewXPId);
+    data->writeString(details);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_itemcount[0]);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitemcount[5]);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_itemcount[2]);
+    *data << uint32_t(qst->effect_on_player);                                   // spell cast on the player
+    *data << uint32_t(0);
+    data->writeString(questTurnTargetName);
+    *data << uint32_t(0);
+    *data << uint32_t(0);                                                       // required source item count 1
+    *data << uint32_t(0);                                                       // required source item 2
+    *data << uint32_t(0);                                                       // quest turn in portrait
+    data->writeString(title);
+    *data << uint32_t(qst->type);
+    *data << uint32_t(qst->RewXPId);
+    *data << uint32_t(0);
+    *data << uint32_t(0);
+    *data << uint32_t(qst->point_mapid);
+    *data << uint32_t(qst->next_quest_id);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitem[0]);
+    data->writeString(questGiverTargetName);
+    *data << uint32_t(0);
+    *data << uint32_t(0);                                                       // required source item 3
+    *data << float(qst->point_x);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitem[2]);
+    *data << uint32_t(0);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_itemcount[3]);
+    *data << uint32_t(0);                                                       // sound accept
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_item[2]);
+    *data << float(0);                                                          // honor multiplier
+    *data << uint32_t(qst->rewardtitleid);
+    data->writeString(questTurnTextWindow);
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitemcount[3]);
+    *data << uint32_t(0);                                                       // required source item count 0
+    if (qst->quest_sort > 0)
+        *data << int32_t(-static_cast<int32_t>(qst->quest_sort));
+    else
+        *data << int32_t(qst->zone_id);
+    *data << uint32_t(0);                                                       // reward skill id
+    *data << uint32_t(hiddenReward ? 0 : qst->reward_choiceitemcount[0]);
+    *data << uint32_t(qst->reward_spell);
+    *data << uint32_t(0);                                                       // quest giver portrait
+    *data << uint32_t(0);
+    *data << uint32_t(0);                                                       // required source item count 3
+    *data << uint32_t(qst->quest_flags);
+    *data << uint32_t(0);                                                       // reward package item id
+    *data << uint32_t(qst->srcitem);
+
+    return data;
+}
+
+std::unique_ptr<WorldPacket> WorldSession::buildQuestQueryResponse(QuestProperties const* qst)
+{
+    if (WoW::isServerExpansionAtLeast(WoW::Expansion::_WoD))
+        return buildQuestQueryResponseModern(qst);
+    if (WoW::isServerExpansion(WoW::Expansion::_Mop))
+        return buildQuestQueryResponseMop(qst);
+    if (WoW::isServerExpansion(WoW::Expansion::_Cata))
+        return buildQuestQueryResponseCata(qst);
+    return buildQuestQueryResponseLegacy(qst);
+}
 
 void WorldSession::handleQuestPushResultOpcode(WorldPacket& recvPacket)
 {
     MsgQuestPushResult srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_QUEST_PUSH_RESULT");
+    sLogger.debugOpcode("Received CMSG_QUEST_PUSH_RESULT.");
 
     if (_player->getQuestSharerByDbId())
     {
@@ -345,7 +668,9 @@ void WorldSession::handleQuestPushResultOpcode(WorldPacket& recvPacket)
         if (questSharerPlayer)
         {
             const uint64_t guid = recvPacket.size() >= 13 ? _player->getGuid() : srlPacket.giverGuid;
-            questSharerPlayer->getSession()->SendPacket(MsgQuestPushResult(guid, 0, srlPacket.pushResult).serialise().get());
+
+            MsgQuestPushResult managedPacket(guid, 0, srlPacket.pushResult);
+            questSharerPlayer->getSession()->sendManagedPacket(managedPacket);
             _player->setQuestSharerDbId(0);
         }
     }
@@ -354,7 +679,7 @@ void WorldSession::handleQuestPushResultOpcode(WorldPacket& recvPacket)
 void WorldSession::handleQuestgiverAcceptQuestOpcode(WorldPacket& recvPacket)
 {
     CmsgQuestgiverAcceptQuest srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     _player->acceptQuest(srlPacket.guid, srlPacket.questId);
@@ -363,7 +688,7 @@ void WorldSession::handleQuestgiverAcceptQuestOpcode(WorldPacket& recvPacket)
 void WorldSession::handleQuestQueryOpcode(WorldPacket& recvPacket)
 {
     CmsgQuestQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (const auto questProperties = sMySQLStore.getQuestProperties(srlPacket.questId))
@@ -380,12 +705,11 @@ void WorldSession::handleQuestQueryOpcode(WorldPacket& recvPacket)
 
 void WorldSession::handleQuestPOIQueryOpcode(WorldPacket& recvPacket)
 {
-#if VERSION_STRING > TBC
     CmsgQuestPoiQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received CMSG_QUEST_POI_QUERY");
+    sLogger.debugOpcode("Received CMSG_QUEST_POI_QUERY.");
 
     if (srlPacket.questCount > MAX_QUEST_LOG_SIZE)
     {
@@ -394,18 +718,44 @@ void WorldSession::handleQuestPOIQueryOpcode(WorldPacket& recvPacket)
         srlPacket.questCount = MAX_QUEST_LOG_SIZE;
     }
 
-    WorldPacket data(SMSG_QUEST_POI_QUERY_RESPONSE, 4 + (4 + 4) * srlPacket.questCount);
-    data << srlPacket.questCount;
-    for (auto questId : srlPacket.questIds)
-        sQuestMgr.BuildQuestPOIResponse(data, questId);
+    SmsgQuestPoiQueryResponse managedPacket(srlPacket.questCount, srlPacket.questIds);
+    sendManagedPacket(managedPacket);
+}
 
-    SendPacket(&data);
-#endif
+void WorldSession::handleQuestNpcQueryOpcode(WorldPacket& recvPacket)
+{
+    CmsgQuestNpcQuery srlPacket;
+    if (!parsePacket(recvPacket, srlPacket))
+        return;
+
+    sLogger.debugOpcode("Received CMSG_QUEST_NPC_QUERY.");
+
+    std::vector<QuestNpcQueryEntry> quests;
+    for (const uint32_t questId : srlPacket.questIds)
+    {
+        if (questId == 0 || sMySQLStore.getQuestProperties(questId) == nullptr)
+            continue;
+
+        // the client only needs the finishers of the quests in its log
+        if (!_player->hasQuestInQuestLog(questId))
+            continue;
+
+        QuestNpcQueryEntry entry;
+        entry.questId = questId;
+        if (const auto finisherEntries = sQuestMgr.getQuestFinisherEntries(questId))
+            entry.finisherEntries = *finisherEntries;
+
+        quests.push_back(std::move(entry));
+    }
+
+    SmsgQuestNpcQueryResponse responsePacket(std::move(quests));
+    sendManagedPacket(responsePacket);
 }
 
 void WorldSession::handleQuestgiverCancelOpcode(WorldPacket& /*recvPacket*/)
 {
-    SendPacket(SmsgGossipComplete().serialise().get());
+    SmsgGossipComplete managedPacket;
+    sendManagedPacket(managedPacket);
 
     sLogger.debug("Sent SMSG_GOSSIP_COMPLETE");
 }
@@ -415,14 +765,14 @@ void WorldSession::handleQuestgiverCancelOpcode(WorldPacket& /*recvPacket*/)
 void WorldSession::handleQuestgiverHelloOpcode(WorldPacket& recvPacket)
 {
     CmsgQuestgiverHello srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
-    if (const auto questGiver = _player->getWorldMap()->getCreature(srlPacket.questGiverGuid.getGuidLowPart()))
+    if (const auto questGiver = _player->getWorldMapCreature(srlPacket.questGiverGuid.getRawGuid()))
     {
         if (!questGiver->isQuestGiver())
         {
-            sLogger.debug("Creature with guid {} is not a questgiver.", srlPacket.questGiverGuid.getGuidLowPart());
+            sLogger.debug("Creature with guid {} is not a questgiver.", srlPacket.questGiverGuid.getCounter());
             return;
         }
 
@@ -430,14 +780,14 @@ void WorldSession::handleQuestgiverHelloOpcode(WorldPacket& recvPacket)
     }
     else
     {
-        sLogger.debug("Invalid questgiver guid {}.", srlPacket.questGiverGuid.getGuidLowPart());
+        sLogger.debug("Invalid questgiver guid {}.", srlPacket.questGiverGuid.getCounter());
     }
 }
 
 void WorldSession::handleQuestgiverStatusQueryOpcode(WorldPacket& recvPacket)
 {
     CmsgQuestgiverStatusQuery srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (_player->IsInBg())
@@ -445,9 +795,9 @@ void WorldSession::handleQuestgiverStatusQueryOpcode(WorldPacket& recvPacket)
 
     Object* qst_giver = nullptr;
 
-    if (srlPacket.questGiverGuid.isUnit())
+    if (srlPacket.questGiverGuid.isUnit() || srlPacket.questGiverGuid.isVehicle())
     {
-        Creature* quest_giver = _player->getWorldMap()->getCreature(srlPacket.questGiverGuid.getGuidLowPart());
+        Creature* quest_giver = _player->getWorldMapCreature(srlPacket.questGiverGuid.getRawGuid());
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -469,7 +819,7 @@ void WorldSession::handleQuestgiverStatusQueryOpcode(WorldPacket& recvPacket)
     }
     else if (srlPacket.questGiverGuid.isGameObject())
     {
-        GameObject* quest_giver = _player->getWorldMap()->getGameObject(srlPacket.questGiverGuid.getGuidLowPart());
+        GameObject* quest_giver = _player->getWorldMapGameObject(srlPacket.questGiverGuid.getRawGuid());
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -482,18 +832,16 @@ void WorldSession::handleQuestgiverStatusQueryOpcode(WorldPacket& recvPacket)
         return;
     }
 
-#if VERSION_STRING < Cata
-    const auto questStatus = static_cast<uint8_t>(sQuestMgr.CalcStatus(qst_giver, _player));
-#else
     const auto questStatus = sQuestMgr.CalcStatus(qst_giver, _player);
-#endif
-    SendPacket(SmsgQuestgiverStatus(srlPacket.questGiverGuid.getRawGuid(), questStatus).serialise().get());
+
+    SmsgQuestgiverStatus managedPacket(srlPacket.questGiverGuid.getRawGuid(), questStatus);
+    sendManagedPacket(managedPacket);
 }
 
 void WorldSession::handleQuestGiverQueryQuestOpcode(WorldPacket& recvPacket)
 {
     CmsgQuestgiverQueryQuest srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     Object* qst_giver = nullptr;
@@ -509,9 +857,9 @@ void WorldSession::handleQuestGiverQueryQuestOpcode(WorldPacket& recvPacket)
 
     uint32_t status = QuestStatus::NotAvailable;
 
-    if (srlPacket.guid.isUnit())
+    if (srlPacket.guid.isUnit() || srlPacket.guid.isVehicle())
     {
-        Creature* quest_giver = _player->getWorldMap()->getCreature(srlPacket.guid.getGuidLowPart());
+        Creature* quest_giver = _player->getWorldMapCreature(srlPacket.guid.getRawGuid());
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -524,7 +872,7 @@ void WorldSession::handleQuestGiverQueryQuestOpcode(WorldPacket& recvPacket)
     }
     else if (srlPacket.guid.isGameObject())
     {
-        GameObject* quest_giver = _player->getWorldMap()->getGameObject(srlPacket.guid.getGuidLowPart());
+        GameObject* quest_giver = _player->getWorldMapGameObject(srlPacket.guid.getRawGuid());
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -571,12 +919,10 @@ void WorldSession::handleQuestGiverQueryQuestOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    WorldPacket data;
-
     if ((status == QuestStatus::Available) || (status == QuestStatus::Repeatable) || (status == QuestStatus::AvailableChat))
     {
-        sQuestMgr.BuildQuestDetails(&data, qst, qst_giver, 1, language, _player);
-        SendPacket(&data);
+        SmsgQuestgiverQuestDetails detailsPacket(sQuestMgr.buildQuestDetailsInput(qst, qst_giver, _player, language));
+        sendManagedPacket(detailsPacket);
         sLogger.debug("Sent SMSG_QUESTGIVER_QUEST_DETAILS.");
 
         if (qst->HasFlag(QUEST_FLAGS_AUTO_ACCEPT))
@@ -584,8 +930,8 @@ void WorldSession::handleQuestGiverQueryQuestOpcode(WorldPacket& recvPacket)
     }
     else if (status == QuestStatus::NotFinished || status == QuestStatus::Finished)
     {
-        sQuestMgr.BuildRequestItems(&data, qst, qst_giver, status, language);
-        SendPacket(&data);
+        SmsgQuestgiverRequestItems requestItemsPacket(sQuestMgr.buildRequestItemsInput(qst, qst_giver, status, language));
+        sendManagedPacket(requestItemsPacket);
         sLogger.debug("Sent SMSG_QUESTGIVER_REQUEST_ITEMS.");
     }
 }
@@ -593,7 +939,7 @@ void WorldSession::handleQuestGiverQueryQuestOpcode(WorldPacket& recvPacket)
 void WorldSession::handleQuestlogRemoveQuestOpcode(WorldPacket& recvPacket)
 {
     CmsgQuestlogRemoveQuest srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (srlPacket.questLogSlot >= 25)
@@ -611,6 +957,8 @@ void WorldSession::handleQuestlogRemoveQuestOpcode(WorldPacket& recvPacket)
         questScript->OnQuestCancel(_player);
 
     qEntry->finishAndRemove();
+
+    _player->updateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_QUEST_ABANDONED, static_cast<int32_t>(qPtr->id));
 
     for (uint8_t i = 0; i < 4; ++i)
     {
@@ -644,7 +992,7 @@ void WorldSession::handleQuestlogRemoveQuestOpcode(WorldPacket& recvPacket)
 void WorldSession::handleQuestgiverRequestRewardOpcode(WorldPacket& recvPacket)
 {
     CmsgQuestgiverRequestReward srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     bool bValid = false;
@@ -652,9 +1000,9 @@ void WorldSession::handleQuestgiverRequestRewardOpcode(WorldPacket& recvPacket)
     Object* qst_giver = nullptr;
     uint32_t status = 0;
 
-    if (srlPacket.questgiverGuid.isUnit())
+    if (srlPacket.questgiverGuid.isUnit() || srlPacket.questgiverGuid.isVehicle())
     {
-        Creature* quest_giver = _player->getWorldMap()->getCreature(srlPacket.questgiverGuid.getGuidLowPart());
+        Creature* quest_giver = _player->getWorldMapCreature(srlPacket.questgiverGuid.getRawGuid());
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -677,7 +1025,7 @@ void WorldSession::handleQuestgiverRequestRewardOpcode(WorldPacket& recvPacket)
     }
     else if (srlPacket.questgiverGuid.isGameObject())
     {
-        GameObject* quest_giver = _player->getWorldMap()->getGameObject(srlPacket.questgiverGuid.getGuidLowPart());
+        GameObject* quest_giver = _player->getWorldMapGameObject(srlPacket.questgiverGuid.getRawGuid());
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -712,9 +1060,8 @@ void WorldSession::handleQuestgiverRequestRewardOpcode(WorldPacket& recvPacket)
 
     if (status == QuestStatus::Finished)
     {
-        WorldPacket data;
-        sQuestMgr.BuildOfferReward(&data, qst, qst_giver, 1, language, _player);
-        SendPacket(&data);
+        SmsgQuestgiverOfferReward rewardPacket(sQuestMgr.buildOfferRewardInput(qst, qst_giver, _player, language));
+        sendManagedPacket(rewardPacket);
         sLogger.debug("Sent SMSG_QUESTGIVER_REQUEST_ITEMS.");
     }
 }
@@ -722,7 +1069,7 @@ void WorldSession::handleQuestgiverRequestRewardOpcode(WorldPacket& recvPacket)
 void WorldSession::handleQuestgiverCompleteQuestOpcode(WorldPacket& recvPacket)
 {
     CmsgQuestgiverCompleteQuest srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     bool bValid = false;
@@ -730,9 +1077,9 @@ void WorldSession::handleQuestgiverCompleteQuestOpcode(WorldPacket& recvPacket)
     Object* qst_giver = nullptr;
     uint32_t status = 0;
 
-    if (srlPacket.questgiverGuid.isUnit())
+    if (srlPacket.questgiverGuid.isUnit() || srlPacket.questgiverGuid.isVehicle())
     {
-        Creature* quest_giver = _player->getWorldMap()->getCreature(srlPacket.questgiverGuid.getGuidLowPart());
+        Creature* quest_giver = _player->getWorldMapCreature(srlPacket.questgiverGuid.getRawGuid());
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -752,7 +1099,7 @@ void WorldSession::handleQuestgiverCompleteQuestOpcode(WorldPacket& recvPacket)
     }
     else if (srlPacket.questgiverGuid.isGameObject())
     {
-        GameObject* quest_giver = _player->getWorldMap()->getGameObject(srlPacket.questgiverGuid.getGuidLowPart());
+        GameObject* quest_giver = _player->getWorldMapGameObject(srlPacket.questgiverGuid.getRawGuid());
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -786,17 +1133,15 @@ void WorldSession::handleQuestgiverCompleteQuestOpcode(WorldPacket& recvPacket)
 
     if (status == QuestStatus::NotFinished || status == QuestStatus::Repeatable)
     {
-        WorldPacket data;
-        sQuestMgr.BuildRequestItems(&data, qst, qst_giver, status, language);
-        SendPacket(&data);
+        SmsgQuestgiverRequestItems requestItemsPacket(sQuestMgr.buildRequestItemsInput(qst, qst_giver, status, language));
+        sendManagedPacket(requestItemsPacket);
         sLogger.debug("Sent SMSG_QUESTGIVER_REQUEST_ITEMS.");
     }
 
     if (status == QuestStatus::Finished)
     {
-        WorldPacket data;
-        sQuestMgr.BuildOfferReward(&data, qst, qst_giver, 1, language, _player);
-        SendPacket(&data);
+        SmsgQuestgiverOfferReward rewardPacket(sQuestMgr.buildOfferRewardInput(qst, qst_giver, _player, language));
+        sendManagedPacket(rewardPacket);
         sLogger.debug("Sent SMSG_QUESTGIVER_REQUEST_ITEMS.");
     }
 
@@ -806,7 +1151,7 @@ void WorldSession::handleQuestgiverCompleteQuestOpcode(WorldPacket& recvPacket)
 void WorldSession::handleQuestgiverChooseRewardOpcode(WorldPacket& recvPacket)
 {
     CmsgQuestgiverChooseReward srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     if (srlPacket.rewardSlot >= 6)
@@ -816,9 +1161,9 @@ void WorldSession::handleQuestgiverChooseRewardOpcode(WorldPacket& recvPacket)
     QuestProperties const* qst = nullptr;
     Object* qst_giver = nullptr;
 
-    if (srlPacket.questgiverGuid.isUnit())
+    if (srlPacket.questgiverGuid.isUnit() || srlPacket.questgiverGuid.isVehicle())
     {
-        Creature* quest_giver = _player->getWorldMap()->getCreature(srlPacket.questgiverGuid.getGuidLowPart());
+        Creature* quest_giver = _player->getWorldMapCreature(srlPacket.questgiverGuid.getRawGuid());
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -832,7 +1177,7 @@ void WorldSession::handleQuestgiverChooseRewardOpcode(WorldPacket& recvPacket)
     }
     else if (srlPacket.questgiverGuid.isGameObject())
     {
-        GameObject* quest_giver = _player->getWorldMap()->getGameObject(srlPacket.questgiverGuid.getGuidLowPart());
+        GameObject* quest_giver = _player->getWorldMapGameObject(srlPacket.questgiverGuid.getRawGuid());
         if (quest_giver)
             qst_giver = quest_giver;
         else
@@ -878,7 +1223,7 @@ void WorldSession::handleQuestgiverChooseRewardOpcode(WorldPacket& recvPacket)
     if (qst->next_quest_id)
     {
         WorldPacket data(12);
-        data.Initialize(CMSG_QUESTGIVER_QUERY_QUEST);
+        data.initialize(CMSG_QUESTGIVER_QUERY_QUEST);
         data << srlPacket.questgiverGuid.getRawGuid();
         data << qst->next_quest_id;
         handleQuestGiverQueryQuestOpcode(data);
@@ -888,7 +1233,7 @@ void WorldSession::handleQuestgiverChooseRewardOpcode(WorldPacket& recvPacket)
 void WorldSession::handlePushQuestToPartyOpcode(WorldPacket& recvPacket)
 {
     CmsgPushquesttoparty srlPacket;
-    if (!srlPacket.deserialise(recvPacket))
+    if (!parsePacket(recvPacket, srlPacket))
         return;
 
     QuestProperties const* pQuest = sMySQLStore.getQuestProperties(srlPacket.questId);
@@ -907,7 +1252,8 @@ void WorldSession::handlePushQuestToPartyOpcode(WorldPacket& recvPacket)
                     Player* pPlayer = sObjectMgr.getPlayer(cachedCharacterInfo->guid);
                     if (pPlayer && pPlayer->getGuid() != pguid)
                     {
-                        _player->getSession()->SendPacket(MsgQuestPushResult(pPlayer->getGuid(), 0, QUEST_SHARE_MSG_SHARING_QUEST).serialise().get());
+                        MsgQuestPushResult managedPacket(pPlayer->getGuid(), 0, QUEST_SHARE_MSG_SHARING_QUEST);
+                        _player->getSession()->sendManagedPacket(managedPacket);
 
                         uint8_t response = QUEST_SHARE_MSG_SHARING_QUEST;
                         uint32_t status = sQuestMgr.PlayerMeetsReqs(pPlayer, pQuest, false);
@@ -924,7 +1270,7 @@ void WorldSession::handlePushQuestToPartyOpcode(WorldPacket& recvPacket)
                         {
                             response = QUEST_SHARE_MSG_CANT_TAKE_QUEST;
                         }
-                        else if (pPlayer->getFreeQuestSlot() > MAX_QUEST_SLOT)
+                        else if (pPlayer->getFreeQuestSlot() >= pPlayer->getMaxQuestSlots())
                         {
                             response = QUEST_SHARE_MSG_LOG_FULL;
                         }
@@ -933,7 +1279,7 @@ void WorldSession::handlePushQuestToPartyOpcode(WorldPacket& recvPacket)
                             response = QUEST_SHARE_MSG_BUSY;
                         }
                         
-                        if (response == QUEST_SHARE_MSG_SHARING_QUEST && !pPlayer->isVisibleObject(_player->getGuid()))
+                        if (response == QUEST_SHARE_MSG_SHARING_QUEST && !pPlayer->seesGuid(_player->GetNewGUID()))
                         {
                             response = QUEST_SHARE_MSG_BUSY;
                         }
@@ -944,10 +1290,9 @@ void WorldSession::handlePushQuestToPartyOpcode(WorldPacket& recvPacket)
                             continue;
                         }
 
-                        WorldPacket data;
-                        sQuestMgr.BuildQuestDetails(&data, pQuest, _player, 1, pPlayer->getSession()->language, pPlayer);
+                        SmsgQuestgiverQuestDetails detailsPacket(sQuestMgr.buildQuestDetailsInput(pQuest, _player, pPlayer, pPlayer->getSession()->language));
                         pPlayer->setQuestSharerDbId(pguid);
-                        pPlayer->getSession()->SendPacket(&data);
+                        pPlayer->getSession()->sendManagedPacket(detailsPacket);
                     }
                 }
                 group->Unlock();

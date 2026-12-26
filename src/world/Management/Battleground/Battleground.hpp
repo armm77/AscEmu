@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -8,6 +8,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Server/EventableObject.h"
 #include "Objects/Units/Players/PlayerDefines.hpp"
 #include "Logging/Log.hpp"
+#include "WoWGuid.hpp"
 
 #include <mutex>
 #include <atomic>
@@ -17,8 +18,11 @@ class Spell;
 class Unit;
 class LocationVector;
 class GameObject;
+struct QuaternionData;
 class Creature;
 class WorldMap;
+
+namespace AscEmu::Packets { struct PvpLogDataInput; }
 
 class SERVER_DECL Battleground : public EventableObject
 {
@@ -64,7 +68,7 @@ protected:
     // "pending" players
     std::set<uint32_t> m_pendPlayers[2];
 
-    std::map<Creature*, std::set<uint32_t> > m_resurrectMap;
+    std::map<Creature*, std::set<WoWGuid>> m_resurrectMap;
 
     bool m_isWeekend = false;
 
@@ -84,12 +88,21 @@ public:
     bool hasEnded();
 
     void addHonorToTeam(uint32_t team, uint32_t amount);
+    void addObjectiveXpToTeam(uint32_t team, uint32_t honorableKillEquivalents);
 
     void castSpellOnTeam(uint32_t team, uint32_t spell);
 
     void removeAuraFromTeam(uint32_t team, uint32_t aura);
 
-    void sendChatMessage(uint8_t Type, uint64_t Guid, const char* Format, ...);
+    //////////////////////////////////////////////////////////////////////////////////////////
+    // Messages
+    template <typename... Args>
+    void sendChatMessage(uint8_t Type, uint64_t Guid, fmt::format_string<Args...> format, Args&&... args)
+    {
+        sendChatMessage(Type, Guid, fmt::format(fmt::runtime(format), std::forward<Args>(args)...));
+    }
+
+    void sendChatMessage(uint8_t Type, uint64_t Guid, std::string_view message); 
 
     // Retrieval Functions
     uint32_t getId();
@@ -113,11 +126,13 @@ public:
     bool hasFreeSlots(uint32_t Team, uint32_t type);
 
     void addPlayer(Player* plr, uint32_t team);
-    void removePlayer(Player* plr, bool logout);
+    void removePlayer(Player* plr, bool logout, bool teleport = true);
     void portPlayer(Player* plr, bool skip_teleport = false);
     void removePendingPlayer(Player* plr);
     uint32_t getFreeSlots(uint32_t t, uint32_t type);
 
+    GameObject* createGameObject(uint32_t entry, LocationVector const& v, uint32_t flags, uint32_t faction, float scale);
+    GameObject* createGameObject(uint32_t entry, LocationVector const& v, QuaternionData const& rotation, uint32_t flags, uint32_t faction, float scale);
     GameObject* spawnGameObject(uint32_t entry, LocationVector const& v, uint32_t flags, uint32_t faction, float scale);
     Creature* spawnCreature(uint32_t entry, float x, float y, float z, float o, uint32_t faction = 0);
     Creature* spawnCreature(uint32_t entry, LocationVector& v, uint32_t faction = 0);
@@ -143,7 +158,7 @@ public:
     void removePlayerFromResurrect(Player* plr, Creature* spirit_healer);
     void eventResurrectPlayers();
 
-    void buildPvPUpdateDataPacket(WorldPacket* data);
+    AscEmu::Packets::PvpLogDataInput buildPvPLogDataInput();
     void onPlayerPushed(Player* plr);
 
     void queueAtNearestSpiritGuide(Player* plr, Creature* old);

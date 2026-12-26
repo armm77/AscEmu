@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+ * Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
  * Copyright (C) 2008-2012 ArcEmu Team <http://www.ArcEmu.org/>
  * Copyright (C) 2005-2007 Ascent Team
  *
@@ -21,6 +21,7 @@
 #include "RuinsOfLordaeron.h"
 
 #include "Map/Maps/BattleGroundMap.hpp"
+#include "Map/Maps/BaseMap.hpp"
 #include "Objects/GameObject.h"
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/Master.h"
@@ -36,12 +37,12 @@ void RuinsOfLordaeron::OnCreate()
 {
     GameObject* obj = nullptr;
 
-    obj = spawnGameObject(185917, LocationVector(1278.647705f, 1730.556641f, 31.605574f, 1.684245f), 32, 1375, 1.0f);
+    obj = createGameObject(185917, LocationVector(1278.647705f, 1730.556641f, 31.605574f, 1.684245f), 32, 1375, 1.0f);
     obj->setState(GO_STATE_CLOSED);
     obj->setLocalRotation(0.f, 0.f, 0.746058f, 0.665881f);
     m_gates.insert(obj);
 
-    obj = spawnGameObject(185918, LocationVector(1293.560791f, 1601.937988f, 31.605574f, -1.457349f), 32, 1375, 1.0f);
+    obj = createGameObject(185918, LocationVector(1293.560791f, 1601.937988f, 31.605574f, -1.457349f), 32, 1375, 1.0f);
     obj->setState(GO_STATE_CLOSED);
     obj->setLocalRotation(0.f, 0.f, -0.665881f, 0.746058f);
     m_gates.insert(obj);
@@ -51,14 +52,14 @@ void RuinsOfLordaeron::OnCreate()
 
 void RuinsOfLordaeron::HookOnShadowSight()
 {
-    m_buffs[0] = spawnGameObject(184664, LocationVector(1328.729268f, 1632.738403f, 34.838585f, 2.611449f), 32, 1375, 1.0f);
+    m_buffs[0] = createGameObject(184664, LocationVector(1328.729268f, 1632.738403f, 34.838585f, 2.611449f), 32, 1375, 1.0f);
     m_buffs[0]->setState(GO_STATE_CLOSED);
     m_buffs[0]->setLocalRotation(0.f, 0.f, 0.904455f, -0.426569f);
     m_buffs[0]->setGoType(GAMEOBJECT_TYPE_TRAP);
     m_buffs[0]->setAnimationProgress(100);
     m_buffs[0]->PushToWorld(m_mapMgr);
 
-    m_buffs[1] = spawnGameObject(184664, LocationVector(1243.306763f, 1699.334351f, 34.837566f, 5.713773f), 32, 1375, 1.0f);
+    m_buffs[1] = createGameObject(184664, LocationVector(1243.306763f, 1699.334351f, 34.837566f, 5.713773f), 32, 1375, 1.0f);
     m_buffs[1]->setState(GO_STATE_CLOSED);
     m_buffs[1]->setLocalRotation(0.f, 0.f, 0.90445f, -0.426569f);
     m_buffs[1]->setGoType(GAMEOBJECT_TYPE_TRAP);
@@ -84,7 +85,7 @@ void RuinsOfLordaeron::HookOnAreaTrigger(Player* /*plr*/, uint32_t trigger)
         case 4697:
             break;
         default:
-            DLLLogDetail("Encountered unhandled areatrigger id %u", trigger);
+            DLLLogDetail("Encountered unhandled areatrigger id {}", trigger);
             break;
     }
 }
@@ -92,7 +93,7 @@ void RuinsOfLordaeron::HookOnAreaTrigger(Player* /*plr*/, uint32_t trigger)
 bool RuinsOfLordaeron::HookHandleRepop(Player* plr)
 {
     LocationVector dest(0, 0, 0, 0);
-    dest.ChangeCoords({ 1286.112061f, 1668.334961f, 39.289127f });
+    dest.changeCoords({ 1286.112061f, 1668.334961f, 39.289127f });
     plr->safeTeleport(m_mapMgr->getBaseMap()->getMapId(), m_mapMgr->getInstanceId(), dest);
     return true;
 }

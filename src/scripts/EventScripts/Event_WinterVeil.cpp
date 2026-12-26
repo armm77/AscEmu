@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -105,7 +105,7 @@ void WinterReveler(Player* pPlayer, Unit* pUnit)
             const auto [item_add_result, returnedItem] = pPlayer->getItemInterface()->SafeAddItem(std::move(item), slotresult.ContainerSlot, slotresult.Slot);
             if (!item_add_result)
             {
-                DLLLogDetail("Error while adding item %u to player %s", returnedItem->getEntry(), pPlayer->getName().c_str());
+                DLLLogDetail("Error while adding item {} to player {}", returnedItem->getEntry(), pPlayer->getName());
             }
             else
             {
@@ -117,7 +117,7 @@ void WinterReveler(Player* pPlayer, Unit* pUnit)
 
 void WinterVeilEmote(Player* pPlayer, uint32_t Emote, Unit* pUnit)
 {
-    pUnit = pPlayer->getWorldMap()->getUnit(pPlayer->getTargetGuid());
+    pUnit = pPlayer->getWorldMapUnit(pPlayer->getTargetGuid());
     if (!pUnit || !pUnit->isAlive() || pUnit->getAIInterface()->getCurrentTarget())
         return;
 

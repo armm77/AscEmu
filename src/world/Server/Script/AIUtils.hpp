@@ -1,11 +1,11 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #pragma once
 
-#include "CommonTypes.hpp"
+#include "Platform/SymbolVisibility.hpp"
 
 #include <vector>
 #include <cstdint>
@@ -51,11 +51,11 @@ public:
     void removeFilter(uint32_t filter) { pFilter &= ~filter; }
     bool hasFilter(TargetFilter filter) const { return (getTargetFilter() & filter) != 0; }
 
-    const float getMinRange() { return minRange; }
-    const float getMaxRange() { return maxRange; }
-    const float getMinHPRange() { return minHPRange; }
-    const float getMaxHPRange() { return maxHPRange; }
-    const int32_t getAuraId() { return auraId; }
+    float getMinRange() { return minRange; }
+    float getMaxRange() { return maxRange; }
+    float getMinHPRange() { return minHPRange; }
+    float getMaxHPRange() { return maxHPRange; }
+    int32_t getAuraId() { return auraId; }
 
 private:
     uint32_t pFilter = 0;
@@ -103,7 +103,7 @@ public:
 
     // Usages
     void setMaxCount(uint32_t count) { mMaxCount = count; }
-    const uint32_t getMaxCount() { return mMaxCount; }
+    uint32_t getMaxCount() { return mMaxCount; }
 
     // Chances
     void setChance(float chance) { mChance = chance; }

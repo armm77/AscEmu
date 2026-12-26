@@ -1,14 +1,13 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
 #include "ConsoleCommands.h"
-#include <git_version.hpp>
+#include "BuildInfo.hpp"
 #include <iostream>
 #include <sstream>
 
-#include "Common.hpp"
 #include "Chat/ChatDefines.hpp"
 #include "Server/LogonCommClient/LogonCommHandler.h"
 #include "Server/Console/BaseConsole.h"
@@ -19,12 +18,12 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Units/Players/Player.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/WorldSession.h"
-#include "Server/WorldSocket.h"
+#include "Server/WorldSocket.hpp"
 #include "Server/Script/ScriptMgr.hpp"
 #include "Storage/WDB/WDBStructures.hpp"
 #include "Utilities/Strings.hpp"
-#include "Threading/LegacyThreading.h"
 #include "Utilities/Util.hpp"
+#include "Threading/ThreadPool.hpp"
 
 #include <openssl/opensslv.h>
 #include <openssl/crypto.h>
@@ -115,8 +114,7 @@ bool handleAccountPermission(BaseConsole* baseConsole, int argumentCount, std::s
 
 bool handleCancelShutdownCommand(BaseConsole* baseConsole, int /*argumentCount*/, std::string /*consoleInput*/, bool /*isWebClient*/)
 {
-    sMaster.m_ShutdownTimer = 5000;
-    sMaster.m_ShutdownEvent = false;
+    sMaster().cancelShutdown();
 
     baseConsole->Write("Shutdown has been canceled.\r\n");
 
@@ -154,18 +152,19 @@ bool handleServerInfoCommand(BaseConsole* baseConsole, int /*argumentCount*/, st
         baseConsole->Write("======================================================================\r\n");
         baseConsole->Write("Server Information: \r\n");
         baseConsole->Write("======================================================================\r\n");
-        baseConsole->Write("Info: AscEmu %s/%s-%s-%s (www.ascemu.org)\r\n", AE_BUILD_HASH, CONFIG, AE_PLATFORM, AE_ARCHITECTURE);
+        baseConsole->Write("Info: AscEmu %s/%s-%s-%s (www.ascemu.org)\r\n",
+            BuildInfo::hash.c_str(), BuildInfo::config.c_str(), BuildInfo::platform.c_str(), BuildInfo::architecture.c_str());
         baseConsole->Write("Using %s/Library %s\r\n", OPENSSL_VERSION_TEXT, SSLeay_version(SSLEAY_VERSION));
         baseConsole->Write("Uptime: %s\r\n", sWorld.getWorldUptimeString().c_str());
-        baseConsole->Write("Active Branch: %s\r\n", AE_BUILD_BRANCH);
+        baseConsole->Write("Active Branch: %s\r\n", BuildInfo::branch.c_str());
         baseConsole->Write("Current Players: %d (%d GMs, %d queued)\r\n", clientsNum, gmCount, 0);
-        baseConsole->Write("Active Thread Count: %u\r\n", ThreadPool.GetActiveThreadCount());
-        baseConsole->Write("Free Thread Count: %u\r\n", ThreadPool.GetFreeThreadCount());
+        baseConsole->Write("Active Thread Count: %u\r\n", sMaster().getThreadPool().activeWorkerCount());
+        baseConsole->Write("Queued Thread Count: %u\r\n", sMaster().getThreadPool().queuedTaskCount());
         baseConsole->Write("Average Latency: %.3fms\r\n", onlineCount ? (float)avgLatency / (float)onlineCount : 0.0f);
         baseConsole->Write("CPU Usage: %3.2f %%\r\n", sWorld.getCPUUsage());
         baseConsole->Write("RAM Usage: %4.2f MB\r\n", sWorld.getRAMUsage());
-        baseConsole->Write("SQL Query Cache Size (World): %u queries delayed\r\n", WorldDatabase.GetQueueSize());
-        baseConsole->Write("SQL Query Cache Size (Character): %u queries delayed\r\n", CharacterDatabase.GetQueueSize());
+        baseConsole->Write("SQL Query Cache Size (World): %u queries delayed\r\n", WorldDatabase.getQueuedTaskCount());
+        baseConsole->Write("SQL Query Cache Size (Character): %u queries delayed\r\n", CharacterDatabase.getQueuedTaskCount());
     }
 
     sSocketMgr.ShowStatus();
@@ -222,7 +221,7 @@ bool handleKickPlayerCommand(BaseConsole* baseConsole, int argumentCount, std::s
     worldAnnounce << MSG_COLOR_LIGHTBLUE << "Console:|r " << player->getName().c_str() << " was removed from the server. Reason: " << kickReason;
     sWorld.sendMessageToAll(worldAnnounce.str());
 
-    player->broadcastMessage("You are now being removed by the game by an administrator via the console. Reason: %s", kickReason.c_str());
+    player->broadcastMessage("You are now being removed by the game by an administrator via the console. Reason: {}", kickReason);
     player->kickFromServer(5000);
     baseConsole->Write("Kicked player %s.\r\n", player->getName().c_str());
 
@@ -279,14 +278,9 @@ bool handlePlayerInfoCommand(BaseConsole* baseConsole, int argumentCount, std::s
     }
 
     baseConsole->Write("Player: %s\r\n", player->getName().c_str());
-#if VERSION_STRING < Cata
-    baseConsole->Write("Race: %s\r\n", player->getDbcRaceEntry()->name[sWorld.getDbcLocaleLanguageId()]);
-    baseConsole->Write("Class: %s\r\n", player->getDbcClassEntry()->name[sWorld.getDbcLocaleLanguageId()]);
-#else
-    baseConsole->Write("Race: %s\r\n", player->getDbcRaceEntry()->name);
-    baseConsole->Write("Class: %s\r\n", player->getDbcClassEntry()->name);
-#endif
-    baseConsole->Write("IP: %s\r\n", player->getSession()->GetSocket() ? player->getSession()->GetSocket()->GetRemoteIP().c_str() : "disconnected");
+    baseConsole->Write("Race: %s\r\n", player->getDbcRaceEntry()->name.c_str());
+    baseConsole->Write("Class: %s\r\n", player->getDbcClassEntry()->name.c_str());
+    baseConsole->Write("IP: %s\r\n", player->getSession()->GetSocket() ? player->getSession()->GetSocket()->getRemoteIp().c_str() : "disconnected");
     baseConsole->Write("Level: %u\r\n", player->getLevel());
     baseConsole->Write("Account: %s\r\n", player->getSession()->GetAccountNameS());
     return true;
@@ -312,9 +306,7 @@ bool handleShutDownServerCommand(BaseConsole* baseConsole, int /*argumentCount*/
     {
         delay = atoi(consoleInput.c_str());
     }
-
-    sMaster.m_ShutdownTimer = delay * 1000;
-    sMaster.m_ShutdownEvent = true;
+    sMaster().triggerShutdown(delay * 1000, false);
     baseConsole->Write("Shutdown has initiated.\r\n");
 
     return true;
@@ -344,10 +336,9 @@ bool handleSendWAnnounceCommand(BaseConsole* baseConsole, int argumentCount, std
     if (argumentCount > 0 && consoleInput.empty())
         return false;
 
-    std::stringstream areaMessage;
-    areaMessage << MSG_COLOR_LIGHTBLUE << "Console: |r" << consoleInput;
+    const auto areaMessage = fmt::format("{}Console: |r{}", MSG_COLOR_LIGHTBLUE, consoleInput);
 
-    sWorld.sendAreaTriggerMessage(areaMessage.str());
+    sWorld.sendAreaTriggerMessage(areaMessage);
     baseConsole->Write("Message '%s'  has been sent to all clients.\r\n", consoleInput.c_str());
 
     return true;
@@ -376,10 +367,7 @@ bool handleWhisperCommand(BaseConsole* baseConsole, int argumentCount, std::stri
         return true;
     }
 
-    std::stringstream whisperOut;
-    whisperOut << MSG_COLOR_LIGHTBLUE << "Console whisper: |r" << consoleInput;
-
-    player->broadcastMessage(whisperOut.str().c_str());
+    player->broadcastMessage("{}Console whisper: |r{}", MSG_COLOR_LIGHTBLUE, consoleInput);
     baseConsole->Write("Message '%s' sent to player %s.\r\n", consoleInput.c_str(), player->getName().c_str());
 
     return true;
@@ -453,7 +441,7 @@ bool handleGetAccountsCommand(BaseConsole* baseConsole, int /*argumentCount*/, s
     return true;
 }
 
-bool handleSendMailGold(BaseConsole* baseConsole, int argumentCount, std::string consoleInput, bool /*isWebClient*/)
+bool handleSendMailGold(BaseConsole* /*baseConsole*/, int argumentCount, std::string consoleInput, bool /*isWebClient*/)
 {
     if (argumentCount > 0 && consoleInput.empty())
         return false;
@@ -471,9 +459,9 @@ bool handleSendMailGold(BaseConsole* baseConsole, int argumentCount, std::string
     std::cout << body << " check" << "\n";
     std::cout << gold << " check" << "\n";
 
-    if (auto result = CharacterDatabase.Query("SELECT guid FROM characters WHERE name = '%s'", charName.c_str()))
+    if (auto result = CharacterDatabase.query("SELECT guid FROM characters WHERE name = '%s'", charName.c_str()))
     {
-        uint64_t guid = result->Fetch()[0].asUint64();
+        uint64_t guid = result->fetch()[0].asUint64();
         sMailSystem.SendAutomatedMessage(MAIL_TYPE_NORMAL, guid, guid, subject, body, gold, 0, 0, MAIL_STATIONERY_GM);
     }
 

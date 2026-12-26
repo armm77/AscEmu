@@ -1,4 +1,4 @@
-# Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+# Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 
 if (NOT BUILD_QUESTSCRIPTS)
     message("\tQuestScripts was skipped because BUILD_QUESTSCRIPTS is unchecked.")
@@ -9,6 +9,7 @@ endif ()
 set(LIBRARY_NAME QuestScripts)
 
 file(GLOB SRC_LOCAL_DIR *.cpp *.h *.hpp)
+file(GLOB SRC_MOP_DIR Mop/*.cpp Mop/*.hpp)
 
 # required for linker.
 set(SRC_QUESTSCRIPTS
@@ -18,6 +19,7 @@ set(SRC_QUESTSCRIPTS
 set(QUESTSCRIPTS_SRCS
     ${SRC_QUESTSCRIPTS}
     ${SRC_LOCAL_DIR}
+    ${SRC_MOP_DIR}
 )
 
 # source group.

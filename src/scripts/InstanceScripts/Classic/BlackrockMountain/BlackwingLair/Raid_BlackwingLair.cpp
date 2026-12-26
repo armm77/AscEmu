@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -22,6 +22,7 @@ class VaelastraszAI : public CreatureAIScript
 {
 public:
     static CreatureAIScript* Create(Creature* c) { return new VaelastraszAI(c); }
+
     explicit VaelastraszAI(Creature* pCreature) : CreatureAIScript(pCreature)
     {
         getCreature()->setHealth((uint32_t)(getCreature()->getMaxHealth() * 0.3f));

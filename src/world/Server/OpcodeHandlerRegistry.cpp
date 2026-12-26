@@ -1,56 +1,63 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
-#include "OpcodeHandlerRegistry.hpp"
-#include "WorldSession.h"
 #include "Logging/Logger.hpp"
+#include "Logging/Severity.hpp"
+#include "OpcodeHandlerRegistry.hpp"
+#include "Version/VersionRegistry.hpp"
+#include "Network/WorldPacket.hpp"
+#include "WorldSession.h"
+
+#include <cstdint>
+#include <set>
+#include <string>
 
 bool OpcodeHandlerRegistry::handleOpcode(WorldSession& session, WorldPacket& packet)
 {
-    uint16_t rawOpcode = packet.GetOpcode();
+    uint32_t rawOpcode = packet.getOpcode();
 
-    // Get the internal ID from the opcode table
-    uint32_t internalId = sOpcodeTables.getInternalIdForHex(rawOpcode);
-    std::string opcodeName = sOpcodeTables.getNameForOpcode(rawOpcode);
+    // Get the internal ID from the opcode table of the client version of this session
+    const auto protocol = session.getClientProtocol();
+    uint32_t internalId = Version::opcodeIdForHex(rawOpcode, protocol);
+    std::string opcodeName = Version::opcodeNameForHex(rawOpcode, protocol);
 
     auto it = opcodeHandlers.find(internalId);
-    if (it != opcodeHandlers.end())
+
+    if (it == opcodeHandlers.end() || internalId == 0)
     {
-        const auto& entry = it->second;
-        int versionId = sOpcodeTables.getVersionIdForAEVersion();  // Get version ID dynamically
-
-        if (versionId < NUM_VERSIONS && entry.versions[versionId])
-        {
-            // Check if the opcode is defined on our version
-            if (internalId == 0)
-            {
-                sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received out of range packet with undefined opcode 0x{:04X}", rawOpcode);
-                return false;
-            }
-
-            // Check if the state is provided and the session matches the required state
-            if (entry.state.has_value())
-            {
-                OpcodeState requiredState = entry.state.value();
-                if (requiredState == STATUS_LOGGEDIN && !session.GetPlayer())
-                {
-                    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "Received packet for invalid state. Internal ID: 0x{:04X}, Required State: {}, Name {}", internalId, requiredState, opcodeName);
-                    return false;
-                }
-            }
-
-            // Dispatch the packet to the appropriate handler
-            entry.handler(session, packet);
-            return true;
-        }
+        logUnhandledOpcode(rawOpcode, internalId, opcodeName);
+        return false;
     }
 
-    // Log unhandled opcodes in the new system
-    sLogger.debugFlag(AscEmu::Logging::LF_OPCODE, "[Session] Unhandled opcode in the new system: Internal ID: 0x{:04X}, Raw Opcode: 0x{:04X}, Name {}", internalId, rawOpcode, opcodeName);
+    const auto& entry = it->second;
 
+    if (const int32_t tableIndex = WoW::getOpcodeTableIndex(protocol.expansion); tableIndex < 0 || tableIndex >= NUM_VERSIONS || !entry.versions[tableIndex])
+    {
+        logUnhandledOpcode(rawOpcode, internalId, opcodeName);
+        return false;
+    }
 
-    // No handler found for this internal ID
-    return false;
+    if (entry.state.has_value() && entry.state.value() == STATUS_LOGGEDIN && !session.GetPlayer())
+    {
+        sLogger.debugOpcode("Received packet for invalid state. Internal ID: 0x{:04X}, Required State: {}, Name {}.", internalId, entry.state.value(), opcodeName);
+        return false;
+    }
+
+    entry.handler(session, packet);
+    return true;
+}
+
+void OpcodeHandlerRegistry::logUnhandledOpcode(uint32_t rawOpcode, uint32_t internalId, const std::string& name)
+{
+    static const std::set<uint32_t> ignoredOpcodes =
+    {
+        0x0000, 0x0040, 0x0150, 0x03F6, 0x15A9, 0x15AB
+    };
+
+    if (ignoredOpcodes.contains(rawOpcode))
+        return;
+
+    sLogger.warning("[Session] Unhandled opcode: Internal ID : 0x{:04X}, Raw Opcode : 0x{:04X}, Name {}.", internalId, rawOpcode, name);
 }

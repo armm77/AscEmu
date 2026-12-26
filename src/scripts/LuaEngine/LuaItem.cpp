@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -17,6 +17,7 @@ This file is released under the MIT license. See README-MIT for more information
 #include "Objects/Container.hpp"
 #include "Objects/Item.hpp"
 #include "Objects/Units/Players/Player.hpp"
+#include "Server/ClientProtocol.hpp"
 #include "Server/DatabaseDefinition.hpp"
 #include "Server/Master.h"
 #include "Storage/MySQLDataStore.hpp"
@@ -246,9 +247,9 @@ int LuaItem::AddLoot(lua_State* L, Item* ptr)
     bool perm = ((luaL_optinteger(L, 4, 0) == 1) ? true : false);
     if (perm)
     {
-        auto result = WorldDatabase.Query("SELECT * FROM loot_items WHERE entryid = %u, itemid = %u", ptr->getEntry(), itemid);
+        auto result = WorldDatabase.query("SELECT entryid FROM loot_items WHERE entryid = %u AND itemid = %u AND expansion = %u", ptr->getEntry(), itemid, WoW::getConfigExpansion());
         if (!result)
-            WorldDatabase.Execute("REPLACE INTO loot_items VALUES (%u, %u, %f, 0, 0, 0, %u, %u )", ptr->getEntry(), itemid, chance, mincount, maxcount);
+            WorldDatabase.execute("REPLACE INTO loot_items (entryid, expansion, difficulty, itemid, groupid, chance, groupindex, mincount, maxcount, is_currency) VALUES (%u, %u, 0, %u, 0, %f, 0, %u, %u, 0)", ptr->getEntry(), WoW::getConfigExpansion(), itemid, chance, mincount, maxcount);
     }
     sLootMgr.addLoot(ptr->m_loot.get(), itemid, ichance, mincount, maxcount, ptr->getWorldMap()->getDifficulty());
     return 1;
@@ -438,7 +439,7 @@ int LuaItem::Remove(lua_State* /*L*/, Item* ptr)
     return 0;
 }
 
-int LuaItem::Create(lua_State* L, Item* /*ptr*/)
+int LuaItem::Create(lua_State* /*L*/, Item* /*ptr*/)
 {
     // TODO: possibly needs rewrite of LuaEngine to handle unique_ptr<T> -Appled
 

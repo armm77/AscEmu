@@ -1,5 +1,5 @@
 /*
-Copyright (c) 2014-2025 AscEmu Team <http://www.ascemu.org>
+Copyright (c) 2014-2026 AscEmu Team <http://www.ascemu.org>
 This file is released under the MIT license. See README-MIT for more information.
 */
 
@@ -126,7 +126,7 @@ int LuaSpell::GetTarget(lua_State* L, Spell* sp)
 
     if (sp->m_targets.getUnitTargetGuid())
     {
-        PUSH_UNIT(L, sp->getCaster()->getWorldMap()->getUnit(sp->m_targets.getUnitTargetGuid()));
+        PUSH_UNIT(L, sp->getCaster()->getWorldMapUnit(sp->m_targets.getUnitTargetGuid()));
         return 1;
     }
 
